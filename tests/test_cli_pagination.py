@@ -104,9 +104,10 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
 
     # A newest-N window, not a page through the mailbox history.
     recent_commands = {("mail", "log")}
-    cursor_commands = {("topic", "list"), ("topic", "show")}
-    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands | cursor_commands
-    for path in recent_commands | cursor_commands:
+    # Lines, not JSON: the latest 30 topics, and `--all` for the rest.
+    line_commands = {("topic", "list")}
+    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands | line_commands
+    for path in recent_commands:
         leaf = _command_parser(path)
         flags = _parser_flags(leaf)
         assert "--limit" in flags and not {"--all", "--page"} & flags, path

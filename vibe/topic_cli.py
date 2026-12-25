@@ -1,185 +1,270 @@
-"""Argparse surface and human output formatting for ``vibe topic``."""
-
+"""``vibe topic``: the parser, and the lines a partner reads. The service decides; nothing here opens the store."""
 from __future__ import annotations
 
-import argparse
-import json
-import sys
-import unicodedata
+from datetime import datetime
 from typing import Any
+import uuid
 
-_READ_VERBS = frozenset({"list", "show"})
-_ID_MUTATIONS = frozenset({"send", "rename", "archive", "unarchive", "read"})
-_AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
-_ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
-_ERRORS = {
-    "topics_disabled": "Topics are disabled on this instance.",
-    "topics_unavailable": "Topics storage is unavailable on this instance.",
-    "topic_not_found": "No topic with that id was found.",
-    "unknown_bot": "No enabled Bot with that handle exists on this instance.",
-    "bot_unavailable": "The target Bot is currently unavailable.",
-    "not_bound": "This topic is no longer bound to its Bot.",
-    "topic_archived": "This topic is archived; unarchive it before sending messages.",
-    "invalid_message": "The message text is empty, invalid UTF-8, or exceeds the size limit.",
-    "invalid_cursor": "The pagination cursor or sequence number is invalid.",
-    "invalid_limit": "The page limit must be an integer between 1 and 200.",
-    "invalid_state": "The topic state must be 'open' or 'archived'.",
-    "invalid_title": "The title must be non-empty single-line text of at most 200 characters.",
-    "invalid_request": "The topic request is invalid.",
-    "owner_only": "This command is available only outside an Agent Session.",
-    "service_unavailable": "The local Avibe service is not reachable; the command was not executed.",
+from vibe.cli_send import _error, _local_dt, _read_words, _safe, refusal_text
+
+_HELP = {
+    "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
+Your topics with the user: address, title, who spoke last and when, what the user has not seen yet.
+  --bot HANDLE  another Bot's topics
+  --archived    the archived ones
+  --all         more than the latest 30
+  read          read one back, with the numbers
+  new           open one with its first words
+  title, move, archive, restore
+To write in one: vibe send ADDRESS
+""",
+    "read": """usage: vibe topic read ADDRESS[/N]
+Print the last messages of a topic, or those up to message N, oldest first. Also another Bot's. Nothing is marked as seen.
+example: vibe topic read topk7m2x9qf4c
+""",
+    "new": """usage: vibe topic new --title 'short title' [--project NAME] [--text-file FILE]
+Open a topic. Its first words come from standard input; the user is notified as by any message.
+  --project NAME  put it into a Project, where everybody who reads the Project reads it; without, it is the user's alone
+example:
+  vibe topic new --title 'Voice cards' <<'MSG_END'
+  The first two drafts are ready.
+  MSG_END
+""",
+    "title": """usage: vibe topic title ADDRESS 'short title'
+Name one of your topics. A title the user gave stays unless they ask for another.
+example: vibe topic title topk7m2x9qf4c 'Voice cards'
+""",
+    "move": """usage: vibe topic move ADDRESS (--project NAME | --no-project)
+Move one of your topics into a Project, where everybody who reads the Project reads it, or out of all of them.
+example: vibe topic move topk7m2x9qf4c --project avibe
+""",
+    "archive": """usage: vibe topic archive ADDRESS
+Take one of your topics out of the list. Its messages stay, and `vibe topic restore` brings it back.
+example: vibe topic archive topk7m2x9qf4c
+""",
+    "restore": """usage: vibe topic restore ADDRESS
+Bring an archived topic of yours back into the list.
+example: vibe topic restore topk7m2x9qf4c
+""",
 }
-_OWNED_CODES = frozenset(_ERRORS) | {"execution_unknown"}
-
-
-def _leaf(verbs: Any, name: str, help_text: str, *, topic_id: bool = False, limit: bool = False) -> argparse.ArgumentParser:
-    p = verbs.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
-    p.error_help_command = f"vibe topic {name} --help"
-    p.add_argument("--json", dest="json", action="store_true", help="Print the result as JSON.")
-    if topic_id:
-        p.add_argument("id", metavar="ID", help="Topic id.")
-    if limit:
-        p.add_argument("--limit", type=int, default=50, metavar="N", help="Max items (1-200, default: 50).")
-    return p
+#: What did not happen. Reading has no such word: nothing was to change.
+_NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "archive": "Not archived", "restore": "Not restored"}
+_REFUSED = {
+    "not_owner": "topics belong to the owner of this Avibe, and this Turn runs for somebody else.",
+    "not_partner": "only a Bot has topics.",
+    "name_a_bot": "only a Bot has topics. Name one: vibe topic --bot HANDLE",
+    "topics_off": "topics are turned off in this Avibe.",
+    "topic_list_disabled": "topics are turned off in this Avibe.",
+    "no_bot": "there is no Bot {handle} here.",
+    "no_topic": "there is no topic {address}. `vibe topic` lists yours.",
+    "no_message": "there is no message {number} in {address}.",
+    "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
+    "main_topic": "{address} is your main topic. It carries your name and stays where it is.",
+    "topic_archived": "{address} is archived. `vibe topic restore {address}` brings it back.",
+    "no_title": "it needs a title.",
+    "no_place": "say where: --project NAME, or --no-project for outside of every Project.",
+    "no_project": 'there is no Project "{project}". `vibe project list` shows them.',
+    "project_archived": "its Project {project} is archived.",
+    "service_unavailable": "the Avibe service did not accept the request.",
+    "deadline_expired": "the service was too busy to take it in time.",
+    "unsupported_operation": "the running Avibe service does not know this command yet. It will after its next restart; do not restart it for this.",
+}
+_UNKNOWN_YET = frozenset({"unsupported_operation", "invalid_control_request", "owner_only"})
 
 
 def add_topic_parser(subparsers: Any) -> None:
-    """Register ``vibe topic`` and all subcommands."""
-    topic = subparsers.add_parser("topic", help="Manage owner topics with Bots", allow_abbrev=False)
-    topic.error_help_command = "vibe topic --help"
-    verbs = topic.add_subparsers(dest="topic_command", metavar="{list,show,new,send,rename,archive,unarchive,read}")
-    verbs.required = True
-    ls = _leaf(verbs, "list", "List topics", limit=True)
-    ls.add_argument("--state", choices=("open", "archived"), default="open", help="Filter by topic state (default: open).")
-    ls.add_argument("--bot", metavar="HANDLE", help="Filter topics bound to HANDLE.")
-    ls.add_argument("--cursor", metavar="TOKEN", help="Pagination cursor from a previous list result.")
-    show = _leaf(verbs, "show", "Show messages in a topic (does not mark them read)", topic_id=True, limit=True)
-    cursor = show.add_mutually_exclusive_group()
-    cursor.add_argument("--before", type=int, metavar="SEQ", help="Show messages before sequence SEQ.")
-    cursor.add_argument("--after", type=int, metavar="SEQ", help="Show messages after sequence SEQ.")
-    new = _leaf(verbs, "new", "Create a topic and send its opening message")
-    new.add_argument("--bot", required=True, metavar="HANDLE", help="Target Bot handle.")
-    new.add_argument("--text", required=True, metavar="TEXT", help="Opening message text.")
-    send = _leaf(verbs, "send", "Send a message to a topic", topic_id=True)
-    send.add_argument("--text", required=True, metavar="TEXT", help="Message text.")
-    rename = _leaf(verbs, "rename", "Rename a topic", topic_id=True)
-    rename.add_argument("--title", required=True, metavar="TITLE", help="New single-line title (up to 200 chars).")
-    _leaf(verbs, "archive", "Archive a topic", topic_id=True)
-    _leaf(verbs, "unarchive", "Reopen an archived topic", topic_id=True)
-    read = _leaf(verbs, "read", "Mark a topic read through a sequence (monotonic; never moves backwards)", topic_id=True)
-    read.add_argument("--seq", type=int, required=True, metavar="N", help="Sequence number to mark read through (monotonic).")
+    def leaf(parent, name, summary):
+        key = "list" if name == "topic" else name
+        say = f"{_NOT[key]}: " if key in _NOT else ""
+        command = "vibe topic" if key == "list" else f"vibe topic {key}"
+        parser = parent.add_parser(name, help=summary, usage=_HELP[key].splitlines()[0].removeprefix("usage: "),
+                                   exact_help=_HELP[key], allow_abbrev=False,
+                                   plain_error=say + "{message}. See `" + command + " --help`.")
+        if key == "list":
+            parser.add_argument("--bot", metavar="HANDLE")
+            parser.add_argument("--archived", action="store_true")
+            parser.add_argument("--all", action="store_true")
+        return parser
+
+    topic = leaf(subparsers, "topic", "Topics of a Bot with the user")
+    verbs = topic.add_subparsers(dest="topic_command", metavar="{read,new,title,move,archive,restore}")
+    leaf(verbs, "list", "List them")
+    leaf(verbs, "read", "Read one back").add_argument("address")
+    new = leaf(verbs, "new", "Open one")
+    new.add_argument("--title", default="")
+    new.add_argument("--project", metavar="NAME")
+    new.add_argument("--text-file", metavar="FILE")
+    title = leaf(verbs, "title", "Name one")
+    title.add_argument("address")
+    title.add_argument("title", nargs="*")
+    move = leaf(verbs, "move", "Move one")
+    move.add_argument("address")
+    where = move.add_mutually_exclusive_group()
+    where.add_argument("--project", metavar="NAME")
+    where.add_argument("--no-project", action="store_true")
+    leaf(verbs, "archive", "Archive one").add_argument("address")
+    leaf(verbs, "restore", "Bring one back").add_argument("address")
 
 
-def _escape(value: Any, *, expand_tabs: bool = False) -> str:
-    return "".join(
-        "    " if expand_tabs and ch == "\t"
-        else json.dumps(ch)[1:-1] if unicodedata.category(ch) in _ESCAPED_CATEGORIES
-        else ch
-        for ch in str(value)
-    )
+def _refuse(verb: str, reason: str) -> int:
+    return _error(f"{_NOT[verb]}: {reason}" if verb in _NOT else reason[:1].upper() + reason[1:])
 
 
-def _quote(text: str) -> str:
-    return _escape(json.dumps(text, ensure_ascii=False))
+def _refusal(verb: str, payload: dict) -> int:
+    code = str(payload.get("code") or "")
+    if code in _UNKNOWN_YET:
+        code = "unsupported_operation"
+    slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number")}
+    if code in _REFUSED:
+        return _refuse(verb, _REFUSED[code].format(**slots))
+    # What refuses first words refuses any words. The topic they were for does not exist.
+    reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
+    return _refuse(verb, reason or "the request failed.")
 
 
-def _uncertain_hint(verb: str) -> str:
-    if verb in _READ_VERBS:
-        return "The read may be repeated."
-    return "Inspect `vibe topic list` before retrying." if verb == "new" else (
-        "Inspect `vibe topic show ID` before retrying." if verb in _ID_MUTATIONS else "Inspect topic state before retrying."
-    )
+def _time(value: Any) -> str:
+    at = _local_dt(value)
+    return at.strftime("%H:%M" if at.date() == datetime.now().astimezone().date() else "%m-%d %H:%M")
 
 
-def error_message(code: str, verb: str, details: dict) -> str:
-    """Return a single-line factual error message without repeating ``code``."""
-    if code == "bot_unavailable" and details.get("saved") is True:
-        tid = _escape(details["topic_id"]) if details.get("topic_id") else ""
-        if tid:
-            return f"The message was saved in topic {tid}, but the Bot could not take it now. Do not resend; inspect `vibe topic show {tid}`."
-        return "The message was saved, but the Bot could not take it now. Do not resend; inspect the topic before retrying."
-    if code == "execution_unknown":
-        prefix = "The connection to the local Avibe service ended before a reply arrived"
-        if verb in _READ_VERBS:
-            return f"{prefix}; the read may be repeated."
-        outcomes = {"new": "whether the topic was created or the message was sent is unknown", "send": "whether the message was sent is unknown"}
-        outcome = outcomes.get(verb, "whether the update was applied is unknown" if verb in _ID_MUTATIONS else "the outcome is unknown")
-        return f"{prefix}; {outcome}. {_uncertain_hint(verb)}"
-    return _ERRORS.get(code, "The topic request failed.")
+def _name(topic: dict, *, own: bool) -> str:
+    if topic.get("main"):
+        return f"{topic['address']} ({'your' if own else 'its'} main topic)"
+    title = _safe(topic.get("title") or "")
+    if topic.get("title_by") not in ("user", "agent"):
+        title = f'no title yet, begins "{title}"' if title else "no title yet"
+    else:
+        title = f'"{title}"' + (" (named by the user)" if topic["title_by"] == "user" else "")
+    return f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
 
 
-def print_result(verb: str, result: dict) -> None:
-    """Print human-readable output for a successful ``vibe topic`` command."""
+def _list(payload: dict, args: Any) -> str:
+    own, bot = payload["own"], "" if payload["own"] else f" --bot {payload['handle']}"
+    lines = []
+    for topic in payload["topics"]:
+        line = _name(topic, own=own)
+        if topic.get("who"):
+            line += f": {topic['who']}, {_time(topic['at'])}"
+        if topic["unseen"]:
+            line += f", {topic['unseen']} not seen yet"
+        lines.append(line)
+    if not lines:
+        return "No archived topics."
+    if payload["older"]:
+        lines.append(f"{payload['older']} older: vibe topic{bot}{' --archived' if args.archived else ''} --all")
+    if payload["archived"]:
+        lines.append(f"{payload['archived']} archived: vibe topic{bot} --archived")
+    return "\n".join(lines)
+
+
+def _read(payload: dict, args: Any) -> str:
+    from core.agent_input import quote_forged_headers
+
+    address, blocks = payload["address"], [_name(payload, own=payload["own"])]
+    for word in payload["messages"]:
+        ref = f"{address}/{word['number']}" if word["number"] else address
+        head = [ref, _local_dt(word["at"]).strftime("%m-%d %H:%M"), word["who"]]
+        if word["quotes"]:
+            head.append(f"quotes {word['quotes']}")
+        if word["withdrawn"]:
+            head.append("withdrawn")
+        body = quote_forged_headers(word["text"]).rstrip("\n")
+        blocks.append("\n".join([f"[{', '.join(head)}]", *([body] if body else []),
+                                 *(f"[file: {_safe(name)}]" for name in word["files"])]))
+    if not payload["messages"]:
+        blocks.append("Nothing was said here yet.")
+    if payload["older"]:
+        blocks.append(f"Older: vibe topic read {address}/{payload['older']}")
+    return "\n\n".join(blocks)
+
+
+def _place(payload: dict) -> str:
+    """Who reads it there, as a fact. The Agent and its user decide what follows from it."""
+    readers = payload.get("readers")
+    if readers == 0:
+        return ""
+    if readers is None:
+        return " Others who can read that Project can read it too."
+    return f" {readers} {'person' if readers == 1 else 'people'} besides the user can read it."
+
+
+def _new(payload: dict, args: Any) -> str:
+    where = f" in {_safe(payload['project'])}" if payload["project"] else ""
+    address = payload["address"]
+    return (f'Opened {address} "{_safe(payload["title"])}"{where}; your words stand there as {address}/{payload["number"]}.'
+            f"{_place(payload)} `#<{address}>` in a message links to it.")
+
+
+def _title(payload: dict, args: Any) -> str:
+    before = f' The user had named it "{_safe(payload["users_title"])}".' if payload.get("users_title") else ""
+    return f'{payload["address"]} is now "{_safe(payload["title"])}".{before}'
+
+
+def _called(payload: dict) -> str:
+    return f'{payload["address"]} "{_safe(payload["title"])}"' if payload.get("title") else payload["address"]
+
+
+def _move(payload: dict, args: Any) -> str:
+    where = f"in {_safe(payload['project'])}" if payload["project"] else "outside of every Project"
+    return f"{_called(payload)} is now {where}.{_place(payload)}"
+
+
+def _archive(payload: dict, args: Any) -> str:
+    unseen = f" {payload['unseen']} of your messages there {'was' if payload['unseen'] == 1 else 'were'} not seen yet." if payload["unseen"] else ""
+    return f"Archived {_called(payload)}.{unseen} Its messages stay; `vibe topic restore {payload['address']}` brings it back."
+
+
+def _restore(payload: dict, args: Any) -> str:
+    return f"Restored {_called(payload)}."
+
+
+_LINES = {"list": _list, "read": _read, "new": _new, "title": _title, "move": _move, "archive": _archive, "restore": _restore}
+
+
+def cmd_topic(args: Any) -> int:
+    import os
+
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    verb = args.topic_command or "list"
+    arguments: dict[str, Any]
     if verb == "list":
-        items = result.get("topics", ())
-        if not items:
-            print("No topics.")
-            return
-        for item in items:
-            print(f"{_escape(item['id'])}  {_escape(item['state'])}  @{_escape(item['bot'])}  unread={item['unread']}  msgs={item['message_count']}  {_escape(item['last_message_at'])}  title={_quote(item['title'])}")
-        if result.get("next_cursor"):
-            print(f"\nnext_cursor: {_escape(result['next_cursor'])}")
-    elif verb == "show":
-        t, messages = result["topic"], result.get("messages", ())
-        print(f"topic: {_escape(t['id'])}  title={_quote(t['title'])}  bot=@{_escape(t['bot'])}  state={_escape(t['state'])}  unread={t['unread']}  messages={t['message_count']}")
-        if result.get("has_more_before") and result.get("next_before") is not None:
-            print(f"(older messages available: --before {result['next_before']})")
-        if not messages:
-            print("No messages.")
-        for msg in messages:
-            sender = msg.get("sender") or {}
-            who = f"@{_escape(sender['handle'])}" if sender.get("handle") else _escape(sender.get("name") or sender.get("kind") or "owner")
-            reply = f"  in_reply_to={_escape(msg['in_reply_to'])}" if msg.get("in_reply_to") else ""
-            print(f"\n#{msg['seq']}  [{_escape(msg['direction'])}]  {who}  {_escape(msg['created_at'])}  id={_escape(msg['id'])}{reply}")
-            for line in msg["text"].replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                print(f"  {_escape(line, expand_tabs=True)}")
-        if result.get("has_more_after") and result.get("next_after") is not None:
-            print(f"\n(newer messages available: --after {result['next_after']})")
-    elif verb in ("new", "send"):
-        if verb == "new":
-            t = result["topic"]
-            print(f"topic_id: {_escape(t['id'])}\ntitle: {_quote(t['title'])}\nbot: @{_escape(t['bot'])}")
-        msg, dispatch = result["message"], result.get("dispatch")
-        print(f"message_id: {_escape(msg['id'])}  seq: {msg['seq']}")
-        if isinstance(dispatch, dict) and dispatch.get("session_id"):
-            print(f"bot_session_id: {_escape(dispatch['session_id'])}")
-    elif verb in ("rename", "archive", "unarchive", "read"):
-        t = result["topic"]
-        if verb == "rename":
-            print(f"topic_id: {_escape(t['id'])}  title={_quote(t['title'])}  title_source={_escape(t['title_source'])}")
-        elif verb == "read":
-            print(f"topic_id: {_escape(t['id'])}  unread={t['unread']}  messages={t['message_count']}")
-        else:
-            print(f"topic_id: {_escape(t['id'])}  state={_escape(t['state'])}")
-
-
-def render_response(args: Any, payload: dict) -> bool:
-    """Populate topic error text, render human output, or return False for ``--json``."""
-    verb = getattr(args, "topic_command", "") or ""
-    if not payload.get("ok"):
-        code = str(payload.get("code") or "")
-        uncertain = payload.get("execution") == "execution_unknown" or code in _AMBIGUOUS
-        if code in _OWNED_CODES:
-            err = error_message(code, verb, payload)
-        else:
-            raw = " ".join(str(payload.get("error", "")).splitlines()).strip()
-            if uncertain:
-                hint = _uncertain_hint(verb)
-                marker = "may be repeated" if verb in _READ_VERBS else "before retrying"
-                if raw:
-                    err = raw if marker in raw.lower() else f"{raw.rstrip('.')}. {hint}"
-                else:
-                    lead = "The topic request did not complete." if verb in _READ_VERBS else "The outcome of the topic request is unknown."
-                    err = f"{lead} {hint}"
-            else:
-                err = raw or "The topic request failed."
-        payload["error"] = err
-        if args.json:
-            return False
-        safe_code, safe_err = _escape(code), _escape(err)
-        print(f"{safe_code}: {safe_err}" if safe_code else safe_err, file=sys.stderr)
-        return True
-    if args.json:
-        return False
-    print_result(verb, payload)
-    return True
+        arguments = {"bot": args.bot, "archived": args.archived, "all": args.all}
+    elif verb == "new":
+        if not args.title.strip():
+            return _refuse(verb, "it needs a title: --title 'short title'")
+        words, reason = _read_words(args.text_file)
+        if reason:
+            return _refuse(verb, reason)
+        arguments = {"title": args.title, "project": args.project, "message": words,
+                     "operation_key": uuid.uuid4().hex, "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
+    else:
+        arguments = {"address": args.address}
+        if verb == "title":
+            arguments["title"] = " ".join(args.title)
+        elif verb == "move":
+            if not args.project and not args.no_project:
+                return _refuse(verb, _REFUSED["no_place"])
+            arguments["project"] = args.project
+    response = None
+    for _ in range(2):  # Each verb may be asked again: a second request for the same opening finds the first.
+        try:
+            response = internal_client.control_request_sync(
+                new_request(f"topic.{verb}", arguments).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+        except internal_client.InternalServerUnavailable:
+            return _refuse(verb, "the Avibe service is not running.")
+        except internal_client.InternalServerTimeout:
+            continue
+        if response["execution"] != "execution_unknown":
+            break
+        response = None
+    if response is None:
+        if verb not in _NOT:
+            return _error("No answer from the Avibe service. Try again.")
+        return _error(f"Not certain: no clear answer came from the service. `vibe topic{'' if verb == 'new' else ' --all'}` shows how it stands.")
+    payload = response["payload"]
+    if response["exit_code"]:
+        return _refusal(verb, payload)
+    print(_LINES[verb](payload, args))
+    return 0

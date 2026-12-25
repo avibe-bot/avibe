@@ -265,13 +265,9 @@ async def test_a_word_hosts_its_files_once_and_carries_no_controls(talk, managem
 
 
 @pytest.mark.parametrize('name', ['image.png', 'IMG_1234.png', 'Screenshot 2026-01-01.png'])
-def test_unnamed_image_has_no_english_title_but_invites_the_partner_once(talk, name):
-    from storage import message_deliveries as store
-
-    _, owner, wakes = talk
+def test_unnamed_image_has_no_english_title(talk, name):
+    _, owner, _ = talk
     sid = create(owner)
     pic = upload(owner, sid, name, 'image/png', _png_bytes(3, 4))
     assert post(owner, sid, [pic]).status_code == 202
     assert not owner('GET', f'/api/sessions/{sid}').get_json()['title']
-    send(owner, sid, 'Second')
-    assert [bool((store.delivery_admission_context(row) or {}).get('untitled_topic')) for row in wakes] == [True, False]

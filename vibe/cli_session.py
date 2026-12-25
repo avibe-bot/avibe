@@ -809,7 +809,7 @@ def cmd_session_update(args):
 
 def _session_update(args, invocation: _ServiceInvocation):
     from core.services import sessions as sessions_service
-    from storage.agent_session_rows import reserve_write_lock
+    from storage.agent_session_rows import is_partner_topic, reserve_write_lock
     from storage.workbench_sessions_service import DELIBERATE_TITLE_SOURCES
     from vibe import cli
 
@@ -861,6 +861,13 @@ def _session_update(args, invocation: _ServiceInvocation):
             help_command="vibe session update --help",
             caller_env=invocation.caller_env,
         )
+        if is_partner_topic(session_id):
+            verb = "move" if "scope_id" in updates else "archive" if "visibility" in updates else "title"
+            rest = {"move": " --project NAME", "title": f" {cli.shlex.quote(updates.get('title') or 'short title')}"}.get(verb, "")
+            raise cli.TaskCliError(
+                f"{session_id} is a topic, not a Session", code="use_vibe_topic",
+                hint=f"This is now: vibe topic {verb} {session_id}{rest}", help_command="vibe topic --help",
+            )
         route_menu = None
         route_backend = ""
         if route_requested:
@@ -891,12 +898,6 @@ def _session_update(args, invocation: _ServiceInvocation):
             # Validate first so an archived/missing id is a clean not-found rather
             # than silently writing a title onto a soft-deleted row.
             previous_session = sessions_service.get_active_session(conn, session_id)
-            from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
-            if is_partner_topic(session_id):
-                caller = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
-                if caller and (not if_untitled or visible_bot_session_agent_id(conn, caller) !=
-                               previous_session['metadata']['partner_agent_id']):
-                    raise _session_not_found(session_id)
             title_source = (previous_session.get("metadata") or {}).get("title_source")
             updated = not (if_untitled and title_source in DELIBERATE_TITLE_SOURCES)
             route_fields: dict = {}

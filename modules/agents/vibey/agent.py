@@ -134,7 +134,7 @@ from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
 from modules.im.base import FileAttachment
-from storage import message_deliveries as delivery_store, turn_speech
+from storage import message_deliveries as delivery_store, topic_list_setting, turn_speech
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.agent_transcript import (
     INPUT_TYPES,
@@ -2438,6 +2438,10 @@ class VibeyAgent(BaseAgent):
             bot = bot_for_turn(
                 getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None), cwd=cwd
             )
+            topics = False
+            if speaks_by_send and bot is not None:
+                with self._engine.connect() as conn:
+                    topics = topic_list_setting.enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
                 agent_instructions=request.vibe_agent_system_prompt or "",
@@ -2453,6 +2457,7 @@ class VibeyAgent(BaseAgent):
                 skill_catalog_sink=skill_catalog_sink,
                 model=model,
                 speaks_by_send=speaks_by_send,
+                topics=topics,
             )
 
         sections = await asyncio.to_thread(build)

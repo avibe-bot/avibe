@@ -102,6 +102,7 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
 
 
 BOT_PROFILE_EVENT = "bot_profile_changed"
+TOPIC_OPENED_EVENT = "topic_opened"
 # Like stop: IDs, these transcript-only rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
@@ -1344,7 +1345,7 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
-    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:

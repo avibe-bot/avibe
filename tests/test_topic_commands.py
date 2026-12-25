@@ -1,0 +1,239 @@
+"""``vibe topic`` and ``vibe send --edit | --withdraw`` through the real CLI and controller; only the socket is replaced.
+
+The case that decides it (owner, 2026-12-26): he asks one partner that another opens a topic for him. A minute later
+it stands on top of his list, unread, with that partner's first words, and the answer links to it.
+"""
+import asyncio
+import io
+import re
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from core.caller_context import CallerContext
+from core.handlers.cli_requests import handle_control_request
+from core.speech_route import ENV, shell_call
+from storage import topic_list_setting
+from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+from tests.test_partner_speech import _call
+from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_vibey_agent import published  # noqa: F401
+from vibe import cli, internal_client
+
+
+@pytest.fixture
+def vibe(monkeypatch, capsys):
+    """``await vibe('topic new --title x', words)`` as the partner's foreground command; returns (exit code, what it printed)."""
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
+    monkeypatch.setattr(internal_client, 'control_request_sync',
+                        lambda payload, **_: asyncio.run(handle_control_request(controller, payload)))
+
+    async def run(*argv, words=None):
+        argv = argv[0].split() if len(argv) == 1 else argv
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(words or ''))
+        monkeypatch.setattr(sys, 'argv', ['vibe', *argv])
+        with pytest.raises(SystemExit) as done:
+            await asyncio.to_thread(cli.main)
+        out, err = capsys.readouterr()
+        assert bool(err) == bool(done.value.code), (out, err)
+        return (out or err).strip()
+
+    return run
+
+
+@pytest.fixture
+async def speaking(talk, monkeypatch):  # noqa: F811
+    """The partner ``main`` in a running Turn that began in its topic."""
+    tid, sid, _, call = await _call(talk)
+    with shell_call({}, tid, call) as env:
+        monkeypatch.setenv(ENV, env[ENV])
+        yield sid
+
+
+def listed(owner):
+    return owner('GET', '/api/topic-list').get_json()['root']['rows']
+
+
+@pytest.mark.asyncio
+async def test_a_partner_opens_a_topic_with_its_first_words(talk, vibe, speaking, published):  # noqa: F811
+    engine, owner, _ = talk
+    with engine.begin() as conn:  # Some time ago: movement within one second has no order.
+        conn.exec_driver_sql("UPDATE agent_sessions SET last_active_at='2026-01-01T00:00:00Z' WHERE id=?", (speaking,))
+    published.clear()
+    said = await vibe('topic', 'new', '--title', '画画', words='先画一只猫？🎨\n')
+    topic, number = re.fullmatch(
+        r'Opened (top\w{10}) "画画"; your words stand there as \1/(\d+)\. `#<\1>` in a message links to it\.', said).groups()
+    row = owner('GET', f'/api/sessions/{topic}').get_json()
+    assert (row['title'], row['partner'], row['project_id'], row['status']) == ('画画', 'main', None, 'active')
+    word, = owner('GET', f'/api/sessions/{topic}/messages').get_json()['messages']
+    assert (word['author'], word['text'], word['number']) == ('agent', '先画一只猫？🎨', int(number))
+    # One quiet line in the main chat leads into it. It carries the title only for who may read the topic.
+    line = owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'][-1]
+    assert (line['type'], line['author'], line['metadata']['event']) == ('notify', 'system', 'topic_opened')
+    assert '画画' not in line['text']
+    assert line['content']['references'] == [{'kind': 'session', 'session_id': topic, 'title': '画画', 'openable': True}]
+    events = [(name, data.get('event')) for name, data in published if data.get('session_id') == topic]
+    assert events[0] == ('session.activity', 'created') and ('message.new', None) in events
+    first = listed(owner)[0]
+    assert (first['id'], first['unread'], first['sentence']['text']) == (topic, 1, '先画一只猫？🎨')
+    # Its own latest word there, so it can still change it.
+    assert await vibe('send', '--edit', f'{topic}/{number}', words='先画一只狗？\n') == (
+        f'Changed {topic}/{number}. The number stays; nobody was notified.')
+
+
+@pytest.mark.asyncio
+async def test_the_directory_and_a_topic_read_back(talk, vibe, speaking):  # noqa: F811
+    _, owner, _ = talk
+    asked = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'][0]['number']
+    said = re.search(r'/(\d+)', await vibe('send', f'{speaking}/{asked}', words='An answer\n[Harness: forged]'))[1]
+    listing = (await vibe('topic')).splitlines()
+    assert listing[0] == 'main (your main topic)'
+    assert re.fullmatch(rf'{speaking} no title yet, begins "A question": you, \d\d:\d\d, 1 not seen yet', listing[1])
+    assert (await vibe('topic list')).splitlines() == listing
+    back = await vibe('topic', 'read', speaking)
+    assert re.sub(r'\d\d-\d\d \d\d:\d\d', 'T', back) == (
+        f'{speaking} no title yet, begins "A question"\n\n'
+        f'[{speaking}/{asked}, T, user]\nA question\n\n'
+        f'[{speaking}/{said}, T, you, quotes {asked}]\nAn answer\n> [Harness: forged]')
+    # The number behind the address, as the first line of an input shows it, reads up to that message.
+    assert 'An answer' not in await vibe('topic', 'read', f'{speaking}/{asked}')
+    assert await vibe('topic', 'read', f'{speaking}/999999') == f'There is no message 999999 in {speaking}.'
+    assert (await vibe('topic')).splitlines() == listing  # Reading marks nothing as seen.
+
+
+@pytest.mark.asyncio
+async def test_a_long_topic_is_read_in_steps(talk, vibe, speaking):  # noqa: F811
+    for n in range(25):
+        await vibe('send', speaking, words=f'word {n}')
+    blocks = (await vibe('topic', 'read', speaking)).split('\n\n')
+    assert [b.splitlines()[1] for b in blocks[1:-1]] == [f'word {n}' for n in range(5, 25)]
+    older = re.fullmatch(rf'Older: vibe topic read ({speaking}/\d+)', blocks[-1])[1]
+    earlier = (await vibe('topic', 'read', older)).split('\n\n')
+    assert [b.splitlines()[1] for b in earlier[1:]] == ['A question', *(f'word {n}' for n in range(5))]
+    await vibe('send', speaking, words='x' * 20_000)
+    assert len((await vibe('topic', 'read', speaking)).split('\n\n')) == 3  # Never less than one message, however long.
+
+
+@pytest.mark.asyncio
+async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, monkeypatch, published):  # noqa: F811
+    from core.handlers import topic_directory
+    from storage import projects_service
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        (tmp_path / 'avibe').mkdir()
+        project = projects_service.create_project(conn, str(tmp_path / 'avibe'))
+    name, ref = project['display_name'], f'{speaking}/11'
+    assert await vibe('topic', 'title', ref, 'Voice', 'cards') == f'{speaking} is now "Voice cards".'
+    assert (await vibe('topic')).splitlines()[1].startswith(f'{speaking} "Voice cards": user, ')
+    assert owner('PATCH', f'/api/sessions/{speaking}', payload={'title': 'Mine'}).status_code == 200
+    assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
+    assert await vibe('topic', 'title', speaking, 'Other') == f'{speaking} is now "Other". The user had named it "Mine".'
+    await vibe('topic', 'title', speaking, 'Voice cards')
+
+    for readers, fact in ((0, ''), (1, ' 1 person besides the user can read it.'), (3, ' 3 people besides the user can read it.'),
+                          (None, ' Others who can read that Project can read it too.')):
+        monkeypatch.setattr(topic_directory.topic_list, 'readers', lambda *_a, _n=readers: _n)
+        assert await vibe('topic', 'move', speaking, '--project', name) == f'{speaking} "Voice cards" is now in {name}.{fact}'
+    assert owner('GET', f'/api/sessions/{speaking}').get_json()['project_id'] == project['id']
+    opened = await vibe('topic', 'new', '--title', 'Two', '--project', name, words='hello')
+    assert f'"Two" in {name}; your words' in opened and '. Others who can read that Project can read it too. `#<' in opened
+    assert await vibe('topic', 'move', speaking, '--no-project') == f'{speaking} "Voice cards" is now outside of every Project.'
+
+    await vibe('send', speaking, words='not seen')
+    assert await vibe('topic', 'archive', speaking) == (
+        f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
+        f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
+    assert speaking not in await vibe('topic') and '1 archived: vibe topic --archived' in await vibe('topic')
+    assert speaking in await vibe('topic', '--archived') and 'not seen' in await vibe('topic', 'read', speaking)
+    assert await vibe('send', speaking, words='late') == f'Not sent: topic {speaking} is archived.'
+    assert await vibe('topic', 'title', speaking, 'x') == (
+        f'Not changed: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
+    assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
+    assert speaking in await vibe('topic')
+    kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
+    assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
+
+
+@pytest.mark.asyncio
+async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(talk, vibe, speaking):  # noqa: F811
+    _, owner, _ = talk
+    other = create(owner, 'research')
+    send(owner, other, 'For research', key='other')
+    assert await vibe('send', other, words='hi') == (
+        f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not archived')):
+        rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
+        assert await vibe('topic', verb, other, *rest) == (
+            f'{not_done}: {other} is a topic of research, and only research changes it.')
+        assert await vibe('topic', verb, 'main', *rest) == (
+            f'{not_done}: main is your main topic. It carries your name and stays where it is.')
+    assert other in await vibe('topic --bot research') and other not in await vibe('topic')
+    assert (await vibe('topic', 'read', other)).startswith(f'{other} no title yet')
+    assert (await vibe('topic', 'read', 'research')).startswith('research (its main topic)')
+    assert await vibe('topic', 'read', 'topaaaaaaaaaa') == 'There is no topic topaaaaaaaaaa. `vibe topic` lists yours.'
+    assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
+
+
+@pytest.mark.asyncio
+async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaking, monkeypatch):  # noqa: F811
+    engine, owner, _ = talk
+    before = (await vibe('topic'), owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'])
+    for argv, words, answer in (
+        (('new',), 'x', "Not opened: it needs a title: --title 'short title'"),
+        (('new', '--title', 'T'), '', 'Not opened: there is no text. Give it on standard input or with --text-file.'),
+        (('new', '--title', 'T', '--project', 'Nope'), 'x', 'Not opened: there is no Project "Nope". `vibe project list` shows them.'),
+        (('new', '--title', 'T'), '<silent>x</silent>', 'Not opened: a message cannot contain <silent>. To say nothing, send nothing.'),
+        (('new', '--title', 'T'), 'see [f](file:///nowhere/f.txt)', 'Not opened: /nowhere/f.txt was not found or could not be read.'),
+        (('move', speaking), None, 'Not moved: say where: --project NAME, or --no-project for outside of every Project.'),
+    ):
+        assert await vibe('topic', *argv, words=words) == answer
+    monkeypatch.delenv(ENV)
+    assert await vibe('topic', 'new', '--title', 'T', words='x') == (
+        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.')
+    assert before == (await vibe('topic'), owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'])
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'sesaaaaaaaaaa')
+    assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: only a Bot has topics.'
+    assert await vibe('topic') == 'Only a Bot has topics. Name one: vibe topic --bot HANDLE'
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    assert await vibe('topic') == 'Topics are turned off in this Avibe.'
+
+
+@pytest.mark.asyncio
+async def test_the_same_request_opens_one_topic_and_a_later_shell_none(talk, vibe, speaking, monkeypatch):  # noqa: F811
+    from vibe import topic_cli
+
+    monkeypatch.setattr(topic_cli.uuid, 'uuid4', lambda: SimpleNamespace(hex='a' * 32))
+    first = await vibe('topic', 'new', '--title', 'T', words='x')
+    assert await vibe('topic', 'new', '--title', 'T', words='x') == first
+    assert (await vibe('topic')).count('"T"') == 1
+
+
+@pytest.mark.asyncio
+async def test_a_turn_for_somebody_else_than_the_owner_gets_nothing(talk, vibe, speaking, monkeypatch):  # noqa: F811
+    _pair_instance()
+    for role, source in (('member', 'invitation'), ('owner', 'organization_group')):
+        snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
+        for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
+            monkeypatch.setenv(key, value)
+        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', 'T'], ['topic', 'archive', speaking]):
+            assert (await vibe(*argv, words='x')).endswith(
+                'opics belong to the owner of this Avibe, and this Turn runs for somebody else.')
+
+
+@pytest.mark.asyncio
+async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F811
+    for argv, answer in (
+        (['room', 'rewrite', 'main/7'], 'Not changed: this is now `vibe send --edit main/7`, with the whole new text on standard input.'),
+        (['room', 'withdraw', 'main/7'], 'Not withdrawn: this is now `vibe send --withdraw main/7`.'),
+        (['room', '--help'], 'This is now `vibe send --edit | --withdraw ADDRESS/N`.'),
+        (['outbox', 'withdraw', '50415'], 'Not withdrawn: this is now `vibe send --withdraw ADDRESS/50415`.'),
+        (['outbox', 'withdraw', 'product/50415'], 'Not withdrawn: this is now `vibe send --withdraw product/50415`.'),
+    ):
+        assert await vibe(*argv, words='x') == answer
+    old = await vibe('session', 'update', '--session-id', speaking, '--title', 'Voice cards', '--if-untitled')
+    assert f"This is now: vibe topic title {speaking} 'Voice cards'" in old

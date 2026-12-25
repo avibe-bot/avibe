@@ -17,14 +17,12 @@ from core.agent_core.messages import HostedImage, HostedRecord, TextBlock, UserM
 from core.agent_core.tools.base import ToolSpec
 from core.agent_input import harness_hint, harness_source
 from core.handlers import cli_requests
-from core.room_texts import DONE as ROOM_DONE, REFUSED as ROOM_REFUSED, REPLAYED as ROOM_REPLAYED
 from core.system_prompt_injection import AgentPromptInfo, BotPromptInfo, build_system_prompt_blocks
 from core.task_execution_store import TaskExecutionStore
 from modules.agents.vibey import prompt as vibey_prompt
 from modules.agents.vibey import prompt_snapshot
 from modules.im import MessageContext
 from storage import carry_members, turn_speech
-from vibe import room_cli
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "docs" / "plans" / "agent-core-contracts" / "context.md"
 
@@ -83,10 +81,7 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "your words\n"
         "MSG_END\n"
         "Your main chat is `product`: when an input has no address and you have something to say, send it there.\n"
-        "Nobody sees your final message; keep it to a few words.\n"
-        "Until a person writes after it, change your latest message in a room by its sent number: "
-        "`vibe room rewrite product/50434` (new text on stdin) or `vibe room withdraw product/50434`. "
-        "A rewrite notifies nobody."
+        "Nobody sees your final message; keep it to a few words."
     )
     woodpecker = speaking_texts.speaking_section("woodpecker").splitlines()
     assert woodpecker[2] == "vibe send woodpecker/50433 <<'MSG_END'"
@@ -94,13 +89,6 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         woodpecker[5]
         == "Your main chat is `woodpecker`: when an input has no address and you have something to say, send it there."
     )
-    assert (
-        woodpecker[7]
-        == "Until a person writes after it, change your latest message in a room by its sent number: "
-        "`vibe room rewrite woodpecker/50434` (new text on stdin) or `vibe room withdraw woodpecker/50434`. "
-        "A rewrite notifies nobody."
-    )
-
     assert (
         speaking_texts.cli_input_source(number=50433)
         == "message 50433 from the CLI. It has no address, so it cannot be answered."
@@ -295,46 +283,6 @@ def test_harness_source_and_hint_under_mark():
     )
 
 
-def test_room_cli_receipts_and_refusals_under_mark():
-    def run_with(exit_code: int, body: dict):
-        return room_cli.format_response(
-            "rewrite", {"exit_code": exit_code, "execution": "completed", "payload": body}, ref="msg_1@1",
-        )
-
-    unmarked, code = run_with(0, {"ok": True, "ref": "msg_1@2", "changed": True, "replayed": False, "withdrawn": False})
-    assert code == 0
-    assert unmarked["message"] == ROOM_DONE["rewritten"].format(ref="msg_1@2")
-
-    marked, code = run_with(
-        0, {"ok": True, "ref": "msg_1@2", "changed": True, "replayed": False, "withdrawn": False, "speaks_by_send": True}
-    )
-    assert code == 0
-    assert "speaks_by_send" not in marked
-    assert marked["message"] == speaking_texts.T08_ROOM_DONE["rewritten"].format(ref="msg_1@2")
-    assert "final message" not in marked["message"]
-
-    marked_replay, code = run_with(
-        0, {"ok": True, "ref": "msg_1@2", "changed": False, "replayed": True, "withdrawn": True, "speaks_by_send": True}
-    )
-    assert code == 0
-    assert marked_replay["message"] == speaking_texts.T08_ROOM_REPLAYED["withdrawn"].format(ref="msg_1@2")
-    assert ROOM_REPLAYED["withdrawn"] != speaking_texts.T08_ROOM_REPLAYED["withdrawn"]
-
-    for refusal_code in ("frozen", "superseded", "im_not_editable", "service_unavailable"):
-        off_err, exit_code = run_with(1, {"ok": False, "code": refusal_code, "ref": "msg_1@1"})
-        assert exit_code == 1
-        assert off_err["message"] == ROOM_REFUSED[refusal_code].format(ref="msg_1@1")
-
-        on_err, exit_code = run_with(
-            1, {"ok": False, "code": refusal_code, "ref": "msg_1@1", "speaks_by_send": True}
-        )
-        assert exit_code == 1
-        assert "speaks_by_send" not in on_err
-        assert on_err["message"] == speaking_texts.T08_ROOM_REFUSED[refusal_code].format(ref="msg_1@1")
-        assert "What you write next" not in on_err["message"]
-        assert "what you write next" not in on_err["message"]
-
-
 def test_carry_members_preserves_marked_headers_on_partial_carry():
     spec_a = {
         "task_trigger_kind": "agent_run",
@@ -519,52 +467,6 @@ def test_sync_agent_run_outcome_with_real_task_execution_store(tmp_path, monkeyp
         assert addressed["payload"]["run"]["numbers"] == [50434, 50435]
     finally:
         request_store.sqlite_backend.engine.dispose()
-
-
-def test_real_room_revisions_refusal_stamps_speaks_by_send(tmp_path, monkeypatch):
-    from core.bots import BotService
-    from core.handlers import room_revisions
-    from storage import topic_list_setting
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    now = "2026-12-25T10:00:00Z"
-    with BotService() as bots:
-        bot = bots.create_bot(display_name="Product", handle="product", role="Product partner")
-        with bots.engine.begin() as conn:
-            conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
-            conn.exec_driver_sql(
-                "INSERT INTO messages (id, session_id, platform, author, source, type, author_id, content_text, "
-                "content_json, metadata_json, created_at, updated_at) "
-                "VALUES ('msg_1', ?, 'avibe', 'agent', 'agent', 'result', ?, 'hello', '{\"text\":\"hello\"}', ?, ?, ?)",
-                (bot.session_id, bot.agent.id, json.dumps({"author_agent_id": bot.agent.id}), now, now),
-            )
-            conn.exec_driver_sql(
-                "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, start_attempt_id, "
-                "dispatch_text, dispatch_sha256, start_receipt_outcome, created_at, updated_at, started_at, "
-                "terminal_evidence_json) "
-                "VALUES ('turn_1', ?, 'del_1', 'active', 'vibey', 'att_1', 'hi', 'sha', 'accepted', ?, ?, ?, ?)",
-                (bot.session_id, now, now, now, json.dumps({"speaks_by_send": True})),
-            )
-            conn.exec_driver_sql(
-                "INSERT INTO message_revision_heads "
-                "(session_id, message_id, author_agent_id, generation, root_event_id, state, revision, freeze_delivery_id) "
-                "VALUES (?, 'msg_1', ?, '1', NULL, 'live', 1, 'del_freeze')",
-                (bot.session_id, bot.agent.id),
-            )
-            conn.exec_driver_sql(
-                "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
-                (topic_list_setting.KEY, json.dumps({"enabled": True, "generation": "1"}), now),
-            )
-            monkeypatch.setattr(room_revisions, "_scope", lambda _conn, _sid: bot.agent.id)
-            monkeypatch.setattr(room_revisions.revisions, "web_only", lambda *_a, **_k: True)
-            monkeypatch.setattr(room_revisions.message_deliveries, "topic_only", lambda *_a, **_k: False)
-            monkeypatch.setattr(room_revisions.revisions, "visible_revision", lambda *_a, **_k: 1)
-            res = room_revisions._locked(
-                conn, bot.session_id, "msg_1", 1, "msg_1@1", {"kind": "result", "text": "new"}, "op1"
-            )
-    assert res["ok"] is False
-    assert res["code"] == "frozen"
-    assert res["speaks_by_send"] is True
 
 
 def test_marked_run_outcome_errors_log_and_count_as_unmarked(monkeypatch, caplog):

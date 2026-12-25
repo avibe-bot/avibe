@@ -7342,6 +7342,7 @@
       "waiting": "Waiting to retry…",
       "attempting": "Trying again…"
     },
+    "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
     "notifyLabel": "Notify",
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",

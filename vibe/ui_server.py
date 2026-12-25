@@ -15801,11 +15801,12 @@ async def sessions_messages_create(session_id: str):
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
             else:
-                untitled = topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs) if where.topic else {}
+                if where.topic:
+                    topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
-                    admission_context={**({revision_replies.FACTS: True} if witnessed else {}), **untitled} or None,
+                    admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
                 if witnessed:
                     try:

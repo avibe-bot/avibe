@@ -2414,6 +2414,7 @@
     "startFailed": "没能启动，话题里有消息没有发出。"
   },
   "topicList": {
+    "opened": "开了新话题",
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",
       "projectArchived": "这个项目已归档，无法在其中新建话题。",

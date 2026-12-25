@@ -2414,6 +2414,7 @@
     "startFailed": "Couldn't start. A message in a topic was not sent."
   },
   "topicList": {
+    "opened": "Opened a new topic",
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",

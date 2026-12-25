@@ -13,7 +13,8 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, isTopicOpenedNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { TopicOpenedLine } from './TopicOpenedLine';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
@@ -743,6 +744,11 @@ const MessageRowInner = memo(function MessageRowInner({
         <span className="h-px flex-1 bg-border" aria-hidden="true" />
       </div>
     );
+  }
+
+  // ----- The partner opened a topic: one quiet line that leads into it -----
+  if (isTopicOpenedNotice(message)) {
+    return <TopicOpenedLine message={message} className={rowClass('my-1 justify-center')} />;
   }
 
   // ----- Partner profile change: quiet centered line with server-supplied text -----
