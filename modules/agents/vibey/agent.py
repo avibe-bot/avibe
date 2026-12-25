@@ -2290,6 +2290,7 @@ class VibeyAgent(BaseAgent):
         added when the loop consumes the input (``AdapterTranscriptStore``).
         """
         images = []
+        image_lines = []
         listed = []
         outcomes = []
         for attachment in files or ():
@@ -2306,9 +2307,10 @@ class VibeyAgent(BaseAgent):
                         )
                     )
                     line = f"- Image: {attachment.local_path} ({attachment.mimetype}{size})"
+                    image_lines.append(line)
                     listed.append(line)
                     if attachment.media_token:
-                        outcomes.append((attachment.media_token, len(images) - 1, line))
+                        outcomes.append((attachment.media_token, len(images) - 1))
                     continue
                 except OSError:
                     # Unreadable now: listed by path, as the native backends pass every attachment.
@@ -2341,6 +2343,7 @@ class VibeyAgent(BaseAgent):
                 handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
                 body_text_block=bool(rendered or not images),
                 files=tuple(outcomes),
+                image_lines=tuple(image_lines),
                 quoted_body=quotes_body,
                 unnumbered_room_header=unnumbered_room,
             )
