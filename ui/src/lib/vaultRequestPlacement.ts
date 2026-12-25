@@ -215,7 +215,7 @@ export function placeVaultProvisionRequests(
 
     const requestTime = timestampOrderTimeMs(request.created_at);
     const sameTurn = agentMessages.find((message) => sameRequestTurn(request, message));
-    // The partner named this topic from another room. Unless it says something here about it, no message here
+    // It was asked for from another room. Unless the partner says something here about it, no message here
     // owns the card, and none that follows ends its turn: it waits at the end until it is settled.
     if (request.from_elsewhere) {
       if (sameTurn) appendRequest(byMessageId, sameTurn.id, request);

@@ -150,12 +150,32 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
     assert speaking not in await vibe('topic') and '1 archived: vibe topic --archived' in await vibe('topic')
-    assert speaking in await vibe('topic', '--archived') and 'not seen' in await vibe('topic', 'read', speaking)
-    assert await vibe('send', speaking, words='late') == f'Not sent: topic {speaking} is archived.'
-    assert await vibe('topic', 'title', speaking, 'x') == (
-        f'Not changed: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
+    # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
+    when = r'on \d\d-\d\d \d\d:\d\d'
+    for who, again in (('main', None), ('the user', lambda: owner('DELETE', f'/api/sessions/{speaking}'))):
+        if again:
+            await vibe('topic', 'restore', speaking)
+            assert again().status_code == 200
+        assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200  # Put away already: this changes nothing.
+        fact, by = rf'{speaking} was archived by {who} {when}', rf'archived by {who.replace("main", "you")} {when}'
+        assert re.match(rf'{speaking} "Voice cards": you, \d\d:\d\d; {by}$', (await vibe('topic', '--archived')), re.M)
+        assert re.match(rf'{speaking} "Voice cards"; {by}$', await vibe('topic', 'read', speaking), re.M)
+        assert re.fullmatch(rf'Not sent: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                            await vibe('send', speaking, words='late'))
+        assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                            await vibe('topic', 'title', speaking, 'x'))
+        said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
+        assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', said)
+        assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
+            'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
+    assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
+    with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
+        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
+    assert await vibe('send', speaking, words='late') == (
+        f'Not sent: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
     assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
     assert speaking in await vibe('topic')
+    assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
     kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
     assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
 
@@ -291,6 +311,32 @@ async def test_a_turn_for_somebody_else_than_the_owner_gets_nothing(talk, vibe, 
         for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', 'T'], ['topic', 'archive', speaking]):
             assert (await vibe(*argv, words='x')).endswith(
                 'opics belong to the owner of this Avibe, and this Turn runs for somebody else.')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('why', ['somebody else', 'topics off', 'no answer'])
+async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch, why):  # noqa: F811
+    engine, owner, _ = talk
+    assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
+    if why == 'somebody else':
+        _pair_instance()
+        snapshot = {**_snapshot('owner'), 'vibe_instance_access_source': 'organization_group'}
+        for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
+            monkeypatch.setenv(key, value)
+    elif why == 'topics off':
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+    else:  # The words are sent before anybody looks; what goes wrong then never calls them unsent.
+        async def stopping(step, *args):
+            if step.__name__ == 'look':
+                raise RuntimeError('cannot schedule new futures after shutdown')
+            return await asyncio.to_thread(step, *args)
+
+        monkeypatch.setattr(internal_client, 'control_request_sync', lambda payload, **_: asyncio.run(
+            handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
+    assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
+    if why != 'no answer':
+        assert await vibe('send', speaking, words='late') == f'Not sent: {speaking} is archived.'
 
 
 @pytest.mark.asyncio

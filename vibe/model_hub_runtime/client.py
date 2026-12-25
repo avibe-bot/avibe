@@ -780,7 +780,14 @@ class EngineClient:
         # cancels the upstream request. A buffered response sends nothing until
         # it is complete, so it has none.
         # A body can carry megabytes of images: encoded off the controller loop.
-        encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
+        def encode_body() -> bytes:
+            try:
+                return json.dumps(body, ensure_ascii=False).encode("utf-8")
+            except UnicodeEncodeError:
+                # A lone surrogate needs the previous ASCII-escaped representation.
+                return json.dumps(body).encode("utf-8")
+
+        encoded = await run_owned_in_thread(encode_body)
         active_request_sent = on_request_sent
 
         def consume_request_sent() -> None:

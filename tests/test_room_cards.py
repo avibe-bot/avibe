@@ -66,7 +66,7 @@ def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, 
 
 
 @pytest.mark.asyncio
-async def test_a_card_says_whether_its_turn_began_in_the_topic_it_stands_in(talk, ask, monkeypatch):  # noqa: F811
+async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk, ask, management_http, monkeypatch):  # noqa: F811
     """The page hangs a card on the message that began it. One that began in another room has none here to hang on."""
     from tests.two_rooms import begin
 
@@ -82,6 +82,12 @@ async def test_a_card_says_whether_its_turn_began_in_the_topic_it_stands_in(talk
     assert {name: row.get('from_elsewhere') for name, row in found.items()} == {
         'HERE_KEY': False, 'HERE_TOO_KEY': False, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'MAIN_KEY': None}
     assert found['HERE_KEY']['requester']['message_id'] == said['id'] and found['HERE_TOO_KEY']['requester']['turn_id'] == tid
+    # For who may not read the topic, and once it is put away, the card stands in the main chat, and nothing there began it.
+    away = {'HERE_KEY': True, 'HERE_TOO_KEY': True, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'MAIN_KEY': None}
+    assert {name: row.get('from_elsewhere') for name, row in cards(management_http('member'), PERSON).items()} == away
+    assert end(engine, tid) and owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
+    assert {name: row['from_elsewhere'] for name, row in cards(owner, PERSON).items() if name != 'MAIN_KEY'} == {
+        'HERE_KEY': True, 'HERE_TOO_KEY': True}
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])

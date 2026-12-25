@@ -466,8 +466,34 @@ async def handle_control_request(
     if request.expired:
         return failure("deadline_expired", "Control request expired before execution")
     if args is not None:
-        return await _agent_run(controller, request, args, run_sync)
-    return await _command(controller, request, path, run_sync)
+        response = await _agent_run(controller, request, args, run_sync)
+    else:
+        response = await _command(controller, request, path, run_sync)
+    text = request.arguments.get(_TEXT_OF.get(request.operation))
+    if response["exit_code"] == 0 and isinstance(text, str) and "#<top" in text:
+        response["payload"]["put_away"] = await _put_away(controller, request, text, run_sync)
+    return response
+
+
+#: Commands whose words may link to a topic, and the argument that holds the words.
+_TEXT_OF = {"message.send": "message", "room.rewrite": "text", "topic.new": "message"}
+
+
+async def _put_away(controller, request, text, run_sync) -> list:
+    """What the sender should know of the topics it named. The words are sent: nothing here may say otherwise."""
+    from storage.topic_list import named_put_away
+    from vibe import cli
+    from vibe.authorization import instance_owner_context
+
+    def look():
+        with _warm_stores(controller).session_engine.connect() as conn:
+            return named_put_away(conn, cli._cli_invocation_authority(request.caller_env) or instance_owner_context(), text)
+
+    try:
+        return await run_sync(look)
+    except Exception:
+        logger.warning("Could not look up the topics a message names", exc_info=True)
+        return []
 
 
 async def _command(controller, request: ControlRequest, path, run_sync) -> dict[str, Any]:

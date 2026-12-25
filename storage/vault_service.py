@@ -2208,13 +2208,16 @@ def _request_row_payload(
     ):
         payload["solana_lifetime_hint"] = vault_solana.APPROVAL_LIFETIME_HINT
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
-        payload["session"] = _request_session_summary(conn, room or _request_session_id(row))
-        if room and room != _request_session_id(row):
-            # Asked for in a topic by a Turn that began in another room: the page has no message there to hang the card on.
+        room = room or _request_session_id(row)
+        payload["session"] = _request_session_summary(conn, room)
+        if isinstance(requester, dict) and requester.get("topic"):
+            # It stands in the topic its partner named, or in the main chat when that is closed to this reader. A Turn
+            # that began in another room left no message here to hang the card on, and the page has to know.
             begun, turn_id = (payload["requester"].get(key) for key in ("message_id", "turn_id"))
+            topics = [] if begun else rooms.topics_of_turn(conn, turn_id or "")
             payload["from_elsewhere"] = (
                 conn.scalar(select(messages.c.id).where(messages.c.id == begun, messages.c.session_id == room)) is None
-                if begun else room not in rooms.topics_of_turn(conn, turn_id or "")
+                if begun else room not in (topics or [_request_session_id(row)])
             )
     if new_bitcoin:
         try:
