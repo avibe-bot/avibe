@@ -22,9 +22,9 @@ from core.message_priority import delivery_intent_for_trigger
 @pytest.mark.parametrize(
     ("count", "expected"),
     [
-        pytest.param(1, "Mailbox: 1 unread letter. `vibe mail read` prints them.", id="singular"),
-        pytest.param(2, "Mailbox: 2 unread letters. `vibe mail read` prints them.", id="plural-two"),
-        pytest.param(5, "Mailbox: 5 unread letters. `vibe mail read` prints them.", id="plural-five"),
+        pytest.param(1, "1 unread letter from another Avibe. `vibe inbox read` prints it.", id="singular"),
+        pytest.param(2, "2 unread letters from other Avibes. `vibe inbox read` prints them.", id="plural-two"),
+        pytest.param(5, "5 unread letters from other Avibes. `vibe inbox read` prints them.", id="plural-five"),
     ],
 )
 def test_mail_notice_text_exact_bytes(count: int, expected: str) -> None:
@@ -35,8 +35,8 @@ def test_mail_notice_text_exact_bytes(count: int, expected: str) -> None:
 @pytest.mark.parametrize(
     ("count", "expected"),
     [
-        (1, "Mailbox: 1 letter you sent failed or is unconfirmed. `vibe mail list --sent` shows which."),
-        (2, "Mailbox: 2 letters you sent failed or are unconfirmed. `vibe mail list --sent` shows which."),
+        (1, "1 letter you sent was not delivered, or that is not certain. `vibe outbox` shows which."),
+        (2, "2 letters you sent were not delivered, or that is not certain. `vibe outbox` shows which."),
     ],
 )
 def test_mail_failure_notice_text_exact_bytes(count: int, expected: str) -> None:
@@ -60,7 +60,7 @@ def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:
     no_time = SimpleNamespace(include_time_info=False, include_user_info=True)
     assert metadata.render(mail_notice_text(1), no_time) == (
         "[Harness: Mail]\n"
-        "Mailbox: 1 unread letter. `vibe mail read` prints them."
+        "1 unread letter from another Avibe. `vibe inbox read` prints it."
     )
 
     with_time = SimpleNamespace(include_time_info=True, include_user_info=True)
@@ -68,7 +68,7 @@ def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:
     assert metadata.render(mail_notice_text(2), with_time, now=now) == (
         "[Harness: Mail]\n"
         "[Now: 2026-12-21 03:20:00 UTC+08:00]\n"
-        "Mailbox: 2 unread letters. `vibe mail read` prints them."
+        "2 unread letters from other Avibes. `vibe inbox read` prints them."
     )
 
 

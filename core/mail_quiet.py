@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select, tuple_
 
 from core import mail
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_peer_refs as refs
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
 KEEP = timedelta(days=30)
 _LOCAL = dict(backend_origin="", local_instance_id="", kind="quiet")
@@ -32,7 +32,8 @@ def expire(conn, now):
     ids = list(conn.scalars(due(now)))
     if ids:
         silent = letters.c.id.in_(ids) & (letters.c.quiet == "blocked")
-        conn.execute(refs.delete().where(refs.c.row_id.in_(select(letters.c.id).where(silent))))
+        for table in (mail_numbers, refs):
+            conn.execute(table.delete().where(table.c.row_id.in_(select(letters.c.id).where(silent))))
         conn.execute(letters.delete().where(silent))
         forget(conn, ids)
 

@@ -23,7 +23,7 @@ from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, l
 from core.ulid import ulid
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
+from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -137,7 +137,10 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, **values) -> None:
+UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
+
+
+def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
     """End one or many receipts and change the sender's unseen set under the same writer."""
     c = mail_outbox.c
     # Only crossing the failed boundary changes membership. In particular, a
@@ -145,10 +148,21 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     crossing = c.state == "failed" if reason is None else c.state != "failed"
     affected = select(letters.c.from_bot, letters.c.id, letters.c.date).join(mail_outbox, c.row_id == letters.c.id).where(
         where, crossing, letters.c.route == "outgoing")
-    mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
+    stamp = _now().isoformat() if reason is not None else None
+    mail_failures.reconcile(conn, affected, failed_at=stamp)
     state = "failed" if reason is not None else "taken" if taken else "accepted"
-    if reason is not None and reason not in RELAY_NOTES:
-        reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+    # The seven days restart on a change of visible outcome, not on a refinement
+    # within it. A late delivery clears the deadline even after the notice was seen.
+    changed = crossing
+    if reason is not None:
+        uncertain = reason in UNCERTAIN
+        if reason not in RELAY_NOTES:
+            reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+            uncertain = reason.in_(UNCERTAIN)
+        changed |= c.reason.in_(UNCERTAIN) != uncertain
+    rows = select(c.row_id).where(where, changed)
+    end = case(ends, value=mail_numbers.c.row_id, else_=stamp) if ends else stamp
+    conn.execute(mail_numbers.update().where(mail_numbers.c.row_id.in_(rows)).values(ended_at=end))
     conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
                                                          sealed_for=None, sealed_at=None, **values))
 
@@ -543,6 +557,7 @@ class MailStore:
                     expired, letters.c.route == "outgoing"))
                 from core import mail_quiet
                 mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None)))
+                conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

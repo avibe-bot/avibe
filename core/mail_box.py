@@ -1,0 +1,308 @@
+"""Numbered remote letters. Caller owns the snapshot, writer and Session check."""
+from datetime import datetime, timedelta
+import json
+
+from sqlalchemy import case, literal_column, select, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from core import mail, mail_failures, mail_names
+from storage.agent_session_rows import try_reserve_write_lock
+from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
+from config.v2_config import V2Config
+from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
+
+
+def owner():
+    authority = current_invocation_authority() or instance_owner_context()
+    require_room_owner(authority)
+    if authority.instance_kind == "organization":
+        raise InstanceAuthorizationError("owner")
+    return authority
+
+
+def offered(conn) -> bool:
+    try:
+        authority = owner()
+        if not mail_names.letters_released(conn):
+            return False
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+        return cloud.instance_kind != "organization" and (not authority.is_remote or bool(
+            cloud.instance_id and cloud.instance_id == authority.instance_id))
+    except (InstanceAuthorizationError, OSError, ValueError):
+        return False
+
+
+def caller(conn, sid):
+    if offered(conn):
+        try:
+            return mail._sender(conn, sid)
+        except mail.MailError:
+            pass
+    return None
+
+
+def describe(conn, out, bot, *, own=False, group=None):
+    if not offered(conn):
+        return
+    from vibe.mailboxes import availability
+
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+        if availability(owner(), config):
+            return
+    except (OSError, ValueError, InstanceAuthorizationError):
+        return
+    if group is not None:
+        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+        rows = conn.exec_driver_sql("""
+            SELECT 'writer', name FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
+            UNION ALL
+            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label
+              FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
+            UNION ALL
+            SELECT 'waiting_for_user', json_extract(payload_json, '$.address') FROM mail_friend_work
+              WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
+        """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
+        items = [dict(address=address, state=state) for state, address in rows if state != "writer"]
+        group["friends"] = dict(can_write=len(rows) > len(items), items=sorted(items, key=lambda item: item["address"]))
+    label = mail.instance_label(config)
+    c = names.c
+    query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
+    query = query.add_columns(c.note) if own else query.where(c.writes_from)
+    addresses = []
+    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)):
+        item = dict(address=f"{row.name}@{label}", writes_from=row.writes_from)
+        if own and row.note:
+            item["note"] = row.note
+        addresses.append(item)
+    if own or addresses:
+        out["letters"] = dict(open=bool(addresses), addresses=addresses) if own else dict(addresses=addresses)
+
+
+def parse(text: str, *, pattern=False):
+    address, sep, suffix = text.lower().partition("/")
+    name, _, label = address.partition("@")
+    label = label.removesuffix(mail._SUFFIX)
+    if (not text.isascii() or not mail._LABEL.fullmatch(label) or
+            sep and not (suffix.isdigit() and len(suffix) <= 19 and 0 < int(suffix) < 2**63)):
+        raise mail.MailError("invalid_address")
+    if not (pattern and name == "*" and not sep):
+        try:
+            mail_names.check_name(name)
+        except mail_names.Refused:
+            raise mail.MailError("invalid_address") from None
+    return name, label, int(suffix) if sep else None
+
+
+def _source(bot, incoming, address=None, number=None, *, live=False):
+    c = letters.c
+    endpoint = c.from_addr if incoming else c.to_addr
+    query = select(numbers.c.number, endpoint.label("address"), c.id, c.date).join_from(
+        letters, numbers, c.id == numbers.c.row_id)
+    if incoming:
+        query = query.where(c.route == "incoming", c.to_bot == bot)
+    else:
+        # The unary + makes SQLite use the bounded set of candidate ids rather
+        # than walking ix_mail_letters_sent for this Bot's entire history.
+        sender = literal_column("+mail_letters.from_bot") if live else c.from_bot
+        query = query.where(c.route == "outgoing", sender == bot).join(outbox, outbox.c.row_id == c.id)
+    if number:
+        query = query.where(numbers.c.number == number)
+    if address:
+        match = address + mail._SUFFIX
+        query = query.where(endpoint.endswith(match[1:]) if address.startswith("*") else endpoint == match)
+    return query
+
+
+def parent(conn, bot, address, number):
+    row = conn.execute(_source(bot, True, address, number).add_columns(letters.c.read_at)).first()
+    if row is None:
+        raise mail.MailError("wrong_answer", number=number)
+    if not row.read_at:
+        raise mail.MailError("unread_answer", number=number)
+    return row.id
+
+
+def _answered(incoming):
+    reply, c = letters.alias(), letters.c
+    answer = select(reply.c.id).where(reply.c.thread_id == c.thread_id, reply.c.in_reply_to == c.message_id,
+                                      reply.c.peer_instance_id == c.peer_instance_id)
+    if incoming:
+        status = outbox.alias()
+        answer = answer.join(status, status.c.row_id == reply.c.id).where(
+            reply.c.route == "outgoing", reply.c.from_bot == c.to_bot,
+            (status.c.state != "failed") | status.c.reason.in_(mail.UNCERTAIN))
+    else:
+        answer = answer.where(reply.c.route == "incoming", reply.c.to_bot == c.from_bot,
+                              reply.c.quiet.is_(None) | reply.c.read_at.is_not(None))
+    return answer.exists().label("answered")
+
+
+_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full",
+            "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed"}
+
+
+def _state(row, now):
+    if row.answered:
+        return "answered", None
+    if row.state == "taken":
+        return "delivered", None
+    if row.state == "waiting" and row.attempted_at:
+        return "not_certain", "unconfirmed"
+    if row.state == "accepted" and row.accepted_at and row.accepted_at <= (now - timedelta(days=14)).isoformat():
+        return "not_certain", "expired"
+    if row.state in ("waiting", "accepted"):
+        return "waiting", None
+    if row.state == "failed" and row.reason == "taken_back":
+        return "withdrawn", None
+    reason = row.reason if row.state == "failed" else "held" if row.state == "held" else "unknown"
+    if reason == "address_changed":
+        reason = "failed"
+    if reason in _REFUSED:
+        return "not_delivered", reason
+    return "not_certain", reason if reason in mail.UNCERTAIN else "unknown"
+
+
+def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, owed):
+    c, o = letters.c, outbox.c
+    words = (q or "").casefold().split()
+    history = all_rows or bool(words)
+    query = _source(bot, incoming, address, number, live=not history)
+    if incoming and not history:
+        groups = {}
+        for row in conn.execute(query.where(mail._unread()).order_by(c.date, numbers.c.number)):
+            name = row.address.removesuffix(mail._SUFFIX)
+            group = groups.setdefault(name, dict(address=name, count=0, since=row.date))
+            group["count"] += 1
+            result["unread"] += 1
+        result["senders"].extend(groups.values())
+        return result
+    if history:
+        query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
+    unseen = set()
+    if not incoming:
+        pending, _ = mail_failures.pending(conn, bot, mail_failures.count(conn, bot))
+        unseen = set(pending)
+        if not history:
+            # Drive the lookup by the live states, recent endings and remaining notice debt.
+            query = query.where(c.id.in_(text("""
+                SELECT row_id FROM mail_outbox WHERE state='waiting' OR (state='accepted' AND accepted_at>:relay)
+                UNION ALL SELECT row_id FROM mail_numbers WHERE ended_at>:week
+                UNION ALL SELECT value FROM json_each(:unseen)
+                UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
+            """).bindparams(relay=(now - timedelta(days=21)).isoformat(), week=(now - timedelta(days=7)).isoformat(),
+                            unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
+    query = query.add_columns(_answered(incoming))
+    if incoming:
+        query = query.add_columns(c.read_at, c.quiet, case((c.read_at.is_not(None), c.body)).label("body"))
+    else:
+        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, numbers.c.ended_at, c.body)
+    for row in conn.execute(query):
+        reason = None
+        if incoming:
+            if words and not row.read_at:
+                result["unsearched"] += int(not row.quiet)
+                continue
+            state = "answered" if row.answered else "read" if row.read_at else "blocked" if row.quiet else "unread"
+        else:
+            notice = row.id in unseen
+            state, reason = _state(row, now)
+            if not history and not notice and state != "waiting" and reason != "unconfirmed":
+                end = datetime.fromisoformat(row.ended_at or row.accepted_at or row.queued_at)
+                if row.state == "accepted":
+                    end += timedelta(days=14)
+                if not reason or end <= now - timedelta(days=7):
+                    continue
+        if words and not any(word in row.body.casefold() for word in words):
+            continue
+        item = _item(row, state)
+        if reason:
+            item["reason"] = reason
+        if not incoming and notice:
+            owed.append((row.id, row.reason, row.ended_at))
+        if row.body:
+            item["text"] = next((line.strip()[:80] for line in row.body.splitlines() if line.strip()), "")
+        result["items"].append(item)
+    return _ordered(result)
+
+
+def settle(engine, sid, bot, owed):
+    # The list has already been read. Never queue behind a writer or acknowledge
+    # new information that arrived after that snapshot.
+    try:
+        with mail.transaction(engine) as conn:
+            if not try_reserve_write_lock(conn) or caller(conn, sid) != bot:
+                return
+            rows = conn.exec_driver_sql("""
+                SELECT o.row_id FROM json_each(?) AS seen
+                JOIN mail_outbox o ON o.row_id=json_extract(seen.value,'$[0]')
+                JOIN mail_numbers n ON n.row_id=o.row_id JOIN mail_letters l ON l.id=o.row_id
+                WHERE l.from_bot=? AND l.route='outgoing' AND o.state='failed'
+                  AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]')
+            """, (json.dumps(owed), bot)).scalars().all()
+            mail_failures.forget(conn, bot, rows, listed=True)
+    except SQLAlchemyError:
+        pass  # A missed acknowledgement costs one extra notice.
+
+
+def _item(row, state):
+    return dict(letter=True, number=row.number, address=row.address.removesuffix(mail._SUFFIX), at=row.date, state=state)
+
+
+def _ordered(result):
+    result["items"].sort(key=lambda item: (item["at"], item["number"]))
+    return result
+
+
+def add_read(conn, bot, result, *, address, number, now, budget, sid):
+    c = letters.c
+    query = _source(bot, True, address, number).add_columns(c.body, c.subject, c.quiet, c.read_at, c.size_bytes)
+    if not number:
+        query = query.where(mail._unread())
+    items, changed = result["items"], []
+    full = False
+    for row in conn.execute(query.order_by(c.date, numbers.c.number)):
+        if full or len(items) >= 100 or (items and row.size_bytes > budget):
+            full = True
+            result["remaining"] += 1
+            continue
+        item = _item(row, "read")
+        item["text"] = row.body
+        if row.subject:
+            item["subject"] = row.subject
+        if row.quiet:
+            item["blocked"] = True
+        items.append(item)
+        budget -= row.size_bytes
+        if not row.read_at:
+            changed.append(row.id)
+    if number and not items:
+        return dict(ok=False, code="not_to_you", number=number)
+    if changed:
+        conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
+        unread = select(c.id).where(mail._inbox(bot), mail._unread()).exists()
+        conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
+    return _ordered(result)
+
+
+def withdraw(conn, bot, number):
+    o = outbox.c
+    owned = _source(bot, False, number=number)
+    row = conn.execute(owned.add_columns(o.state, o.reason, o.attempted_at)).first()
+    if not row:
+        return None
+    fields = dict(number=number, address=row.address.removesuffix(mail._SUFFIX), letter=True)
+    if row.reason == "taken_back":
+        return dict(ok=True, already=True, **fields)
+    if row.state == "waiting" and row.attempted_at is None:
+        changed = conn.execute(outbox.update().where(o.row_id.in_(owned.with_only_columns(letters.c.id)),
+                               o.state == "waiting", o.attempted_at.is_(None)).values(
+            state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
+        if changed.rowcount != 1:
+            raise RuntimeError("mailbox_changed")
+        conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
+        return dict(ok=True, already=False, **fields)
+    code = {"taken": "already_read", "accepted": "left"}.get(row.state, "not_delivered")
+    if row.reason in mail.UNCERTAIN or row.state == "waiting":
+        code = "may_have_left"
+    return dict(ok=False, code=code, **fields)

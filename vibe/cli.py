@@ -19374,6 +19374,9 @@ def _room_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    "letter.send": _mail_operation,
+    "letter.retract": _mail_operation,
+    "mail.propose": _mail_operation,
     "mail.addresses": _mail_operation,
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,

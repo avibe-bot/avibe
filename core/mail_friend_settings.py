@@ -42,7 +42,9 @@ def _check_label(conn, book, label):
         raise MailError("self")
     known = grants.resolve(conn, book.binding, label)
     if known:
-        raise MailError("already_asked" if known.state == "asked" else "already_friend", avibe=label)
+        if known.state == "asked":
+            raise MailError("already_asked", avibe=label)
+        raise MailError("already_friend", avibe=label, state="blocked" if known.blocked_at else known.state)
 
 
 def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
@@ -62,6 +64,28 @@ def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
     grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
                 now, due=now + grants.LIFETIME)
     return {"to": address}
+
+
+def retract(conn, book: Friends, session: str, address: str) -> dict:
+    bot = mail._sender(conn, session)
+    name, label = _address(address, book.label)
+    address = f"{name}@{label}"
+    now = mail._now()
+    grants.expire_local(conn, book.scope, now)
+    friend = grants.resolve(conn, book.binding, label)
+    if friend and friend.state in ("friend", "stopped"):
+        raise MailError("is_friend", avibe=label)
+    proposal = grants._entry(conn, book.scope, "proposal", label)
+    if proposal:
+        info = json.loads(proposal.payload_json)
+        if info["bot"] == bot and info["address"] == address:
+            conn.execute(work.delete().filter_by(**book.scope, id=proposal.id))
+            grants.changed(conn)
+            return {"address": address, "was": "proposal"}
+    if friend and friend.state == "asked" and friend.added_by == bot and friend.name == name:
+        book.remove_in(conn, friend)
+        return {"address": address, "was": "request"}
+    raise MailError("no_open_request")
 
 
 def _partners(conn):

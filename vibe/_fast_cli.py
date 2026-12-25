@@ -78,7 +78,7 @@ def _is_fast_path_argv(argv: list[str]) -> bool:
                 continue
             if token.startswith(("--bot=", "--session-id=")):
                 continue
-            if token in {"--", "set"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"} or not token.startswith("-"):
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _TWO_TOKEN_COMMANDS

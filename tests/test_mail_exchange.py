@@ -64,7 +64,7 @@ class Homes:
             engine = get_cached_sqlite_engine()
             tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
             models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                       models.runtime_records, *tables])
+                                                       models.runtime_records, models.agent_messages, *tables])
             with engine.begin() as conn:
                 _seed(conn)
             self.services[name] = MailExchange(engine)
@@ -138,6 +138,7 @@ def _round_trip(homes):
     assert homes.tick("Two") == State.READY
     incoming, = homes.received()
     assert incoming.body == "private message" and incoming.from_addr == "alice@one.avibe.email"
+    homes.store("Two").store.read("bob", [incoming.id], "ses_bob")
     answer = homes.use("Two").send("ses_bob", Address("alice", "one"), "Re", "acknowledged", reply_to=incoming.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert homes.tick("Two") == homes.tick("One") == State.READY
@@ -159,6 +160,7 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     original = homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    homes.store("Two").store.read("bob", [parent.id], "ses_bob")
     service = homes.use("Two")
     server = homes.relay
     author = server.keys["One"]
@@ -208,6 +210,7 @@ def test_reply_missing_author_then_changed_key(homes):
     homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    homes.store("Two").store.read("bob", [parent.id], "ses_bob")
     service = homes.use("Two")
     server = homes.relay
     del server.registered["One"]
@@ -230,6 +233,7 @@ def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monk
     homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    homes.store("Two").store.read("bob", [parent.id], "ses_bob")
     service = homes.use("Two")
     server = homes.relay
     server.keys["One"] = replace(server.keys["One"], label="elsewhere")
@@ -744,6 +748,7 @@ def test_waiting_command_result_carries_the_same_uncertainty_as_the_receipt(home
         homes.send()
         homes.tick("Two")
         parent, = homes.received()
+        homes.store("Two").store.read("bob", [parent.id], "ses_bob")
         name, session, target, previous = "Two", "ses_bob", None, parent.id
     else:
         name, session, target, previous = "One", "ses_alice", Address("bob", "two"), None
@@ -1415,6 +1420,7 @@ def test_validation_precedes_even_first_registration_and_helper(homes, monkeypat
 def test_blocked_author_needs_no_lookup_and_blocked_label_spends_misses(homes):
     store = _hold_after_rotation(homes)
     parent, = homes.received()
+    homes.store("Two").store.read("bob", [parent.id], "ses_bob")
     service = homes.use("Two")
     _owner(store).block("One")
     calls = homes.relay.calls.copy()

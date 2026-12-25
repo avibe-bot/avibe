@@ -18,7 +18,7 @@ from storage import migrations
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
 from storage.models import (
-    agent_sessions, agents, mail_friend_work, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes,
+    agent_sessions, agents, mail_friend_work, mail_letters, mail_names, mail_numbers, mail_outbox, metadata, runtime_records, scopes,
     state_meta,
 )
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
@@ -55,7 +55,7 @@ def store(tmp_path, monkeypatch):
     engine = create_sqlite_engine(tmp_path / "mail.db")
     try:
         metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, mail_outbox,
-                                            mail_friend_work, runtime_records])
+                                            mail_friend_work, mail_numbers, runtime_records])
         with engine.begin() as conn:
             _seed(conn)
         yield MailStore(engine, V2Config.default())
