@@ -1141,7 +1141,7 @@ def _run_rollback_way_back_row(
         _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
-def _assert_unapproved_hard_case_occurred(
+def _observe_unapproved_post_exit(
     row_name: str,
     sub_root: Path,
     orig_app_pid: int,
@@ -1150,12 +1150,18 @@ def _assert_unapproved_hard_case_occurred(
     observe_seconds: float = HARD_CASE_OBSERVE_SECONDS,
     poll_interval: float = 0.5,
 ) -> dict[str, Any]:
-    """After the old target app exits, observe for `observe_seconds` and verify no
-    restored app comes up by itself. If macOS lets `/usr/bin/open` start the restored app
-    on this runner, fail as an `arrangement_failure` (not a product defect)."""
+    """After the old target app exits cleanly, observe for the full `observe_seconds`
+    window and classify into one of two passing outcomes or three hard reds:
+    - `hard_case_open_held`: no restored app started and `/usr/bin/open` stayed held.
+    - `started_by_itself_hard_case_not_seen`: exactly one restored app started and stayed alive.
+    - Red (`product_failure`): started twice, started and vanished, or neither started nor held."""
     deadline = time.monotonic() + observe_seconds
+    excluded = {orig_app_pid, *target_app_pids}
     open_pids: set[int] = set()
     open_still_running = False
+    seen_restored: set[int] = set()
+    cur_restored: list[int] = []
+    diag: list[dict[str, Any]] = []
     while True:
         diag = _ps_diag(sub_root)
         cur_open = [
@@ -1165,14 +1171,27 @@ def _assert_unapproved_hard_case_occurred(
         ]
         open_pids.update(cur_open)
         open_still_running = bool(cur_open)
-        auto_restored = _select_restored_app_pid(_ps_case(sub_root), orig_app_pid, target_app_pids)
-        if auto_restored is not None:
+        ps_rows = _ps_case(sub_root)
+        cur_restored = sorted({r["pid"] for r in ps_rows if r["role"] == "desktop_app" and r["pid"] not in excluded})
+        seen_restored.update(cur_restored)
+        if len(cur_restored) > 1 or len(seen_restored) > 1:
             raise GateError(
-                f"{row_name}_hard_case_did_not_occur",
-                "arrangement_failure",
+                f"{row_name}_started_twice",
+                "product_failure",
                 {
-                    "reason": "restored_app_started_by_itself",
-                    "restored_app_pid": auto_restored,
+                    "restored_app_pids": sorted(seen_restored),
+                    "current_restored_pids": cur_restored,
+                    "open_still_running": open_still_running,
+                    "open_pids_observed": sorted(open_pids),
+                    "process_details": diag,
+                },
+            )
+        if seen_restored and not cur_restored:
+            raise GateError(
+                f"{row_name}_started_and_gone",
+                "product_failure",
+                {
+                    "gone_restored_app_pids": sorted(seen_restored),
                     "open_still_running": open_still_running,
                     "open_pids_observed": sorted(open_pids),
                     "process_details": diag,
@@ -1182,12 +1201,94 @@ def _assert_unapproved_hard_case_occurred(
         if remaining <= 0:
             break
         time.sleep(min(poll_interval, remaining))
-    return {
-        "observed_seconds": observe_seconds,
-        "auto_restored_app_detected": False,
-        "open_still_running": open_still_running,
-        "open_pids_observed": sorted(open_pids),
-    }
+    if len(seen_restored) == 1 and len(cur_restored) == 1:
+        return {
+            "hard_case_outcome": "started_by_itself_hard_case_not_seen",
+            "hard_case_observed": False,
+            "observed_seconds": observe_seconds,
+            "auto_restored_app_detected": True,
+            "restored_app_pid": cur_restored[0],
+            "open_still_running": open_still_running,
+            "open_pids_observed": sorted(open_pids),
+        }
+    if not seen_restored and open_still_running:
+        return {
+            "hard_case_outcome": "hard_case_open_held",
+            "hard_case_observed": True,
+            "observed_seconds": observe_seconds,
+            "auto_restored_app_detected": False,
+            "restored_app_pid": None,
+            "open_still_running": True,
+            "open_pids_observed": sorted(open_pids),
+        }
+    raise GateError(
+        f"{row_name}_neither_started_nor_held",
+        "product_failure",
+        {
+            "observed_seconds": observe_seconds,
+            "open_still_running": open_still_running,
+            "open_pids_observed": sorted(open_pids),
+            "process_details": diag,
+        },
+    )
+
+
+def _wait_auto_restored_ready(
+    row_name: str,
+    orig: dict[str, Any],
+    prev_spec: ReleaseSpec,
+    sub_root: Path,
+    app_dest: Path,
+    orig_app_pid: int,
+    target_app_pids: set[int],
+    restored_pid: int,
+    owned_pids: set[int],
+    *,
+    timeout: float = 180.0,
+    poll_interval: float = 1.0,
+) -> dict[str, Any]:
+    """Wait until an auto-launched restored app proves Ready with exactly one app,
+    the old version, its own service and no second one, and the backup cleared."""
+    excluded = {orig_app_pid, *target_app_pids}
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rows = _ps_case(sub_root)
+        for row in rows:
+            if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                owned_pids.add(row["pid"])
+        cur_restored = sorted({r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] not in excluded})
+        if len(cur_restored) > 1 or any(pid != restored_pid for pid in cur_restored):
+            raise GateError(
+                f"{row_name}_started_twice",
+                "product_failure",
+                {"expected_restored_pid": restored_pid, "current_restored_pids": cur_restored, "processes": rows},
+            )
+        if not base.pid_alive(restored_pid) or restored_pid not in cur_restored:
+            raise GateError(
+                f"{row_name}_started_and_gone",
+                "product_failure",
+                {"gone_restored_app_pid": restored_pid, "processes": rows},
+            )
+        code, ready = rc8._probe_ready_status(timeout=2.0)
+        if code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"]:
+            ver = intel_smoke.local_json("/api/version")
+            if (
+                intel_smoke.local_json("/health").get("status") == "ok"
+                and ver.get("managed_by") == "desktop"
+                and ver.get("current") == prev_spec.package_version
+                and not (app_dest.parent / ROLLBACK_BACKUP_NAME).exists()
+            ):
+                break
+        time.sleep(poll_interval)
+    else:
+        raise GateError(
+            f"{row_name}_auto_restored_ready_timeout",
+            "product_failure",
+            {"restored_app_pid": restored_pid, "backup_exists": (app_dest.parent / ROLLBACK_BACKUP_NAME).exists(), "processes": _ps_case(sub_root)},
+        )
+    if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
+        raise GateError(f"{row_name}_workbench_not_hydrated", "product_failure")
+    return evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
 
 
 def _run_rollback_unapproved_exits_cleanly_row(
@@ -1198,9 +1299,13 @@ def _run_rollback_unapproved_exits_cleanly_row(
     *,
     token: str | None,
 ) -> dict[str, Any]:
-    """Unapproved `0081` quarantine hard case: `/usr/bin/open` is held by macOS Gatekeeper;
-    the old target app must still end cleanly within 30 s (never hanging on `open`),
-    leave the restored previous bundle on disk, and come up with its data when opened by hand."""
+    """Unapproved `0081` quarantine row (run first on a fresh runner): the old target
+    app must always end cleanly within 30 s and leave the signed restored bundle +
+    skipped mark on disk. Passes only under two explicit outcomes:
+    1. `hard_case_open_held`: `/usr/bin/open` stays held and manual reopen succeeds.
+    2. `started_by_itself_hard_case_not_seen`: macOS starts exactly one restored app
+       by itself, which proves Ready (old version, single service, backup cleared,
+       sentinel intact) and records `hard case: NOT SEEN`."""
     row_name = "way_back_unapproved_exits_cleanly"
     prev_spec, target_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = _prepare_env(sub_root)
@@ -1250,15 +1355,28 @@ def _run_rollback_unapproved_exits_cleanly_row(
             f"{row_name}_target_exit_within_30s",
             sub_root,
         )
-        hard_case_proof = _assert_unapproved_hard_case_occurred(row_name, sub_root, ps_before["app"], target_app_pids)
+        hard_case_proof = _observe_unapproved_post_exit(row_name, sub_root, ps_before["app"], target_app_pids)
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
+        if _bundle_short_version(app_dest) != prev_spec.desktop_version:
+            raise GateError(f"{row_name}_restored_bundle_version_mismatch", "product_failure", {"bundle_version": _bundle_short_version(app_dest)})
         if base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != orig["binary_sha256"]:
             raise GateError(f"{row_name}_restored_binary_sha256_mismatch", "product_failure")
         if _read_json(home / UPDATE_SKIPPED_REL) != target_spec.desktop_version:
             raise GateError(f"{row_name}_target_not_skipped", "product_failure", {"skipped": _read_json(home / UPDATE_SKIPPED_REL)})
-        reopened = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_reopen")
+        outcome = str(hard_case_proof["hard_case_outcome"])
+        if outcome == "hard_case_open_held":
+            reopened = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_reopen")
+            restored_pid = reopened.pid
+            reopened_via = "program file"
+            ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
+        else:
+            restored_pid = int(hard_case_proof["restored_app_pid"])
+            owned_pids.add(restored_pid)
+            reopened_via = "started_by_itself"
+            ps_after = _wait_auto_restored_ready(
+                row_name, orig, prev_spec, sub_root, app_dest, ps_before["app"], target_app_pids, restored_pid, owned_pids
+            )
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
-        ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], reopened.pid)
         owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         return {
@@ -1267,9 +1385,11 @@ def _run_rollback_unapproved_exits_cleanly_row(
             "initial_app_quarantine": orig["initial_app_quarantine"],
             "obstacle_path": obstacle_path,
             "target_app_pids": sorted(target_app_pids),
+            "hard_case_outcome": outcome,
+            "hard_case_observed": outcome == "hard_case_open_held",
             "hard_case_proof": hard_case_proof,
-            "reopened_via": "program file",
-            "reopened_app_pid": reopened.pid,
+            "reopened_via": reopened_via,
+            "reopened_app_pid": restored_pid,
             "skipped_version": target_spec.desktop_version,
             "rollback_record": cleanup_snap["record"],
             "backup_deleted": not cleanup_snap["backup_exists"],
@@ -1535,7 +1655,10 @@ def run_rollback(
         "target_dmg_sha256": ref["dmg_sha256"],
         "rows": rows,
     }
+    # Run the unapproved-quarantine row first on the fresh runner before approved
+    # rows teach LaunchServices/syspolicyd about the previous signed CDHash.
     row_specs: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        ("way_back_unapproved_exits_cleanly", lambda: _run_rollback_unapproved_exits_cleanly_row(plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token)),
         ("way_back_complete_no_quarantine", lambda: _run_rollback_way_back_row("way_back_complete_no_quarantine", plan, ref, case_root / "row-way-back-none", dl_dir, token=token, kill_target_service=False, quarantine_mode="none")),
         ("way_back_complete_approved", lambda: _run_rollback_way_back_row("way_back_complete_approved", plan, ref, case_root / "row-way-back-approved", dl_dir, token=token, kill_target_service=False, quarantine_mode="approved")),
         ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True, quarantine_mode="none")),
@@ -1549,16 +1672,18 @@ def run_rollback(
             ("refused_port_occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
             ("quit_during_30s_wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
         ])
-    # Run the unapproved-quarantine row last so an unclosed macOS prompt cannot sit over later rows.
-    row_specs.append(
-        ("way_back_unapproved_exits_cleanly", lambda: _run_rollback_unapproved_exits_cleanly_row(plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token))
-    )
     failed_rows: list[str] = []
     for name, fn in row_specs:
         row_started = time.monotonic()
         try:
             row_res = fn()
             rows[name] = {"status": "pass", "elapsed_seconds": round(time.monotonic() - row_started, 2), "result": row_res}
+            if name == "way_back_unapproved_exits_cleanly" and isinstance(row_res.get("hard_case_outcome"), str):
+                outcome = str(row_res["hard_case_outcome"])
+                observed = outcome == "hard_case_open_held"
+                summary["hard_case_outcome"] = outcome
+                summary["hard_case_observed"] = observed
+                summary["hard_case_summary"] = "hard case: SEEN (open held)" if observed else "hard case: NOT SEEN"
         except GateError as err:
             failed_rows.append(name)
             rows[name] = {"status": "fail", "elapsed_seconds": round(time.monotonic() - row_started, 2), "classification": err.classification, "error_code": err.code, "error_detail": err.detail}
@@ -1572,6 +1697,18 @@ def run_rollback(
         top_class = "arrangement_failure" if failed_classes == {"arrangement_failure"} else "product_failure"
         raise GateError("rollback_rows_failed", top_class, {"failed_rows": failed_rows})
     return summary
+
+
+def _gate_last_line(verdict: dict[str, Any]) -> str | None:
+    if verdict.get("case") != "rollback":
+        return None
+    result = verdict.get("result")
+    if not isinstance(result, dict):
+        return None
+    hc = result.get("hard_case_summary")
+    if isinstance(hc, str) and hc:
+        return f"rollback gate {verdict.get('status', 'fail')}: {hc}"
+    return None
 
 
 def main() -> int:
@@ -1614,6 +1751,9 @@ def main() -> int:
     finally:
         verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
         print(_write_verdict(evidence_dir, verdict))
+        last_line = _gate_last_line(verdict)
+        if last_line:
+            print(last_line)
     return rc
 
 
