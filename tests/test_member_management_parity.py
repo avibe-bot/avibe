@@ -176,6 +176,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal/preview"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal"),
+    ("POST", "/api/remote-access/rebind/damaged-reset/preview"),
+    ("POST", "/api/remote-access/rebind/damaged-reset"),
     ("POST", "/api/remote-access/unbind/preview"),
     ("POST", "/api/remote-access/unbind/commit"),
     ("POST", "/api/remote-access/claims"),
@@ -206,6 +208,20 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/mailboxes/add"),
     ("POST", "/api/mail/mailboxes/change"),
     ("POST", "/api/mail/mailboxes/close"),
+    ("GET", "/api/mail/friends"),
+    ("GET", "/api/mail/friends/count"),
+    ("POST", "/api/mail/friends/add"),
+    ("POST", "/api/mail/friends/answer"),
+    ("POST", "/api/mail/friends/withdraw"),
+    ("POST", "/api/mail/friends/again"),
+    ("POST", "/api/mail/friends/remove"),
+    ("POST", "/api/mail/friends/find"),
+    ("POST", "/api/mail/friends/edit"),
+    ("POST", "/api/mail/friends/unblock"),
+    ("POST", "/api/mail/friends/block"),
+    ("GET", "/api/mail/quiet"),
+    ("GET", "/api/mail/quiet/letter"),
+    ("POST", "/api/mail/quiet/hand_over"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -223,6 +239,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/bots/set"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/{handle}"),
+    ("GET", "/api/bots/{handle}/remove-preview"),
     ("DELETE", "/api/bots/{handle}"),
     ("PUT", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
@@ -511,11 +528,21 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
     # + 6 direct Owner mailbox methods.
     # + 1 Member read of model supply for visible Bots.
-    assert len(endpoints) == 511
+    # + 1 Owner-only Bot removal preview.
+    # + 1 Viewer archived chat list.
+    # + 10 direct Owner friendship methods.
+    # + 4 direct Owner quiet letter methods.
+    # + 2 Owner-only damaged remote-access reset methods (local operator).
+    assert len(endpoints) == 530
+    assert ("GET", "/api/archived-chats") in endpoints
+    assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
+    assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
+    assert http_authorization_policy("POST", "/api/sessions/ses_test/restore").minimum_role == "member"
     assert ("GET", "/api/bots/{handle}/card") in endpoints
     assert ("GET", "/api/models/bots") in endpoints
     assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
@@ -691,6 +718,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/row/example": "viewer",

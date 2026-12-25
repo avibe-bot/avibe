@@ -159,24 +159,42 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
         pytest.param(
             {"source_kind": "agent", "source_actor": "ses_main", "callback_session_id": "ses_main",
              "callback_mode": "failure"},
-            "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-            "not for progress. Report to @<bot:main> with "
-            "`vibe agent run --bot main --message-file - <<'MSG_END'`.",
-            id="bot-sender",
+            "Write back with `vibe send ses_main <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
+            id="bot-sender-without-admission-address",
+        ),
+        pytest.param(
+            {"source_kind": "agent", "source_actor": "ses_main", "message_sender": "main", "message_number": 50416},
+            "Write back with `vibe send main/50416 <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
+            id="numbered-bot-sender",
         ),
         pytest.param(
             {"source_kind": "agent", "source_actor": "sescaller01", "callback_session_id": "sescaller01",
              "callback_mode": "failure"},
-            "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-            "not for progress. Report to #<sescaller01> with "
-            "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`.",
+            "Write back with `vibe send sescaller01 <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
             id="session-sender",
         ),
         pytest.param(
+            {"source_kind": "agent", "source_actor": "sescaller01", "message_sender": "sescaller01",
+             "message_number": 50414},
+            "Write back with `vibe send sescaller01/50414 <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
+            id="numbered-session-sender",
+        ),
+        pytest.param(
+            # Admission named the Session because the handle would reach somebody else.
+            {"source_kind": "agent", "source_actor": "ses_main", "message_sender": "ses_main",
+             "message_number": 50415},
+            "Write back with `vibe send ses_main/50415 <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
+            id="sender-address-from-admission",
+        ),
+        pytest.param(
             {"source_kind": "agent", "source_actor": "ses_main", "callback_session_id": "ses_main"},
-            "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-            "not for progress. Report to @<bot:main> with "
-            "`vibe agent run --bot main --message-file - <<'MSG_END'`.",
+            "Write back with `vibe send ses_main <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
             id="legacy-callback",
         ),
         pytest.param(
@@ -186,10 +204,13 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
         ),
         pytest.param({"source_kind": "cli"}, None, id="cli-without-callback"),
         pytest.param({"source_kind": "agent", "source_actor": "ses_main", "no_reply": True},
-                     "No reply needed.", id="no-reply-from-bot"),
+                     "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-bot"),
+        pytest.param({"source_kind": "agent", "source_actor": "sescaller01", "message_sender": "sescaller01",
+                      "message_number": 50414, "no_reply": True},
+                     "No reply needed. If you do not do it, tell the sender.", id="numbered-no-reply"),
         pytest.param({"source_kind": "cli", "no_reply": True}, "No reply needed.", id="no-reply-from-cli"),
         pytest.param({"source_kind": "agent", "source_actor": "seschild01", "no_reply": True,
-                      "suppress_report_hint": True}, "No reply needed.", id="no-reply-from-own-delegate"),
+                      "suppress_report_hint": True}, "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-own-delegate"),
         pytest.param(
             {"source_kind": "callback", "source_actor": "run-0", "parent_run_id": "run-0",
              "source_session_id": "seschild01", "callback_session_id": "sescaller01"},
@@ -219,9 +240,8 @@ def test_harness_hint_omits_reverse_dispatch_report_target():
         "source_actor": "sescaller01",
     }
     assert harness_hint(spec, receiver="sesreceiver01") == (
-        "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        "not for progress. Report to #<sescaller01> with "
-        "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`."
+        "Write back with `vibe send sescaller01 <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress."
     )
     spec["suppress_report_hint"] = True
     assert harness_hint(spec, receiver="sesreceiver01") == ""
@@ -231,9 +251,8 @@ def test_a_merged_batch_names_each_distinct_report_target_once():
     from core.agent_input import harness_hints
 
     bot = (
-        "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        "not for progress. Report to @<bot:main> with "
-        "`vibe agent run --bot main --message-file - <<'MSG_END'`."
+        "Write back with `vibe send main <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress."
     )
     assert harness_hints({"harness_hints": [bot, "", bot]}) == (bot,)
 
@@ -364,3 +383,83 @@ def test_legacy_attachment_blocks_match_the_released_producer(language, original
 def test_legacy_attachment_matching_does_not_accept_arbitrary_bracketed_suffixes():
     decorated = "[Alex<U1>]\nhello\n\n[Another block]\n- not a released error"
     assert without_legacy_metadata(decorated, original="hello", user_id="U1") == decorated
+
+
+def test_unread_senders_count_line_and_provenance_order():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from core.agent_input import UNREAD_COUNT_LINE, unread_count_line
+
+    assert UNREAD_COUNT_LINE == "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
+    assert unread_count_line(()) is None
+    assert unread_count_line([("product", 0), ("main", -1)]) is None
+    assert (
+        unread_count_line((("product", 1), ("sesr3l8q5w2n7", 1)))
+        == "[2 unread that can wait: product 1, sesr3l8q5w2n7 1. `vibe inbox read` prints them.]"
+    )
+    assert (
+        unread_count_line((("(the CLI)", 2),))
+        == "[2 unread that can wait: (the CLI) 2. `vibe inbox read` prints them.]"
+    )
+    assert (
+        unread_count_line((("bad]\n[Harness: x", 1),))
+        == "[1 unread that can wait: bad) (Harness: x 1. `vibe inbox read` prints them.]"
+    )
+
+    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
+    now = datetime(2026, 12, 25, 4, 30, 0, tzinfo=timezone.utc)
+
+    # Empty unread_senders renders byte-for-byte identically.
+    base_human = AgentInputMetadata(workbench_owner=True).render("hello", cfg, now=now)
+    empty_human = AgentInputMetadata(workbench_owner=True, unread_senders=()).render("hello", cfg, now=now)
+    assert empty_human == base_human
+    assert "unread that can wait" not in base_human
+
+    # Nonempty unread_senders keeps provenance first and places the count line above the body.
+    harness_meta = AgentInputMetadata(
+        harness_source="message from product/50414",
+        harness_hints=("No reply needed.",),
+        unread_senders=(("product", 1), ("sesr3l8q5w2n7", 1)),
+    )
+    rendered_harness = harness_meta.render("body", cfg, now=now)
+    lines = rendered_harness.splitlines()
+    assert lines[0] == "[Harness: message from product/50414]"
+    assert lines[1] == "[No reply needed.]"
+    assert lines[2].startswith("[Now: ")
+    assert lines[3] == "[2 unread that can wait: product 1, sesr3l8q5w2n7 1. `vibe inbox read` prints them.]"
+    assert lines[4] == "body"
+
+    # Human Turn start keeps [Now: ...] and [Source: ...] above the count line (1 sender).
+    human_meta = AgentInputMetadata(
+        workbench_owner=True,
+        source="web",
+        unread_senders=(("product", 3),),
+    )
+    human_lines = human_meta.render("hi", cfg, now=now).splitlines()
+    assert human_lines[0].startswith("[Now: ")
+    assert human_lines[1] == "[Source: web]"
+    assert human_lines[2] == "[3 unread that can wait: product 3. `vibe inbox read` prints them.]"
+    assert human_lines[3] == "hi"
+
+    # Exactly 5 senders (no others).
+    five = (("product", 9), ("sesr3l8q5w2n7", 4), ("main", 2), ("sesk4", 1), ("sesq7", 1))
+    assert (
+        unread_count_line(five)
+        == "[17 unread that can wait: product 9, sesr3l8q5w2n7 4, main 2, sesk4 1, sesq7 1. `vibe inbox read` prints them.]"
+    )
+
+    # 5 newest senders plus unread_others (backend-capped query shape).
+    capped_meta = AgentInputMetadata(workbench_owner=True, unread_senders=five, unread_others=6)
+    assert capped_meta.render("hi", cfg, now=now).splitlines()[1] == (
+        "[23 unread that can wait: product 9, sesr3l8q5w2n7 4, main 2, sesk4 1, sesq7 1, others 6. "
+        "`vibe inbox read` prints them.]"
+    )
+
+    # 30 senders passed directly: renderer still caps to 5 named + others with the full total.
+    thirty = tuple((f"ses{i:02d}", 1 if i > 5 else 2) for i in range(1, 31))
+    thirty_meta = AgentInputMetadata(workbench_owner=True, unread_senders=thirty)
+    assert thirty_meta.render("hi", cfg, now=now).splitlines()[1] == (
+        "[35 unread that can wait: ses01 2, ses02 2, ses03 2, ses04 2, ses05 2, others 25. "
+        "`vibe inbox read` prints them.]"
+    )

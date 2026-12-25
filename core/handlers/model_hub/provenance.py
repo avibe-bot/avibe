@@ -7,6 +7,7 @@ import atexit
 import copy
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -131,7 +132,14 @@ class HopOrigin:
         # ensure_ascii makes character count equal to wire byte count.
         if len(value) > SERVED_HOP_HEADER_MAX_BYTES:
             raise ServedHopHeaderTooLarge("Served-hop header exceeds its transport bound")
-        return {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        headers = {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        if self.api == "openai_responses" and self.source_kind == "official_api_key":
+            from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
+
+            shape = responses_reasoning_shape(self.provider, None)
+            if shape:
+                headers["x-avibe-responses-reasoning"] = shape
+        return headers
 
 
 # The user ended the turn: a Stop, or turning its backend off. Its outcome is
@@ -475,6 +483,58 @@ def _turn_outcome_rule(
     return matches[0]
 
 
+_PROVIDER_DETAIL_NONCONTENT_RE = re.compile(r"[\s\"'`()\[\]{},:]+")
+
+
+def _has_readable_detail_text(detail: str) -> bool:
+    tokens = [tok for tok in _PROVIDER_DETAIL_NONCONTENT_RE.split(detail) if tok]
+    return any(
+        tok.lower() != "null" and any(ch.isalnum() for ch in tok)
+        for tok in tokens
+    )
+
+
+def has_readable_provider_detail(detail: str | None) -> bool:
+    """Whether provider error text holds something a person can read.
+
+    Empty JSON containers (``{}``, ``[]``), JSON objects/lists whose values
+    carry no readable text or number (e.g. ``{"error":{}}``, ``{"error":null}``,
+    ``{"error":{"message":""}}``), bare ``null``, quotes, brackets,
+    punctuation, or whitespace alone carry no explanation; a short word,
+    sentence, or code does. Unparseable/truncated JSON falls back to the plain
+    text check.
+    """
+    if not isinstance(detail, str):
+        return False
+    stripped = detail.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            stack: list[object] = [parsed]
+            while stack:
+                current = stack.pop()
+                if isinstance(current, dict):
+                    stack.extend(current.values())
+                elif isinstance(current, list):
+                    stack.extend(current)
+                elif current is None or isinstance(current, bool):
+                    continue
+                elif isinstance(current, int):
+                    return True
+                elif isinstance(current, float):
+                    if math.isfinite(current):
+                        return True
+                elif isinstance(current, str) and _has_readable_detail_text(current):
+                    return True
+            return False
+    return _has_readable_detail_text(stripped)
+
+
 def _turn_outcome_variant(
     projection: TurnOutcomeProjectionInput,
     rule: TurnOutcomeRenderingRule,
@@ -491,7 +551,7 @@ def _turn_outcome_variant(
         return "next_current"
     if projection.stream_started and "stream_started" in copy_keys:
         return "stream_started"
-    if projection.upstream_detail and "upstream_detail" in copy_keys:
+    if has_readable_provider_detail(projection.upstream_detail) and "upstream_detail" in copy_keys:
         return "upstream_detail"
     if (
         projection.supply_facts is not None
@@ -590,7 +650,7 @@ def produce_turn_outcome(
         source_transition_persisted=source_transition_persisted,
         upstream_detail=(
             upstream_detail
-            if "upstream_detail" in variants and upstream_detail
+            if "upstream_detail" in variants and has_readable_provider_detail(upstream_detail)
             else None
         ),
         refused_sources=refused_sources,
@@ -848,9 +908,33 @@ def project_turn_outcome_copy(
     )
 
 
+def quota_reset_duration(seconds: float, language: str) -> str | None:
+    """Relative duration for ``seconds``, always rounded up; None when not positive."""
+    if seconds <= 0:
+        return None
+    if seconds < 300:
+        return i18n_t("modelHub.recovery.quota_duration_few_minutes", language)
+    if seconds < 3600:
+        minutes = math.ceil(seconds / 300) * 5
+        if minutes < 60:
+            return i18n_t("modelHub.recovery.quota_duration_minutes", language, count=minutes)
+        return i18n_t("modelHub.recovery.quota_duration_hour", language)
+    hours = math.ceil(seconds / 3600)
+    if hours < 24:
+        if hours == 1:
+            return i18n_t("modelHub.recovery.quota_duration_hour", language)
+        return i18n_t("modelHub.recovery.quota_duration_hours", language, count=hours)
+    days = math.ceil(seconds / 86400)
+    if days == 1:
+        return i18n_t("modelHub.recovery.quota_duration_day", language)
+    return i18n_t("modelHub.recovery.quota_duration_days", language, count=days)
+
+
 def render_turn_outcome_copy(
     projection: TurnOutcomeProjectionInput,
     language: str,
+    *,
+    include_reset_time: bool = True,
 ) -> str | None:
     copy = project_turn_outcome_copy(projection)
     if copy is None:
@@ -858,13 +942,12 @@ def render_turn_outcome_copy(
     if projection.quota_notice is not None:
         # The notice replaces the entire ending, including any upstream diagnostic.
         quota = projection.quota_notice
-        if quota.reset_at is None:
-            return i18n_t(copy.key, language, source=quota.source)
-        local = quota.reset_at.astimezone()
-        return i18n_t(
-            copy.key, language, month=local.month if language == "zh" else local.strftime("%b"),
-            day=local.day, time=local.strftime("%H:%M"), source=quota.source,
-        )
+        if not include_reset_time or quota.reset_at is None or quota.reset_at.tzinfo is None:
+            return i18n_t("modelHub.recovery.quota", language, source=quota.source)
+        duration = quota_reset_duration((quota.reset_at - datetime.now(timezone.utc)).total_seconds(), language)
+        if duration is None:
+            return i18n_t("modelHub.recovery.quota", language, source=quota.source)
+        return i18n_t("modelHub.recovery.quota_reset", language, source=quota.source, duration=duration)
     rule = _turn_outcome_rule(projection)
     if projection.passthrough_model and rule.passthrough_model_key is not None:
         # The actionable summary stays short. Attempt statuses, source names and
@@ -898,7 +981,7 @@ def render_turn_outcome_copy(
             else rule.upstream_failure_without_status_key
         )
     )
-    if failure is not None and failure.detail and suffix_key is not None:
+    if failure is not None and has_readable_provider_detail(failure.detail) and suffix_key is not None:
         text = " ".join((
             text,
             i18n_t(

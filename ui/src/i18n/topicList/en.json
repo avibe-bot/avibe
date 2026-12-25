@@ -77,8 +77,10 @@
     "sessionForkUnavailable": "This topic has no agent history to fork yet.",
     "sessionArchive": "Archive topic",
     "archiveSession": {
-      "title": "Archive this topic permanently?",
-      "noReclaim": "No scheduled tasks or watches are linked to this topic."
+      "permanent": {
+        "title": "Archive this topic permanently?",
+        "noReclaim": "No scheduled tasks or watches are linked to this topic."
+      }
     },
     "sessionsLoading": "Loading topics…",
     "sessionsEmpty": "No topics in this project.",
@@ -160,11 +162,19 @@
       "hint": "Project-level instructions (AGENTS.md) handed to the Agent for every topic in this project."
     }
   },
+  "permissions": {
+    "projects": {
+      "reads": "Anyone who can open this Project can read every topic in it, including earlier ones and yours with Bots."
+    }
+  },
   "chat": {
     "untitled": "Untitled topic",
     "archived": {
+      "cannotRestore": "This conversation can't be brought back.",
+      "notFound": "This conversation is no longer here.",
       "sendBlocked": "This topic is archived and read-only.",
-      "editBlocked": "This topic is archived and can no longer be changed."
+      "editBlocked": "This topic is archived and can no longer be changed.",
+      "editBlockedReversible": "This topic is archived and can't be changed while archived."
     },
     "selection": {
       "askInNew": "Ask in a new topic",
@@ -182,6 +192,10 @@
     "notFound": "Conversation not found.",
     "workspaceNotice": {
       "openSession": "Open conversation"
+    },
+    "quotaNotice": {
+      "waiting": "{{source}} quota used up. This conversation continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this conversation continues by itself then."
     },
     "compose": {
       "placeholderArchived": "This topic is archived — read-only",
@@ -319,5 +333,11 @@
     "topicRouteChangedElsewhere": "This Telegram topic was changed elsewhere. Reloaded; choose again.",
     "placeTopic": "this Telegram topic",
     "showMessageTypesSublineTopic": "Progress shown in this Telegram topic"
+  },
+  "archived": {
+    "empty": "No archived topics."
+  },
+  "waits": {
+    "subtitle": "What partners and topics scheduled for themselves: wake on time, or wait for something to happen."
   }
 }

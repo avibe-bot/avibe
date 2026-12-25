@@ -456,11 +456,8 @@ class OpenCodePollLoop:
         A steer injected while the model is finishing a text reply moves the
         settlement to the reply that answers the steer. Every completed reply
         that is not a tool-calls step is a reply all the same
-        (docs/plans/reply-and-turn-end.md). A plain silent settlement can
-        take the last emittable reply only if it is visible. Deferring an
-        earlier reply past a later envelope can reverse an open and close.
-        A visible reply needs delivery evidence before a restored poll can
-        skip it. Envelope-only replies have no visible receipt.
+        (docs/plans/reply-and-turn-end.md). A silent settlement takes the last
+        visible reply. A restored poll skips only delivered replies.
         """
 
         settlement_id = _message_info(settlement_message).get("id")
@@ -484,21 +481,16 @@ class OpenCodePollLoop:
             text = self._agent._extract_response_text(message)
             if text:
                 parsed = process_reply(text, include_quick_replies=False, keep_file_links=True)
-                if parsed.visible_text.strip() or parsed.envelope is not None:
-                    emittable.append((message_id, text, parsed))
+                if parsed.visible_text.strip():
+                    emittable.append((message_id, text))
 
         final_text = self._agent._extract_response_text(settlement_message)
         parsed_final = process_reply(
             final_text or "", include_quick_replies=False, keep_file_links=True,
         )
-        if (
-            not parsed_final.visible_text.strip()
-            and parsed_final.envelope is None
-            and emittable
-            and emittable[-1][2].visible_text.strip()
-        ):
-            _, final_text, _ = emittable.pop()
-        for message_id, text, parsed in emittable:
+        if not parsed_final.visible_text.strip() and emittable:
+            _, final_text = emittable.pop()
+        for message_id, text in emittable:
             logger.info(
                 "Emitting superseded OpenCode reply %s before settling on %s",
                 message_id,
@@ -516,7 +508,7 @@ class OpenCodePollLoop:
                     ),
                 ),
             )
-            if not receipt.delivered and parsed.visible_text.strip():
+            if not receipt.delivered:
                 logger.warning(
                     "OpenCode reply %s was not delivered; it stays unrecorded as emitted",
                     message_id,

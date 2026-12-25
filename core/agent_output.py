@@ -64,11 +64,15 @@ class Reply:
 
 @dataclass(frozen=True)
 class Narration:
-    """Text beside the work; ``process_only`` keeps it out of the Web's ``interim`` copy."""
+    """Text beside the work; ``process_only`` keeps it out of the Web's ``interim`` copy.
+
+    ``unfinished``: the answer broke off here and the Turn ends without another, so the copy is kept however short.
+    """
 
     text: str
     parse_mode: Optional[str] = "markdown"
     process_only: bool = False
+    unfinished: bool = False
     citations: Optional[CitationBundle] = None
     status_label: Optional[str] = None
     output: Optional[MessageOutput] = None
@@ -176,7 +180,7 @@ def dispatch_call(event: AgentOutputEvent) -> tuple[str, str, dict[str, Any]]:
         return "assistant", event.text, {
             "parse_mode": event.parse_mode,
             **optional(
-                level="process" if event.process_only else None,
+                level="process" if event.process_only else "unfinished" if event.unfinished else None,
                 status_label=event.status_label,
                 output=event.output,
                 citations=event.citations,

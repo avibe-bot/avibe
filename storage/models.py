@@ -352,9 +352,45 @@ mail_friends = Table(
     Column("seal_key", String, nullable=False),
     Column("sign_key", String, nullable=False),
     Column("key_id", String, nullable=False),
+    Column("nickname", String),
+    Column("display_name", String),
+    Column("remark", String),
+    Column("asked_us", Boolean),
+    Column("proposal_bot", String),
+    Column("blocked_at", String),
     Column("request", String, nullable=False),
     Column("state", String, nullable=False),
+    Column("name", String),
+    Column("since", String),
+    Column("added_by", String),
+    Column("note", Text),
+    Column("key_changed", String),
+    Column("same_owner", Boolean),
+    Column("entry_id", String),
+    Index("ix_mail_friends_entry", "backend_origin", "local_instance_id", "entry_id"),
     Index("ix_mail_friends_label", "backend_origin", "local_instance_id", "label"),
+    Index("ix_mail_friends_state", "backend_origin", "local_instance_id", "state", "since"),
+)
+
+mail_friend_work = Table(
+    "mail_friend_work", metadata,
+    Column("id", String, nullable=False, unique=True),
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),
+    Column("slot", String, primary_key=True),
+    Column("created_at", String, nullable=False),
+    Column("due_at", String),
+    Column("payload_json", Text, nullable=False),
+    Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
+)
+
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
 )
 
 mail_letters = Table(
@@ -378,11 +414,13 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),
     Column("peer_message_id", String),
     Column("claimed_date", String),
+    Column("quiet", String),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -400,6 +438,7 @@ mail_pins = Table(
     Column("seal_key", String, nullable=False),
     Column("sign_key", String, nullable=False),
     Column("key_id", String, nullable=False),
+    Column("key_since", String),
 )
 
 mail_addresses = Table(
@@ -449,6 +488,9 @@ mail_outbox = Table(
     Column("waiting_since", String, nullable=False),
     Column("attempted_at", String),
     Column("accepted_at", String),
+    Column("sealed", LargeBinary),
+    Column("sealed_for", String),
+    Column("sealed_at", String),
     # After reset only the local status receipt survives, never a sendable binding.
     Column("backend_origin", String),
     Column("local_instance_id", String),
@@ -730,6 +772,43 @@ command_failure_incidents = Table(
     Column("prior_fingerprint", String, nullable=True),
     Column("prior_reported", Integer, nullable=False),
     Column("recovery_fire_id", String, nullable=True),
+)
+
+agent_messages = Table(
+    "agent_messages", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("run_id", String, unique=True),
+    Column("sender_session_id", String),
+    Column("receiver_session_id", String, nullable=False),
+    Column("wished", String, nullable=False),
+    Column("given", String),
+    Column("held_state", String),
+    Column("settled_at", String),
+    Column("body_until", String),
+    Column("reply_wanted", Integer, nullable=False),
+    Column("answers", Integer),
+    Column("created_at", String, nullable=False),
+    Column("room_message_id", String),
+    Column("sender_turn_id", String),
+    Column("call_seq", Integer),
+    Column("operation_key", String),
+    Column("fingerprint", String),
+    Index("ix_agent_messages_room", "room_message_id", "receiver_session_id", unique=True, sqlite_where=text("room_message_id IS NOT NULL")),
+    Index("ix_agent_messages_turn", "sender_turn_id", "number", sqlite_where=text("sender_turn_id IS NOT NULL")),
+    Index("ix_agent_messages_operation", "operation_key", "sender_session_id", sqlite_where=text("operation_key IS NOT NULL")),
+    Index("ix_agent_messages_in", "receiver_session_id", "held_state", "created_at"),
+    Index("ix_agent_messages_out", "sender_session_id", "created_at"),
+    Index("ix_agent_messages_pair", "sender_session_id", "receiver_session_id", "created_at"),
+    Index("ix_agent_messages_answer", "answers", sqlite_where=text("answers IS NOT NULL")),
+    Index("ix_agent_messages_expire", "body_until", sqlite_where=text("body_until IS NOT NULL")),
+    sqlite_autoincrement=True,
+)
+agent_message_bodies = Table(
+    "agent_message_bodies", metadata, Column("number", Integer, primary_key=True), Column("body", Text, nullable=False),
+)
+session_message_when = Table(
+    "session_message_when", metadata, Column("session_id", String, primary_key=True),
+    Column("line", Text, nullable=False), Column("set_at", String, nullable=False),
 )
 
 agent_runs = Table(

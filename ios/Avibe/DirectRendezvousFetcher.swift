@@ -62,6 +62,7 @@ enum DirectRendezvousFetcher {
         routeFallbacks: [String] = [],
         pathGuard: [String] = [],
         returns: [String] = [],
+        turnCard: [String] = [],
         deadlineMilliseconds: Int = defaultDeadlineMilliseconds
     ) async throws -> Data {
         guard isShowing(origin, in: webView) else {
@@ -86,7 +87,8 @@ enum DirectRendezvousFetcher {
                         publicFaults: publicFaults,
                         routeFallbacks: routeFallbacks,
                         pathGuard: pathGuard,
-                        returns: returns
+                        returns: returns,
+                        turnCard: turnCard
                     ),
                     "deadlineMilliseconds": deadlineMilliseconds,
                     "maxBytes": DirectRendezvous.maxAnswerBytes,

@@ -15,6 +15,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/harness',
   '/vaults',
   '/projects',
+  '/archived',
   '/apps/files',
   '/apps/terminal',
   '/apps/editor',

@@ -14,8 +14,10 @@ import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
 import {
   createFriendsClient,
   FriendsApiError,
+  parseFriendFindResult,
   parseFriendsAnswerOutcome,
   parseFriendsCountSnapshot,
+  parseFriendsEditOutcome,
   parseFriendsRefusal,
   parseFriendsSnapshot,
 } from './friendsApi';
@@ -149,11 +151,17 @@ describe('friendsApi parsing and refusal codes', () => {
           avibe: 'nimbus',
           address: 'books@nimbus',
           name: null,
+          named: false,
+          remark: null,
           since: '2026-12-12T08:00:00Z',
+          key_since: null,
           added_by: { kind: 'owner', bot: null },
           state: 'paused',
           key_changed: { on: '2026-12-24T09:00:00Z', ask_at: '2026-12-25T09:00:00Z' },
+          same_owner: null,
           same_owner_claim: false,
+          with: [],
+          last: null,
         },
       ],
       requests: [
@@ -185,13 +193,136 @@ describe('friendsApi parsing and refusal codes', () => {
           id: 'sent_1',
           avibe: 'cedar',
           address: 'team@cedar',
+          name: null,
+          named: false,
           note: '',
           at: '2026-12-24T13:00:00Z',
           by: { kind: 'bot', bot: 'product' },
           state: 'held_back',
         },
       ],
+      blocked: [],
     });
+  });
+
+  it('parses second-reading fields ({bot, name}, with, key_since, same_owner, added_by.them, blocked, find, edit)', () => {
+    const parsed = parseFriendsSnapshot({
+      cannot_check: false,
+      friends: [
+        {
+          id: 'fr_2',
+          avibe: 'harbor',
+          address: 'qa@harbor',
+          name: 'Harbor QA',
+          named: true,
+          remark: 'Release sign-off partner',
+          since: '2026-12-01T08:00:00Z',
+          key_since: '2026-11-20T08:00:00Z',
+          added_by: { kind: 'them', bot: null },
+          state: 'friend',
+          key_changed: null,
+          same_owner: false,
+          with: [{ bot: 'product', name: 'Product Bot', letters: 4, last: '2026-12-24T14:00:00Z' }],
+          last: '2026-12-24T14:00:00Z',
+        },
+      ],
+      requests: [
+        {
+          id: 'req_2',
+          avibe: 'nimbus',
+          address: 'books@nimbus',
+          name: 'Books',
+          wants: { bot: 'finance', name: 'Finance Partner' },
+          note: 'Hi',
+          at: '2026-12-24T12:00:00Z',
+          same_owner_claim: false,
+          warning: null,
+          key_changed_on: null,
+        },
+      ],
+      proposals: [
+        {
+          id: 'prop_2',
+          bot: { bot: 'product', name: 'Product Partner' },
+          address: 'desk@atlas',
+          reason: 'Tickets',
+          at: '2026-12-24T12:10:00Z',
+          session: 'ses_product',
+        },
+        {
+          id: 'prop_removed',
+          bot: 'retired_bot',
+          name: 'Retired Partner',
+          address: 'ops@meadow',
+          reason: 'Legacy sync',
+          at: '2026-12-24T12:15:00Z',
+          session: null,
+        },
+      ],
+      sent: [
+        {
+          id: 'sent_2',
+          avibe: 'atlas',
+          address: 'desk@atlas',
+          name: 'Atlas Desk',
+          named: true,
+          note: 'Hello',
+          at: '2026-12-24T12:20:00Z',
+          by: { kind: 'bot', bot: { bot: 'product', name: 'Product Partner' } },
+          state: 'waiting',
+        },
+      ],
+      blocked: [
+        {
+          id: 'blk_1',
+          avibe: 'bulk',
+          address: 'deals@bulk',
+          name: 'Bulk Deals',
+          at: '2026-12-20T10:00:00Z',
+        },
+      ],
+    });
+
+    expect(parsed?.friends[0]).toMatchObject({
+      name: 'Harbor QA',
+      named: true,
+      remark: 'Release sign-off partner',
+      key_since: '2026-11-20T08:00:00Z',
+      added_by: { kind: 'them', bot: null },
+      same_owner: false,
+      with: [{ bot: 'product', name: 'Product Bot', letters: 4, last: '2026-12-24T14:00:00Z' }],
+      last: '2026-12-24T14:00:00Z',
+    });
+    expect(parsed?.requests[0]).toMatchObject({ wants: 'finance', wants_name: 'Finance Partner' });
+    expect(parsed?.proposals[0]).toMatchObject({ bot: 'product', bot_name: 'Product Partner' });
+    expect(parsed?.proposals[1]).toMatchObject({ bot: 'retired_bot', bot_name: 'Retired Partner' });
+    expect(parsed?.sent[0]).toMatchObject({
+      name: 'Atlas Desk',
+      named: true,
+      by: { kind: 'bot', bot: 'product', name: 'Product Partner' },
+    });
+    expect(parsed?.blocked).toEqual([
+      { id: 'blk_1', avibe: 'bulk', address: 'deals@bulk', name: 'Bulk Deals', at: '2026-12-20T10:00:00Z' },
+    ]);
+
+    expect(parseFriendFindResult({ result: 'found', avibe: 'harbor', same_owner: null })).toEqual({
+      result: 'found',
+      avibe: 'harbor',
+      same_owner: null,
+    });
+    expect(parseFriendFindResult({ result: 'known', kind: 'blocked', id: 'blk_1', name: null })).toEqual({
+      result: 'known',
+      kind: 'blocked',
+      id: 'blk_1',
+      name: null,
+    });
+    expect(parseFriendFindResult({ result: 'self' })).toEqual({ result: 'self' });
+    expect(parseFriendFindResult({ result: 'known', kind: 'stranger', id: 'x' })).toBeNull();
+    expect(parseFriendsAnswerOutcome({ id: 'blk_1', avibe: 'bulk', address: 'deals@bulk', name: null, at: '2026-12-24T10:00:00Z' })).toEqual({
+      kind: 'blocked',
+      entry: { id: 'blk_1', avibe: 'bulk', address: 'deals@bulk', name: null, at: '2026-12-24T10:00:00Z' },
+    });
+    expect(parseFriendsEditOutcome({})).toEqual({ kind: 'empty' });
   });
 
   it('rejects broken 200 payloads on GET /friends, GET /friends/count, and POST endpoints', async () => {
@@ -213,6 +344,7 @@ describe('friendsApi parsing and refusal codes', () => {
       requests: [],
       proposals: [],
       sent: [],
+      blocked: [],
     });
     expect(parseFriendsCountSnapshot({ available: false, reason: 'later' })).toEqual({
       available: false,

@@ -1458,11 +1458,14 @@ class ModelHubTurnGateway:
                 if "reason" in exc.data:
                     # Which hosted feature a narrow rule refused on the pinned hop.
                     error["reason"] = exc.data["reason"]
-                return web.json_response(
+                response = web.json_response(
                     {"type": "error", "error": error},
                     status=409,
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
+                if execution.thread_receipt and execution.vibey_stream:
+                    response.headers.update(execution.vibey_stream.headers())
+                return response
             turn_outcome = exc.turn_outcome
             if turn_outcome is None and exc.code == "engine_down":
                 turn_outcome = ENGINE_DOWN_TURN_OUTCOME
@@ -2100,7 +2103,11 @@ class ModelHubTurnGateway:
             terminalizer.commit_exit()
         language = self._language_provider() or "en"
         copy = project_turn_outcome_copy(turn_outcome) if turn_outcome is not None else None
-        message = render_turn_outcome_copy(turn_outcome, language) if turn_outcome is not None else None
+        message = (
+            render_turn_outcome_copy(turn_outcome, language, include_reset_time=False)
+            if turn_outcome is not None
+            else None
+        )
         key = copy.key if copy is not None else None
         if fallback_code == "request_too_large":
             # Refine the local admission error without changing its turn outcome.

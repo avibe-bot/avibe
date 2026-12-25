@@ -206,7 +206,6 @@ class Attempt:
     record: dict
     capture_witness: bool
     pinned_drop_block: bool = False
-    full_body: bytes | None = None
 
 
 def _cache_plan(full: dict) -> tuple[str | None, int | None]:
@@ -217,18 +216,34 @@ def _cache_plan(full: dict) -> tuple[str | None, int | None]:
     if isinstance(system, list):
         static += sum("cache_control" in b for b in system)
     marks = []
+    # A deferred search can finish in a later assistant message, after client tool results.
+    pending: set[str] = set()
     offset = 0
     for i, msg in enumerate(full["messages"]):
         blocks = msg["content"]
         if isinstance(blocks, list):
             for block in blocks:
-                if block.get("type") in ("server_tool_use", "web_search_tool_result"):
-                    return "native_history", None
+                kind = block.get("type")
+                if kind == "server_tool_use":
+                    key = block.get("id")
+                    if (
+                        block.get("name") != "web_search" or not isinstance(key, str) or not key
+                        or key in pending or msg["role"] != "assistant"
+                    ):
+                        return "native_history", None
+                    pending.add(key)
+                elif kind == "web_search_tool_result":
+                    key = block.get("tool_use_id")
+                    if not isinstance(key, str) or key not in pending or msg["role"] != "assistant":
+                        return "native_history", None
+                    pending.remove(key)
                 if "cache_control" in block:
                     marks.append((offset, i))
                 offset += 1
         else:
             offset += 1
+    if pending:
+        return "native_history", None
     if static + len(marks) <= 3:
         return None, None
     if (len(marks) != 2 or static != 2 or marks[0][1] == marks[1][1]
@@ -325,6 +340,13 @@ def _continuation_budget(full: dict, suffix: list, parent_tokens: int) -> str | 
     return None
 
 
+def contains_search(messages: list) -> bool:
+    return any(
+        block.get("type") in ("server_tool_use", "web_search_tool_result")
+        for msg in messages if isinstance(msg["content"], list) for block in msg["content"]
+    )
+
+
 def _contains_image(messages: list) -> bool:
     def has_image(content) -> bool:
         return isinstance(content, list) and any(
@@ -346,7 +368,6 @@ async def plan_send(
     ordinary: str | None = None,
     create_only: bool = False,
     carry_projection: str = "",
-    retain_full: bool = False,
 ) -> Attempt:
     route = route_key(ep, gateway)
     if not ordinary:
@@ -359,7 +380,7 @@ async def plan_send(
         elif repair:
             ordinary = "history_repair"
     return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary,
-                                   create_only=create_only, retain_full=retain_full)
+                                   create_only=create_only)
 
 
 def prepare(
@@ -371,7 +392,6 @@ def prepare(
     ordinary: str | None,
     *,
     create_only: bool = False,
-    retain_full: bool = False,
 ) -> Attempt:
     full = wire.body
     msgs = full["messages"]
@@ -418,10 +438,14 @@ def prepare(
         else:
             matched_append = True
             suffix = msgs[n + 1 :]
+            # Paired searches are safe in the verified prefix, never in a delta.
+            if contains_search(suffix):
+                mode, reason = "full", "native_history"
             # Encoded bytes bound text, not the tokens billed for decoded pixels. Never rely on the
             # usage heuristic for a suffix containing images, including a tool's returned images.
-            if _contains_image(suffix):
+            elif _contains_image(suffix):
                 mode, reason = "full", "image_delta"
+                capture_witness = omitted_mark is not None
             elif parent.message_id is None:
                 pass  # A full-history create neither restores parent tokens nor needs a small suffix.
             elif parent.tokens is None or parent.tokens < MIN_PARENT_TOKENS:
@@ -494,5 +518,4 @@ def prepare(
         record,
         capture_witness,
         pinned_drop_block,
-        full_body if retain_full else None,
     )

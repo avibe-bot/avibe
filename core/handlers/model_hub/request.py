@@ -75,12 +75,10 @@ class ModelHubRequest(dict[str, Any]):
         routing_effort: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
-        single_attempt: bool = False,
         vibey_stream: VibeyStream | None = None,
     ) -> None:
         super().__init__(payload)
         self.vibey_stream = vibey_stream
-        self.single_attempt = single_attempt
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
         self.headers = dict(headers or {})
@@ -110,7 +108,7 @@ class ModelHubRequest(dict[str, Any]):
         return ModelHubRequest(
             payload, protocol=self.protocol, headers=self.headers,
             routing_effort=self.routing_effort,
-            primary_origin=self.primary_origin, pinned_hop=self.pinned_hop, single_attempt=self.single_attempt,
+            primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
@@ -130,9 +128,9 @@ def _plain_metadata(value: Any) -> Any:
     return value
 
 
-def _plain_history(value: Any) -> Any:
+def _plain_history(value: Any, *, vibey_input: bool = False) -> Any:
     if isinstance(value, list):
-        return [plain for item in value if (plain := _plain_history(item)) is not None]
+        return [plain for item in value if (plain := _plain_history(item, vibey_input=vibey_input)) is not None]
     if not isinstance(value, dict):
         return value
     kind = value.get("type")
@@ -142,6 +140,9 @@ def _plain_history(value: Any) -> Any:
         text = value.get("thinking", value.get("text"))
         return {"type": "text", "text": text} if isinstance(text, str) and text else None
     if kind == "reasoning":
+        # Vibey renders a content-only item for its primary, never as a fallback's assistant text.
+        if vibey_input and set(value) == {"type", "content"}:
+            return None
         # Responses summaries (and visible reasoning content) are readable
         # history, not portable reasoning items. Never replay their item ids.
         texts = [
@@ -181,7 +182,9 @@ def without_opaque_history(request: Mapping[str, Any]) -> Mapping[str, Any]:
     payload = dict(request)
     for field in ("messages", "input", "contents"):
         if field in payload:
-            payload[field] = _plain_history(payload[field])
+            payload[field] = _plain_history(
+                payload[field], vibey_input=field == "input" and isinstance(request, ModelHubRequest),
+            )
     if isinstance(request, ModelHubRequest):
         return request.with_payload(payload)
     return payload

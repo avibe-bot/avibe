@@ -48,10 +48,10 @@ def expire(conn: Connection, binding: Binding, now: datetime, sender_id: str | N
     return conn.execute(query.where(held.c.expires_at <= now.isoformat())).rowcount
 
 
-def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime) -> None:
+def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime, *, claim: bool = False) -> None:
     """The authorized pair settles its own pin, never a pending letter from an old friendship."""
     scope = asdict(binding)
-    _install(conn, snapshot(conn, binding, peer), local_label=local_label)
+    _install(conn, snapshot(conn, binding, peer), local_label=local_label, claim=claim)
     remember_local(conn, binding, local_label)
     mark_ready(conn, binding, peer, now)
     resolved = conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id, state="pending"))
@@ -175,7 +175,7 @@ class MailOwner:
             # claim on somebody else's address needs its own visible question.
             unseen_move = change.moved and directory.label != shown_label
             if shown_key_id == key_id == directory.key_id and not unseen_move:
-                _install(conn, change)  # Also checks both halves against retired keys.
+                _install(conn, change, claim=True)  # Also checks both halves against retired keys.
                 conn.execute(changes.delete().filter_by(**scope))
                 return self._release(conn, directory)
             # Commit the replacement question before telling the caller to
@@ -192,6 +192,12 @@ class MailOwner:
         # Superseded keys get a deadline; already aging letters keep theirs.
         conn.execute(held.update().filter_by(**scope, sender_id=sender, state="pending").values(
             state="aging", expires_at=(now + RETENTION).isoformat()))
-        conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
-            state="waiting", waiting_since=now.isoformat(), peer_json=json.dumps(asdict(directory))))
+        # A legacy approval cannot extend the original lifetime or grant a
+        # second seal to mail that might have reached the relay.
+        c = outbox.c
+        pending = ((c.backend_origin == self.binding.backend_origin) & (c.local_instance_id == self.binding.local_instance_id)
+                   & (c.target_id == sender) & (c.state == "held"))
+        mail.outbox_end(conn, pending & (c.attempted_at.is_not(None) |
+                        (c.queued_at <= (now - RETENTION).isoformat())), "given_up")
+        conn.execute(outbox.update().where(pending).values(state="waiting", peer_json=json.dumps(asdict(directory))))
         return ready(conn, self.binding, sender)

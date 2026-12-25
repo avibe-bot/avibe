@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '../context/ApiContext';
-import { parseServerLocalizedRejection } from '../context/apiErrorParse';
+import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, WorkbenchSessionCreate } from '../context/ApiContext';
 import { getLocalSnapshotPrincipal, subscribeLocalSnapshotForget } from './localSnapshots';
@@ -556,9 +556,10 @@ export function useNewSession({
         if (error instanceof WorkbenchUploadError && (
           error.code === 'session_not_found' || [403, 404, 409].includes(error.status ?? 0)
         )) pendingSessionRef.current = null;
+        const serverReason = serverLocalizedRejectionMessage(error);
         const message = error instanceof WorkbenchUploadError && errorText
           ? errorText(workbenchUploadErrorTranslationKey(error))
-          : createFailedText;
+          : serverReason ?? createFailedText;
         onFailedRef.current?.(message);
         if (mountedAttempt()) setError(message);
         return null;

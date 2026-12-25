@@ -324,6 +324,8 @@ export type DesktopUpdateState = {
   autoUpdate?: boolean;
   /** Updater commands this shell takes from the Workbench (`check`, `prereleases`, `auto_update`). */
   hostActions?: string[];
+  /** Version that did not start and was rolled back from; shown once after Ready. */
+  rolledBackFrom?: string | null;
   remoteInstallAllowed?: boolean;
   remoteRequest?: {
     requestId: string;
@@ -377,6 +379,8 @@ export type DesktopUpdateShellActions = {
   install: (targetVersion: string) => Promise<void>;
   skip: () => Promise<void>;
   declineRemoteRequest: () => Promise<void>;
+  /** Mark the one-time post-rollback notice as read so it never opens again. */
+  dismissRollbackNotice: () => Promise<void>;
   /** Offer pre-releases (the shell's `test` channel) as well as stable releases. */
   setPrereleases: (enabled: boolean) => Promise<void>;
   setAutoUpdate: (enabled: boolean) => Promise<void>;
@@ -392,6 +396,7 @@ export function desktopUpdateShellActions(): DesktopUpdateShellActions | null {
     install: async (targetVersion) => { await invoke('desktop_update_install', { targetVersion }); },
     skip: async () => { await invoke('desktop_update_skip'); },
     declineRemoteRequest: async () => { await invoke('desktop_update_remote_decline'); },
+    dismissRollbackNotice: async () => { await invoke('desktop_update_rollback_dismiss'); },
     setPrereleases: async (enabled) => { await invoke('desktop_update_prereleases_set', { enabled }); },
     setAutoUpdate: async (enabled) => { await invoke('desktop_update_auto_update_set', { enabled }); },
   };

@@ -158,14 +158,14 @@ def test_cli_move_emits_placement_not_a_message(topic, monkeypatch):
     assert events[-1]["previous_project_id"] == pid and events[-1]["project_id"] is None
 
 
-def test_topic_media_does_not_inherit_project_access(topic, monkeypatch):
+def test_topic_media_follows_current_project_access(topic, monkeypatch):
     from vibe import ui_server
     from vibe.authorization import AuthorizationContext
 
     with get_cached_sqlite_engine().connect() as conn:
         for role in ("owner", "member", "viewer"):
             monkeypatch.setattr(ui_server, "g", SimpleNamespace(authorization_context=AuthorizationContext(instance_role=role)))
-            assert ui_server._request_can_read_media_row(conn, "token", {"session_id": topic[0]}) == (role == "owner")
+            assert ui_server._request_can_read_media_row(conn, "token", {"session_id": topic[0]})
 
 
 def test_no_work_for_maintenance_or_restart_to_recover_even_if_admission_is_bypassed(topic):
@@ -271,7 +271,9 @@ def _event(sid, *, context=None, kind="session.activity", **fields):
     return json.loads(projected)["data"] if projected else None
 
 
-def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner):
+def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner, monkeypatch):
+    from vibe.sse_broker import broker
+
     sid, pid = topic
     db = get_cached_sqlite_engine()
     owner = management_http("owner")
@@ -300,7 +302,16 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert moved["project_id"] is None and moved["pinned"]
     assert owner("DELETE", session).get_json()["status"] == "archived"
     assert owner("GET", f"{url}/row/{sid}").status_code == 404
-    assert owner("PATCH", session, payload={"status": "active"}).get_json()["status"] == "active"
+    with monkeypatch.context() as patch:
+        events = []
+        patch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+        restored = owner("PATCH", session, payload={"status": "active"}).get_json()
+        assert restored["status"] == "active" and restored["project_id"] is None
+        assert owner("POST", session + "/restore").get_json()["session"] == restored
+        [(kind, event)] = events
+        assert (kind, event["event"], event["session_id"]) == ("session.activity", "restored", sid)
+    assert restored["last_active_at"] == moved["sorted_at"]
+    moved["updated_at"] = restored["updated_at"]
     with db.connect() as conn:
         assert message_deliveries.get_draft(conn, sid)["text"] == "keep me"
         assert conn.scalar(select(agent_sessions.c.session_anchor).where(agent_sessions.c.id == sid)) == sid
@@ -318,31 +329,113 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
 
 
 @pytest.mark.parametrize("role", ["member", "viewer", "owner"])
-def test_shared_project_grants_no_title_message_total_or_event(topic, management_http, role):
+def test_shared_project_grants_read_only_without_inbox_or_controls(topic, management_http, role):
     from vibe.authorization import AuthorizationContext, invocation_authority
+    from core.web_push_notifications import _badge_count_for_user_key, _owners_hidden_from_session
+    from storage import topic_list
 
     sid, pid = topic
-    with get_cached_sqlite_engine().begin() as conn:
+    url = f"/api/sessions/{sid}"
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
         _answer(conn, sid)
+        message_deliveries.set_draft(conn, sid, 'owner draft')
     reader = management_http(role, access_source="organization_group")
-    frame = reader("GET", f"/api/topic-list?open={pid}:5").get_json()
-    assert frame["projects"][0]["total"] == frame["projects"][0]["unread"] == 0
-    assert not frame["open"][pid]["rows"] and sid not in frame["unread_projects"]
-    assert reader("GET", f"/api/topic-list/page?place={pid}").get_json()["total"] == 0
-    assert reader("GET", f"/api/topic-list/row/{sid}").status_code == 404
-    for suffix in ("", "/messages", "/bootstrap", "/messages/find?q=Independent"):
-        assert reader("GET", f"/api/sessions/{sid}{suffix}").status_code == 404
-    assert sid not in reader("GET", "/api/search/messages?q=Independent").text
-    context = AuthorizationContext(instance_role=role, is_remote=True, subject="reader",
-                                   instance_access_source="organization_group")
-    for event in ("updated", "moved", "archived"):
-        assert _event(sid, context=context, event=event, previous_project_id=pid, project_id=None) is None
-    assert _event(sid, context=context, kind="message.new", text="private") is None
-    with get_cached_sqlite_engine().connect() as conn, invocation_authority(context):
-        with pytest.raises(who.WhoNotFound):
-            who.Roster(conn, None, datetime.now(timezone.utc)).snapshot(session_id=sid)
-        with pytest.raises(LookupError):
-            sessions.get_session(conn, sid)
+    frame = reader('GET', f'/api/topic-list?open={pid}:5').get_json()
+    assert frame['projects'][0]['total'] == 1 and frame['projects'][0]['unread'] == 0
+    row, = frame['open'][pid]['rows']
+    assert row['id'] == sid and row['partner'] == 'research' and row['unread'] == 0
+    assert not any(row['capabilities'].values()) and sid not in frame['unread_projects']
+    assert not row['workdir'] and row['metadata'] == {}
+    for suffix in ('/draft', '/queue', '/archive-preview'):
+        assert reader('GET', url + suffix).status_code in (403, 404)
+    assert reader('PUT', url + '/draft', payload={'text': 'change'}).status_code in (403, 404)
+    assert reader('GET', f'/api/topic-list/page?place={pid}').get_json()['total'] == 1
+    assert reader('GET', f'/api/topic-list/row/{sid}').status_code == 200
+    for suffix in ('', '/messages', '/bootstrap', '/messages/find?q=Independent', '/activity'):
+        response = reader('GET', url + suffix)
+        assert response.status_code == 200, (suffix, response.text)
+        assert 'pending_inputs' not in response.text and 'owner draft' not in response.text
+        if suffix in ('', '/bootstrap'):
+            assert not response.get_json()['capabilities']['can_chat']
+    assert 'Independent answer' in reader('GET', url + '/messages').text
+    assert sid in reader('GET', '/api/search/messages?q=Independent').text
+    assert sid not in reader('GET', '/api/inbox').text
+    for verb, suffix, data in [('POST', '/messages', {'text': 'no'}), ('POST', '/mark-read', {}),
+                               ('PATCH', '', {'title': 'no'}), ('PATCH', '', {'pinned': True}),
+                               ('PATCH', '', {'project_id': None}), ('DELETE', '', {})]:
+        assert reader(verb, url + suffix, payload=data).status_code in (403, 404)
+    context = AuthorizationContext(instance_role=role, is_remote=True, subject='reader',
+                                   instance_access_source='organization_group')
+    assert _event(sid, context=context, event='updated')['project_id'] == pid
+    assert _event(sid, context=context, kind='message.new', text='answer')['text'] == 'answer'
+    assert _event(sid, context=context, kind='message.updated', text='answer')['text'] == 'answer'
+    assert _event(sid, context=context, kind='session.status', agent_status='running')['agent_status'] == 'running'
+    for event in ('inbox.session.updated', 'inbox.unread.changed'):
+        assert _event(sid, context=context, kind=event) is None
+    with engine.connect() as conn, invocation_authority(context):
+        assert who.Roster(conn, None, datetime.now(timezone.utc)).snapshot(session_id=sid)['session']['partner'] == 'research'
+        assert sessions.get_session(conn, sid)['partner'] == 'research'
+        contexts = {'reader': context}
+        assert _owners_hidden_from_session(conn, session_id=sid, user_keys=['reader'], contexts=contexts) == ['reader']
+        assert not _badge_count_for_user_key(conn, user_key='reader', contexts=contexts, preferences={})
+    with engine.begin() as conn:
+        with pytest.raises(topic_list.ListError) as denied:
+            topic_list.move(conn, context, sid, {'project_id': None}, (None, None))
+        assert denied.value.status in (403, 404)
+    assert sid in management_http('owner')('GET', '/api/inbox').text
+
+
+def test_live_reader_follows_confirmed_placement_revocation_and_project_archive(topic, management_http):
+    from storage import project_access_service as access
+    from vibe.authorization import AuthorizationContext
+
+    sid, pid = topic
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        _answer(conn, sid)
+    owner, reader = management_http('owner'), management_http('viewer')
+    context = AuthorizationContext(instance_role='viewer', email='viewer@example.com')
+    url = f'/api/sessions/{sid}'
+
+    def check(allowed):
+        for suffix in ('', '/messages', '/bootstrap', '/activity', '/messages/find?q=Independent'):
+            assert reader('GET', url + suffix).status_code == (200 if allowed else 404)
+        assert (reader('GET', f'/api/topic-list/row/{sid}').status_code == 200) == allowed
+        assert (sid in reader('GET', '/api/search/messages?q=Independent').text) == allowed
+        assert bool(_event(sid, context=context, kind='message.new', text='answer')) == allowed
+
+    check(True)
+    assert owner('PATCH', url, payload={'project_id': None}).status_code == 200
+    check(False)
+    member = management_http('member')
+    assert member('GET', url).status_code == 404
+    assert sid not in member('GET', '/api/search/messages?q=Independent').text
+    assert _event(sid, context=context, event='moved', previous_project_id=None, project_id=pid) is None
+    assert _event(sid, context=context, event='moved', previous_project_id=pid, project_id=None) == {
+        'event': 'moved', 'session_id': sid, 'previous_project_id': pid}
+    assert owner('PATCH', url, payload={'project_id': pid}).get_json()['code'] == 'project_shared'
+    check(False)
+    assert owner('PATCH', url, payload={'project_id': pid, 'confirm_shared': True}).status_code == 200
+    check(True)
+    assert _event(sid, context=context, event='moved', previous_project_id=None, project_id=pid) == {
+        'event': 'moved', 'session_id': sid, 'project_id': pid}
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    check(False)
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        access.apply_project_access_intent(conn, {'project_id': pid, 'mode': 'restricted', 'revision': 1,
+            'bindings': [{'principal_kind': 'email', 'principal_value': 'viewer@example.com', 'access_role': 'editor'}]})
+    check(True)
+    assert reader('PATCH', url, payload={'title': 'no'}).status_code in (403, 404)
+    with engine.begin() as conn:
+        access.apply_project_access_intent(conn, {'project_id': pid, 'mode': 'restricted', 'revision': 2, 'bindings': []})
+    check(False)
+    assert _event(sid, context=context, event='moved', previous_project_id=pid, project_id=None) is None
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, pid)
+    assert management_http('member')('GET', url).status_code == 404
 
 
 def test_owner_inbox_unread_badge_and_push(topic, management_http):

@@ -908,6 +908,7 @@ class MessageHandler(BaseHandler):
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
             await self._attach_backend_handoff(context, agent_name, request)
+            await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True
@@ -1648,6 +1649,30 @@ class MessageHandler(BaseHandler):
         spec[HARNESS_PROMPT_ECHO_SPEC_KEY] = message
         context.platform_specific = spec
 
+    async def _attach_unread_count(self, context: MessageContext, request: AgentRequest) -> None:
+        # Only a new dispatch reaches this point. In particular a steer shares
+        # prepare_input_metadata(), but must not carry another Turn header.
+        spec = context.platform_specific or {}
+        turn, attempt = spec.get('turn_token'), spec.get('delivery_start_attempt_id')
+        if not turn or not attempt or spec.get('vibey_resume'):
+            return
+        if spec.get('backend_base_session_id') or spec.get('routing_subagent'):
+            return
+        from core.agent_session_context import resolve_context_agent_session_target
+        from storage.agent_mailbox import unread_senders
+
+        try:
+            target = resolve_context_agent_session_target(context) or {}
+            sid = target.get('id') or spec.get('agent_session_id')
+            if sid:
+                engine = self.controller.session_turns._sqlite_engine()
+                counts, others = await asyncio.to_thread(unread_senders, engine, sid, turn, attempt)
+                if counts:
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(),
+                                                     unread_senders=counts, unread_others=others)
+        except Exception:
+            logger.warning('Could not attach unread counts for Turn=%s', turn)
+
     async def _attach_backend_handoff(
         self, context: MessageContext, backend: str, request: AgentRequest
     ) -> None:
@@ -1727,9 +1752,17 @@ class MessageHandler(BaseHandler):
         """Resolve stable sender facts without rendering execution context."""
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
+            from storage.message_deliveries import TOPIC_INPUT
+
             spec = context.platform_specific or {}
+            topic = str(spec.get('delivery_id') or '').startswith(TOPIC_INPUT)
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
-                                      room_ref=getattr(context, 'room_ref', None))
+                                      voice=topic and is_voice_input(spec.get('message_metadata')),
+                                      replies=OwnerReply.batch(getattr(context, 'topic_reply_facts', None)),
+                                      room_ref=getattr(context, 'room_ref', None),
+                                      room_entries=tuple(spec.get('room_input_entries') or ()),
+                                      speaks_by_send=spec.get('speaks_by_send') is True,
+                                      system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
@@ -1742,6 +1775,8 @@ class MessageHandler(BaseHandler):
             voice=is_voice_input(metadata),
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
+            room_entries=tuple(spec.get("room_input_entries") or ()),
+            speaks_by_send=spec.get("speaks_by_send") is True,
         )
 
     async def _input_user_name(self, context: MessageContext) -> str:
@@ -2029,6 +2064,10 @@ class MessageHandler(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too. The message
+                        # is used up either way: a Stop that met a Turn must not become the Agent's next input.
+                        await self._say_stop_came_late(context, successor_running=result["successor_running"] is True)
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")

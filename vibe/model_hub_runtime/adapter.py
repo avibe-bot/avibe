@@ -147,39 +147,11 @@ _OAUTH_ENDPOINTS = {
 }
 
 
-# The local surface the pinned engine serves a hub-held subscription on.
-#
-# A subscription's protocol is not a fact about the vendor's public API — it is a
-# fact about how the engine that holds the credential exposes it to us, the same
-# kind of shipped product knowledge as `vibe/data/api_key_vendors.json`. It is
-# stated for the vendors whose grant no response probe can reach: the credential
-# never leaves the engine, and the upstream behind it is the vendor's CLI plane
-# rather than an endpoint Avibe may synthesize a request against.
-#
-# Read from the engine at the commit `cliproxyapi_manifest.json` pins
-# (v7.3.16, `c404af96`); each row is one of its serving surfaces, not a guess:
-#
-#   gemini  `internal/translator/antigravity/openai/chat-completions/init.go:9`
-#           registers `translator.Register(OpenAI, Antigravity, ...)`, so an
-#           OpenAI-chat request is translated to the antigravity upstream at
-#           `cloudcode-pa.googleapis.com/v1internal:generateContent`.
-#   kimi    `internal/runtime/executor/kimi_executor.go:54` reports
-#           `FormatOpenAI` from `RequestToFormat`, `:119` translates to
-#           `openai`, and `:150` calls the upstream's `/v1/chat/completions`.
-#   xai     `internal/runtime/executor/xai_executor_request.go:517` accepts
-#           `FormatOpenAI` and folds its output controls into the Responses body
-#           the executor sends to `/responses`
-#           (`internal/runtime/executor/xai_executor_execute.go:45`).
-#
-# All three land on `openai_chat`. This table is not required to agree with
-# `vibe/data/api_key_vendors.json`, and for `xai` it no longer does: that catalog
-# pins the protocol Avibe speaks to a vendor's *public* API with a key it holds,
-# while this one names the surface the engine serves a credential it holds
-# itself. The engine reaches xAI's Responses API from either, so the api-key
-# channel is pinned to the surface OpenAI is steering the ecosystem toward and
-# this one keeps the surface the shipped grant path was verified on.
+# CLI grants stay in the engine. Pin its serving surface instead of probing the vendor's public API:
+# Gemini uses the native /v1beta translator (internal/translator/antigravity/gemini/init.go), including
+# non-Gemini models on the same grant. Kimi's executor speaks Chat. xAI accepts Chat and sends Responses.
 _HUB_SUBSCRIPTION_PROTOCOLS = {
-    "gemini": "openai_chat",
+    "gemini": "google",
     "kimi": "openai_chat",
     "xai": "openai_chat",
 }

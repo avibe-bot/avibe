@@ -80,6 +80,7 @@ def transform_messages(
     supports_images: bool = True,
     protocol: str | None = None,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> TransformResult:
     """Compile canonical history for one target origin.
 
@@ -161,6 +162,7 @@ def transform_messages(
             omit_pending=_omit_refused_pending(
                 message, position, messages, endpoint, target_protocol, parallel_group=position in parallel_groups
             ),
+            speaks_by_send=speaks_by_send,
         )
         # The synthetic results of the current run of hosted calls, and the assistant parts they split off.
         results: list[ToolResultMessage] = []

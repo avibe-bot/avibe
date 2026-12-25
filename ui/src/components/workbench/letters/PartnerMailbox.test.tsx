@@ -39,7 +39,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 });
 
 import { PartnerMailbox } from './PartnerMailbox';
-import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF } from './partnerMailboxApi';
+import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF, type PartnerMailboxBot } from './partnerMailboxApi';
 import { usePartnerMailbox } from './usePartnerMailbox';
 
 function createI18n(lng: 'zh' | 'en' = 'zh') {
@@ -1129,13 +1129,13 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     await screen.findByText('没有拿回来，再试一次。');
     server.setActionRefusal('add', null);
 
-    // 409 `changed` on changeName shows inline error and re-reads GET.
+    // 409 `changed` on changeName shows 「这条记录刚刚变了。」 and re-reads GET.
     const getsBeforeChange = getCount;
     server.setActionRefusal('change', { error: 'changed' });
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     const detailDlg = await screen.findByRole('dialog');
     fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
-    await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('没有改上，再试一次。'));
+    await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'));
     await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeChange));
 
     // Failed remove (`later`) shows inline delete error.
@@ -1325,5 +1325,308 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const finalNames = server.getSnapshot().bots.find((b) => b.bot === 'product')?.names ?? [];
     expect(finalNames.find((n) => n.name === 'product')?.writes_from).toBe(true);
     expect(finalNames.find((n) => n.name === 'hiring')?.writes_from).toBe(false);
+  });
+
+  it('handles MUST 1 (second press after applied 502 says 「这条记录刚刚变了。」, never false failure), MUST 2 (partner-wide hidden switch across sheet close/reopen, other name, and mid-flight GET before 502), and SHOULD 3 (clears uncertain sentence on read, auto-closes AddNameSheet and note editor)', async () => {
+    // Helper: wire a fake server where a flagged POST ACTUALLY APPLIES on the fake server
+    // before answering 502 HTML (or 200 broken body), and GET /api/mail/mailboxes can be held.
+    function setupRaceHarness(bots: PartnerMailboxBot[]) {
+      const server = createFakePartnerMailboxServer({ avibe: 'studio', bots });
+      let getCount = 0;
+      let holdGets = false;
+      const heldGets: Array<() => void> = [];
+      let onGetEntered: (() => void) | null = null;
+      let nextPost502AfterApply = false;
+      let nextPost502NoApply = false;
+      let pauseNextPost = false;
+      let onPostPaused: (() => void) | null = null;
+      let releasePausedPost: (() => void) | null = null;
+
+      apiFetchMock.mockImplementation(async (path, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && path === '/api/mail/mailboxes') {
+          getCount += 1;
+          if (holdGets) {
+            onGetEntered?.();
+            onGetEntered = null;
+            await new Promise<void>((resolve) => {
+              heldGets.push(resolve);
+            });
+          }
+          return (await server.handleRequest(path, init))!;
+        }
+        if (method === 'POST') {
+          if (pauseNextPost) {
+            pauseNextPost = false;
+            onPostPaused?.();
+            onPostPaused = null;
+            await new Promise<void>((resolve) => {
+              releasePausedPost = resolve;
+            });
+          }
+          if (nextPost502AfterApply) {
+            nextPost502AfterApply = false;
+            // Apply on the fake server first, then lose the answer (502 HTML)!
+            await server.handleRequest(path, init);
+            return new Response('<html>502 Bad Gateway</html>', { status: 502 });
+          }
+          if (nextPost502NoApply) {
+            nextPost502NoApply = false;
+            return new Response('<html>502 Bad Gateway</html>', { status: 502 });
+          }
+        }
+        return (await server.handleRequest(path, init))!;
+      });
+
+      const releaseAllGets = async () => {
+        holdGets = false;
+        const list = heldGets.splice(0, heldGets.length);
+        await act(async () => {
+          for (const resolve of list) resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+
+      const waitNextGet = () =>
+        new Promise<void>((resolve) => {
+          onGetEntered = resolve;
+        });
+
+      const waitPostPaused = () =>
+        new Promise<void>((resolve) => {
+          onPostPaused = resolve;
+        });
+
+      return {
+        server,
+        getCount: () => getCount,
+        setHoldGets: (v: boolean) => { holdGets = v; },
+        arm502AfterApply: () => { nextPost502AfterApply = true; },
+        arm502NoApply: () => { nextPost502NoApply = true; },
+        armPauseNextPost: () => { pauseNextPost = true; },
+        releasePausedPost: () => { releasePausedPost?.(); releasePausedPost = null; },
+        waitNextGet,
+        waitPostPaused,
+        releaseAllGets,
+      };
+    }
+
+    // --- MUST 2 (a) & (b): partner-wide hidden switch across close/reopen, other name, and mid-flight GET before 502 ---
+    const hSwitch = setupRaceHarness(MAILBOX_SCENE_FIXTURES.multiNames.bots);
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    // (b) Trigger writes_from switch (slow POST); while POST is out, a background GET lands
+    // and replaces `entry` (E0 -> E1); THEN the POST returns 502 while the post-502 GET is held!
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    let detailDlg = await screen.findByRole('dialog');
+    const postPaused = hSwitch.waitPostPaused();
+    hSwitch.armPauseNextPost();
+    hSwitch.arm502NoApply();
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    await postPaused;
+
+    // Background GET lands BEFORE the 502 (bump Date.now past the 5 s gatherer window so SSE triggers immediately)!
+    const getsBeforeBg = hSwitch.getCount();
+    dateNowSpy?.mockReturnValue(TEST_NOW_MS + 10_000);
+    await act(async () => {
+      for (const listener of activeEventHandlers) listener.onMailboxesUpdated?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(hSwitch.getCount()).toBeGreaterThan(getsBeforeBg));
+
+    // Now hold the post-502 GET and let the 502 arrive: switch MUST STILL be hidden (anchored on E1, not E0)!
+    hSwitch.setHoldGets(true);
+    const post502ReadEntered = hSwitch.waitNextGet();
+    hSwitch.releasePausedPost();
+    await post502ReadEntered;
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+
+    // (a) Close sheet and reopen the SAME name while the read is held -> switch STILL hidden!
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    detailDlg = await screen.findByRole('dialog');
+    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+
+    // (a) Close and open the OTHER name (`product@studio`) while the read is held -> switch STILL hidden!
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: /^product@studio/ }));
+    detailDlg = await screen.findByRole('dialog');
+    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+
+    // Release the held read -> switch reappears across the partner!
+    await hSwitch.releaseAllGets();
+    expect(await within(detailDlg).findByRole('switch', { name: '写信用这个' })).toBeTruthy();
+
+    // --- SHOULD 3: uncertain sentence clears when read answers; note editor & AddNameSheet auto-close when confirmed ---
+    // Note editor: apply on server + 502 + hold GET -> shows uncertain -> release GET -> note editor closes & shows new note!
+    fireEvent.click(within(detailDlg).getByRole('button', { name: /备注/ }));
+    const noteInput = within(detailDlg).getByLabelText('备注');
+    fireEvent.change(noteInput, { target: { value: 'Updated via 502' } });
+    hSwitch.setHoldGets(true);
+    const noteReadEntered = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '保存' }));
+    await noteReadEntered;
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await hSwitch.releaseAllGets();
+    await waitFor(() => expect(within(detailDlg).queryByLabelText('备注')).toBeNull());
+    expect(within(detailDlg).getByText('Updated via 502')).toBeTruthy();
+    expect(within(detailDlg).queryByRole('alert')).toBeNull();
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // AddNameSheet (Codex P2): editing the note while a post-502 read is pending invalidates auto-close
+    // so the newly edited note is NOT silently discarded when GET confirms the name!
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    let addDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(addDlg).getByLabelText('名字'), { target: { value: 'support' } });
+    hSwitch.setHoldGets(true);
+    const addNoteEditRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(addDlg).getByRole('button', { name: '加上' }));
+    await addNoteEditRead;
+    fireEvent.change(within(addDlg).getByLabelText('备注（可以不写）'), { target: { value: 'Unsaved draft' } });
+    await hSwitch.releaseAllGets();
+    expect(within(addDlg).getByDisplayValue('Unsaved draft')).toBeTruthy();
+    fireEvent.click(within(addDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('support@studio');
+
+    // AddNameSheet (SHOULD 3): apply on server + 502 + hold GET (no further edit) -> shows uncertain -> release GET -> closes automatically!
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    addDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(addDlg).getByLabelText('名字'), { target: { value: 'press' } });
+    hSwitch.setHoldGets(true);
+    const addReadEntered = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(addDlg).getByRole('button', { name: '加上' }));
+    await addReadEntered;
+    await waitFor(() =>
+      expect(within(addDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await hSwitch.releaseAllGets();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('press@studio');
+
+    // --- MUST 1: First press applied on fake server + 502, read held, SECOND press across all five flows ---
+    // (1) Restore name (`拿回来`): first press applies + 502, read held, second press -> server answers name_taken (same bot) -> 「这条记录刚刚变了。」 (NOT 「没有拿回来…」)
+    hSwitch.setHoldGets(true);
+    const restoreRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(screen.getByRole('button', { name: '拿回来' }));
+    await restoreRead;
+    await screen.findByText('没有收到回应，不知道有没有生效。');
+    fireEvent.click(screen.getByRole('button', { name: '拿回来' }));
+    await screen.findByText('这条记录刚刚变了。');
+    expect(screen.queryByText(/没有拿回来/)).toBeNull();
+    await hSwitch.releaseAllGets();
+    await screen.findByText('old-desk@studio');
+    expect(screen.queryByRole('button', { name: '拿回来' })).toBeNull();
+
+    // (2) Delete name (`删掉`): first press applies + 502, read held, second press -> 409 changed -> 「这条记录刚刚变了。」 (NOT 「没有删掉…」), release read -> closes sheet!
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    detailDlg = await screen.findByRole('dialog');
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉这个名字' }));
+    hSwitch.setHoldGets(true);
+    const delRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉' }));
+    await delRead;
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉' }));
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'),
+    );
+    expect(within(detailDlg).queryByText(/没有删掉/)).toBeNull();
+    await hSwitch.releaseAllGets();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // (3) Close mailbox (`关掉`): first press applies + 502, read held, second press -> 409 changed -> 「这条记录刚刚变了。」 (NOT 「没有关上…」), release read -> closes sheet!
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    const closeDlg = await screen.findByRole('dialog');
+    hSwitch.setHoldGets(true);
+    const closeRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await closeRead;
+    await waitFor(() =>
+      expect(within(closeDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await waitFor(() =>
+      expect(within(closeDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'),
+    );
+    expect(within(closeDlg).queryByText(/没有关上/)).toBeNull();
+    await hSwitch.releaseAllGets();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // (4) Reopen mailbox (`重新开通`): first press applies + 502, read held, second press -> 409 changed -> 「这条记录刚刚变了。」 (NOT 「没有重新开通…」), release read -> shows open card!
+    hSwitch.setHoldGets(true);
+    const reopenRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(await screen.findByRole('button', { name: '重新开通' }));
+    await reopenRead;
+    await screen.findByText('没有收到回应，不知道有没有生效。');
+    fireEvent.click(screen.getByRole('button', { name: '重新开通' }));
+    await screen.findByText('这条记录刚刚变了。');
+    expect(screen.queryByText(/没有重新开通/)).toBeNull();
+    await hSwitch.releaseAllGets();
+    await screen.findByText('product@studio');
+
+    // (5) Open first mailbox (`开通`): first press applies + 502, read held, second press -> 409 changed -> 「这条记录刚刚变了。」 (NOT 「没有开通…」), release read -> closes sheet!
+    // Also verify SHOULD 3: when open did NOT apply + 502, releasing GET clears 「不知道有没有生效」!
+    cleanup();
+    const hOpen = setupRaceHarness([]);
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const openDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(openDlg).getByLabelText('它的名字'), { target: { value: 'helper' } });
+
+    // SHOULD 3 + reader follow-up: 502 without apply -> shows uncertain while read is held ->
+    // read answers confirming it is still undone -> swaps to action's own 「没有开通，再试一次。」!
+    hOpen.setHoldGets(true);
+    const noApplyRead = hOpen.waitNextGet();
+    hOpen.arm502NoApply();
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await noApplyRead;
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await hOpen.releaseAllGets();
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('没有开通，再试一次。'),
+    );
+
+    // MUST 1: 502 AFTER apply -> read held -> second press -> 「这条记录刚刚变了。」 (NOT 「没有开通…」) -> release read -> closes sheet!
+    hOpen.setHoldGets(true);
+    const openRead = hOpen.waitNextGet();
+    hOpen.arm502AfterApply();
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await openRead;
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'),
+    );
+    expect(within(openDlg).queryByText(/没有开通/)).toBeNull();
+    await hOpen.releaseAllGets();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('helper@studio');
   });
 });

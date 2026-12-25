@@ -4,7 +4,7 @@
 // itself, and 「不用继续」 / "Don't continue" cancels that (docs/plans/quota-auto-continue.md, Q4).
 import { useCallback, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -14,6 +14,7 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
+import { buildLocalFindMatches } from '../../lib/chatFind';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { MessageRow } from './ChatPage';
 import { QuotaContinuationCancel } from './QuotaContinuationCancel';
@@ -33,19 +34,20 @@ void i18n.use(initReactI18next).init({
 // The shapes the backend serves (Q4a): opaque ids, ISO 8601 instants, reset_at only when trusted,
 // and no field at all once nothing is pending.
 const CANCEL_ROUTE = '/api/sessions/ses_q/quota-continuations/~quota_del_1/cancel';
+const FUTURE_RESET_AT = '2033-07-07T03:05:00Z';
 const pending = {
   id: '~quota_del_1', state: 'pending', cut_turn_id: 'turn-cut', source: 'Claude',
-  since: '2026-12-21T13:00:00+00:00', reset_at: '2026-12-22T04:26:00+00:00',
+  since: '2026-12-21T13:00:00+00:00', reset_at: FUTURE_RESET_AT,
 };
 const json = (status: number, body: Record<string, unknown>) => new Response(JSON.stringify(body), { status });
 const CANCELED = () => json(200, { ok: true, status: 'canceled' });
 
-// The line is the notice's own text, rendered by the server in the person's language.
+// Timeless transcript text from the server (shared with Find); the page formats the device clock time from reset_at.
 const NOTICE_TEXT = {
-  zh: 'Claude 额度已用完，预计 12 月 22 日 12:26 恢复，届时自动继续。',
-  en: 'Claude quota used up. Expected back Dec 22, 12:26; this Session continues by itself then.',
+  zh: 'Claude 额度已用完，恢复后自动继续。',
+  en: 'Claude quota used up. This Session continues by itself when it is back.',
 } as const;
-const RESTORED_TEXT = 'Claude 额度已用完，预计 12 月 22 日 12:26 恢复。';
+const RESTORED_TEXT = 'Claude 额度已用完。';
 
 const notice = (
   content: Record<string, unknown>,
@@ -68,6 +70,12 @@ const wrap = (ui: React.ReactNode) => (
 
 beforeEach(async () => {
   await i18n.changeLanguage('zh');
+  // Stub native and fallback clipboard paths for live-desktop test isolation.
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined), readText: vi.fn().mockResolvedValue('') },
+  });
+  document.execCommand = vi.fn().mockReturnValue(false);
   // Reads other parts of a notice row make (failure details) find nothing.
   apiFetch.mockResolvedValue(new Response('{}', { status: 404 }));
 });
@@ -182,6 +190,16 @@ describe('QuotaContinuationCancel', () => {
     expect(cancelButton(label)).toBeTruthy();
   });
 
+  it('says that it could not cancel when a topic’s server does not take the cancel, and keeps the button', async () => {
+    const onSettled = vi.fn(async () => undefined);
+    apiFetch.mockResolvedValue(json(409, { code: 'topic_not_runnable' }));
+    render(wrap(<QuotaContinuationCancel message={pendingNotice()} onSettled={onSettled} />));
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(showToast).toHaveBeenCalledWith(zh.chat.quotaContinuation.cancelFailed, 'warning');
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(cancelButton().disabled).toBe(false);
+  });
+
   it('survives a failed read: no toast, nothing thrown, the button back', async () => {
     apiFetch.mockResolvedValueOnce(CANCELED());
     mount(pendingNotice(), { onSettled: () => Promise.reject(new Error('offline')) });
@@ -258,16 +276,23 @@ describe('the quota notice row', () => {
     apiFetch.mockResolvedValueOnce(CANCELED());
     // No message.updated arrives: only the re-read brings the restored notice.
     const onSettled = vi.fn();
-    render(<Chat initial={pendingNotice()} restored={restoredNotice()} onSettled={onSettled} />);
-    expect(screen.getByText(NOTICE_TEXT.zh, { exact: false })).toBeTruthy();
-    expect(retry()).toBeNull();
-    cancelButton().focus();
-    await act(async () => { fireEvent.click(cancelButton()); });
-    expect(onSettled).toHaveBeenCalledExactlyOnceWith('msg_cut');
-    expect(screen.getByText(RESTORED_TEXT, { exact: false })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
-    // Focus follows the cancel to the Retry the restored notice offers.
-    expect(document.activeElement).toBe(retry());
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    try {
+      render(<Chat initial={pendingNotice()} restored={restoredNotice()} onSettled={onSettled} />);
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复，届时自动继续。', { exact: false })).toBeTruthy();
+      expect(retry()).toBeNull();
+      cancelButton().focus();
+      await act(async () => { fireEvent.click(cancelButton()); });
+      expect(onSettled).toHaveBeenCalledExactlyOnceWith('msg_cut');
+      expect(screen.getByText(RESTORED_TEXT, { exact: false })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+      // Focus follows the cancel to the Retry the restored notice offers.
+      expect(document.activeElement).toBe(retry());
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
   });
 
   it('prefers Retry over a Models step drawn before it, and skips a Retry it cannot press', async () => {
@@ -397,5 +422,133 @@ describe('the quota notice row', () => {
   ] as const)('draws no cancel in %s', (_case, props) => {
     render(row(pendingNotice(), vi.fn(), props));
     expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+  });
+
+  it.each([
+    [
+      'Asia/Shanghai',
+      'zh',
+      'Claude 额度已用完，预计 7 月 7 日 11:05 恢复，届时自动继续。',
+      'Claude 额度已用完，预计 7 月 7 日 11:05 恢复。',
+    ],
+    [
+      'America/Los_Angeles',
+      'zh',
+      'Claude 额度已用完，预计 7 月 6 日 20:05 恢复，届时自动继续。',
+      'Claude 额度已用完，预计 7 月 6 日 20:05 恢复。',
+    ],
+    [
+      'Asia/Shanghai',
+      'en',
+      'Claude quota used up. Expected back Jul 7, 11:05; this Session continues by itself then.',
+      'Claude quota used up. Expected back Jul 7, 11:05.',
+    ],
+    [
+      'America/Los_Angeles',
+      'en',
+      'Claude quota used up. Expected back Jul 6, 20:05; this Session continues by itself then.',
+      'Claude quota used up. Expected back Jul 6, 20:05.',
+    ],
+  ] as const)('renders waiting and plain reset times in the device timezone (%s, %s)', async (tz, lng, expectedWaiting, expectedPlain) => {
+    await i18n.changeLanguage(lng);
+    const prevTz = process.env.TZ;
+    process.env.TZ = tz;
+    try {
+      const waitingMsg = notice(
+        {
+          quota_continuation: pending,
+          quota_notice: { source: 'Claude', waiting: true, reset_at: FUTURE_RESET_AT },
+        },
+        NOTICE_TEXT[lng],
+      );
+      const plainMsg = notice(
+        { quota_notice: { source: 'Claude', waiting: false, reset_at: FUTURE_RESET_AT } },
+        RESTORED_TEXT,
+      );
+      const view = render(row(waitingMsg, vi.fn()));
+      expect(screen.getByText(expectedWaiting, { exact: false })).toBeTruthy();
+      view.rerender(row(plainMsg, vi.fn()));
+      expect(screen.getByText(expectedPlain, { exact: false })).toBeTruthy();
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
+  it.each(['zh', 'en'] as const)('drops the time when reset_at is past or missing on waiting and plain lines (%s)', async (lng) => {
+    await i18n.changeLanguage(lng);
+    const untimedWaiting = lng === 'zh'
+      ? 'Claude 额度已用完，恢复后自动继续。'
+      : 'Claude quota used up. This Session continues by itself when it is back.';
+    const untimedPlain = lng === 'zh' ? 'Claude 额度已用完。' : 'Claude quota used up.';
+    for (const reset_at of ['2020-01-01T00:00:00Z', undefined]) {
+      const waitingMsg = notice({ quota_notice: { source: 'Claude', waiting: true, ...(reset_at ? { reset_at } : {}) } }, NOTICE_TEXT[lng]);
+      const plainMsg = notice({ quota_notice: { source: 'Claude', waiting: false, ...(reset_at ? { reset_at } : {}) } }, RESTORED_TEXT);
+      const view = render(row(waitingMsg, vi.fn()));
+      expect(screen.getByText(untimedWaiting, { exact: false })).toBeTruthy();
+      view.rerender(row(plainMsg, vi.fn()));
+      expect(screen.getByText(untimedPlain, { exact: false })).toBeTruthy();
+      view.unmount();
+    }
+  });
+
+  it('says the same on the error row of a topic with a partner, with a way to stop it and nothing to retry', async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    const inTopic = (content: Record<string, unknown>) => ({
+      ...notice(content, RESTORED_TEXT), type: 'error', metadata: {},
+    }) as unknown as WorkbenchMessage;
+    const quota_notice = { source: 'Claude', reset_at: FUTURE_RESET_AT };
+    try {
+      const { cut_turn_id: _none, ...continuation } = pending;
+      const view = render(row(inTopic({ quota_notice: { ...quota_notice, waiting: true }, quota_continuation: continuation }), vi.fn(async () => undefined)));
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复，届时自动继续。', { exact: false })).toBeTruthy();
+      expect(screen.queryByText(/再发一次/)).toBeNull();
+      expect(retry()).toBeNull();
+      fireEvent.click(cancelButton());
+      await waitFor(() => expect(cancelCalls()).toHaveLength(1));
+
+      view.rerender(row(inTopic({ quota_notice: { ...quota_notice, waiting: false } }), vi.fn()));
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复。你的消息还没有得到回答，恢复后再发一次。', { exact: false })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+      expect(retry()).toBeNull();
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
+  it('keeps legacy stored notice text untouched when no quota_notice payload is present', () => {
+    const legacyText = 'Claude 额度已用完，预计 12 月 22 日 12:26 恢复。';
+    render(row(notice({}, legacyText), vi.fn()));
+    expect(screen.getByText(legacyText, { exact: false })).toBeTruthy();
+  });
+
+  it('keeps local chat Find timeless and aligns highlighting with the searched text', async () => {
+    await i18n.changeLanguage('zh');
+    const msg = notice(
+      {
+        quota_continuation: pending,
+        quota_notice: { source: 'Claude', waiting: true, reset_at: FUTURE_RESET_AT },
+      },
+      NOTICE_TEXT.zh,
+    );
+    expect(buildLocalFindMatches([msg], '恢复后自动继续', false)).toEqual([{ message_id: 'msg_cut', count: 1 }]);
+    expect(buildLocalFindMatches([msg], '11:05', false)).toEqual([]);
+    expect(buildLocalFindMatches([msg], '预计', false)).toEqual([]);
+    const { container } = render(
+      wrap(
+        <MessageRow
+          message={msg}
+          messageFontSize={13}
+          onFailureRetry={vi.fn().mockResolvedValue(true)}
+          onQuotaContinuationSettled={vi.fn().mockResolvedValue(undefined)}
+          findQuery="恢复后自动继续"
+          findActiveOccurrence={0}
+        />,
+      ),
+    );
+    const mark = container.querySelector('mark[data-chat-find-mark="active"]');
+    expect(mark?.textContent).toBe('恢复后自动继续');
   });
 });

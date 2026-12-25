@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 _NewSessionResult = TypeVar("_NewSessionResult")
 
 
+def _is_slack_slash_command(context: MessageContext) -> bool:
+    payload = context.platform_specific or {}
+    return bool(context.platform == "slack" and context.message_id and context.message_id == payload.get("trigger_id"))
+
+
 class CommandHandlers(BaseHandler):
     """Handles all bot command operations"""
 
@@ -1112,9 +1117,7 @@ class CommandHandlers(BaseHandler):
             try:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
-                room = context
-                if context.platform == "slack" and context.message_id and context.message_id == payload.get("trigger_id"):
-                    room = replace(context, message_id=None)
+                room = replace(context, message_id=None) if _is_slack_slash_command(context) else context
                 anchor = self.controller.session_handler.get_base_session_id(room)
                 from core.services.agent_run_target import find_existing_session_for_context
 
@@ -1168,6 +1171,15 @@ class CommandHandlers(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send IM joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too.
+                        await self._say_stop_came_late(
+                            context, successor_running=result["successor_running"] is True,
+                            idle_context=self._get_channel_context(context),
+                            idle_key=("command.stop.noActiveSessionSlackSlash" if _is_slack_slash_command(context)
+                                      else "command.stop.noActiveSession"),
+                        )
+                        return False
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
@@ -1313,7 +1325,12 @@ class CommandHandlers(BaseHandler):
                 if in_room_stop and request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
                     await self._say_stop_failed(context, agent_name)
                 else:
-                    await self._say_stop(self._get_channel_context(context), f"ℹ️ {self._t('command.stop.noActiveSession')}")
+                    no_active_key = (
+                        "command.stop.noActiveSessionSlackSlash"
+                        if _is_slack_slash_command(context)
+                        else "command.stop.noActiveSession"
+                    )
+                    await self._say_stop(self._get_channel_context(context), f"ℹ️ {self._t(no_active_key)}")
             # Return whether the backend actually interrupted a turn, so callers
             # like web ``send-now`` can confirm the stop before cutting in a queued
             # turn (a falsy result means nothing was interrupted).

@@ -48,6 +48,23 @@ def is_backend_failure_notification(message_type: str | None, metadata: Any) -> 
     )
 
 
+def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
+    """Auth recovery and ordinary errors can both quote a private input, even before a steer receipt."""
+    from storage import message_deliveries as store
+    from storage.db import get_cached_sqlite_engine
+
+    spec = getattr(context, 'platform_specific', None) or {}
+    if str(spec.get('delivery_id') or '').startswith(store.TOPIC_INPUT):
+        return True
+    tid = turn_id or spec.get('turn_token')
+    target = spec.get('agent_session_target')
+    sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
+    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        return store.topic_input(store.deliveries_for_turn(conn, tid)) is not None
+
+
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:
     if output is not None:
         return output
@@ -243,7 +260,7 @@ def _model_hub_failure(
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller)),
+            render_turn_outcome_copy(projection, _controller_language(controller), include_reset_time=False),
             projection.local_error_detail,
             projection,
         )
@@ -489,13 +506,31 @@ async def emit_backend_failure(
     backend_name = str(backend or "backend").strip() or "backend"
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    terminal = _terminal_output(request, output)
+    if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
+            and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
+        # The backend measured the silence; the Hub only knows that its answer ended.
+        hub_failure = (None, *hub_failure[1:])
     if hub_failure is not None and hub_failure[0] is not None:
         visible = hub_failure[0]
-    terminal = _terminal_output(request, output)
     if hub_failure is not None and hub_failure[1] and not getattr(controller, "shutdown_requested", False):
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
+    if (
+        hub_failure is not None
+        and hub_failure[0] is not None
+        and hub_failure[2].quota_notice is not None
+        and not getattr(controller, "shutdown_requested", False)
+    ):
+        quota_notice = hub_failure[2].quota_notice
+        quota_meta: dict[str, Any] = {
+            "source": quota_notice.source,
+            "language": _controller_language(controller),
+        }
+        if quota_notice.reset_at is not None:
+            quota_meta["reset_at"] = quota_notice.reset_at.isoformat()
+        terminal = replace(terminal, metadata={**terminal.metadata, "quota_notice": quota_meta})
 
     dispatcher_start = not notify_conversation and _dispatcher_owns_failed_start(context, request)
     dispatcher_owned = dispatcher_start or (not notify_conversation and await dispatcher_owns_failure(context, request))
@@ -574,8 +609,8 @@ async def emit_backend_failure(
     if owns_failure_contract and live_delivery is None:
         live_delivery = DeliveryEvidence()
 
-    # Auth recovery is unconditional for non-Harness live callers, and there is no
-    # switch to turn it off. A real interactive 401 should offer its reset-OAuth
+    # Auth recovery writes directly, so exclude private diagnostics before it runs.
+    # A real interactive 401 should offer its reset-OAuth
     # affordance immediately; a Harness Turn uses the ordinary backend failure
     # notification so the Run fallback remains backend-neutral.
     #
@@ -586,7 +621,8 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause):
+    if (not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)
+            and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(
                 context,

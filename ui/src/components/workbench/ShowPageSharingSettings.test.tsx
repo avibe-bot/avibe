@@ -138,8 +138,8 @@ describe('ShowPageSharingSettings', () => {
     fireEvent.click(trigger);
 
     expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
-      'PrivateOnly you can access this page',
-      'LimitedOnly people in the list can access',
+      'PrivateOnly people with access to this Avibe can open it',
+      'LimitedPeople on the list and anyone with access to this Avibe can open it',
       'Fully publicAnyone can access without signing in',
     ]);
     expect(document.querySelector('[data-access-icon="private"]')).toBeTruthy();

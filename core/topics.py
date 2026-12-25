@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import im_name
 from core.bots import bot_session_id, is_valid_handle
+from core.first_prompt import first_prompt_title
 from core.im_input import admit_room_input
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -26,12 +27,7 @@ from storage.settings_service import SETTINGS_VERSION, make_scope_id, room_handl
 
 def auto_title(text: str) -> str:
     line = (text.splitlines() or [""])[0].strip()
-    if not line:
-        return "New topic"
-    if len(line) <= 40 or line[39].isspace() or line[40].isspace():
-        return line[:40].rstrip()
-    # A long first word or an unspaced script still gets a useful title.
-    return line[:40].rsplit(None, 1)[0]
+    return first_prompt_title(line) or "New topic"
 
 
 def _validate_text(text: str) -> None:
@@ -140,7 +136,8 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
                    bot=json.loads(topic.bot_handles_json)[0], receipt_key=receipt_key, reply_to=reply_to)
 
 
-def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, invite_title=False):
+def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, invite_title=False,
+                      attachments=None, voice=False):
     m = messages.c
     floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == sid, m.context_seq.is_not(None)))
     origin = {"platform": "avibe", "room": room, "channel_id": topic_id, "message_id": message_id,
@@ -151,7 +148,8 @@ def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, inv
     native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
     from storage.agent_session_rows import is_partner_topic
     prefix = deliveries.TOPIC_INPUT if is_partner_topic(topic_id) else ''
-    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(), owner_topic=True).delivery
+    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(),
+                            attachments, owner_topic=True, voice=voice).delivery
 
 
 def _post(conn: Connection, topic, text: str, now: str) -> dict:

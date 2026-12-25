@@ -18,6 +18,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
+    removeQueuedMessage: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
     getSession: vi.fn(),
@@ -39,6 +40,10 @@ const mocks = vi.hoisted(() => ({
     setSessionDraft: vi.fn(),
   },
   apiFetch: vi.fn(),
+  dropDisabled: undefined as boolean | undefined,
+  insertTarget: undefined as unknown,
+  canManageBots: true,
+  partnerStatus: {} as Record<string, 'running' | 'idle'>,
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -85,7 +90,7 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
 }));
 
 vi.mock('../../context/ComposerBridgeContext', () => ({
-  useRegisterComposerTarget: vi.fn(),
+  useRegisterComposerTarget: (target: unknown) => { mocks.insertTarget = target; },
 }));
 
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
@@ -102,6 +107,8 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       enabled: true,
       loaded: true,
       listed: true,
+      canManage: mocks.canManageBots,
+      statusBySession: mocks.partnerStatus,
       bots: mocks.bot ? [mocks.bot] : [],
       displayName: (one: Bot) => one.display_name,
       botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
@@ -120,7 +127,7 @@ vi.mock('../../lib/useIosKeyboardInset', () => ({
 }));
 
 vi.mock('../../lib/useFileDrop', () => ({
-  useFileDrop: () => ({ dragging: false, handlers: {} }),
+  useFileDrop: (_drop: unknown, options: { disabled: boolean }) => { mocks.dropDisabled = options.disabled; return { dragging: false, handlers: {} }; },
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
@@ -283,18 +290,51 @@ afterEach(async () => {
   cleanup();
   vi.unstubAllGlobals();
   mocks.bot = null;
+  mocks.canManageBots = true;
+  mocks.partnerStatus = {};
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
 });
 
+const openMenu = () => fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+
 describe('a topic with a partner', () => {
-  it('names the partner, and offers no Stop, no files and no Agent to choose, also while it works', async () => {
+  it('stops the partner from its menu while it works, here or in another room', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mocks.api.cancelSession.mockResolvedValue({ ok: true });
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
+    expect(entries.map((entry) => entry.textContent)).toEqual([expect.stringContaining('chat.find.menuAction'), 'chat.stopNow']);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    // The partner's own Session, which is the one that works.
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('ses_cso');
+    // The menu closes: there was no question to answer.
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {
+    mocks.partnerStatus = { ses_cso: 'idle' };
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+    cleanup();
+
+    mocks.canManageBots = false;
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+    await screen.findByText('I looked.');
+    openMenu();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('names the partner, and offers no Agent to choose, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
-    expect(mocks.composer).toMatchObject({ busy: true, attachable: false, disabled: false });
-    expect(mocks.composer!.onStop).toBeUndefined();
+    expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.queryByTestId('route-picker')).toBeNull();
     expect(screen.queryByTestId('show-page-launch')).toBeNull();
@@ -314,11 +354,31 @@ describe('a topic with a partner', () => {
     expect(JSON.parse((init as { body: string }).body).text).toBe('And the old tokens?');
   });
 
-  it('stands under its title and the name of the partner, and has no menu: the title renames it', async () => {
+  it('takes a file dropped anywhere on the page, and is no place for a reference to another chat', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    await waitFor(() => expect(mocks.dropDisabled).toBe(false));
+    expect(mocks.insertTarget).toBeNull();
+  });
+
+  it.each([
+    ['bot_unavailable', 'topics.partnerGoneUnsent'],
+    ['unknown_bot', 'topics.partnerGoneUnsent'],
+    ['unsupported_content', 'chat.compose.sendFailed'],
+  ])('says in words, not in the code %s, that nothing was sent', async (code, sentence) => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({ code }), { status: 409 }));
+    await act(async () => { await mocks.composer!.onSend('And the old tokens?', [], [], undefined); });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(screen.queryByText(code)).toBeNull();
+  });
+
+  it('stands under its title and the name of the partner, the title renames it and the menu stands behind it', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     const header = document.querySelector('[data-chat-header]')!;
-    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity']);
+    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity', '', '']);
     fireEvent.click(screen.getByRole('button', { name: /Audit/ }));
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });
@@ -350,6 +410,147 @@ describe('a topic with a partner', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    describe('and that he stopped before that', () => {
+      const unsent = () => document.querySelector('[data-unsent]');
+      const again = () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.sendAgain' });
+      const remove = () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' });
+      const accepted = (body: Record<string, unknown> = {}) => ({
+        ok: true, status: 201, json: async () => ({ ...mine(), id: 'u2', draft_advanced: false, ...body }),
+      });
+
+      it('says at once that it did not go out, and nothing goes by itself', async () => {
+        mount(topic, [mine({ delivery_pending: true })]);
+        await screen.findByText('Can you hear me?');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        expect(unsent()!.textContent).toContain('chat.queue.unconfirmed.unsent');
+        expect(mark()).toBeNull();
+        expect(mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toEqual([]);
+      });
+
+      it('sends it again under an id of its own, once, and the old one goes', async () => {
+        mocks.apiFetch.mockResolvedValue(accepted());
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        const button = again();
+        await act(async () => { button.click(); button.click(); });
+        const posts = mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+        expect(posts).toHaveLength(1);
+        expect(JSON.parse(String(posts[0][1].body))).toMatchObject({
+          text: 'Can you hear me?', keep_draft: true, metadata: { client_message_id: 'resend:u1' },
+        });
+        expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true });
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
+      it('keeps to the new one when the answer to the send was lost, and tidies the old one away', async () => {
+        mocks.apiFetch.mockRejectedValue(new Error('offline'));
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        expect(unsent()).toBeTruthy();
+        // It was taken all the same: the row says so.
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+        await waitFor(() => expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true }));
+      });
+
+      it('goes when the new one stands here, also if it was known to be unsent before its row was', async () => {
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
+      it('sends a spoken message again as a spoken one', async () => {
+        mocks.apiFetch.mockResolvedValue(accepted());
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true, metadata: { input: 'voice' } })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        const post = mocks.apiFetch.mock.calls.find(([, init]) => init?.method === 'POST')!;
+        expect(JSON.parse(String(post[1].body)).metadata).toMatchObject({ input: 'voice', client_message_id: 'resend:u1' });
+      });
+
+      it('says so too when that was known before the row stood here', async () => {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        expect(unsent()).toBeTruthy();
+      });
+
+      it.each([
+        ['on its row', { unsent: true }, false],
+        ['before its row stood here', { delivery_pending: true }, true],
+      ])('goes out as a new message when he types the same words again, known to be unsent %s', async (_name, fields, early) => {
+        mocks.apiFetch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(accepted());
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        const sent = () => mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+          .map(([, init]) => JSON.parse(String(init.body)).metadata.client_message_id as string);
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        const [first] = sent();
+        // It had reached the instance, and he stopped before the partner had it.
+        if (early) act(() => mocks.events!.onMessageUpdated(mine({ unsent: true, metadata: { client_message_id: first } })));
+        act(() => mocks.events!.onMessageNew(mine({ ...fields, metadata: { client_message_id: first } })));
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        expect(sent()).toHaveLength(2);
+        expect(sent()[1]).not.toBe(first);
+      });
+
+      it('stands there again when it is refused once more', async () => {
+        mocks.apiFetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ code: 'bot_unavailable' }) });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        expect(unsent()).toBeTruthy();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+        expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+      });
+
+      it('takes it away, and shows it again when that is refused', async () => {
+        mocks.api.removeQueuedMessage.mockRejectedValueOnce(new Error('409')).mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { remove().click(); });
+        expect(unsent()).toBeTruthy();
+        await act(async () => { remove().click(); });
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
+
+      it('does not come back when another page took it away while this one tried', async () => {
+        let refuse!: (error: Error) => void;
+        mocks.api.removeQueuedMessage.mockReturnValue(new Promise((_, reject) => { refuse = reject; }));
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { remove().click(); });
+        act(() => mocks.events!.onMessageUpdated(mine({ removed: true })));
+        await act(async () => { refuse(new Error('404')); });
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
+
+      it('goes when another page took it away, and no late read brings it back', async () => {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        mocks.api.listSessionMessages.mockResolvedValue({
+          messages: [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })], next_after_id: null, next_before_id: null,
+        });
+        act(() => mocks.events!.onMessageUpdated(mine({ removed: true })));
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+        await act(async () => { mocks.events!.onConnected(); });
+        expect(screen.getByText('I looked.')).toBeTruthy();
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
     });
 
     it('is not said when the partner had it before this page held the row', async () => {
@@ -395,8 +596,9 @@ describe('a topic with a partner', () => {
       message('m1', 'sesplain00000', { text: 'Done.' }),
     ], 'running');
     await screen.findByText('Done.');
-    expect(mocks.composer!.onStop).toBeTypeOf('function');
-    expect(mocks.composer!.attachable).toBe(true);
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
 });

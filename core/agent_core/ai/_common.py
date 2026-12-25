@@ -11,7 +11,6 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Mapping
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from typing import Any, TypeVar
 from urllib.parse import parse_qsl, unquote, unquote_to_bytes, urlencode, urlsplit, urlunsplit
@@ -102,7 +101,6 @@ class ServedResolution:
 ServedHopResolver = Callable[
     [Mapping[str, str]], ServedHop | None | Awaitable[ServedHop | None]
 ]
-hosted_start: ContextVar[Callable[[], None] | None] = ContextVar("hosted_start", default=None)
 _SOURCE_ID = re.compile(r"src_[a-z0-9]{8,}")
 _T = TypeVar("_T")
 WireTranslator = Callable[[AsyncIterator[SSEEvent]], AsyncIterator[Any]]
@@ -267,6 +265,8 @@ class StreamAssembler:
         self._thinking_details: dict[Hashable, list[dict[str, Any]]] = {}
         self._thinking_detail_buffers: dict[tuple[Hashable, int, str], io.StringIO] = {}
         self._reasoning_items: dict[Hashable, dict[str, Any]] = {}
+        self.served_responses_reasoning: str | None = None
+        self._plain_reasoning: dict[int, dict[int, io.StringIO]] = {}
         self._reasoning_key_by_id: dict[str, Hashable] = {}
         self._closed_reasoning_keys: set[Hashable] = set()
         self._tool_argument_buffers: dict[Hashable, io.StringIO] = {}
@@ -400,9 +400,13 @@ class StreamAssembler:
                 text = self._text_value(index)
                 self.content[index] = TextBlock(text=text, citations=self._text_citations(index, text))
             elif isinstance(block, ThinkingBlock):
+                # Summaries share the visible stream, but are never typed replay data. Only
+                # choose the replay form here, after any terminal ciphertext has arrived.
+                signature = self._thinking_signature_value(index) or None
+                plain = self._plain_reasoning.get(index) if not signature else None
                 self.content[index] = ThinkingBlock(
-                    text=self._thinking_value(index),
-                    signature=self._thinking_signature_value(index) or None,
+                    text="".join(plain[i].getvalue() for i in sorted(plain)) if plain else self._thinking_value(index),
+                    signature="responses.reasoning_text" if plain else signature,
                     redacted=block.redacted,
                 )
 
@@ -434,8 +438,6 @@ class StreamAssembler:
 
     def observe_hosted_call(self) -> str | None:
         """Record execution even if its Source is unknown and the opaque call cannot be kept."""
-        if callback := hosted_start.get():
-            callback()
         self._observed_hosted_call = True
         return self.source_id
 
@@ -748,6 +750,30 @@ class StreamAssembler:
         self.ensure_thinking_slot(key)
         if state["encrypted_content"]:
             self.set_thinking_signature(key, after)
+
+    def record_plain_reasoning(
+        self, key: Hashable, text: str, *, part: int | None = None, delta: bool = False,
+        terminal_backfill: bool = False,
+    ) -> None:
+        """Keep typed text apart from display deltas; terminal snapshots never reopen a block."""
+        if (key in self._closed_reasoning_keys and not terminal_backfill) or not text:
+            return
+        index = self._slots.get(("thinking", key))
+        if index is None or self._reasoning_items.get(key, {}).get("encrypted_content"):
+            return
+        parts = self._plain_reasoning.setdefault(index, {})
+        if part is None:
+            # An item snapshot supersedes all per-content-index delta/done events.
+            self._account_replacement("".join(parts[i].getvalue() for i in sorted(parts)), text)
+            self._plain_reasoning[index] = {0: _string_buffer(text)}
+        elif delta and part in parts:
+            self._account_output(text)
+            parts[part].write(text)
+        else:
+            if part not in parts:
+                self._account_output(BLOCK_SLOT_OVERHEAD_BYTES)
+            self._account_replacement(parts[part].getvalue() if part in parts else "", text)
+            parts[part] = _string_buffer(text)
 
     def reasoning_key_for_id(self, item_id: str | None) -> Hashable | None:
         if not item_id:
@@ -1715,6 +1741,7 @@ class PinUnavailable(HandOff):
 PAUSE_TURN = HandOff("pause_turn")
 #: An HTTP error the adapter answers by sending again (``drive_sse_stream``'s ``refused``).
 REFUSED = HandOff("refused")
+FIRST_BYTE_CUT = HandOff("thread_first_byte_cut")
 
 
 def _pin_unavailable(body: str) -> PinUnavailable | None:
@@ -1929,7 +1956,6 @@ async def drive_sse_stream(
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
-    on_upload: Callable[[bytes, str | None], Awaitable[None]] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     stream_requests: list[dict[str, Any]] | None = None,
     on_http_error: Callable[[int, str], None] | None = None,
@@ -2037,7 +2063,7 @@ async def drive_sse_stream(
                     cancel,
                     timeout_s=None if gateway else PROVIDER_SILENCE_TIMEOUT_S,
                 )
-                if response is not None and gateway and stream_requests is not None:
+                if response is not None and gateway and (stream_requests is not None or bound_pin_handback):
                     hops = _stream_hops(response.headers)
                 if response is not None and capture is not None:
                     capture.response(response.status_code, response.headers)
@@ -2060,11 +2086,19 @@ async def drive_sse_stream(
                             headers=response.headers,
                         )
                     else:
+                        # Only the local engine can attest to a full wait without even a ping.
+                        hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
+                        cut = (hop and not assembler.streamed and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)
+                               and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
                             on_http_error(response.status_code, body)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
+                        elif cut:
+                            await record_failure("http_error", "stalled")
+                            yield FIRST_BYTE_CUT
+                            return
                         elif (
                             gateway
                             and response.status_code == 409
@@ -2119,8 +2153,11 @@ async def drive_sse_stream(
                             resolved_origin.source_id,
                             resolved_origin.source_identity,
                         )
-                        if on_upload is not None:
-                            await on_upload(request.content, resolved_origin.source_id if resolved_origin.verified else None)
+                        shape = response.headers.get("x-avibe-responses-reasoning")
+                        assembler.served_responses_reasoning = (
+                            shape if gateway and resolved_origin.verified and resolved_origin.origin.api == "openai_responses"
+                            and shape in ("part", "parts") else None
+                        )
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)
@@ -2405,6 +2442,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
 
@@ -2417,6 +2455,7 @@ async def prepare_messages(
             supports_images=supports_images,
             protocol=protocol,
             endpoint=endpoint,
+            speaks_by_send=speaks_by_send,
         )
         loaded_images = await load_images(transformed.messages, media_loader, cancel)
     except _CancelledDependency:
@@ -2486,9 +2525,10 @@ async def load_images(
             if isinstance(block, ImageBlock) and block.media_token not in tokens:
                 tokens.append(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    jpeg_deadline = time.monotonic() + 4.0 if tokens else None
     for token in tokens:
         raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type), cancel)
+        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
     return loaded
 
 
