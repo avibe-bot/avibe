@@ -56,7 +56,8 @@ def _tell_topics(conn: Connection, sid: str, point_at: str, notice) -> list[dict
     for topic in rooms.topics_of(conn, sid):
         last = agent_transcript.last_line(conn, topic)
         said = conn.exec_driver_sql(
-            "SELECT 1 FROM messages WHERE session_id=? AND type IN ('user','result','output') AND created_at>? LIMIT 1",
+            "SELECT 1 FROM messages WHERE session_id=? AND type IN ('user','result','output') "
+            "AND coalesce(delivered_at,created_at)>? LIMIT 1",
             (topic, point_at)).first()
         if said and (last["metadata"].get("event"), last["metadata"].get("point_at")) != ("context_returned", point_at):
             lines.append(agent_transcript._divider(
