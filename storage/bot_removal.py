@@ -22,8 +22,16 @@ def _live():
 def removal_counts(conn, bot, *, pause_id=None):
     """Preview and commit use exactly the same set. A job Watch releases its job permanently."""
     from core.im_reply import bound_room_counts
+    from storage import topic_list_setting
+    from storage.models import agent_sessions
 
-    counts = dict(tasks=0, watches=0, stopped_commands=0, **bound_room_counts(conn, [bot.handle])[bot.handle])
+    counts = dict(tasks=0, watches=0, stopped_commands=0, topics=0, **bound_room_counts(conn, [bot.handle])[bot.handle])
+    if topic_list_setting.enabled(conn):
+        s = agent_sessions.c
+        partner = case((func.json_valid(s.metadata_json) == 1, func.json_extract(s.metadata_json, "$.partner_agent_id")))
+        counts["topics"] = conn.scalar(select(func.count()).select_from(agent_sessions).where(
+            s.status == "active", s.visibility == "topic", partner == bot.agent.id,
+        ))
     d = definitions.c
     rows = conn.execute(select(d.id, d.definition_type, d.schedule_type, d.metadata_json).where(
         *_live(), d.enabled == 1, bg.scheduled_definition_reclaimable_by_session_expression(bot.session_id),
