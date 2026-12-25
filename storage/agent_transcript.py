@@ -1298,9 +1298,9 @@ def _divider(conn: Connection, room: str, notice: str, **facts: Any) -> dict[str
 
 def last_line(conn: Connection, topic: str) -> dict[str, Any] | None:
     """What stands last in a topic."""
-    last = conn.execute(select(messages.c.id, messages.c.created_at).where(messages.c.session_id == topic).order_by(
-        messages.c.created_at.desc(), messages.c.id.desc()).limit(1)).first()
-    return messages_service.get_message(conn, last.id, session_id=topic) if last else None
+    last = conn.scalar(select(messages.c.id).where(messages.c.session_id == topic).order_by(
+        messages_service.transcript_order_value(messages).desc(), messages.c.id.desc()).limit(1))
+    return messages_service.get_message(conn, last, session_id=topic) if last else None
 
 
 def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
