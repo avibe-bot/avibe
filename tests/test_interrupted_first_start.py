@@ -27,7 +27,18 @@ def registry(interrupted_template, sqlite_db_factory):
     return sqlite_db_factory(paths.get_sqlite_state_path(), template=interrupted_template)
 
 
-def test_interrupted_0044_at_service_start(registry, configured_service_lock):
+def test_interrupted_0044_at_service_start(registry, configured_service_lock, monkeypatch):
+    # Keep references so garbage collection cannot hide an unclosed pre-bridge
+    # connection. Our own handles must not leave WAL/SHM at diagnosis time.
+    handles = []
+    open_existing = migrations._open_existing_for_write
+
+    def observe(*args, **kwargs):
+        db = open_existing(*args, **kwargs)
+        handles.append(db)
+        return db
+
+    monkeypatch.setattr(migrations, '_open_existing_for_write', observe)
     with runtime.service_database_preparation(), pytest.raises(migrations.InterruptedFirstStartError) as raised:
         migrations.run_migrations(registry)
     error = raised.value

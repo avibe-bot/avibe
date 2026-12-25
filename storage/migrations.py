@@ -896,6 +896,8 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
+        # Each legacy step owns both its transaction and connection. Leaving
+        # handles for GC can keep our own WAL/SHM alive past a failed upgrade.
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
@@ -1579,7 +1581,7 @@ def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -1604,7 +1606,7 @@ def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -1631,7 +1633,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
