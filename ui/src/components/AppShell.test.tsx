@@ -698,6 +698,48 @@ describe('AppShell macOS login session notice', () => {
     }
   });
 
+  it.each(['/chat/session-2', '/topics/new'])(
+    'wraps the desktop RemoteAccessPausedNotice on %s in a flow-root shrink-0 container so top margins never collapse through main',
+    async (path) => {
+      viewport.isDesktop = true;
+      instanceAuth.remote = false;
+      api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy' });
+      api.getSystemCredentialsHealth.mockResolvedValue({
+        state: 'needs_mac_approval',
+        affected_platforms: [],
+        remote_access: 'needs_mac_approval',
+      });
+      const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute('role') === 'alert') {
+          return new DOMRect(0, 16, 800, 56);
+        }
+        return new DOMRect(0, 0, 800, 900);
+      });
+      const sheet = document.head.appendChild(document.createElement('style'));
+      sheet.textContent = '[role="alert"] { margin-bottom: 16px; }';
+      try {
+        render(
+          <MemoryRouter initialEntries={[path]}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="*" element={<div>page</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+        const notice = await screen.findByRole('alert');
+        expect(notice.parentElement?.className).toContain('flow-root');
+        expect(notice.parentElement?.className).toContain('shrink-0');
+        // 16px top offset (contained inside flow-root) + 56px banner + 16px bottom margin = 88px.
+        expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('88px');
+      } finally {
+        box.mockRestore();
+        sheet.remove();
+        instanceAuth.remote = true;
+      }
+    },
+  );
+
   it('rechecks the state while the Workbench stays visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     const intervalSpy = vi.spyOn(window, 'setInterval').mockImplementation((callback) => {

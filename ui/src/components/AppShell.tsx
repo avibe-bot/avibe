@@ -301,7 +301,11 @@ const MacOSLoginSessionNotice: React.FC<{
         onUnlock={() => void approveMacPermission()}
       />
     );
-    return toolbar ? <div className="pt-[var(--desktop-chat-toolbar-h)]">{banner}</div> : banner;
+    // Keep the banner's top/bottom margins inside a BFC (`flow-root`) so they never collapse
+    // through `<main>` on desktop pages without `toolbar` and push full-height chat layouts down.
+    return overlay
+      ? banner
+      : <div className={clsx('flow-root shrink-0', toolbar && 'pt-[var(--desktop-chat-toolbar-h)]')}>{banner}</div>;
   }
   if (!message) return null;
   const line = (

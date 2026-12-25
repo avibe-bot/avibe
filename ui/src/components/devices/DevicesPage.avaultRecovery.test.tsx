@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { defaultPartnerMailboxClient } from '@/components/workbench/letters/partnerMailboxApi';
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import en from '../../i18n/en.json';
@@ -64,7 +65,7 @@ function mountDevices(path = '/settings/remote-access') {
   );
 }
 
-function mountConnection() {
+function mountConnection(letters?: boolean) {
   const capabilities = {
     ...DENIED_INSTANCE_CAPABILITIES,
     can_manage_instance: true,
@@ -72,7 +73,7 @@ function mountConnection() {
   };
   return render(
     <InstanceAuthorizationContext.Provider
-      value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}
+      value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities, letters }}
     >
       <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
         <Routes>
@@ -625,4 +626,109 @@ describe('Remote access avault recovery · Devices & Connection', () => {
       expect(screen.getByRole('button', { name: en.devices.rebind.toDevices })).toBeTruthy();
     },
   );
+
+  it('includes open-mailbox consequences in damaged-reset confirmation when letters is on and a mailbox is open', async () => {
+    await i18n.changeLanguage('en');
+    vi.spyOn(devicesApi, 'interfaces').mockResolvedValue([]);
+    vi.spyOn(devicesApi, 'connection').mockResolvedValue({
+      settings: {
+        transport_protocol: 'auto',
+        auto_recovery: true,
+        optimization_profile: 'balanced',
+        edge_ip_version: 'auto',
+        edge_bind_address: '',
+      },
+      interfaces: [],
+      direct: 'off',
+    });
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'none',
+      public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged' });
+    vi.spyOn(devicesApi, 'previewDamagedReset').mockResolvedValue({
+      confirmationId: 'conf_dmg_mail',
+      hasSyncedHealthData: false,
+    });
+    const listMailboxes = vi.spyOn(defaultPartnerMailboxClient, 'listMailboxes').mockResolvedValue({
+      available: true,
+      avibe: 'studio',
+      bots: [{
+        bot: 'main',
+        open: true,
+        names: [{ name: 'helper', note: '', writes_from: true, since: '2026-12-24T00:00:00Z', closed_at: null, back_until: null, returns: false }],
+      }],
+    });
+
+    mountConnection(true);
+    fireEvent.click(await screen.findByRole('button', { name: en.devices.rebind.asNewAction }));
+
+    expect(await screen.findByText(said(en.devices.rebind.asNew.damagedLead))).toBeTruthy();
+    expect(listMailboxes).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(said(en.devices.unbind.lostLetters))).toBeTruthy();
+  });
+
+  it('surfaces a recent completed tray-unlock failure on arrival and ignores stale historical failures', async () => {
+    const now = Date.now();
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'none',
+      public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'health').mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+      remote_access_since: new Date(now - 60_000).toISOString(),
+    });
+    const authSpy = vi.spyOn(devicesApi, 'avaultAuthorization').mockResolvedValue({
+      ok: true,
+      required: true,
+      detected_at: new Date(now - 60_000).toISOString(),
+      attempt: {
+        state: 'failed',
+        reason: 'avault_upgrade_required',
+        started_at: new Date(now - 5_000).toISOString(),
+        finished_at: new Date(now - 2_000).toISOString(),
+      },
+    });
+
+    mountDevices();
+    expect(await screen.findByText(zh.devices.reach.held.failedLead)).toBeTruthy();
+    expect(
+      screen.getByText(
+        new RegExp(zh.devices.reach.held.failureReason.avault_upgrade_required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: zh.devices.reach.held.tryAgain })).toBeTruthy();
+
+    cleanup();
+    authSpy.mockResolvedValue({
+      ok: true,
+      required: true,
+      detected_at: new Date(now - 60_000).toISOString(),
+      attempt: {
+        state: 'failed',
+        reason: 'avault_missing',
+        started_at: new Date(now - 10 * 60_000 - 5_000).toISOString(),
+        finished_at: new Date(now - 10 * 60_000).toISOString(),
+      },
+    });
+
+    mountDevices();
+    expect(await screen.findByText(zh.devices.reach.held.lockedLead)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.held.failedLead)).toBeNull();
+    expect(
+      screen.queryByText(
+        new RegExp(zh.devices.reach.held.failureReason.avault_missing.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      ),
+    ).toBeNull();
+  });
 });

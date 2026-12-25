@@ -663,24 +663,39 @@ export function ConnectionPage() {
   const offerAsNew = useCallback(() => {
     const currentRebind = rebindStateRef.current;
     if (currentRebind?.state === 'damaged') {
+      if (asNewAbort.current) return;
       setRebindBusy(true);
       setRebindRefused(undefined);
+      const controller = new AbortController();
+      asNewAbort.current = controller;
       void (async () => {
         try {
-          const answer = await api.previewDamagedReset();
-          if (!alive.current) return;
+          const [answer, hasOpenMailbox] = await Promise.all([
+            api.previewDamagedReset().catch((err) => {
+              controller.abort();
+              throw err;
+            }),
+            readHasOpenMailbox(controller.signal),
+          ]);
+          if (!alive.current || asNewAbort.current !== controller) return;
           resetAction.current = 'damaged';
           resetConfirmation.current = answer.confirmationId;
           setRebindDialog({
             kind: 'asNewLocal',
             healthConnected: answer.hasSyncedHealthData,
+            hasOpenMailbox,
             damaged: true,
           });
         } catch (error) {
-          if (alive.current) setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+          if (alive.current && asNewAbort.current === controller) {
+            setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+          }
           await readRebind();
         } finally {
-          if (alive.current) setRebindBusy(false);
+          if (asNewAbort.current === controller) {
+            asNewAbort.current = null;
+            if (alive.current) setRebindBusy(false);
+          }
         }
       })();
       return;

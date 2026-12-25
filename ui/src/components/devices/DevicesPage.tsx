@@ -67,6 +67,27 @@ function normalizeUnlockFailure(reason: string | null | undefined): ReachUnlockF
     : 'failed';
 }
 
+const RECENT_UNLOCK_FAILURE_MS = 5 * 60_000;
+const CLOCK_SKEW_TOLERANCE_MS = 60_000;
+
+function isRecentFailedAttempt(
+  attempt: AvaultAuthorizationStatus['attempt'] | null | undefined,
+  remoteAccessSince?: string | null,
+): boolean {
+  if (attempt?.state !== 'failed' || !attempt.finished_at) return false;
+  const finishedMs = Date.parse(attempt.finished_at);
+  if (!Number.isFinite(finishedMs)) return false;
+  const ageMs = Date.now() - finishedMs;
+  if (ageMs < -CLOCK_SKEW_TOLERANCE_MS || ageMs > RECENT_UNLOCK_FAILURE_MS) return false;
+  if (remoteAccessSince) {
+    const sinceMs = Date.parse(remoteAccessSince);
+    if (Number.isFinite(sinceMs) && finishedMs < sinceMs - CLOCK_SKEW_TOLERANCE_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const CONNECTED_TUNNEL_STATES = new Set(['up', 'connected', 'slow', 'unsteady', 'optimizing']);
 const MemoDevicesPageView = memo(function MemoDevicesPageView({
   timeDisplayKey: _timeDisplayKey,
@@ -449,22 +470,34 @@ export function DevicesPage() {
         ? (sessionOverride ?? 'locked')
         : undefined;
 
+  const remoteAccessSince = credentialHealth?.remote_access_since;
   const checkRunningAuthorization = useCallback(() => {
     if (!localOwner || unlockingRef.current || checkingRunningAuthRef.current) return;
     checkingRunningAuthRef.current = true;
     void api.avaultAuthorization()
       .then((auth) => {
-        if (!alive.current) return;
-        if (auth?.attempt?.state === 'running') {
+        if (!alive.current || !auth) return;
+        if (auth.attempt?.state === 'running') {
           unlockingRef.current = true;
           setUnlocking(true);
+          return;
+        }
+        // Surface a recent failure (e.g. tray-triggered unlock that settled before Devices opened)
+        // or a live login-session block without replaying stale historical failures or a past success.
+        if (
+          isRecentFailedAttempt(auth.attempt, remoteAccessSince)
+          || auth.login_session_state === 'stale_login_session'
+          || auth.login_session_state === 'no_gui_session'
+          || auth.login_session_state === 'outside_gui_session'
+        ) {
+          applyAuthorizationStatus(auth);
         }
       })
       .catch(() => undefined)
       .finally(() => {
         checkingRunningAuthRef.current = false;
       });
-  }, [localOwner]);
+  }, [applyAuthorizationStatus, localOwner, remoteAccessSince]);
 
   // Join an unlock already started elsewhere (macOS notification click, tray menu, top banner)
   // whether arriving on Settings · Devices or already open on it. Guarded only against overlapping

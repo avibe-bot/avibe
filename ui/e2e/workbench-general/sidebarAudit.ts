@@ -25,6 +25,8 @@ export async function serveSidebarProduct(page: Page, lang: Lang = 'en') {
     '/api/home/preferences', '/api/remote-access/status', '/api/web-push/status',
     // The shell's pending Vault and device schedule requests, answered empty by the shared harness.
     '/api/vault/requests', '/api/devices/requests/pending',
+    // The shell reads credential health for the remote-access paused notice, answered ok by the shared harness.
+    '/api/health',
   ]);
   await page.route('**/api/**', (route) => {
     const request = route.request();
