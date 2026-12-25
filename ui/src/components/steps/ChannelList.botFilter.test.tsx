@@ -162,7 +162,10 @@ beforeEach(() => {
           }
         : {},
   }));
-  mocks.api.patchScopeSettings.mockImplementation(async (req: any) => ({
+  mocks.api.patchScopeSettings.mockImplementation(async (req: {
+    id?: string;
+    changes?: { enabled?: boolean; require_mention?: boolean; routing?: Record<string, unknown> };
+  }) => ({
     ok: true,
     settings: {
       enabled: req.changes?.enabled ?? true,
@@ -292,8 +295,9 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
   });
 
   it('Decision B2: two quick edits where the first binding save finishes after the second still trigger a roster refresh', async () => {
-    const firstSave = deferred<any>();
-    const secondSave = deferred<any>();
+    type SaveReply = { ok: boolean; settings: Record<string, unknown> };
+    const firstSave = deferred<SaveReply>();
+    const secondSave = deferred<SaveReply>();
     mocks.api.patchScopeSettings
       .mockReturnValueOnce(firstSave.promise)
       .mockReturnValueOnce(secondSave.promise);

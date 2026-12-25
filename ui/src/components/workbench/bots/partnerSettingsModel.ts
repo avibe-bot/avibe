@@ -11,17 +11,9 @@ import {
   platformHasRunnableConfig,
   platformSupportsChannels,
 } from '@/lib/platforms';
+import { formatBoundRooms } from './formatBoundRooms';
 
-/** Formats bound IM rooms using the shared Bot room copy: 「2 个群和 1 个私聊」,
- *  one half alone when the other is 0, or empty string when both are 0. */
-export function formatBoundRooms(t: TFunction, { groups, direct }: BotRooms): string {
-  const inGroups = groups > 0 ? t('bots.removeConfirm.stops.groups', { count: groups }) : '';
-  const inDirect = direct > 0 ? t('bots.removeConfirm.stops.direct', { count: direct }) : '';
-  if (inGroups && inDirect) {
-    return t('bots.removeConfirm.stops.groupsAndDirect', { groups: inGroups, direct: inDirect });
-  }
-  return inGroups || inDirect;
-}
+export { formatBoundRooms };
 
 /** Pick `rooms` from whichever read (`GET /api/bots` roster vs `GET /api/bots/<handle>/card`)
  *  was issued more recently (`nextBotActivityReadOrder`). Returns `null` when neither source

@@ -618,7 +618,6 @@
     "agentDetection.antigravityCliNote",
     "agentDetection.installAgent",
     "channelList",
-    "bots.settings.readFailed",
     "dashboard.metricGroupsHint",
     "dashboard.metricHealthHealthy",
     "dashboard.metricHealthIssues",
@@ -966,7 +965,10 @@
     "bots.emojiPicker",
     "bots.limit",
     "bots.agents",
-    "bots.settings",
+    "bots.settings.memoryFolder",
+    "bots.settings.chatApps",
+    "bots.settings.noBoundRooms",
+    "bots.settings.noChatAppsConnected",
     "globalPrompts"
   ],
   "skills": [

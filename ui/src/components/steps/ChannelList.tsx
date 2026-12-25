@@ -320,10 +320,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           if (defaultPlatform === 'telegram') setThreadConfigs(s.threads || {});
           if (botFilter) {
             const matched: string[] = [];
+            const threadsMap = (s.threads || {}) as Record<string, Record<string, ChannelConfig>>;
             for (const [cid, cfg] of Object.entries((s.channels || {}) as Record<string, ChannelConfig>)) {
               const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
-              const topicMatch = defaultPlatform === 'telegram' && Object.values((s.threads || {})[cid] || {}).some(
-                (tc: any) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+              const topicMatch = defaultPlatform === 'telegram' && Object.values(threadsMap[cid] || {}).some(
+                (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
               );
               if (directMatch || topicMatch) matched.push(scopeRowKey(defaultPlatform, cid));
             }
@@ -381,10 +382,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       if (platform === 'telegram') setThreadConfigs(settings.threads || {});
       if (botFilter) {
         const matched: string[] = [];
+        const threadsMap = (settings.threads || {}) as Record<string, Record<string, ChannelConfig>>;
         for (const [cid, cfg] of Object.entries((settings.channels || {}) as Record<string, ChannelConfig>)) {
           const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
-          const topicMatch = platform === 'telegram' && Object.values((settings.threads || {})[cid] || {}).some(
-            (tc: any) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+          const topicMatch = platform === 'telegram' && Object.values(threadsMap[cid] || {}).some(
+            (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
           );
           if (directMatch || topicMatch) matched.push(scopeRowKey(platform, cid));
         }

@@ -8,7 +8,7 @@ import { useToast } from '../../../context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
 import type { Bot, BotRemovalCounts } from '@/lib/bots';
 import { ConfirmDialog } from '../../ui/confirm-dialog';
-import { formatBoundRooms } from './partnerSettingsModel';
+import { formatBoundRooms } from './formatBoundRooms';
 
 /** How long the button waits for the counts, so that it does not move under a finger. */
 const COUNTS_WAIT_MS = 2_000;

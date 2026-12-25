@@ -872,26 +872,24 @@ export const UserList: React.FC = () => {
     : null;
 
   // Filtered and search-applied list
-  const visibleUsers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return aggregated.filter((u) => {
-      const isPinnedOrExpanded = Boolean(activePinnedUsers?.has(u.key) || expandedKey === u.key);
-      if (!showDisabled && !u.config.enabled && !(botFilter && isPinnedOrExpanded)) return false;
-      if (
-        botFilter &&
-        !isPinnedOrExpanded &&
-        !(!u.config.routing?.agent_name && u.config.routing?.bot_handle === botFilter)
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
-      const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
-      const platformTitle = platformText(t, u.platform, 'title').toLowerCase();
-      const id = u.userId.toLowerCase();
-      return real.includes(q) || title.includes(q) || platformTitle.includes(q) || id.includes(q);
-    });
-  }, [activePinnedUsers, aggregated, botFilter, expandedKey, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
+  const q = searchQuery.trim().toLowerCase();
+  const visibleUsers = aggregated.filter((u) => {
+    const isPinnedOrExpanded = Boolean(activePinnedUsers?.has(u.key) || expandedKey === u.key);
+    if (!showDisabled && !u.config.enabled && !(botFilter && isPinnedOrExpanded)) return false;
+    if (
+      botFilter &&
+      !isPinnedOrExpanded &&
+      !(!u.config.routing?.agent_name && u.config.routing?.bot_handle === botFilter)
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
+    const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
+    const platformTitle = platformText(t, u.platform, 'title').toLowerCase();
+    const id = u.userId.toLowerCase();
+    return real.includes(q) || title.includes(q) || platformTitle.includes(q) || id.includes(q);
+  });
 
   // Each edit sends only what it changed on one user; the stored row it gets
   // back replaces the local one unless a newer edit of that user is in flight.
