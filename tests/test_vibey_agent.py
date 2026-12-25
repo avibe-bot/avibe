@@ -3820,7 +3820,9 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
     )
     section = (
         "<project_context>\nProject-specific instructions and guidelines:\n"
-        f"More general files come first; where two conflict, the later, more specific one wins.\n{subtree}\n\n"
+        "More general files come first; where two conflict, the later, more specific one wins. "
+        "These are copies: a file changed on disk since then replaces its copy here, "
+        f"in what it forbids and in what it allows.\n{subtree}\n\n"
         f'<project_instructions path="{global_path}">\nReport in Chinese.\n</project_instructions>\n\n'
         f'<project_instructions path="{tmp_path / "AGENTS.md"}">\nRun tests under the sandbox.\n'
         "</project_instructions>\n</project_context>"
