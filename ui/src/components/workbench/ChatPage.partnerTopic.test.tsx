@@ -344,10 +344,14 @@ describe('a topic with a partner', () => {
     cleanup();
 
     mocks.canManageBots = false;
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    await screen.findByText('I looked.');
-    openMenu();
-    expect(screen.queryByText('chat.stopNow')).toBeNull();
+    for (const listed of [cso, null]) {  // Also while the list of partners is still being read.
+      mocks.bot = listed;
+      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+      await screen.findByText('I looked.');
+      openMenu();
+      expect(screen.queryByText('chat.stopNow')).toBeNull();
+      cleanup();
+    }
   });
 
   it('names the partner and offers its model to who manages it, also while it works', async () => {

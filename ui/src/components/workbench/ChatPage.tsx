@@ -4983,8 +4983,8 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped, and given its model, by who manages it.
-  const canStop = writable && offlineSessionId !== sessionId && working && !(isBotTarget && !canManageBots);
+  // A partner is stopped, and given its model, by who manages it. The room says so before the list of partners is read.
+  const canStop = writable && offlineSessionId !== sessionId && working && !(botConversation && !canManageBots);
   const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot));
   const composeActions = useMemo(
     () =>
