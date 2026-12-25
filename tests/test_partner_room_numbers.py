@@ -92,6 +92,53 @@ def test_number_failure_keeps_the_message_unless_sqlite_aborted_the_writer(talk,
         assert not messages.list_session_messages(conn, session_id=sid)['messages']
 
 
+@pytest.mark.parametrize('size', [1, 2])
+def test_agent_letters_use_only_their_send_numbers(talk, size):
+    from storage import message_deliveries as store
+
+    engine, _, _ = talk
+    numbers = [_send(engine, f'letter{i}', 'ses_alice', 'ses_main') for i in range(size)]
+    with engine.begin() as conn:
+        rows = [store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id='ses_main',
+                    priority='p1', state='queued', snapshot=store.message_snapshot(
+                        scope_id=None, session_id='ses_main', platform='avibe', author='system', source='harness',
+                        message_type='harness', text=f'letter{i}'), dispatch_text=f'letter{i}') for i in range(size)]
+    tid = start(engine, rows)
+    with engine.begin() as conn:
+        accept(conn, tid)
+        assert conn.exec_driver_sql('SELECT number FROM agent_messages ORDER BY number').scalars().all() == numbers
+        shown = messages.list_session_messages(conn, session_id='ses_main')['messages']
+        assert shown and all(r['type'] == 'harness' and 'number' not in r for r in shown)
+    for number in numbers:
+        assert _send(engine, f'answer{number}', 'ses_main', 'ses_alice', answers=number) > numbers[-1]
+
+
+def test_failed_number_read_never_costs_a_committed_answer_or_its_page(talk):
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    reads = []
+
+    def refuse(conn, cursor, sql, params, *args):
+        if 'JOIN agent_messages n' in sql:
+            reads.append(conn.connection.driver_connection.in_transaction)
+            raise RuntimeError('number read unavailable')
+
+    with engine.begin() as conn:
+        event.listen(conn, 'before_cursor_execute', refuse)
+        answer = messages.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+                                 text='answer', message_type='result')
+        assert 'number' not in messages.get_message(conn, answer['id'])
+    with engine.connect() as conn:
+        event.listen(conn, 'before_cursor_execute', refuse)
+        row, = messages.list_session_messages(conn, session_id=sid)['messages']
+        assert row['text'] == 'answer' and 'number' not in row
+        assert not conn.connection.driver_connection.in_transaction
+    assert reads[0] and len(reads) >= 2
+    with engine.connect() as conn:
+        row, = messages.list_session_messages(conn, session_id=sid)['messages']
+        assert row['number'] == answer['number']
+
+
 def test_preexisting_nonstandard_duplicate_room_rows_fail_without_rewriting(tmp_path):
     from sqlalchemy.exc import IntegrityError
 

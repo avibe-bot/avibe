@@ -1120,6 +1120,7 @@ def find_in_session(
     projected: dict[str, str] | None = None
     revisions = revision_display.Projection(conn, authorization_context)
     matched: list[dict[str, Any]] = []
+    numbered_hits = []
     total = 0
 
     result = conn.execute(stmt).mappings()
@@ -1190,11 +1191,13 @@ def find_in_session(
                     continue
                 matched.append({'message_id': entry['id'], 'count': count,
                                 **revisions.take(entry['content'], session_id, entry['type'])})
+                if entry['type'] != 'harness':
+                    numbered_hits.append(matched[-1])
                 total += count
     finally:
         result.close()
 
-    room_numbers.attach(conn, matched, session_id)
+    room_numbers.attach(conn, numbered_hits, session_id)
     return {"matches": matched, "total": total}
 
 def _message_write_metadata(

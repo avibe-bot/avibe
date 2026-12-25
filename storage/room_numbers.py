@@ -11,7 +11,7 @@ from storage.optional_step import StepFailed, optional_step
 from vibe.message_types import types_with
 
 
-_SHOWN = types_with('transcript')
+_SHOWN = frozenset(types_with('transcript')) - {'harness'}
 
 
 def number_for(conn: Connection, room_session_id: str, message_id: str) -> int | None:
@@ -77,13 +77,30 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
     by_id = {}
     for row in rows:
         room = sid or row.get('session_id')
-        if is_bot_session_id(room) or is_partner_topic(room):
+        if (row.get('type') != 'harness' and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
+                and (is_bot_session_id(room) or is_partner_topic(room))):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:
         return
-    refs = conn.exec_driver_sql('''SELECT n.room_message_id, n.receiver_session_id, n.number
-        FROM json_each(?) ids CROSS JOIN agent_messages n ON n.room_message_id=ids.value''',
-        (json.dumps(list(by_id)),)).all()
+    def lookup():
+        return conn.exec_driver_sql('''SELECT n.room_message_id, n.receiver_session_id, n.number
+            FROM json_each(?) ids CROSS JOIN agent_messages n ON n.room_message_id=ids.value''',
+            (json.dumps(list(by_id)),)).all()
+
+    if conn.connection.driver_connection.in_transaction:
+        try:
+            with optional_step(conn):
+                refs = lookup()
+        except StepFailed:
+            logging.getLogger(__name__).warning('Room numbers unavailable inside transaction')
+            return
+    else:
+        # Do not start a writer, pin a snapshot or catch an uncertain savepoint cleanup.
+        try:
+            refs = lookup()
+        except Exception:
+            logging.getLogger(__name__).warning('Room numbers unavailable on read')
+            return
     for mid, room, number in refs:
         expected, row = by_id[mid]
         if room == expected:
