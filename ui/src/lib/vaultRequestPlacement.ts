@@ -255,10 +255,13 @@ export function placeVaultProvisionRequests(
     // Without an owner, only a request from the latest loaded turn belongs at the
     // tail. A named but unloaded anchor, an uncovered window, or a later input
     // means the request's turn has ended, so it must not sit below newer turns.
+    // Except a turn that is known here and said nothing: who speaks by sending may
+    // only ask. Its form stays in sight like an approval, whatever is said next.
+    const askedInSilence = sourceResolved || vaultRequestSourceTurnId(request) !== null;
     if (
       !explicitReplyUnresolved && !sourceUnresolved &&
       !Number.isNaN(requestTime) && windowCoversRequest &&
-      !inputFollowsRequest(messages, requestTime)
+      (askedInSilence || !inputFollowsRequest(messages, requestTime))
     ) {
       awaitingReply.push(request);
     }
