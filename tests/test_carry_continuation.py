@@ -311,19 +311,14 @@ def test_a_person_goes_first_and_a_stop_never_starts_another_continuation(caller
         assert not claim(h, conn)
 
 
-@pytest.mark.parametrize('worked', [False, True])
-def test_unconsumed_letter_returns_once_with_truthful_line(callers, worked):
+def test_unconsumed_letter_returns_once_with_truthful_line(callers):
     h = callers
     run = dispatch(h)
     turn = _accept(h, run, finish=False)
-    if worked:
-        with h.engine.begin() as conn:
-            assert store.record_turn_reply(conn, turn, 'started')
     fail(h, turn)
     with h.engine.begin() as conn:
         queued = store.list_queued(conn, 'sesB')
         assert store.turn_carry_line(queued) == (
-            'An earlier Turn ended with a failure. The messages below had reached it and may already have been handled.'
-            if worked else 'An earlier Turn failed before handling the messages below.'
+            'An earlier Turn ended with an error. The messages below may already have been handled.'
         )
         assert store.get_turn(conn, claim(h, conn))['dispatch_text'] == run.prompt

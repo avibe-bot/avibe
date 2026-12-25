@@ -2692,9 +2692,8 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
-    "failed": "An earlier Turn failed before handling the messages below.",
-    "failed_user": "An earlier Turn failed before answering the user's last message and before handling the messages below.",
-    "worked": "An earlier Turn ended with a failure. The messages below had reached it and may already have been handled.",
+    "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
+    "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
 _STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
@@ -3367,19 +3366,6 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
-def _last_carry_work(conn, tid):
-    # One bounded read of the failed Turn, not one scan per steer. A materialized
-    # input after the last reply or tool action has no evidence of handling.
-    activity = select(session_turn_replies.c.updated_at).where(session_turn_replies.c.turn_id == tid).union_all(
-        select(agent_events.c.created_at).where(
-            agent_events.c.turn_id == tid, agent_events.c.event_type.in_(('tool_call', 'tool_result')),
-        ), select(messages.c.created_at).where(
-            literal_column(MESSAGE_TURN_ID_SQL) == tid, messages.c.context_seq.is_not(None), messages.c.author == 'agent',
-        ),
-    )
-    return max(map(_utc_instant, conn.scalars(activity)), default=None)
-
-
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3444,8 +3430,6 @@ def carry_accepted_inputs(
     ordinary = (provider_failed and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
-    last_work = None
-    checked_work = False
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3513,15 +3497,9 @@ def carry_accepted_inputs(
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             snapshot = _json_object(envelope[0])
             metadata = _json_object(snapshot.get("metadata_json"))
-            if ordinary and not checked_work:
-                last_work = _last_carry_work(conn, turn_id)
-                checked_work = True
             retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
                         if ordinary and run_ids and depth <= 3 else None)
-            worked = ordinary and (prior.get('worked') or (last_work and (
-                row['turn_role'] == 'initial' or last_work >= _utc_instant(row['materialized_at'])
-            )))
-            metadata[TURN_CARRY_METADATA_KEY] = 'worked' if worked else reason
+            metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
             # kept for provenance only, never read as a Run id or a reaction target.
@@ -3552,7 +3530,6 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
-                    **({'worked': True} if worked else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
