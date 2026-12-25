@@ -1501,11 +1501,16 @@ final class AppModel: ObservableObject {
 
     /// This callback must not enqueue a Task before Activity.request.
     private func liveActivityWillDeactivate() {
-        guard hasCompletedBootstrap, !route.coversRuntime, let target = liveActivityTarget else { return }
+        guard !route.coversRuntime else { return }
+        let target = liveActivityTarget
+        let registrationID = target.flatMap {
+            nativePushCoordinator.liveActivityRegistrationID(
+                accountID: $0.accountID, instanceOrigin: $0.instanceOrigin)
+        }
         turnActivities.willDeactivate(
-            registrationID: nativePushCoordinator.liveActivityRegistrationID(
-                accountID: target.accountID, instanceOrigin: target.instanceOrigin),
-            target: target)
+            registrationID: registrationID,
+            target: target,
+            confirmed: hasCompletedBootstrap)
     }
 
     func openLiveActivity(_ url: URL) {

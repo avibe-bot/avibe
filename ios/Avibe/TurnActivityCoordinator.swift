@@ -257,7 +257,7 @@ final class TurnActivityCoordinator {
         guard delta.isFinite, delta > 0 else { return 0 }
         let maxSeconds = Double(TurnCardRecord.maxMilliseconds) / 1000.0
         if delta >= maxSeconds { return TurnCardRecord.maxMilliseconds }
-        return TurnCardRecord.clampMs(Int((delta * 1000.0).rounded(.down)))
+        return TurnCardRecord.clampMs(Int((delta * 1000.0).rounded()))
     }
 
     private func refreshObservation() async {
@@ -309,11 +309,14 @@ final class TurnActivityCoordinator {
         } catch {
             // A failed prefetch cannot authorize a departure start.
             guard revision == observationRevision else { return }
+            if case NativePushError.unavailable = error {
+                // Thrown locally before any request goes out; report as not asked.
+                lookupState = .none
+                return
+            }
             let durationMs = elapsedMs(from: startedAt, to: now())
             let result: TurnCardRecord.Lookup
-            if error is NativePushError {
-                result = .refused
-            } else if case VoiceCaptureInstanceClient.Failure.signIn = error {
+            if case VoiceCaptureInstanceClient.Failure.signIn = error {
                 result = .refused
             } else if case VoiceCaptureInstanceClient.Failure.forbidden = error {
                 result = .refused
@@ -342,7 +345,8 @@ final class TurnActivityCoordinator {
     private func evaluateStart(
         observation: Observation,
         registrationID: String?,
-        target: Target?
+        target: Target?,
+        confirmed: Bool
     ) -> StartDecision {
         let settingOn = available ? deviceEnabled : storedEnabled
         guard settingOn else { return .skip(.settingOff) }
@@ -353,7 +357,7 @@ final class TurnActivityCoordinator {
               target == nil || observation.target == target else {
             return .skip(.otherInstance)
         }
-        guard mayRequest(observation.target) else { return .skip(.notConfirmed) }
+        guard confirmed, mayRequest(observation.target) else { return .skip(.notConfirmed) }
         let timestamp = now().timeIntervalSince1970
         if available {
             ledger.shownTurns = ledger.shownTurns.filter { timestamp - Double($0.value) < 30 * 86400 }
@@ -417,9 +421,18 @@ final class TurnActivityCoordinator {
     /// Called synchronously by UIScene.willDeactivateNotification. There is no
     /// suspension before Activity.request: UIKit may leave active on return.
     @discardableResult
-    func willDeactivate(registrationID: String?, target: Target? = nil) -> Task<Void, Never>? {
+    func willDeactivate(
+        registrationID: String?,
+        target: Target? = nil,
+        confirmed: Bool = true
+    ) -> Task<Void, Never>? {
         guard !starting, let observation else { return nil }
-        let decision = evaluateStart(observation: observation, registrationID: registrationID, target: target)
+        let decision = evaluateStart(
+            observation: observation,
+            registrationID: registrationID,
+            target: target,
+            confirmed: confirmed
+        )
         guard available else {
             let outcome: TurnCardRecord.Outcome
             switch decision {

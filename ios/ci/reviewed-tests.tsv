@@ -1557,6 +1557,7 @@ AvibeTests	TurnActivityTests	testNewTurnCreatesSynchronouslyBeforeDisplacedCardE
 AvibeTests	TurnActivityTests	testObserveDeduplicatesAndForegroundRefreshesWithoutCreating	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testPrefetchFailuresClearPreviouslyCachedTurn	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testPutStoppedRetiresCardImmediatelyEvenWithTerminalContent	NIGHTLY	0.0	lock-screen progress is switched off
+AvibeTests	TurnActivityTests	testRealPathRefusesDifferentTargetAndUnconfirmedBootstrap	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testRegistered503KeepsContentAndDoesNotPut	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testRegisteredForegroundOnlyGetsAcrossRelaunch	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testRegisteredStoppedOverridesNewerContentAndTerminalPhase	NIGHTLY	0.0	lock-screen progress is switched off
