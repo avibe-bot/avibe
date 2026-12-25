@@ -231,6 +231,7 @@ def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, m
     monkeypatch.setenv('AVIBE_SESSION_ID', PERSON)
     engine, owner, _ = talk
     here = create(owner, 'main')
+    assert owner('PATCH', f'/api/sessions/{here}', payload={'title': 'Trip to Kyoto'}).status_code == 200
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
     who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
                                instance_access_source='owner' if role == 'owner' else 'email')
@@ -241,6 +242,10 @@ def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, m
             code = getattr(cli, f'cmd_show_{command[0]}')(args)
             said = capsys.readouterr()
             assert (code == 0) == (role == 'owner') and ('room_not_found' in said.err) == (role == 'member'), (command, said)
+            if command[0] in ('path', 'status'):  # It tells the page of one topic from that of another, and from its main one.
+                assert ('"topic": "Trip to Kyoto"' in said.out) == (role == 'owner') and 'Kyoto' not in said.err
+        if role == 'owner':
+            assert cli.cmd_show_path(cli.build_parser().parse_args(['show', 'path'])) == 0 and '"topic"' not in capsys.readouterr().out
     # Its own open topics only: no page appears for another partner's, an unknown or an archived one.
     away = create(owner, 'main')
     assert owner('DELETE', f'/api/sessions/{away}').get_json()['status'] == 'archived'

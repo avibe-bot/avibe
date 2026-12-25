@@ -20,6 +20,21 @@ if TYPE_CHECKING:
     from vibe.cli import _LocalShowEventsTarget
 
 
+def _whose_page(session_id: str) -> dict:
+    """A partner has many pages: that of a topic says which topic, by its name. The caller was asked for its right before."""
+    from storage.agent_session_rows import is_partner_topic
+    from storage.models import agent_sessions
+
+    if not is_partner_topic(session_id):
+        return {}
+    store = _load_show_page_store(read_only=True)
+    try:
+        with store.engine.connect() as conn:
+            return {"topic": conn.scalar(agent_sessions.select().with_only_columns(agent_sessions.c.title).where(agent_sessions.c.id == session_id))}
+    finally:
+        store.close()
+
+
 def _show_page_result(
     page,
     *,
@@ -32,7 +47,7 @@ def _show_page_result(
     from vibe import cli
     from core.show_pages import show_page_payload
 
-    payload = cli._cli_payload(kind, **show_page_payload(page), message=message)
+    payload = cli._cli_payload(kind, **show_page_payload(page), **_whose_page(page.session_id), message=message)
     if previous_payload:
         payload.update(previous_payload)
     if extra:
