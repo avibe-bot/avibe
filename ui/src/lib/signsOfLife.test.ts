@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { chatOpened, IN_USE_MS, isWindowInUse, onSignOfLife } from './signsOfLife';
+import { IN_USE_MS, isWindowInUse, onSignOfLife } from './signsOfLife';
 
 const at = (x: number, y: number, moved = 0) => {
   const event = new Event('pointermove');
@@ -63,11 +63,15 @@ describe('signs of life in this window', () => {
     expect(isWindowInUse()).toBe(true);
   });
 
-  it('takes opening a chat for one, but not the chat the page came up with', () => {
+  it.each([['/chat/ses1', false], ['/inbox', true]])('loaded at %s, takes the first chat that opens for one: %s', async (path, counts) => {
+    window.history.replaceState(null, '', path);
+    vi.resetModules();
+    const fresh = await import('./signsOfLife');
     later(IN_USE_MS + 1);
-    chatOpened();
-    expect(isWindowInUse()).toBe(false);
-    chatOpened();
-    expect(isWindowInUse()).toBe(true);
+    fresh.chatOpened();
+    expect(fresh.isWindowInUse()).toBe(counts);
+    later(IN_USE_MS + 1);
+    fresh.chatOpened();
+    expect(fresh.isWindowInUse()).toBe(true);
   });
 });

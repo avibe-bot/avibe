@@ -40,13 +40,14 @@ if (typeof window !== 'undefined') {
   if (navigation?.type !== 'reload') lastSignAt = Date.now();
 }
 
-let aChatWasOpen = false;
+// The chat this page came up with, if it came up with one: the load has spoken for it.
+let loadedWithAChat = typeof window !== 'undefined' && window.location.pathname.startsWith('/chat/');
 
 /** A chat opens in this window. Somebody did that, also from a notification with nothing moving in the
- *  window itself; but the first one after a load may have come with it, and the load has spoken for it. */
+ *  window itself; only the one the page loaded with may have come up by itself. */
 export function chatOpened(): void {
-  if (aChatWasOpen) sign();
-  aChatWasOpen = true;
+  if (!loadedWithAChat) sign();
+  loadedWithAChat = false;
 }
 
 export function isWindowInUse(): boolean {
