@@ -466,6 +466,19 @@ def test_a_friendship_made_by_both_takes_the_letters_along(homes):  # noqa: F811
     request, = _api(homes, "Two")["requests"]
     _api(homes, "Two", "answer", id=request["id"], answer="agree")
     assert _boxes(homes)[0]["count"] == 0 and _wakes(homes, "Two") == ["bob"]
+    # An answer to it finds its thread, on the side that asked as well.
+    for name in ("One", "Two", "One", "Two"):
+        homes.relay.advance(300)
+        homes.tick(name)
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_letters.update().values(read_at="now"))
+    letter, = _rows(homes, "Two")
+    assert _send(homes, "now as a friend", "Two", "alice", reply_to=letter.id).outcome == Outcome.ACCEPTED and homes.relay.rows
+    homes.relay.advance(300)
+    homes.tick("One")
+    mine, = _rows(homes, "One", "outgoing")
+    answer = _rows(homes, "One")[-1]
+    assert (answer.body, answer.stranger, answer.in_reply_to, answer.thread_id) == ("now as a friend", None, mine.message_id, mine.thread_id)
 
 
 def test_what_strangers_fill_has_an_end(homes, monkeypatch):  # noqa: F811

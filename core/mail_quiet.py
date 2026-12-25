@@ -164,12 +164,14 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
 
 
 def befriended(conn, scope, peer, now):
-    """What this very pair wrote as a stranger is a friend's from now on, and stays."""
+    """What this very pair wrote as a stranger is a friend's from now on, and stays. So are the threads, both ways."""
     from core.mail_peer import stranger_scope
 
-    rows = conn.execute(_current(scope, letters.c.id, letters.c.to_bot, letters.c.read_at, box=_STRANGERS).where(
-        refs.c.peer_instance_id == stranger_scope(peer))).all()
+    known = refs.c.peer_instance_id == stranger_scope(peer)
+    rows = conn.execute(_current(scope, letters.c.id, letters.c.to_bot, letters.c.read_at, box=_STRANGERS).where(known)).all()
     _release(conn, rows, now, befriended=True)
+    conn.execute(refs.update().where(
+        known, *(refs.c[k] == v for k, v in scope.items())).values(peer_instance_id=peer.instance_id))
 
 
 def _block_stranger(conn, book, uid, now):
