@@ -106,11 +106,12 @@ def _bot(names, handle):
 def _between(scope, route, *columns):
     """Letters of this pairing in one direction. A reset takes the binding off
     the rows and keeps the history, so no later pairing or owner calls it a
-    friend's, even when the same number returns. Quiet ones have their own page."""
+    friend's, even when the same number returns. Quiet ones have their own page, and
+    so has what it wrote as a stranger, under a key that is not the friend's."""
     c = mail_letters.c
     seal = mail_peer_refs if route == "incoming" else mail_outbox
     return select(*columns).join(seal, seal.c.row_id == c.id).where(
-        c.route == route, c.quiet.is_(None), *(seal.c[k] == v for k, v in scope.items()))
+        c.route == route, c.quiet.is_(None), (c if route == "incoming" else mail_outbox.c).stranger.is_(None), *(seal.c[k] == v for k, v in scope.items()))
 
 
 def _history(conn, book, names):

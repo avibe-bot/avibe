@@ -166,9 +166,10 @@ def test_a_changed_key_of_a_friend_never_comes_in_as_a_stranger(homes):  # noqa:
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.mail_friends.update().values(key_id=custody.encode_field(b"1" * 32)))
     _send(homes)
+    asked = homes.relay.calls["strangers/lookup"]
     _pull(homes)
     assert _rows(homes, "Two") == [] and not homes.relay.strangers
-    assert homes.relay.calls["strangers/lookup"] == 0
+    assert homes.relay.calls["strangers/lookup"] == asked
 
 
 def test_blocked_and_misaddressed_letters_are_kept_silently(homes):  # noqa: F811
@@ -311,8 +312,9 @@ def test_known_senders_come_first_and_another_key_is_named(homes, shell):  # noq
     said = shell("Two", "inbox")[1].splitlines()
     assert said[0] == "2 unread." and not said[1].endswith("a stranger") and said[2].endswith(", a stranger")
     said = shell("Two", "inbox", "read")[1]
-    assert said.index("> second") < said.index("> from nobody we know")
-    assert "It has another key than when you wrote to it, so somebody else may write from there now." in said
+    assert "> second" in said and "> from nobody we know" not in said and "1 more unread: `vibe inbox read` again." in said
+    said = shell("Two", "inbox", "read")[1]
+    assert "> from nobody we know" in said and "It has another key than when you wrote to it, so somebody else may write from there now." in said
 
 
 def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  # noqa: F811
@@ -516,3 +518,174 @@ def test_the_owners_pages_know_whether_strangers_may_write(homes):  # noqa: F811
     assert _api(homes, "Two", "strangers") == {"available": False, "reason": "not_offered"}
     _open(homes)
     assert boxes()["strangers"] is True and _api(homes, "Two", "strangers") == {"count": 0, "senders": []}
+
+
+def test_an_older_relay_does_not_stop_friends_over_a_strangers_letter(homes):  # noqa: F811
+    homes.start()
+    _open(homes)
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.delete())
+    homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
+    kept = _send(homes, "to nobody I know", "Two", "alice")
+    assert kept.outcome == Outcome.WAITING
+    homes.relay.override.clear()
+    homes.relay.older = True
+    assert _send(homes, "nor this", "Two", "alice").outcome == Outcome.UNAVAILABLE
+    homes.relay.advance(3600)
+    assert homes.tick("Two") != State.ABSENT  # No hour of rest for the whole exchange.
+    assert homes.outcome("Two", kept.letter_id) == "waiting" and homes.send().outcome == Outcome.ACCEPTED
+    homes.relay.advance(300)
+    homes.tick("Two")
+    assert not homes.relay.rows
+    homes.relay.older = False
+    homes.relay.advance(3600)
+    homes.tick("Two")
+    assert homes.outcome("Two", kept.letter_id) == "accepted"
+
+
+def test_an_answer_settles_a_letter_whose_sending_was_uncertain(homes, shell):  # noqa: F811
+    _open(homes)
+    homes.relay.losses["strangers/send"] = "after"
+    assert "Not certain" in shell("One", "send", "bob@two", text="question")[1]
+    homes.relay.advance(300)
+    homes.tick("Two")
+    shell("Two", "inbox", "read")
+    shell("Two", "send", "alice@one/1", text="answer")
+    homes.relay.override["strangers/send"] = 503, {"error": "unavailable"}
+    _pull(homes, "One")
+    assert not homes.store("One").pending() and shell("One", "outbox")[1] == "Nothing open.\n"
+    assert "answered" in shell("One", "outbox", "--all")[1]
+
+
+def test_a_block_beside_an_open_request_can_be_taken_back(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _send(homes)
+    _pull(homes)
+    _api(homes, "Two", "add", address="alice@one", name="Alice")
+    sender, = _boxes(homes)[0]["senders"]
+    _api(homes, "Two", "block", id=sender["newest"])
+    blocked, = _boxes(homes)[1]["senders"]
+    assert not _api(homes, "Two", "letter", id=blocked["newest"])["friend"]
+    assert _api(homes, "Two", "unblock", id=blocked["id"]) == {}
+    assert _boxes(homes)[0]["count"] == 1
+
+
+def test_a_door_that_closes_before_the_ack_stops_only_this_lane(homes):  # noqa: F811
+    _open(homes)
+    _send(homes)
+    homes.relay.override["strangers/ack"] = 404, {"error": "not_found"}
+    _pull(homes)
+    homes.relay.override.clear()
+    assert len(_rows(homes, "Two")) == 1 and len(homes.relay.strangers) == 1
+    homes.relay.advance(300)
+    assert homes.tick("Two") == State.READY and homes.relay.calls["strangers/pull"] <= 4
+    homes.relay.advance(3600)
+    homes.tick("Two")
+    assert len(_rows(homes, "Two")) == 1 and not homes.relay.strangers
+
+
+def test_a_locked_keychain_costs_one_opening_and_no_letter(homes):  # noqa: F811
+    _open(homes)
+    for n in range(6):
+        _send(homes, f"letter {n}")
+    homes.pipes.locked = True
+    homes.relay.advance(300)
+    homes.tick("Two")
+    limits = models.mail_open_limits
+
+    def spent():
+        with homes.services["Two"].engine.connect() as conn:
+            return conn.scalar(select(func.count(limits.c.entry_id)).filter_by(kind="stranger_day"))
+
+    assert spent() == 1
+    homes.relay.advance(60)
+    homes.tick("Two")
+    assert spent() == 1
+    homes.pipes.locked = False
+    homes.relay.advance(300)
+    homes.tick("Two")
+    assert len(_rows(homes, "Two")) == 6 and not homes.relay.strangers and homes.relay.calls["strangers/pull"] <= 4
+
+
+def test_letters_over_the_limit_of_a_minute_stay_in_hand(homes, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("core.mail_strangers.OPENS_PER_MINUTE", 2)
+    monkeypatch.setattr("core.mail_stranger_exchange.AT_ONCE", 3)
+    _open(homes)
+    for n in range(5):
+        _send(homes, f"letter {n}")
+    homes.relay.advance(300)
+    before = homes.relay.calls["strangers/pull"]
+    for expected in (2, 4, 5):
+        homes.tick("Two")
+        homes.tick("Two")
+        assert len(_rows(homes, "Two")) == expected
+        assert expected == 5 or homes.relay.calls["strangers/pull"] == before + 1
+        homes.relay.advance(61)
+    assert not homes.relay.strangers
+
+
+def test_a_strangers_letter_is_tried_a_few_times_only(homes):  # noqa: F811
+    _open(homes)
+    homes.relay.override["strangers/send"] = 503, {"error": "unavailable"}
+    friends = homes.relay.calls["lookup"]
+    assert _send(homes).outcome == Outcome.WAITING
+    homes.services["One"].delays.clear()  # As after a restart.
+    homes.relay.advance(60)
+    homes.tick("One")
+    assert homes.relay.calls["strangers/send"] == 1
+    for _ in range(24 * 4):
+        homes.relay.advance(900)
+        homes.tick("One")
+    assert homes.relay.calls["strangers/send"] <= 9
+    assert homes.relay.calls["lookup"] == friends and homes.relay.calls["strangers/lookup"] >= 2
+
+
+def test_blocking_an_old_letter_of_a_friend_blocks_the_friend(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    homes.start()
+    _open(homes)
+    with homes.services["Two"].engine.begin() as conn:
+        row = conn.execute(models.mail_friends.select()).one()
+        conn.execute(models.mail_friends.delete())
+    with homes.services["One"].engine.begin() as conn:
+        conn.execute(models.mail_friends.delete())
+    _send(homes, "under the older key")
+    _pull(homes)
+    letter, = _rows(homes, "Two")
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.insert().values(**dict(row._mapping, **_pair(), entry_id="entry", name="alice", since="2026-12-01")))
+    friend, = _api(homes, "Two")["friends"]
+    assert friend["with"] == []  # Not a letter of this friend, but of whoever had the older key.
+    assert _api(homes, "Two", "read", 409, id="entry", bot="bob") == {"error": "changed"}
+    assert _api(homes, "Two", "block", id=letter.id) == {}
+    page = _api(homes, "Two")
+    assert not page["friends"] and [b["was"] for b in page["blocked"]] == ["friend"]
+    sender, = _boxes(homes)[1]["senders"]
+    assert _api(homes, "Two", "unblock", id=sender["id"]) == {}
+    assert _boxes(homes)[0]["count"] == 1 and _api(homes, "Two")["friends"]
+
+
+def test_blocking_ends_a_request_and_a_known_stranger_counts_as_junk(homes):  # noqa: F811
+    from core import mail_quiet
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _send(homes, "first")
+    _pull(homes)
+    _send(homes, "a letter of our own", "Two", "alice")
+    _api(homes, "Two", "add", address="alice@one")
+    assert _api(homes, "Two")["sent"]
+    _api(homes, "Two", "block", id=_rows(homes, "Two")[0].id)
+    assert not _api(homes, "Two")["sent"] and len(_api(homes, "Two")["blocked"]) == 1
+    for n in range(3):
+        _send(homes, f"blocked {n}")
+        homes.relay.advance(1)
+        _pull(homes)
+    with homes.services["Two"].engine.begin() as conn:
+        assert _wakes(homes, "Two") == []
+        conn.execute(models.mail_letters.update().values(size_bytes=40 << 20))
+        mail_quiet.trim(conn)
+    assert sorted(r.body for r in _rows(homes, "Two")) == ["blocked 1", "blocked 2"]

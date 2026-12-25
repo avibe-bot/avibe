@@ -648,7 +648,8 @@ class _Round:
         if len(recent) >= 10:
             raise MailError("rate_limited", retry_after=max(1, int(recent[0] - _now()) + 1))
         try:
-            peer = self.relay.lookup(instance_id=self.author) if self.author else self.relay.lookup(label=self.target.label)
+            target = dict(instance_id=self.author) if self.author else dict(label=self.target.label)
+            peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
             self.validate_target(peer)
             result = self.enqueue(session_id, peer, subject, body, reply_to)
         except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
@@ -658,10 +659,20 @@ class _Round:
             if isinstance(exc, MailError) and exc.code in ("blocked", "key_changed"):
                 return self.unqueued(Outcome(exc.code))
             raise
-        if result.outcome == Outcome.WAITING and self.relay.available("send"):
+        if result.outcome == Outcome.WAITING and self.relay.available("strangers/send" if self.stranger else "send"):
             self.work("send", self.attempt, result.letter_id, peer, item=result.letter_id)
             return self.submission
         return result
+
+    @staticmethod
+    def outside(call: Callable, *args, **kwargs):
+        """One of the strangers' doors. An avibe.bot that has none must not rest friends' letters for an hour."""
+        try:
+            return call(*args, **kwargs)
+        except RelayError as exc:
+            if exc.code != Failure.ABSENT:
+                raise
+            raise RelayError(Failure.UNAVAILABLE, retry_after=3600) from None
 
     def attempt(self, letter_id: str, expected: Peer) -> None:
         status = self.store.status(letter_id)
@@ -695,7 +706,10 @@ class _Round:
             try:
                 # The address is resolved once, when writing. A later owner of
                 # the name must never become the target of a queued retry.
-                peer = self.relay.lookup(instance_id=expected.instance_id)
+                if status.stranger:
+                    peer = self.outside(self.relay.lookup_stranger, instance_id=expected.instance_id)
+                else:
+                    peer = self.relay.lookup(instance_id=expected.instance_id)
                 self.validate_target(peer)
                 content = self.commit(self.store.prepare, letter_id, peer)
                 if content is None:
@@ -710,8 +724,11 @@ class _Round:
                     raw = custody.decode_field(sealed, len(sealed) * 3 // 4)
                     if not self.commit(self.store.save_seal, letter_id, peer, raw):
                         return
-                self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write,
-                                stranger=status.stranger)
+                if status.stranger:
+                    self.outside(self.relay.send, self.snapshot.current.key_id, peer, letter_id, sealed,
+                                 before_write=before_write, stranger=True)
+                else:
+                    self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
                 self.commit(self.store.finish, letter_id)
                 return
             except _NotWaiting:
@@ -724,6 +741,7 @@ class _Round:
                         self.submission = replace(self.submission, attempted_at=dispatch.previous)
                 if dispatch and status.stranger:
                     # Every try counts against the day's few, also one that avibe.bot failed.
+                    # `pending` spreads those that may have arrived, over restarts too.
                     exc.retry_after = max(exc.retry_after, _STRANGER_RETRY)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
@@ -807,9 +825,11 @@ class _Round:
 
     def outbox(self) -> None:
         # Skip paused letters, not just a fixed prefix of the oldest page.
-        for letter_id, peer in self.store.pending(limit=min(1024, 16 + len(self.exchange.delays))):
-            if self.network_failed or self.exchange.submitting.is_set() or not self.relay.available("send"):
+        for letter_id, peer, stranger in self.store.pending(limit=min(1024, 16 + len(self.exchange.delays))):
+            if self.network_failed or self.exchange.submitting.is_set():
                 break
+            if not self.relay.available("strangers/send" if stranger else "send"):
+                continue
             self.work("send", self.attempt, letter_id, peer, item=letter_id)
 
     def collect(self) -> None:
@@ -1038,7 +1058,7 @@ class MailExchange:
             # authenticated read of the committed receipt.
             sent = _outcome(store, session_id, sent.letter_id)
             until = min(end, time.monotonic() + _RECEIPT_WAIT) if slot and connector_requested() else 0
-            while sent.outcome == Outcome.ACCEPTED and (left := until - time.monotonic()) > 0:
+            while sent.outcome == Outcome.ACCEPTED and not sent.stranger and (left := until - time.monotonic()) > 0:
                 if self.stop.wait(min(.25, left)):
                     break
                 sent = _outcome(store, session_id, sent.letter_id)

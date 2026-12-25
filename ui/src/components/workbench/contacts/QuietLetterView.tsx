@@ -80,6 +80,7 @@ export function QuietLetterView({
   );
   const [reloadNonce, setReloadNonce] = useState(0);
   const [blocking, setBlocking] = useState(false);
+  const blockingRef = useRef(false);
   const [handingOverId, setHandingOverId] = useState<string | null>(null);
   const [handedOverId, setHandedOverId] = useState<string | null>(null);
   const [letterGoneId, setLetterGoneId] = useState<string | null>(null);
@@ -329,7 +330,9 @@ export function QuietLetterView({
   };
 
   const handleBlock = async () => {
-    if (!onBlockStranger || blocking) return;
+    // Two taps before the next render would leave this letter twice.
+    if (!onBlockStranger || blockingRef.current) return;
+    blockingRef.current = true;
     const targetId = letter.id;
     setActionErrorState(null);
     setBlocking(true);
@@ -342,6 +345,7 @@ export function QuietLetterView({
       }
       setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, { context: 'block', timedOut: res.timedOut }) });
     } finally {
+      blockingRef.current = false;
       if (mountedRef.current) setBlocking(false);
     }
   };

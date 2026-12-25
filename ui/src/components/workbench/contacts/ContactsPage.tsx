@@ -1025,7 +1025,7 @@ export function ContactsPage({
     const { box, senderId: letterSenderId } = activeFriendsDetail;
     detail = (
       <QuietLetterView
-        key={activeFriendsDetail.id}
+        key={`${box}:${activeFriendsDetail.id}`}
         box={box}
         letterId={activeFriendsDetail.id}
         redirectToListOnGone={activeFriendsDetail.fromOlder === true}

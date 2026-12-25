@@ -122,7 +122,8 @@ class StrangerStore:
             wrote = conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
             stranger = None if wrote == peer.key_id else "new_key" if wrote else "avibe"
         now = mail._now()
-        scope = _ref_scope(self.binding, stranger_scope(peer))
+        # A friend's letter keeps to the friend's threads, whichever way it came.
+        scope = _ref_scope(self.binding, peer.instance_id if standing else stranger_scope(peer))
         parent = _reference(conn, scope, value.in_reply_to)
         thread = parent or _reference(conn, scope, value.thread_id)
         uid = ulid(now)
@@ -142,6 +143,7 @@ class StrangerStore:
                                              peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        self.peers.answered(conn, parent, bot)
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
         if wakes:

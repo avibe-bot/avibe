@@ -888,10 +888,19 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByText('body of st_2')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+    // Two taps before the page draws again: one block, one step back.
+    act(() => {
+      screen.getByRole('button', { name: '拉黑' }).click();
+      screen.getByRole('button', { name: '拉黑' }).click();
+    });
     await waitFor(() => expect(screen.queryByText('body of st_2')).toBeNull());
+    expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?view=strangers');
     expect(await screen.findByText('li@acme')).toBeTruthy();
     await waitFor(() => expect(document.querySelector('[data-quiet-sender-id="st_wang"]')).toBeNull());
+
+    cleanup();
+    renderContacts({ isDesktop: false, initialEntry: '/contacts?blocked=blocked-wang@harbor' });
+    expect(await screen.findByRole('button', { name: /它的信，在垃圾箱里\s*2/ })).toBeTruthy();
 
     cleanup();
     renderContacts({ isDesktop: false, initialEntry: '/contacts?view=quiet' });

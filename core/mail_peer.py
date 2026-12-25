@@ -110,6 +110,14 @@ def _reference(conn: Connection, scope: dict[str, str], wire_id: str | None):
     return rows[0] if len(rows) == 1 else None
 
 
+def _rests(row) -> bool:
+    """A letter to a stranger that may have arrived: each try costs one of the day's few, so wait
+    a quarter of an hour, then as long again as all tries so far took. That makes eight in a day."""
+    first = datetime.fromisoformat(row.attempted_at)
+    latest = datetime.fromisoformat(row.last) - timedelta(days=21) if row.last else first
+    return timedelta(0) <= mail._now() - latest < max(timedelta(minutes=15), latest - first)
+
+
 def _arrival_limit(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> Wait | None:
     # Count only verified arrivals. The index range excludes unverified
     # senders (NULL), regardless of how often a peer's identity was claimed.
@@ -275,6 +283,15 @@ class PeerMailStore:
                                             peer_message_id=value.message_id, claimed_date=value.date))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        self.answered(conn, parent, bot)
+        if envelope.quiet:
+            mail_quiet.keep(conn, uid, now)
+            return Decision("stored", row_id=uid, receipt=value.receipt)
+        mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
+        return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
+
+    def answered(self, conn: Connection, parent, bot: str) -> None:
+        """An answer proves that the letter arrived, whatever became of the sending."""
         if parent and parent.route == "outgoing" and parent.from_bot == bot:
             # A reference can survive a restored pre-send snapshot. Only a
             # letter that might have left can be settled by an answer.
@@ -283,11 +300,6 @@ class PeerMailStore:
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.entry_id.in_(select(outbox.c.letter_id).where(target))))
             mail.outbox_end(conn, target, None, taken=True, attempted_at=None)
-        if envelope.quiet:
-            mail_quiet.keep(conn, uid, now)
-            return Decision("stored", row_id=uid, receipt=value.receipt)
-        mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
-        return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
 
     def expire_holds(self) -> int:
         """The local wall clock never expires a delivery decision."""
@@ -574,12 +586,15 @@ class PeerMailStore:
         attempted = datetime.fromisoformat(expiry) - timedelta(days=21)
         return max(accepted, attempted) if accepted else attempted
 
-    def pending(self, limit: int = 20) -> list[tuple[str, Peer]]:
+    def pending(self, limit: int = 20) -> list[tuple[str, Peer, bool]]:
         """The exchange resolves the peer by instance ID only, never by the cached label."""
+        c, scope = outbox.c, asdict(self.binding)
+        last = select(limits.c.expires_at).filter_by(**scope, kind="note").where(limits.c.entry_id == c.letter_id).scalar_subquery()
         with self.store._connection() as conn:
-            rows = conn.execute(select(outbox.c.letter_id, outbox.c.peer_json).filter_by(
-                **asdict(self.binding), state="waiting").order_by(outbox.c.row_id).limit(max(0, limit)))
-            return [(row.letter_id, Peer(**json.loads(row.peer_json))) for row in rows]
+            rows = conn.execute(select(c.letter_id, c.peer_json, c.stranger, c.attempted_at, last.label("last")).filter_by(
+                **scope, state="waiting").order_by(c.row_id).limit(1024)).all()
+        ready = [row for row in rows if not (row.stranger and row.attempted_at and _rests(row))]
+        return [(row.letter_id, Peer(**json.loads(row.peer_json)), bool(row.stranger)) for row in ready[:max(0, limit)]]
 
     def _sending_pair(self, conn: Connection, row, letter, directory: Peer | None = None) -> tuple[str, ...] | None:
         """A retry cannot cross a friendship or substitute a different writing name."""

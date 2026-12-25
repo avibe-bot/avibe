@@ -47,11 +47,12 @@ def expire(conn, now):
 
 def trim(conn):
     """What people nobody here knows can fill of this disk. A blocked friend's letters are not counted."""
-    c = letters.c
+    c, f = letters.c, friends.c
     order = dict(order_by=(c.date.desc(), c.id.desc()))
     kept = select(c.id, func.row_number().over(**order).label("place"), func.sum(c.size_bytes).over(**order).label("size")).join(
         work, work.c.slot == c.id).filter_by(**_LOCAL)
-    junk = c.quiet.is_not(None) & (c.stranger.is_not(None) | (c.quiet != "blocked"))
+    friend = select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.blocked_at.is_not(None)).exists()
+    junk = c.quiet.is_not(None) & ~((c.quiet == "blocked") & c.stranger.is_(None) & friend)
     for box, count, size in ((junk, 500, 100 << 20), (c.quiet.is_(None), 20_000, 500 << 20)):
         rows = kept.where(box).subquery().c
         while ids := list(conn.scalars(select(rows.id).where((rows.place > count) | (rows.size > size)).limit(500))):
@@ -93,7 +94,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
     c, f, b = letters.c, friends.c, work.alias("blocked").c
     box = _STRANGERS if strangers else _JUNK
     columns = [c.id, c.from_addr, c.to_addr, c.to_bot, c.date, c.peer_instance_id, c.quiet, c.stranger,
-               f.nickname, f.display_name, f.entry_id, b.id.label("block_id")]
+               f.nickname, f.display_name, f.entry_id, f.blocked_at, f.state, b.id.label("block_id")]
     if uid is not None:
         columns.extend((c.subject, c.body, work.c.due_at))
     query = _current(book.scope, *columns, box=box).outerjoin(friends, (f.instance_id == c.peer_instance_id) &
@@ -112,7 +113,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
             c.peer_instance_id == row.peer_instance_id, tuple_(c.date, c.id) < (row.date, row.id),
         ).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
         return dict(id=uid, **_sender(row), to=_receiver(row, names), at=row.date, verified=True,
-                    reason=row.stranger if strangers else row.quiet, friend=bool(row.entry_id),
+                    reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
                     first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
                     older=older[0] if older else None, more=older[1] if older else 0,
                     gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())
@@ -120,7 +121,8 @@ def read(conn, book, names, uid=None, *, strangers=False):
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
         reason = row.stranger if strangers else row.quiet
-        blocked = (row.entry_id or row.block_id) if reason == "blocked" else None
+        # A friendship that was only asked for has an entry too, but the block stands beside it.
+        blocked = (row.entry_id if row.blocked_at else row.block_id) if reason == "blocked" else None
         sender = senders.setdefault((row.peer_instance_id, reason), dict(
             id=blocked or row.id, avibe=row.from_addr.removesuffix(mail._SUFFIX).rpartition("@")[2], **_sender(row), to=[],
             letters=0, last=row.date, reason=reason, newest=row.id))
@@ -171,15 +173,23 @@ def befriended(conn, scope, peer, now):
 
 
 def _block_stranger(conn, book, uid, now):
-    from core.mail_friends import _put
+    from core.mail_friends import _friend, _put
 
     c = letters.c
     row = conn.execute(_current(book.scope, c.peer_instance_id, c.from_addr, box=_STRANGERS).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")
-    conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
-    _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
+    friend = _friend(conn, book.scope, row.peer_instance_id)
+    if friend and friend.state in ("friend", "stopped"):
+        # It wrote under an older key and is a friend by now. One Avibe has one block.
+        if not friend.blocked_at:
+            change(conn, book, "block", friend.entry_id)
+    else:
+        if friend and friend.state != "ended":
+            book.remove_in(conn, friend)  # Nobody asks an Avibe he has blocked to be a friend.
+        conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
+        _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
     mine = _current(book.scope, c.id, box=_STRANGERS).where(c.peer_instance_id == row.peer_instance_id)
     conn.execute(letters.update().where(c.id.in_(mine)).values(quiet="blocked"))
 

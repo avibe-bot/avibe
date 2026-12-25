@@ -527,9 +527,9 @@ class Relay:
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj), claim
 
-    def lookup_stranger(self, instance_id: str) -> Peer:
+    def lookup_stranger(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
         """On a budget of its own: checking strangers must not use up what writing to friends needs."""
-        return self.lookup_entry(instance_id=instance_id, action="strangers/lookup")[0]
+        return self.lookup_entry(label=label, instance_id=instance_id, action="strangers/lookup")[0]
 
     def compare_friends(self, state: str, marks: set[Mark]) -> tuple[set[Mark], set[Mark]]:
         _, obj = self._call("friends", dict(state=state, all=[vars(m) for m in sorted(marks)]))

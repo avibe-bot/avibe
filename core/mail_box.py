@@ -184,8 +184,9 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             item = dict(address=row.address.removesuffix(mail._SUFFIX), count=row.n, since=row.since)
             if row.stranger:
                 item["stranger"] = row.stranger
-            ranked.append(((not row.stranger, row.peer_instance_id not in seen), row.number, item))
-            seen.add(row.peer_instance_id)
+            who = row.peer_instance_id, bool(row.stranger)
+            ranked.append(((not row.stranger, who not in seen), row.number, item))
+            seen.add(who)
             result["unread"] += row.n
         result["senders"].extend(_newest(result, ranked))
         result["senders"].sort(key=lambda item: ("stranger" in item, item["since"]))
@@ -277,8 +278,8 @@ def _item(row, state):
     return dict(letter=True, number=row.number, address=row.address.removesuffix(mail._SUFFIX), at=row.date, state=state)
 
 
-def _ordered(result, *, strangers_last=False):
-    result["items"].sort(key=lambda item: (strangers_last and "stranger" in item, item["at"], item["number"]))
+def _ordered(result):
+    result["items"].sort(key=lambda item: (item["at"], item["number"]))
     return result
 
 
@@ -295,12 +296,14 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         return dict(ok=False, code="not_to_you", number=number) if number else _ordered(result)
     selected = {}
     if len(items) < 100 and budget > 0:
-        # A stranger's letter comes only once nothing of anybody known is left.
+        # A stranger's letters come by themselves, once nothing of anybody known is left.
+        known = bool(items)
         page = query.add_columns(c.size_bytes, c.stranger).order_by(
             c.stranger.is_not(None), c.date, numbers.c.number).limit(100 - len(items))
         for row in conn.execute(page).all():
-            if (items or selected) and row.size_bytes > budget:
+            if (items or selected) and row.size_bytes > budget or known and row.stranger:
                 break
+            known = known or not row.stranger
             selected[row.id] = _item(row, "read")
             if row.stranger:
                 selected[row.id]["stranger"] = row.stranger
@@ -329,7 +332,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
         unread = mail.numbered(bot, True).where(mail._telling()).exists()
         conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
-    return _ordered(result, strangers_last=True)
+    return _ordered(result)
 
 
 def withdraw(conn, bot, number, *, address=None):

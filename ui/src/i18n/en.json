@@ -11099,7 +11099,7 @@
         "rowLabel": "Junk",
         "title": "Junk",
         "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
-        "empty": "No quiet letters.",
+        "empty": "No letters here.",
         "filteredEmpty": "No kept letters from this sender.",
         "showAll": "Show all",
         "loadMore": "Load more",
