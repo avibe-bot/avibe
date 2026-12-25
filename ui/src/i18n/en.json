@@ -7279,9 +7279,7 @@
     "forkedSource": "Open source session",
     "scrollToBottom": "Scroll to latest",
     "endings": {
-      "stopped": "Stopped",
-      "unanswered": "Ended without an answer",
-      "failedAtRest": "Broke off with an error after this"
+      "stopped": "Stopped"
     },
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",

@@ -506,9 +506,9 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
 
 
 @pytest.mark.parametrize('topic_between', [False, True])
-@pytest.mark.parametrize('profile_change', [False, True, 'turn_stopped', 'turn_failed_at_rest'])
+@pytest.mark.parametrize('profile_change', [False, True, 'turn_stopped'])
 async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between, profile_change):
-    """Neither a profile notice nor a quiet end answers the question or prevents reclaim after a 502."""
+    """Neither a profile notice nor a Stop answers the question or prevents reclaim after a 502."""
     from core.bots import BotService
     from vibe import internal_client
 

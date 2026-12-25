@@ -227,7 +227,7 @@ export type WorkbenchEventHandlers = {
   // A session's live agent-runtime status changed (idle/running/failed) — the
   // sidebar dot recolors from this without a refetch. Same controller→browser
   // bus as turn.start/turn.end; published only when the value actually moves.
-  onSessionStatus?: (data: { session_id: string; agent_status: 'idle' | 'running' | 'failed'; spoken?: boolean }) => void;
+  onSessionStatus?: (data: { session_id: string; agent_status: 'idle' | 'running' | 'failed' }) => void;
   // The send-while-busy queue for a session changed (enqueue / flush / remove).
   onQueueUpdated?: (data: { session_id: string }) => void;
   // A Task / Watch definition was created, edited, enabled, paused or removed.
@@ -267,10 +267,6 @@ export type WorkbenchMessage = {
   id: string;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
-  /** His message to a partner whose work ended without an answer to it, until one comes; then absent. */
-  unanswered?: boolean;
-  /** When that work ended; the same on every message it left without an answer. */
-  unanswered_at?: string | null;
   scope_id: string | null;
   session_id: string | null;
   platform: string;
@@ -428,8 +424,6 @@ export type SessionRuntimeState = {
   backend?: string;
   recovered_agent_status?: boolean;
   model_recovery?: ModelRecoveryState[];
-  /** The partner has spoken in this room and has begun no step since. Absent: not said. */
-  spoken?: boolean;
 };
 
 export type WorkbenchSessionBootstrap = {

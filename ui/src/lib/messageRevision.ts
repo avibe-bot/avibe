@@ -130,8 +130,7 @@ export function applyMessageUpdateById(
   if (index < 0) return current;
   if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
-  // An answer that has come stays said (`false`): a read begun before it cannot take it back.
-  next[index] = current[index].unanswered && !incoming.unanswered ? { ...incoming, unanswered: false } : incoming;
+  next[index] = incoming;
   return next;
 }
 
@@ -161,17 +160,12 @@ function mergeReconcileMetadata(
 }
 
 /** Fill late-arriving read-side provenance fields onto an existing row without altering other fields,
- *  but for two: a message a partner has received meanwhile waits no longer, and whether it is
- *  without an answer is what the read says. */
+ *  but for one: a message a partner has received meanwhile waits no longer. */
 export function patchReadProvenance(
   held: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
-  const received = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
-  const existing = received.unanswered === false
-    || (Boolean(received.unanswered) === Boolean(incoming.unanswered) && (received.unanswered_at ?? null) === (incoming.unanswered_at ?? null))
-    ? received
-    : { ...received, unanswered: incoming.unanswered ? true : undefined, unanswered_at: incoming.unanswered ? incoming.unanswered_at : undefined };
+  const existing = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||

@@ -7279,9 +7279,7 @@
     "forkedSource": "打开源会话",
     "scrollToBottom": "回到最新",
     "endings": {
-      "stopped": "已停止",
-      "unanswered": "结束了，没有回答",
-      "failedAtRest": "说完这句就出错中断了"
+      "stopped": "已停止"
     },
     "unreadDivider": "未读",
     "unreadDividerLabel": "未读消息",

@@ -4,12 +4,10 @@ import { formatLocalClockTime } from '../../lib/relativeTime';
 
 const LINES = {
   turn_stopped: 'chat.endings.stopped',
-  turn_failed_at_rest: 'chat.endings.failedAtRest',
-  unanswered: 'chat.endings.unanswered',
   failure_continuation: 'chat.source.turnCarry.goesOn',
 } as const;
 
-/** How a piece of work ended or went on, where it did: one quiet centred line with its time, the same
+/** What became of the Session's work, in its main chat: one quiet centred line with its time, the same
  *  for each (ui/design: chat/endings, chat/goes-on). It offers nothing to do, and it is nobody's message. */
 export function QuietLine({ line, at }: { line: string; at?: string | null }) {
   const { t } = useTranslation();
