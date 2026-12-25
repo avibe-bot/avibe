@@ -30,7 +30,11 @@ vi.mock('../../context/WorkbenchProjectsContext', () => ({
     projectsLoaded: tree.projects !== null,
     projectsError: null,
     refreshProjects: vi.fn(),
-    sessionsOf: (): ProjectSessionsState => ({ sessions: null, loading: false, loadingMore: false, cursor: null, error: false, ...tree.state }),
+    sessionsOf: (projectId: string): ProjectSessionsState => (
+      projectId === project.id
+        ? { sessions: null, loading: false, loadingMore: false, cursor: null, error: false, ...tree.state }
+        : { sessions: null, loading: false, loadingMore: false, cursor: null, error: false }
+    ),
     isExpanded: () => true,
     toggleExpanded: vi.fn(),
     loadMore: vi.fn(),

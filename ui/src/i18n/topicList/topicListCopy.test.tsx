@@ -480,6 +480,8 @@ const ALLOWED_SESSION_WORDING: Record<string, string> = {
   // Technical Session ID (explicitly kept unchanged per rule)
   'showPages.detail.session': 'technical Session ID label',
   'chat.missingSessionId': 'URL session id parameter error',
+  // Legacy Projects-list group shown only while the topic-list switch is off
+  'workbench.unscopedSessions.title': 'legacy Not in a Project group title (switch off only)',
 };
 
 const flattenLeaves = (node: Record<string, unknown>, prefix = ''): [string, string][] =>
