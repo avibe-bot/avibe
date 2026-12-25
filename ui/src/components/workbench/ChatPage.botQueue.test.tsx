@@ -427,7 +427,7 @@ describe('a stopped-before-start message in a Bot conversation', () => {
     mount([stoppedMine]);
 
     await screen.findByText('my next step');
-    expect(screen.getByText(/chat\.queue\.stoppedBeforeStart/)).toBeTruthy();
+    expect(screen.getByText(/chat\.queue\.stoppedBeforeStart(?!Hint)/)).toBeTruthy();
     expect(screen.getByText('chat.queue.stoppedBeforeStartHint')).toBeTruthy();
     expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
     expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
@@ -439,6 +439,22 @@ describe('a stopped-before-start message in a Bot conversation', () => {
     await screen.findByText('my next step');
     expect(screen.getByText(/bots\.conversation\.notDelivered/)).toBeTruthy();
     expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
+  });
+
+  it('still explains a hidden hold behind a stopped-before-start row when Hide details is on', async () => {
+    mocks.bot = bot(true);
+    const hiddenHold = {
+      ...watchResult,
+      requires_explicit_retry: true,
+      retry_reason: 'model_supply_refusal',
+    } as WorkbenchMessage;
+    const waitingMine = queued('q4', 'user', 'still waiting');
+    mount([stoppedMine, hiddenHold, waitingMine]);
+
+    await screen.findByText('still waiting');
+    expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+    expect(screen.getByText('chat.queue.retryHintNoModel')).toBeTruthy();
     expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
   });
 });

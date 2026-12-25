@@ -524,8 +524,9 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const { t } = useTranslation();
   if (queue.length === 0) return null;
   // The holds that explain what is drawn: the drawn rows' own, or that of a hidden head they all
-  // wait behind. A hidden hold further back explains nothing drawn. With no row drawn, every hold counts.
-  const head = queue[0];
+  // wait behind. Look past stopped-before-start rows (which hold up nothing behind them) so a
+  // hidden hold behind a stopped row still explains why ordinary messages wait.
+  const head = queue.find((item) => !isStoppedBeforeStart(item)) ?? queue[0];
   const behindHiddenHold = isHeld(head) && !rows.includes(head);
   const explained = rows.length === 0 ? queue : behindHiddenHold ? [head] : rows;
   const held = explained.filter(isHeld);
