@@ -1,0 +1,114 @@
+"""People with an ordinary address in the owner's Contacts, and his two boxes with their mail."""
+import pytest
+
+from tests.test_mail_exchange import homes  # noqa: F401
+from tests.test_mail_friend_settings import _api
+from tests.test_mail_outside import _last, post  # noqa: F401
+from tests.test_mail_strangers import _rows, _send, _wakes, shell  # noqa: F401
+
+
+def _two(homes, action="list", status=200, **data):  # noqa: F811
+    return _api(homes, "Two", action, status, **data)
+
+
+def test_he_adds_whoever_wrote_and_the_next_letter_wakes(homes, post):  # noqa: F811
+    post()
+    post(proof="failed")
+    box = _two(homes, "strangers")
+    sender, = box["senders"]
+    assert (sender["address"], sender["name"], sender["reason"], sender["letters"], sender["outside"]) == (
+        "li@acme.example", "Lee", "outside", 2, dict(proof="failed", known=False))
+    letter = _two(homes, "stranger", id=sender["newest"])
+    assert letter["outside"] == dict(proof="failed", known=False) and letter["files"] == [] and letter["cut"] is False
+    assert _two(homes, "find", address="Li@acme.example") == dict(result="outside", address="Li@acme.example", name="Lee")
+    entry = _two(homes, "add", address="li@acme.example")
+    assert (entry["address"], entry["name"], entry["named"]) == ("li@acme.example", "Lee", False)
+    # What was proven is his now, and wakes. What was not stays where it was.
+    assert [r.stranger for r in _rows(homes, "Two")] == [None, "outside"] and _wakes(homes, "Two") == ["bob"]
+    person, = _two(homes)["outside"]
+    assert (person["proof"], person["with"][0]["bot"], person["with"][0]["letters"]) == ("domain", "bob", 1)
+    assert _two(homes, "find", address="li@acme.example") == dict(result="known", kind="outside", id=entry["id"], name="Lee")
+    assert _two(homes, "add", 409, address="LI@acme.example")["error"] == "already_friend"
+    post()
+    assert _last(homes).stranger is None and _two(homes)["outside"][0]["with"][0]["letters"] == 2
+    read = _two(homes, "read", id=entry["id"], bot="bob")
+    assert (read["mine"], read["friend"]["name"], read["text"][:9], read["more"], read["proof"]) == (False, "Lee", "Hello Bob", 1, "domain")
+    assert _two(homes, "read", id=entry["id"], bot="bob", at=read["older"])["more"] == 0
+
+
+def test_a_known_address_that_is_not_proven_lies_under_his_name(homes, post):  # noqa: F811
+    entry = _two(homes, "add", address="li@acme.example", name="Mr Lee")
+    post(proof="failed", from_name="Somebody else")
+    sender, = _two(homes, "strangers")["senders"]
+    assert (sender["name"], sender["reason"], sender["outside"]) == ("Mr Lee", "outside_posing", dict(proof="failed", known=True))
+    edited = _two(homes, "edit", id=entry["id"], name="", remark="builds things")
+    assert (edited["name"], edited["named"], edited["remark"]) == (None, False, "builds things")
+    _two(homes, "remove", id=entry["id"])
+    assert _two(homes)["outside"] == [] and _two(homes, "remove", 409, id=entry["id"])["error"] == "changed"
+    post()
+    assert _last(homes).stranger == "outside"
+
+
+def test_a_block_means_the_person_and_keeps_the_entry(homes, post):  # noqa: F811
+    entry = _two(homes, "add", address="li@acme.example", name="Lee")
+    post()
+    _two(homes, "block", id=entry["id"])
+    listed = _two(homes)
+    blocked, = listed["blocked"]
+    assert listed["outside"] == [] and (blocked["address"], blocked["name"], blocked["quiet"]) == ("li@acme.example", "Lee", 0)
+    assert _two(homes, "find", address="li+x@acme.example")["kind"] == "blocked"
+    post(**{"from": "li+news@acme.example"})
+    post()
+    assert [r.quiet for r in _rows(homes, "Two")] == [None, "blocked", "blocked"]
+    _two(homes, "unblock", id=blocked["id"])
+    # The contact is there again. What came from beside his address is a stranger's.
+    assert len(_two(homes)["outside"]) == 1
+    assert [(r.quiet, r.stranger) for r in _rows(homes, "Two")] == [(None, None), (None, "outside"), (None, None)]
+
+
+def test_a_stranger_is_blocked_from_his_letter(homes, post):  # noqa: F811
+    post()
+    post(**{"from": "li+news@acme.example"})
+    _two(homes, "block", id=_last(homes).id)
+    assert [r.quiet for r in _rows(homes, "Two")] == ["blocked", "blocked"]
+    box = _two(homes, "quiet")
+    assert box["count"] == 2 and box["senders"][0]["reason"] == "blocked"
+    assert _two(homes, "add", 409, address="li@acme.example")["error"] == "already_friend"
+
+
+def test_not_junk_takes_one_or_all_of_a_sender(homes, shell, post):  # noqa: F811
+    for _ in range(3):
+        post(spam="fail")
+    post(spam="fail", **{"from": "x@other.example"})
+    sender = next(s for s in _two(homes, "quiet")["senders"] if s["address"] == "li@acme.example")
+    assert (sender["reason"], sender["letters"]) == ("spam", 3)
+    _two(homes, "hand_over", id=sender["newest"])
+    assert [r.quiet for r in _rows(homes, "Two")] == ["spam", "spam", None, "spam"] and _wakes(homes, "Two") == ["bob"]
+    assert "1 unread." in shell("Two", "inbox")[1]
+    left = next(s for s in _two(homes, "quiet")["senders"] if s["address"] == "li@acme.example")
+    _two(homes, "hand_over", id=left["newest"], all=True)
+    assert [r.quiet for r in _rows(homes, "Two")] == [None, None, None, "spam"]
+    _two(homes, "hand_over", 422, id=left["newest"], all="yes")
+
+
+def test_strangers_from_avibes_and_from_outside_lie_in_one_box(homes, post):  # noqa: F811
+    _send(homes)
+    post("files")
+    box = _two(homes, "strangers")
+    assert {s["reason"] for s in box["senders"]} == {"avibe", "outside"} and box["count"] == 2
+    letter = _two(homes, "stranger", id=next(s["newest"] for s in box["senders"] if s["reason"] == "outside"))
+    assert letter["files"] == [dict(name="list.pdf", size=300), dict(name=".._.._.ssh_config", size=20), dict(name="list.pdf", size=30)]
+    assert letter["missing"] == [dict(name="big.pdf", size=1200000)] and "path" not in str(letter)
+
+
+def test_without_our_switch_an_ordinary_address_is_none(homes):  # noqa: F811
+    homes.start()
+    assert "outside" not in _two(homes)
+    assert _two(homes, "find", 422, address="li@acme.example")["error"] == "invalid_address"
+
+
+@pytest.mark.parametrize("address", ["main@harbor.avibe.email", "a@b@c.example", "li@acme", "x y@acme.example", "unknown@unknown.invalid", "li@-a.example"])
+def test_what_is_no_ordinary_address(address):
+    from core.mail_people import ordinary
+
+    assert ordinary(address) is None

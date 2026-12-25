@@ -1,0 +1,122 @@
+"""People with an ordinary mail address in his Contacts. He alone puts them there, and nobody is asked or told.
+
+An entry is one address, without case. It holds what he calls them and nothing that came by mail but
+the name a stranger gave himself, which he saw when he added him.
+"""
+from __future__ import annotations
+
+import json
+
+from sqlalchemy import func, select
+
+from core import mail, mail_friends, mail_quiet
+from core.mail import MailError
+from core.mail_outside import NOBODY, domain_address, person
+from storage.models import mail_friend_work as work, mail_letters as letters, mail_peer_refs as refs
+
+KIND = "outside"
+_SOUND = ("domain", "no_rule")  # What a letter of a known address must be to count as his.
+
+
+def ordinary(address: object) -> str | None:
+    """The address as he may have typed it, if it is an ordinary one."""
+    text = address.strip() if isinstance(address, str) else ""
+    return text if text.isascii() and text.lower() != NOBODY and domain_address(text) else None
+
+
+def _sound(scope, address: str):
+    c = letters.c
+    return select(c.id).join(refs, refs.c.row_id == c.id).where(
+        *(refs.c[k] == v for k, v in scope.items()), c.route == "incoming", refs.c.peer_instance_id == person(address),
+        func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(_SOUND))
+
+
+def entry(row, dealings=(), proof=None) -> dict:
+    data = json.loads(row.payload_json)
+    return dict(id=row.id, address=data["address"], name=data.get("nickname") or data.get("name"), named=bool(data.get("nickname")),
+                remark=data.get("remark"), since=row.created_at, proof=proof, last=dealings[0]["last"] if dealings else None,
+                **{"with": list(dealings)})
+
+
+def find(conn, scope, uid: str):
+    return conn.execute(select(work).filter_by(**scope, kind=KIND, id=uid)).first()
+
+
+def known(conn, scope, address: str) -> dict | None:
+    """What the add dialog is told before he presses."""
+    if mail_friends._entry(conn, scope, "blocked", person(address)):
+        row, kind = mail_friends._entry(conn, scope, "blocked", person(address)), "blocked"
+    else:
+        row, kind = mail_friends._entry(conn, scope, KIND, address.lower()), KIND
+    if not row:
+        return None
+    data = json.loads(row.payload_json)
+    return dict(result="known", kind=kind, id=row.id, name=data.get("nickname") or data.get("name"))
+
+
+def add(conn, scope, address: str, now, *, nickname=None, name=None, remark=None) -> dict:
+    slot = address.lower()
+    if mail_friends._entry(conn, scope, "blocked", person(slot)):
+        raise MailError("already_friend", avibe=address, state="blocked")
+    if mail_friends._entry(conn, scope, KIND, slot):
+        raise MailError("already_friend", avibe=address, state="friend")
+    mail_friends._put(conn, scope, KIND, slot, dict(address=address, name=name, nickname=nickname, remark=remark), now)
+    mail_friends.changed(conn)
+    # What he wrote as a stranger, and really wrote, is a known person's from now on, and stays.
+    c = letters.c
+    mine = conn.execute(select(c.id, c.to_bot, c.read_at).where(c.id.in_(_sound(scope, slot)), c.quiet.is_(None), c.stranger.is_not(None))).all()
+    mail_quiet._release(conn, mine, now, befriended=True)
+    return entry(mail_friends._entry(conn, scope, KIND, slot))
+
+
+def given_name(conn, scope, address: str) -> str | None:
+    """What the writer of the newest letter from there calls himself."""
+    c = letters.c
+    return conn.scalar(select(func.json_extract(c.outside, "$.name")).where(c.id.in_(_sound(scope, address))).order_by(c.date.desc(), c.id.desc()).limit(1))
+
+
+def edit(conn, row, data) -> None:
+    payload = json.loads(row.payload_json)
+    if "name" in data:
+        payload["nickname"] = data["name"] or None
+    if "remark" in data:
+        payload["remark"] = data["remark"] or None
+    conn.execute(work.update().where(work.c.id == row.id).values(payload_json=json.dumps(payload, separators=(",", ":"))))
+    mail_friends.changed(conn)
+
+
+def remove(conn, row) -> None:
+    """His letters stay where they are; the next one is a stranger's again."""
+    conn.execute(work.delete().where(work.c.id == row.id))
+    mail_friends.changed(conn)
+
+
+def block(conn, scope, address: str, name: str | None, now) -> None:
+    """The person, whatever stands behind a plus. An entry in Contacts stays, and counts again after the block."""
+    local, _, domain = person(address).rpartition("@")
+    mail_friends._put(conn, scope, "blocked", person(address), dict(label=domain, address=local, name=name), now)
+
+
+def between(scope, address: str, bot: str | None = None):
+    """The letters of the card: known when they came, or let through by him since."""
+    c = letters.c
+    query = _sound(scope, address).where(c.quiet.is_(None), c.stranger.is_(None))
+    return query.where(c.to_bot == bot) if bot else query.where(c.to_bot != "")
+
+
+def listed(conn, scope, names) -> list[dict]:
+    from core.mail_friend_settings import _bot
+
+    rows = conn.execute(select(work).filter_by(**scope, kind=KIND)).all()
+    if not rows:
+        return []
+    shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
+    c, result = letters.c, []
+    for row in rows:
+        if person(row.slot) in shut:
+            continue
+        mine = between(scope, row.slot).with_only_columns(c.to_bot, func.count(), func.max(c.date)).group_by(c.to_bot).order_by(func.max(c.date).desc())
+        dealings = [dict(**_bot(names, bot), letters=count, last=last) for bot, count, last in conn.execute(mine)]
+        newest = _sound(scope, row.slot).with_only_columns(func.json_extract(c.outside, "$.proof")).order_by(c.date.desc(), c.id.desc()).limit(1)
+        result.append(entry(row, dealings, conn.scalar(newest)))
+    return sorted(result, key=lambda item: (item["last"] or "", item["since"]), reverse=True)
