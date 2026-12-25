@@ -457,6 +457,8 @@ struct Shell {
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
     exit_cleanup_started: AtomicBool,
+    restart_started: AtomicBool,
+    restart_in_progress: AtomicBool,
     bootstrap_url: Arc<Mutex<Option<Url>>>,
 }
 
@@ -473,6 +475,8 @@ impl Shell {
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
             exit_cleanup_started: AtomicBool::new(false),
+            restart_started: AtomicBool::new(false),
+            restart_in_progress: AtomicBool::new(false),
             bootstrap_url: Arc::new(Mutex::new(None)),
         }
     }
@@ -1131,11 +1135,15 @@ fn exit_shell(app: &AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             shutdown_computer_use(&app).await;
-            app.exit(0);
+            if !should_suppress_exit_for_restart(&app.state::<Shell>().restart_started) {
+                app.exit(0);
+            }
         });
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64"))))]
-    app.exit(0);
+    if !should_suppress_exit_for_restart(&app.state::<Shell>().restart_started) {
+        app.exit(0);
+    }
 }
 
 fn exit_shell_with_code(app: &AppHandle, code: i32) {
@@ -1154,9 +1162,30 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
     !started.swap(true, Ordering::SeqCst)
 }
 
+fn should_suppress_exit_for_restart(restart_started: &AtomicBool) -> bool {
+    restart_started.load(Ordering::SeqCst)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn claim_macos_restart_flags(
+    restart_started: &AtomicBool,
+    restart_in_progress: &AtomicBool,
+    exit_cleanup_started: &AtomicBool,
+) -> bool {
+    if restart_started.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    restart_in_progress.store(true, Ordering::SeqCst);
+    let _ = exit_cleanup_started.swap(true, Ordering::SeqCst);
+    true
+}
+
 pub(crate) fn is_exiting(app: &AppHandle) -> bool {
-    app.try_state::<Shell>()
-        .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
+    app.try_state::<Shell>().is_some_and(|s| {
+        s.exit_authorized.load(Ordering::SeqCst)
+            || s.exit_cleanup_started.load(Ordering::SeqCst)
+            || s.restart_started.load(Ordering::SeqCst)
+    })
 }
 
 /// Everything the shell does before it ends, however the end is carried out.
@@ -1174,15 +1203,138 @@ pub(crate) async fn shutdown_computer_use(app: &AppHandle) {
     }
 }
 
+/// Upper bound for waiting on Computer Use teardown before relaunching after a
+/// macOS self-update or rollback swap.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_RESTART_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const MACOS_RESTART_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+
+#[cfg(any(target_os = "macos", test))]
+async fn run_macos_restart_steps<ShutdownFut, RelaunchFut>(
+    shutdown_limit: Duration,
+    shutdown: impl FnOnce() -> ShutdownFut,
+    on_shutdown_timeout: impl FnOnce(),
+    release_single_instance: impl FnOnce(),
+    relaunch: impl FnOnce() -> RelaunchFut,
+    on_relaunch_failed: impl FnOnce(&str, Box<dyn FnOnce() + Send>),
+    finish_exit: impl FnOnce() + Send + 'static,
+) where
+    ShutdownFut: std::future::Future<Output = ()>,
+    RelaunchFut: std::future::Future<Output = Result<(), &'static str>>,
+{
+    if tokio::time::timeout(shutdown_limit, shutdown()).await.is_err() {
+        on_shutdown_timeout();
+    }
+    release_single_instance();
+    match relaunch().await {
+        Ok(()) => finish_exit(),
+        Err(reason) => on_relaunch_failed(reason, Box::new(finish_exit)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn finish_macos_restart_exit(app: &AppHandle) {
+    if let Some(shell) = app.try_state::<Shell>() {
+        shell.restart_in_progress.store(false, Ordering::SeqCst);
+    }
+    app.exit(0);
+    // Safety net: if tao's event loop does not unwind promptly after
+    // single-instance and computer-use cleanup already finished, exit cleanly
+    // instead of leaving an unresponsive zombie behind.
+    std::thread::spawn(|| {
+        std::thread::sleep(MACOS_RESTART_EXIT_WATCHDOG);
+        std::process::exit(0);
+    });
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
-    if !claim_exit_cleanup(&app) {
-        return;
+    let bundle = update_install::take_swapped_macos_bundle().or_else(|| update_install::current_macos_bundle().ok());
+    restart_after_computer_use_shutdown_for_bundle(app, bundle);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_after_computer_use_shutdown_for_bundle(app: AppHandle, bundle: Option<std::path::PathBuf>) {
+    {
+        let shell = app.state::<Shell>();
+        if !claim_macos_restart_flags(
+            &shell.restart_started,
+            &shell.restart_in_progress,
+            &shell.exit_cleanup_started,
+        ) {
+            return;
+        }
     }
     authorize_exit(&app);
     tauri::async_runtime::spawn(async move {
-        shutdown_computer_use(&app).await;
-        app.restart();
+        let shutdown_app = app.clone();
+        let timeout_app = app.clone();
+        let release_app = app.clone();
+        let failed_app = app.clone();
+        let exit_app = app.clone();
+        run_macos_restart_steps(
+            MACOS_RESTART_SHUTDOWN_LIMIT,
+            move || async move {
+                shutdown_computer_use(&shutdown_app).await;
+            },
+            || {
+                if let Some(shell) = timeout_app.try_state::<Shell>() {
+                    shell.diagnostics.record(
+                        "update.restart_shutdown_timeout",
+                        &[("limit_s", MACOS_RESTART_SHUTDOWN_LIMIT.as_secs().to_string())],
+                    );
+                }
+            },
+            || {
+                // Unregister the plugin BEFORE removing our socket so our own
+                // RunEvent::Exit never unlinks a successor instance's socket.
+                release_app.remove_plugin("single-instance");
+                tauri_plugin_single_instance::destroy(&release_app);
+            },
+            || async move {
+                let Some(bundle) = bundle else {
+                    return Err(update_install::MacosRelaunchError::MissingBundle.code());
+                };
+                match tokio::task::spawn_blocking(move || update_install::relaunch_macos_bundle(&bundle)).await {
+                    Ok(Ok(outcome)) => {
+                        if let Some(shell) = app.try_state::<Shell>() {
+                            shell
+                                .diagnostics
+                                .record("update.restart", &[("outcome", outcome.code().to_owned())]);
+                        }
+                        Ok(())
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("desktop restart failed: {error:?}");
+                        Err(error.code())
+                    }
+                    Err(_) => Err("relaunch_task_failed"),
+                }
+            },
+            |reason, on_dismiss| {
+                if let Some(shell) = failed_app.try_state::<Shell>() {
+                    shell
+                        .diagnostics
+                        .record("update.restart_failed", &[("reason", reason.to_owned())]);
+                }
+                let catalog = native_catalog_for_locales(sys_locale::get_locales()).updater;
+                let on_dismiss = Mutex::new(Some(on_dismiss));
+                failed_app
+                    .dialog()
+                    .message(catalog.restart_failed)
+                    .title(catalog.title)
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| {
+                        if let Some(done) = on_dismiss.lock().ok().and_then(|mut slot| slot.take()) {
+                            done();
+                        }
+                    });
+            },
+            move || finish_macos_restart_exit(&exit_app),
+        )
+        .await;
     });
 }
 
@@ -3732,7 +3884,9 @@ pub fn run() {
                         if instance_client::replacing_window_exit(app, *code) {
                             api.prevent_exit();
                         } else if let Some(shell) = app.try_state::<Shell>() {
-                            if !shell.exit_authorized.load(Ordering::SeqCst) {
+                            if shell.restart_in_progress.load(Ordering::SeqCst) {
+                                api.prevent_exit();
+                            } else if !shell.exit_authorized.load(Ordering::SeqCst) {
                                 api.prevent_exit();
                                 request_runtime_lifecycle(app.clone(), true);
                             }
@@ -4215,6 +4369,245 @@ mod tests {
         let started = AtomicBool::new(false);
         assert!(claim_exit_cleanup_flag(&started));
         assert!(!claim_exit_cleanup_flag(&started));
+    }
+
+    #[test]
+    fn restart_proceeds_when_exit_cleanup_was_already_claimed_and_suppresses_racing_exit() {
+        let restart_started = AtomicBool::new(false);
+        let restart_in_progress = AtomicBool::new(false);
+        let exit_cleanup_started = AtomicBool::new(true);
+
+        assert!(!should_suppress_exit_for_restart(&restart_started));
+        assert!(
+            claim_macos_restart_flags(&restart_started, &restart_in_progress, &exit_cleanup_started),
+            "post-swap restart must proceed even if exit cleanup was already claimed"
+        );
+        assert!(restart_in_progress.load(Ordering::SeqCst));
+        assert!(should_suppress_exit_for_restart(&restart_started));
+        assert!(
+            !claim_macos_restart_flags(&restart_started, &restart_in_progress, &exit_cleanup_started),
+            "a second restart call must be deduplicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_restart_proceeds_when_computer_use_shutdown_hangs() {
+        assert!(MACOS_RESTART_SHUTDOWN_LIMIT >= Duration::from_secs(3));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let relaunched = Arc::new(AtomicBool::new(false));
+        let notified = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let timed_out_c = timed_out.clone();
+        let released_c = released.clone();
+        let relaunched_c = relaunched.clone();
+        let notified_c = notified.clone();
+        let exited_c = exited.clone();
+        run_macos_restart_steps(
+            Duration::from_millis(25),
+            std::future::pending::<()>,
+            move || timed_out_c.store(true, Ordering::SeqCst),
+            move || released_c.store(true, Ordering::SeqCst),
+            move || async move {
+                relaunched_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move |_, _| notified_c.store(true, Ordering::SeqCst),
+            move || exited_c.store(true, Ordering::SeqCst),
+        )
+        .await;
+
+        assert!(timed_out.load(Ordering::SeqCst));
+        assert!(released.load(Ordering::SeqCst));
+        assert!(relaunched.load(Ordering::SeqCst));
+        assert!(!notified.load(Ordering::SeqCst));
+        assert!(exited.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn restart_failure_notifies_user_before_exiting_and_has_localized_copy() {
+        for locale in ["en-US", "zh-CN"] {
+            let catalog = native_catalog_for_locales([locale.to_owned()]).updater;
+            assert!(
+                !catalog.restart_failed.trim().is_empty(),
+                "restart_failed copy missing for {locale}"
+            );
+        }
+
+        let failed_reason = Arc::new(Mutex::new(None::<String>));
+        let pending_dismiss = Arc::new(Mutex::new(None::<Box<dyn FnOnce() + Send>>));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let reason_c = failed_reason.clone();
+        let dismiss_c = pending_dismiss.clone();
+        let exited_c = exited.clone();
+        run_macos_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            || {},
+            || {},
+            || async { Err("open_timed_out") },
+            move |reason, on_dismiss| {
+                *reason_c.lock().unwrap() = Some(reason.to_owned());
+                *dismiss_c.lock().unwrap() = Some(on_dismiss);
+            },
+            move || exited_c.store(true, Ordering::SeqCst),
+        )
+        .await;
+
+        assert_eq!(failed_reason.lock().unwrap().as_deref(), Some("open_timed_out"));
+        assert!(
+            !exited.load(Ordering::SeqCst),
+            "process must keep the reopen notice visible until dismissed"
+        );
+        let dismiss = pending_dismiss
+            .lock()
+            .unwrap()
+            .take()
+            .expect("failure notice must hold exit callback");
+        dismiss();
+        assert!(exited.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_instance_release_gap_leaves_one_app_and_service_untouched() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        struct SingleInstanceGuard {
+            path: std::path::PathBuf,
+            listener: Option<UnixListener>,
+            exit_hook_registered: bool,
+        }
+
+        impl SingleInstanceGuard {
+            fn claim(path: &std::path::Path, payload: &str) -> Option<Self> {
+                match UnixStream::connect(path) {
+                    Ok(mut stream) => {
+                        let _ = stream.write_all(payload.as_bytes());
+                        None
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        let _ = std::fs::remove_file(path);
+                        let listener = UnixListener::bind(path).expect("bind single-instance socket");
+                        Some(Self {
+                            path: path.to_path_buf(),
+                            listener: Some(listener),
+                            exit_hook_registered: true,
+                        })
+                    }
+                    Err(e) => panic!("unexpected connect error: {e}"),
+                }
+            }
+
+            fn release_for_restart(&mut self, unregister_exit_hook: bool) {
+                if unregister_exit_hook {
+                    self.exit_hook_registered = false;
+                }
+                let _ = self.listener.take();
+                let _ = std::fs::remove_file(&self.path);
+            }
+
+            fn on_run_event_exit(&self) {
+                if self.exit_hook_registered {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("si.sock");
+
+        // 1. Old app A holds the single-instance socket and an active runtime service
+        // (represented by an activity state + stop flag; restart must leave the service untouched).
+        let old_app_a = Arc::new(Mutex::new(
+            SingleInstanceGuard::claim(&sock, "a").expect("A binds socket"),
+        ));
+        let runtime_activity = Arc::new(AtomicU8::new(ACTIVITY_MONITOR));
+        let interloper_handle: Arc<Mutex<Option<std::thread::JoinHandle<Vec<String>>>>> = Arc::new(Mutex::new(None));
+        let launched_c_forwarded = Arc::new(AtomicBool::new(false));
+
+        let old_a_release = old_app_a.clone();
+        let old_a_exit = old_app_a.clone();
+        let sock_release = sock.clone();
+        let sock_relaunch = sock.clone();
+        let interloper_slot = interloper_handle.clone();
+        let c_forwarded = launched_c_forwarded.clone();
+        let activity_check = runtime_activity.clone();
+
+        // 2. Drive the actual restart coordinator: A releases its single-instance lock
+        // (unregistering its RunEvent::Exit hook first), interloper B (second click or
+        // Start at Login) claims the socket right in that gap, A launches C (which forwards
+        // to B and exits), and A finishes RunEvent::Exit without deleting B's live socket.
+        run_macos_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            || panic!("shutdown should not time out"),
+            move || {
+                old_a_release.lock().unwrap().release_for_restart(true);
+                let mut interloper_b =
+                    SingleInstanceGuard::claim(&sock_release, "b").expect("B claims socket in the release gap");
+                let b_listener = interloper_b.listener.take().expect("B listener");
+                *interloper_slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let mut received = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, _) = b_listener.accept().expect("accept forwarded launch");
+                        let mut msg = String::new();
+                        stream.read_to_string(&mut msg).expect("read forwarded payload");
+                        received.push(msg);
+                    }
+                    received
+                }));
+            },
+            move || async move {
+                // C starts from restart, sees B already holds the singleton lock, forwards, and exits.
+                let forwarded = SingleInstanceGuard::claim(&sock_relaunch, "c-from-restart").is_none();
+                c_forwarded.store(forwarded, Ordering::SeqCst);
+                Ok(())
+            },
+            |reason, _| panic!("restart unexpectedly failed: {reason}"),
+            move || {
+                // A finishes RunEvent::Exit without stopping the Runtime or unlinking B's socket.
+                old_a_exit.lock().unwrap().on_run_event_exit();
+                assert_eq!(activity_check.load(Ordering::SeqCst), ACTIVITY_MONITOR);
+            },
+        )
+        .await;
+
+        assert!(launched_c_forwarded.load(Ordering::SeqCst));
+        assert!(sock.exists(), "A's exit must not delete B's live socket");
+
+        // 3. A subsequent launch D still reaches B (proving B's singleton lock survived A's exit)
+        // and the Runtime service was never transitioned to ACTIVITY_STOP.
+        assert!(SingleInstanceGuard::claim(&sock, "d-later").is_none());
+        let received = interloper_handle
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .expect("B accepted both forwarded launches");
+        assert_eq!(received, vec!["c-from-restart", "d-later"]);
+        assert_eq!(runtime_activity.load(Ordering::SeqCst), ACTIVITY_MONITOR);
+
+        // 4. Counter-check: without unregistering A's exit hook before release, A's exit
+        // unlinks B's socket (the exact race our remove_plugin("single-instance") prevents).
+        let sock_bug = dir.path().join("si-bug.sock");
+        let mut buggy_a = SingleInstanceGuard::claim(&sock_bug, "a").unwrap();
+        buggy_a.release_for_restart(false);
+        let _interloper_b2 = SingleInstanceGuard::claim(&sock_bug, "b2").unwrap();
+        buggy_a.on_run_event_exit();
+        assert!(
+            !sock_bug.exists(),
+            "without unregistering the exit hook, old A's exit unlinks B's socket"
+        );
     }
 
     #[test]

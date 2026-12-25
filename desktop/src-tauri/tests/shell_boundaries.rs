@@ -1316,7 +1316,10 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
         "fn restart_after_computer_use_shutdown",
         "fn stop_for_session_end",
         "computer_use::Controller",
-        "app.restart()",
+        "MACOS_RESTART_SHUTDOWN_LIMIT",
+        "remove_plugin(\"single-instance\")",
+        "tauri_plugin_single_instance::destroy",
+        "relaunch_macos_bundle",
     ] {
         assert!(shell.contains(required), "shell cleanup boundary is missing {required}");
     }

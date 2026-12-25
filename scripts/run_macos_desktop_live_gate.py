@@ -33,12 +33,9 @@ UPDATE_SKIPPED_REL = case_d.APP_SUPPORT_REL / "update-skipped.json"
 BOOTSTRAP_LOG_REL = case_d.APP_SUPPORT_REL / "bootstrap.log"
 RUNTIME_TREES_REL = case_d.APP_SUPPORT_REL / "runtime" / "trees.noindex"
 ROLLBACK_BACKUP_NAME = ".avibe-rollback-previous.app"
-# Diagnostic control subset for investigating macOS rollback non-restart: runs the three
-# quarantine variants of way_back_complete (none, approved 00c1, unapproved 0081) plus
-# way_back_launched_service_stopped (with manual recovery probe) inside the 35-minute job
-# budget, omitting the two already-passed refusal rows and quit_during_30s_wait until the
-# product fix lands.
-ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK = True
+# Keep False for the standing gate so every rollback row runs; only temporary
+# diagnostic branches may narrow to way-back rows alone.
+ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK = False
 POST_ROLLED_BACK_HANG_SECONDS = 90.0
 SENTINEL_FILE_REL = Path("state/macgate-sentinel.json")
 _COMP = r"(?:0|[1-9][0-9]{0,3})"
@@ -120,10 +117,11 @@ def _local_request(method: str, path: str, payload: dict[str, Any] | None = None
         conn.close()
 
 
-def _classify_case_cmd(cmd: str, app_bins: set[str]) -> tuple[str, str | None]:
+def _classify_case_cmd(cmd: str, app_bins: set[str], *, env_matched: bool = False) -> tuple[str, str | None]:
     m = re.search(r"trees\.noindex/([^/\s]+)/([^/\s]+)", cmd)
+    is_app_bin = any(b in cmd for b in app_bins) or (env_matched and "/Avibe.app/Contents/MacOS/avibe-desktop" in cmd)
     role = (
-        "desktop_app" if (any(b in cmd for b in app_bins) and "WebKit" not in cmd)
+        "desktop_app" if (is_app_bin and "WebKit" not in cmd)
         else "runtime_ui" if (m and "vibe.ui_server" in cmd and "run_ui_server" in cmd)
         else "runtime_service" if (m and ("service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd)))
         else "other"
@@ -138,9 +136,43 @@ def _sanitize_case_text(text: str, case_root: Path, limit: int = 240) -> str:
     return out[:limit]
 
 
+def _pids_matching_case_env(roots: set[str]) -> set[int]:
+    """Find Avibe desktop PIDs belonging to this isolated row even if macOS ran
+    them outside `<case_root>` (for example from `/private/var/folders/.../AppTranslocation/`).
+    Never returns or logs raw environment strings."""
+    try:
+        cp = subprocess.run(
+            ["/bin/ps", "-axE", "-o", "pid=,command="],
+            env={**os.environ, "LC_ALL": "C"},
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    if cp.returncode != 0:
+        return set()
+    patterns = [
+        re.compile(rf"(?:^|\s)(?:AVIBE_HOME={re.escape(r)}/h/\.avibe|HOME={re.escape(r)}/h)(?:\s|$)")
+        for r in roots
+    ]
+    matched: set[int] = set()
+    for line in cp.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        pid, rest = int(parts[0]), parts[1]
+        if pid == os.getpid() or "/Avibe.app/Contents/MacOS/avibe-desktop" not in rest or "WebKit" in rest:
+            continue
+        if any(pat.search(rest) for pat in patterns):
+            matched.add(pid)
+    return matched
+
+
 def _ps_case(case_root: Path) -> list[dict[str, Any]]:
     roots = {str(case_root), str(case_root.resolve())}
     app_bins = {f"{r}/Applications/Avibe.app/Contents/MacOS/avibe-desktop" for r in roots}
+    env_matched = _pids_matching_case_env(roots)
     out = intel_smoke.command("/bin/ps", "-axo", "pid=,ppid=,pgid=,command=").decode("utf-8", errors="replace")
     rows: list[dict[str, Any]] = []
     for line in out.splitlines():
@@ -148,9 +180,10 @@ def _ps_case(case_root: Path) -> list[dict[str, Any]]:
         if len(parts) < 4 or not all(p.isdigit() for p in parts[:3]):
             continue
         pid, cmd = int(parts[0]), parts[3]
-        if pid == os.getpid() or not any(r in cmd for r in roots):
+        in_env = pid in env_matched
+        if pid == os.getpid() or (not in_env and not any(r in cmd for r in roots)):
             continue
-        role, slot = _classify_case_cmd(cmd, app_bins)
+        role, slot = _classify_case_cmd(cmd, app_bins, env_matched=in_env)
         rows.append({"pid": pid, "role": role, "runtime_slot": slot})
     return rows
 
@@ -158,6 +191,7 @@ def _ps_case(case_root: Path) -> list[dict[str, Any]]:
 def _ps_diag(case_root: Path) -> list[dict[str, Any]]:
     roots = {str(case_root), str(case_root.resolve())}
     app_bins = {f"{r}/Applications/Avibe.app/Contents/MacOS/avibe-desktop" for r in roots}
+    env_matched = _pids_matching_case_env(roots)
     try:
         cp = subprocess.run(
             ["/bin/ps", "-axo", "pid=,ppid=,pgid=,etime=,lstart=,command="],
@@ -175,9 +209,10 @@ def _ps_diag(case_root: Path) -> list[dict[str, Any]]:
         if len(parts) < 10 or not all(p.isdigit() for p in parts[:3]):
             continue
         pid, ppid, etime, lstart, cmd = int(parts[0]), int(parts[1]), parts[3], " ".join(parts[4:9]), parts[9]
-        if pid == os.getpid() or not any(r in cmd for r in roots):
+        in_env = pid in env_matched
+        if pid == os.getpid() or (not in_env and not any(r in cmd for r in roots)):
             continue
-        role, slot = _classify_case_cmd(cmd, app_bins)
+        role, slot = _classify_case_cmd(cmd, app_bins, env_matched=in_env)
         rows.append({
             "pid": pid,
             "ppid": ppid,
@@ -185,6 +220,7 @@ def _ps_diag(case_root: Path) -> list[dict[str, Any]]:
             "lstart": lstart,
             "role": role,
             "runtime_slot": slot,
+            "translocated": "/AppTranslocation/" in cmd,
             "command": _sanitize_case_text(cmd, case_root, 240),
         })
     return rows
@@ -439,7 +475,10 @@ def _extract_signed_app(
         if binary_sha != verified_sha:
             raise GateError("unquarantined_extract_binary_sha256_mismatch", "product_failure")
     else:
-        flag = "00c1" if quarantine_mode == "approved" else "0081"
+        # 01c1 carries both Finder-moved (0x0100, clears App Translocation) and
+        # user-approved (0x0040, clears first-open Gatekeeper prompt), matching a
+        # real user who dragged Avibe.app from the DMG into /Applications and opened it once.
+        flag = "01c1" if quarantine_mode == "approved" else "0081"
         app, binary, manifest = base._verify_extracted_app(dmg, spec.desktop_version, f"{flag};{ts_hex};Safari;", extract_root, None)
         binary_sha = base.sha256_file(binary)
     rid = str(manifest["archive_sha256"])
@@ -597,6 +636,48 @@ _WINDOW_DIAG_OSA = (
     "    end try\n"
     "  end repeat\n"
     "  return diag\n"
+    "end tell\n"
+)
+_DISMISS_RESTART_FAILED_OSA = (
+    "on run argv\n"
+    "  set tPid to (item 1 of argv) as integer\n"
+    '  tell application "System Events"\n'
+    "    set ps to (every process whose unix id is tPid)\n"
+    '    if (count of ps) is 0 then return "gone"\n'
+    "    set p to item 1 of ps\n"
+    "    repeat with w in windows of p\n"
+    '      if exists button "OK" of w then\n'
+    '        click button "OK" of w\n'
+    '        return "clicked_ok_window"\n'
+    "      end if\n"
+    "      repeat with s in sheets of w\n"
+    '        if exists button "OK" of s then\n'
+    '          click button "OK" of s\n'
+    '          return "clicked_ok_sheet"\n'
+    "        end if\n"
+    "      end repeat\n"
+    "    end repeat\n"
+    '    return "not_found"\n'
+    "  end tell\n"
+    "end run\n"
+)
+_DISMISS_GATEKEEPER_CANCEL_OSA = (
+    'tell application "System Events"\n'
+    '  repeat with p in (every process whose name is "CoreServicesUIAgent")\n'
+    "    repeat with w in windows of p\n"
+    "      set hit to false\n"
+    "      try\n"
+    "        repeat with txt in static texts of w\n"
+    '          if (value of txt as text) contains "Avibe" then set hit to true\n'
+    "        end repeat\n"
+    "      end try\n"
+    '      if hit and (exists button "Cancel" of w) then\n'
+    '        click button "Cancel" of w\n'
+    '        return "cancelled_gatekeeper"\n'
+    "      end if\n"
+    "    end repeat\n"
+    "  end repeat\n"
+    '  return "none"\n'
     "end tell\n"
 )
 
@@ -780,14 +861,54 @@ def set_config_setup_port(avibe_home: Path, port: int) -> None:
 
 
 def bootstrap_log_has_rollback_decision(home: Path, decision: str) -> bool:
+    return bootstrap_log_has_event(home, "update.rollback", f'decision="{decision}"')
+
+
+def bootstrap_log_has_event(home: Path, event: str, marker: str) -> bool:
     log_path = home / BOOTSTRAP_LOG_REL
     if not log_path.is_file():
         return False
-    marker = f'decision="{decision}"'
+    needle = f" {event} "
     try:
-        return any(" update.rollback " in line and marker in line for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        return any(needle in line and marker in line for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines())
     except OSError:
         return False
+
+
+def _cleanup_rollback_row(
+    row_name: str,
+    sub_root: Path,
+    home: Path,
+    manifests: list[dict[str, Any]],
+    desktop_env: dict[str, str],
+    owned_pids: set[int],
+    *,
+    dismiss_gatekeeper: bool = False,
+) -> None:
+    try:
+        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
+        _cleanup_case(sub_root, home, manifests, desktop_env, owned_pids)
+        for sig in (15, 9):
+            lingering = [
+                r["pid"]
+                for r in _ps_diag(sub_root)
+                if r["role"] == "other"
+                and r["runtime_slot"] is None
+                and (r["ppid"] in owned_pids or "/usr/bin/open " in r["command"])
+            ]
+            if not lingering:
+                break
+            for pid in lingering:
+                _kill_quiet(pid, sig)
+            time.sleep(0.5)
+        if dismiss_gatekeeper:
+            try:
+                _osascript(_DISMISS_GATEKEEPER_CANCEL_OSA, step=f"{row_name}_dismiss_gatekeeper")
+            except GateError:
+                pass
+    finally:
+        _wait_zero_case_processes(sub_root, f"{row_name}_cleanup")
+        _wait_step(lambda: not intel_smoke.occupied(), 20, f"{row_name}_port_release", sub_root)
 
 
 class _DummyNonAvibeServer:
@@ -1036,6 +1157,10 @@ def _run_rollback_way_back_row(
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
         ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
         owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
+        restored_diag = [r for r in _ps_diag(sub_root) if r["pid"] == restored_pid]
+        restored_translocated = any(bool(r.get("translocated")) for r in restored_diag)
+        if quarantine_mode in {"none", "approved"} and restored_translocated:
+            raise GateError(f"{row_name}_restored_app_unexpectedly_translocated", "product_failure", {"restored_diag": restored_diag})
         if kill_target_service and (ps_after["service"] == ps_before["service"] or ps_after["ui"] == ps_before["ui"]):
             raise GateError(f"{row_name}_reused_pre_update_runtime_pids", "product_failure", {"before": ps_before, "after": ps_after})
         if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
@@ -1048,6 +1173,7 @@ def _run_rollback_way_back_row(
             "saw_target_bundle": saw_target_bundle,
             "target_app_pids": sorted(target_app_pids),
             "restored_app_pid": restored_pid,
+            "restored_app_translocated": restored_translocated,
             "obstacle_path": obstacle_path,
             "killed_target_service_count": len(killed_target_services),
             "service_pid_changed": ps_after["service"] != ps_before["service"],
@@ -1060,10 +1186,106 @@ def _run_rollback_way_back_row(
             "runtime_slots": ps_after["slots"],
         }
     finally:
-        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
-        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
-        _wait_zero_case_processes(sub_root, f"{row_name}_cleanup")
-        _wait_step(lambda: not intel_smoke.occupied(), 20, f"{row_name}_port_release", sub_root)
+        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+
+
+def _run_rollback_unapproved_reopen_notice_row(
+    plan: dict[str, Any],
+    ref: dict[str, Any],
+    sub_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+) -> dict[str, Any]:
+    """Unapproved `0081` quarantine hard case: `/usr/bin/open` blocks on Gatekeeper;
+    Avibe must not bypass macOS's prompt or hang forever, must log `update.restart_failed`,
+    notify the user to reopen Avibe, exit cleanly when dismissed, and allow reopening rc17."""
+    row_name = "way_back_unapproved_reopen_notice"
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = _prepare_env(sub_root)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token, quarantine_mode="unapproved")
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    target_app_pids: set[int] = set()
+    try:
+        proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_pre")
+        ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
+        sentinel = _create_sentinel(avibe_home, f"{prev_spec.tag}-{row_name}")
+        obstacle_path = str(plant_runtime_tree_obstacle(home, str(ref["manifest"]["runtime_version"])))
+        click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
+        deadline, saw_target_bundle, notice_logged = time.monotonic() + 240.0, False, False
+        while time.monotonic() < deadline:
+            rows = _ps_case(sub_root)
+            for row in rows:
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+            ver_now = _bundle_short_version(app_dest)
+            if ver_now == target_spec.desktop_version:
+                saw_target_bundle = True
+                target_app_pids.update(r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"])
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "rolled_back"
+                and ver_now == prev_spec.desktop_version
+                and bootstrap_log_has_rollback_decision(home, "RolledBack")
+                and bootstrap_log_has_event(home, "update.restart_failed", 'reason="open_timed_out"')
+            ):
+                notice_logged = True
+                break
+            time.sleep(1.0)
+        if not notice_logged:
+            diag = _rollback_timeout_diag(sub_root, app_dest, home)
+            raise GateError(
+                f"{row_name}_restart_failed_notice_not_recorded",
+                "product_failure",
+                {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), **diag},
+            )
+        if not saw_target_bundle or not target_app_pids:
+            raise GateError(f"{row_name}_target_bundle_never_observed", "product_failure", {"saw_target_bundle": saw_target_bundle, "target_app_pids": sorted(target_app_pids)})
+        if _select_restored_app_pid(_ps_case(sub_root), ps_before["app"], target_app_pids) is not None:
+            raise GateError(f"{row_name}_bypassed_gatekeeper_prompt", "product_failure", {"process_details": _ps_diag(sub_root)})
+        target_pid = sorted(target_app_pids)[-1]
+        dismiss_deadline, dismiss_method = time.monotonic() + 25.0, ""
+        while time.monotonic() < dismiss_deadline and not dismiss_method:
+            if not base.pid_alive(target_pid):
+                dismiss_method = "already_exited"
+            else:
+                res = _osascript(_DISMISS_RESTART_FAILED_OSA, str(target_pid), step=f"{row_name}_dismiss_notice")
+                if res in {"clicked_ok_window", "clicked_ok_sheet", "gone"}:
+                    dismiss_method = res
+                else:
+                    time.sleep(0.7)
+        if not dismiss_method:
+            raise GateError(f"{row_name}_notice_dialog_not_found", "product_failure", _rollback_timeout_diag(sub_root, app_dest, home))
+        _wait_step(lambda: not base.pid_alive(target_pid), 20.0, f"{row_name}_target_exit_after_ok", sub_root)
+        intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
+        if base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != orig["binary_sha256"]:
+            raise GateError(f"{row_name}_restored_binary_sha256_mismatch", "product_failure")
+        if _read_json(home / UPDATE_SKIPPED_REL) != target_spec.desktop_version:
+            raise GateError(f"{row_name}_target_not_skipped", "product_failure", {"skipped": _read_json(home / UPDATE_SKIPPED_REL)})
+        reopened = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_reopen")
+        cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
+        ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], reopened.pid)
+        owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
+        sentinel_ok = _verify_sentinel(avibe_home, sentinel)
+        return {
+            "row": row_name,
+            "quarantine_mode": "unapproved",
+            "initial_app_quarantine": orig["initial_app_quarantine"],
+            "obstacle_path": obstacle_path,
+            "target_app_pids": sorted(target_app_pids),
+            "notice_dismiss_method": dismiss_method,
+            "reopened_app_pid": reopened.pid,
+            "skipped_version": target_spec.desktop_version,
+            "rollback_record": cleanup_snap["record"],
+            "backup_deleted": not cleanup_snap["backup_exists"],
+            "sentinel_preserved": sentinel_ok,
+            "click_methods": click_methods,
+            "runtime_slots": ps_after["slots"],
+        }
+    finally:
+        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, dismiss_gatekeeper=True)
 
 
 def _run_rollback_refused_db_row(
@@ -1133,10 +1355,7 @@ def _run_rollback_refused_db_row(
             "click_methods": click_methods,
         }
     finally:
-        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
-        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
-        _wait_zero_case_processes(sub_root, "refused_db_cleanup")
-        _wait_step(lambda: not intel_smoke.occupied(), 20, "refused_db_port_release", sub_root)
+        _cleanup_rollback_row("refused_db", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
 def _run_rollback_refused_occupied_row(
@@ -1183,10 +1402,7 @@ def _run_rollback_refused_occupied_row(
                 "click_methods": click_methods,
             }
     finally:
-        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
-        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
-        _wait_zero_case_processes(sub_root, "refused_occ_cleanup")
-        _wait_step(lambda: not intel_smoke.occupied(), 20, "refused_occ_port_release", sub_root)
+        _cleanup_rollback_row("refused_occ", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
 def _run_rollback_quit_during_wait_row(
@@ -1199,7 +1415,7 @@ def _run_rollback_quit_during_wait_row(
 ) -> dict[str, Any]:
     prev_spec, target_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = _prepare_env(sub_root)
-    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token, quarantine_mode="approved")
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     target_app_pids: set[int] = set()
     try:
@@ -1302,10 +1518,7 @@ def _run_rollback_quit_during_wait_row(
             "runtime_slots": ps_after["slots"],
         }
     finally:
-        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
-        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
-        _wait_zero_case_processes(sub_root, "quit_wait_cleanup")
-        _wait_step(lambda: not intel_smoke.occupied(), 20, "quit_wait_port_release", sub_root)
+        _cleanup_rollback_row("quit_wait", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
 def run_rollback(
@@ -1332,8 +1545,8 @@ def run_rollback(
     row_specs: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         ("way_back_complete_no_quarantine", lambda: _run_rollback_way_back_row("way_back_complete_no_quarantine", plan, ref, case_root / "row-way-back-none", dl_dir, token=token, kill_target_service=False, quarantine_mode="none")),
         ("way_back_complete_approved", lambda: _run_rollback_way_back_row("way_back_complete_approved", plan, ref, case_root / "row-way-back-approved", dl_dir, token=token, kill_target_service=False, quarantine_mode="approved")),
-        ("way_back_complete_unapproved", lambda: _run_rollback_way_back_row("way_back_complete_unapproved", plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token, kill_target_service=False, quarantine_mode="unapproved")),
-        ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True, quarantine_mode="unapproved")),
+        ("way_back_unapproved_reopen_notice", lambda: _run_rollback_unapproved_reopen_notice_row(plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token)),
+        ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True, quarantine_mode="none")),
     ]
     if ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK:
         summary["diagnostic_only_way_back"] = True

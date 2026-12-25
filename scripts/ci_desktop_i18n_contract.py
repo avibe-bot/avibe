@@ -184,6 +184,7 @@ RUST_DESKTOP_BOOTSTRAP_STRING_SECTIONS: dict[str, tuple[str, ...]] = {
         "installing",
         "latest",
         "menu",
+        "restartFailed",
         "testChannel",
         "title",
         "upToDate",

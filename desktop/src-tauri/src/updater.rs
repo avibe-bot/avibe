@@ -99,6 +99,8 @@ pub struct Catalog {
     error: String,
     check_failed: String,
     pub(super) install_failed: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) restart_failed: String,
 }
 fn catalog() -> Catalog {
     super::native_catalog_for_locales(sys_locale::get_locales()).updater
