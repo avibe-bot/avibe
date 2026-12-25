@@ -488,7 +488,8 @@ def admission_denial(
 ) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
     # A previous not-written claim consumes the one-shot admission, not the privacy constraint.
-    if (retry_binding(delivery) or {}).get('retry_owner_only'):
+    prior = retry_binding(delivery) or {}
+    if prior.get('retry_owner_only') and not prior.get('carry_wake'):
         from storage import turn_speech
         if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
             return 'retry_not_available'

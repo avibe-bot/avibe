@@ -421,6 +421,38 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
         assert turn_speech.private_retry(conn, again)
 
 
+def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
+    from core.backend_failure_retry import admission_denial
+    from storage import messages_service, turn_speech
+
+    engine, owner, wakes = talk
+    main = 'ses_main'
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, True)
+        letter = store.insert_delivery(conn, delivery_id='letter', session_id=main, priority='p3', state='queued',
+            dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
+                author='harness', source='harness', message_type='harness', text='letter'))
+    send(owner, create(owner, 'main'))
+    tid = start(engine, [letter, wakes[0]])
+    with run_update_event_transaction(engine) as conn:
+        assert len(accept(conn, tid)) == 2
+        store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+            evidence={'output_provenance': {'unprocessed_model_route_failure': True, 'outage_route': ['vibey', 'old']}})
+        notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', author='agent',
+            source='agent', message_type='notify', text='Failed',
+            metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': tid, 'failure_id': 'turn:' + tid})
+    assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, False)
+        carried = store.get_delivery(conn, 'letter~carry')
+        binding = store.failure_retry_binding(carried)
+        assert binding['carry_wake'] and binding['retry_owner_only']
+        assert admission_denial(conn, carried) is None
+    again = start(engine, [carried], tid='letter_after_switch')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+
+
 @pytest.mark.parametrize('outcome,text,kind', [('completed', 'visible', 'result'), ('completed', '', 'error'),
                                                ('failed', 'private failure', 'error')])
 def test_restart_terminal_covers_each_unanswered_room_once(talk, outcome, text, kind):
