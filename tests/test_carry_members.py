@@ -89,6 +89,23 @@ def _fail_turn(conn):
     )
 
 
+def test_retiring_one_replayed_member_keeps_only_its_sibling_with_the_response(engine):
+    from tests.test_agent_transcript import _assistant, _user
+
+    sid = 'ses_authority'
+    with engine.begin() as conn:
+        _batch(conn, ['left request', 'right request'], [[], []])
+    transcript = SQLiteTranscriptStore(engine)
+    asyncio.run(transcript.consume_input(sid, 'left', _user('left request\n\n---\n\nright request')))
+    asyncio.run(transcript.append_response(sid, _assistant('noted'), final=False, turn_id='turn'))
+    with engine.begin() as conn:
+        _fail_turn(conn)
+        assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
+    [request] = [r.message for r in asyncio.run(transcript.load(sid)) if r.kind == 'input']
+    assert request.content[-1].text.endswith('right request')
+    assert 'left request' not in request.content[-1].text
+
+
 def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monkeypatch):
     from sqlalchemy import event
     from storage import carry_projection as carry

@@ -3417,6 +3417,17 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
+def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
+    # A tool call is part of its assistant response. Its result alone may
+    # follow a later steer that the model never saw. Seek the Turn once;
+    # unary + keeps Session-wide indexes out of the max() query.
+    return conn.scalar(text(
+        'SELECT max(context_seq) FROM messages '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND +session_id = :session '
+        "AND +type IN ('assistant','output','result','error')"
+    ), {'turn': turn['id'], 'session': turn['session_id']}) or 0
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3481,6 +3492,7 @@ def carry_accepted_inputs(
     ordinary = (provider_failed and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
+    last_response = None
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3550,6 +3562,18 @@ def carry_accepted_inputs(
             metadata = _json_object(snapshot.get("metadata_json"))
             retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
                         if ordinary and run_ids and depth <= 3 else None)
+            # Keep the request with the response it preceded, even on a real
+            # replay. A shared continuation fact is never the original request.
+            keep_request = False
+            if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
+                    and row['message_id'] and not continues_context(row)):
+                if last_response is None:
+                    last_response = _last_carry_response(conn, turn)
+                if last_response:
+                    seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
+                        messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
+                    ))
+                    keep_request = seq is not None and seq < last_response
             metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -3581,6 +3605,7 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
+                    **({'keep_request': True} if keep_request else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
