@@ -837,7 +837,8 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     return sid
 
 
-def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context) -> dict:
+def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context, by_partner=False) -> dict:
+    """``by_partner``: its partner puts it away, not the user. A partner that names it later is told which."""
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
         raise LookupError("not_found")
@@ -847,8 +848,14 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
             return current
         if current["project_id"] and not project_access_service.is_active_project(conn, current["project_id"]):
             raise RestoreError("project_archived")
-    conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid, agent_sessions.c.visibility == "topic").values(
-        status="archived" if archived else "active", updated_at=_utc_now_iso()))
+    now, c = _utc_now_iso(), agent_sessions.c
+    values = dict(status="archived" if archived else "active", updated_at=now)
+    if archived:  # Put away twice, it keeps the first time.
+        fact = func.json(json.dumps({"by": "partner" if by_partner else "user", "at": now}))
+        values["metadata_json"] = case((c.status == "active", func.json_set(c.metadata_json, "$.archived", fact)), else_=c.metadata_json)
+    else:
+        values["metadata_json"] = func.json_remove(c.metadata_json, "$.archived")
+    conn.execute(update(agent_sessions).where(c.id == sid, c.visibility == "topic").values(values))
     if archived:
         from storage import message_deliveries
         from storage.rooms import person_of

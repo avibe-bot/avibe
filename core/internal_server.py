@@ -151,8 +151,35 @@ def default_socket_path() -> Path:
     return control_ipc.default_unix_socket_path()
 
 
+class _Refusals:
+    """The first refused call is logged at once, all that follow it in one line an hour.
+
+    Without a line nobody can tell whether an older program on this computer was shut out.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.timer: asyncio.TimerHandle | None = None
+        self.last = ""
+
+    def note(self, scope, why: str) -> None:
+        self.count += 1
+        # Never the value it sent. The path is the caller's text.
+        self.last = f"{scope['method']} {scope['path'][:80]!r} with {why}"
+        if self.timer is None:
+            self._log()
+
+    def _log(self) -> None:
+        self.timer = None
+        if self.count:
+            logger.warning("Internal API: refused %d call(s), the last one %s", self.count, self.last)
+            self.count = 0
+            self.timer = asyncio.get_running_loop().call_later(3600, self._log)
+
+
 def _control_auth(instance_id: str, bearer_token: str):
     """Wrap all HTTP routes, including refusals, without buffering streams."""
+    refused = _Refusals()
 
     def middleware(app):
         async def authenticate(scope, receive, send):
@@ -169,6 +196,7 @@ def _control_auth(instance_id: str, bearer_token: str):
                 and credential.isascii()
                 and hmac.compare_digest(credential, bearer_token)
             ):
+                refused.note(scope, "a wrong token" if values else "no token")
                 refusal = JSONResponse(
                     status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
                 )
