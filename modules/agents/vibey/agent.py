@@ -1581,7 +1581,7 @@ class VibeyAgent(BaseAgent):
             # ToolStarted/ToolFinished (or its compatibility trace).
             message = run.responses.get(event.message_id)
             broke_off = message is not None and message.stop_reason in ("error", "aborted") and not message.tool_calls
-            half = broke_off and bool(self._display_source(message, final=False).strip())
+            half = broke_off and bool(self._committed_display(message, final=False).strip())
             if half or not broke_off:
                 await self._release_half(run)
             if message is not None:

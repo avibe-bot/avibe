@@ -49,8 +49,9 @@ def _shown(harness):
     ([_cut('Half.\n<envelope subject="Private', again=False)], ["Half.", "notify"], []),
     ([_cut('<envelope subject="Private', again=False)], ["notify"], []),
     ([_cut("One."), _cut("<sil"), _cut(again=False)], ["One.", "notify"], []),
+    ([_cut("One."), _cut('<envelope closes="Ship?"/>'), _cut(again=False)], ["One.", "notify"], []),
 ], ids=["short", "long", "tried_again", "tried_twice", "last_half", "silent", "ends_silent", "ends_in_envelope",
-        "only_envelope", "cut_name_after_a_half"])
+        "only_envelope", "cut_name_after_a_half", "whole_envelope_after_a_half"])
 async def test_only_the_half_the_turn_ended_on(
     engine, session, tmp_path, published, continuation_policy, scripts, chat, activity,  # noqa: F811
 ):
