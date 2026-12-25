@@ -11,7 +11,7 @@ from storage import message_deliveries as store, messages_service, quota_continu
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _start_topic, accept, create, main_delivery, queue_wake, send, start, status, talk,
+    _start_topic, accept, create, main_delivery, send, start, status, talk,
 )
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quota_continuation import _evidence
@@ -161,36 +161,6 @@ def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, manag
     assert owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).status_code == 200
     assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['first_unread_message_id'] is None
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
-
-
-@pytest.mark.asyncio
-async def test_bound_wake_quota_cut_has_only_the_run_failure_receipt(talk):
-    from types import SimpleNamespace
-    from core.delivery_evidence import DeliveryEvidence
-    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
-
-    engine, owner, _ = talk
-    sid, wake, _, context = await queue_wake(talk)
-    tid = start(engine, [wake], 'wake_cut')
-    with engine.begin() as conn:
-        assert accept(conn, tid)
-    assert _finish(engine, tid)
-    with engine.connect() as conn:
-        assert json.loads(store.get_turn(conn, tid)['terminal_evidence_json'])['ending']['cause'] == 'quota_cut'
-        assert not quota_continuations.pending(conn, 'ses_main')
-    requests = TaskExecutionStore()
-    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
-                                   store=ScheduledTaskStore(), request_store=requests)
-    service.store.load()
-    run = requests.get_run(context.platform_specific['task_execution_id'])
-    notice = {'independent_failure_source': 'ses_main', 'failure_id': tid}
-    for _ in range(2):
-        evidence = DeliveryEvidence()
-        assert await service._emit_failure_notice(run, notice, evidence) and evidence.delivered
-    _, _, failure = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert failure['type'] == 'error' and failure['id'] == evidence.persisted_row['id']
-    assert 'quota_continuation' not in failure['content']
-    assert not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):
