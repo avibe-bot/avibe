@@ -139,6 +139,9 @@ const WORKING_RECONCILE_INTERVAL_MS = 60 * 1000;
 const WORKING_SETTLE_GRACE_MS = 4000;
 const ACTIVITY_RECONCILE_INTERVAL_MS = 10 * 1000;
 
+/** How long the same words, pressed again after an uncertain answer, are the same message. */
+const SAME_SEND_MS = 3 * 60_000;
+
 const emptyRuntimeState = (): SessionRuntimeState => ({
   in_flight: false,
   foreground: 'idle',
@@ -1447,7 +1450,7 @@ export const ChatPage: React.FC = () => {
     afterTranscriptRead: number | null;
   }>());
   /** The last send whose answer did not say whether the server holds it (a 5xx, a lost connection). */
-  const uncertainSendRef = useRef<{ same: string; clientId: string } | null>(null);
+  const uncertainSendRef = useRef<{ same: string; clientId: string; at: number } | null>(null);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3112,11 +3115,6 @@ export const ChatPage: React.FC = () => {
       // server's row takes its place when either the answer below or the stream
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
-      // Unless the last answer left open whether the server holds these very words: then it is the
-      // same message, and the server, which knows its id, does not take it a second time.
-      const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null]);
-      const clientId = uncertainSendRef.current?.same === sameSend ? uncertainSendRef.current.clientId : newClientMessageId();
-      uncertainSendRef.current = null;
       // Held-revision witness: quick-reply taps, hold-to-talk presses, and kept
       // voice sends carry explicit `metadata.held_revision` captured when the
       // user began to answer (voice sends without one — e.g. nothing captured
@@ -3136,6 +3134,17 @@ export const ChatPage: React.FC = () => {
           });
         }
       }
+      // When the last answer left open whether the server holds these very words, this is the same
+      // message, and the server, which knows its id, does not take it a second time. Not once it has
+      // been answered, nor long after: then he says it again.
+      const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null, heldRevision]);
+      const uncertain = uncertainSendRef.current;
+      uncertainSendRef.current = null;
+      const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId) : -1;
+      const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
+      const clientId = uncertain?.same === sameSend && !answered && Date.now() - uncertain.at <= SAME_SEND_MS
+        ? uncertain.clientId
+        : newClientMessageId();
       const baseMetadata = metadata
         ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
         : undefined;
@@ -3262,7 +3271,7 @@ export const ChatPage: React.FC = () => {
         if (!response.ok) {
           // Taken back for certain, the server would refuse that id for good.
           const takenBack = body?.state === 'retired' || body?.dispatch_error === 'dispatch_failed' || body?.dispatch_error === 'internal_unavailable';
-          if (response.status >= 500 && !takenBack) uncertainSendRef.current = { same: sameSend, clientId };
+          if (response.status >= 500 && !takenBack) uncertainSendRef.current = { same: sameSend, clientId, at: Date.now() };
           // The server committed this message but could not confirm its dispatch: it holds it, and
           // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
           if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
@@ -3376,7 +3385,7 @@ export const ChatPage: React.FC = () => {
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
         }
       } catch (err) {
-        uncertainSendRef.current = { same: sameSend, clientId };
+        uncertainSendRef.current = { same: sameSend, clientId, at: Date.now() };
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
         }

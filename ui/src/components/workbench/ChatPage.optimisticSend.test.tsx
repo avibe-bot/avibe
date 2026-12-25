@@ -824,6 +824,30 @@ describe('ChatPage optimistic send', () => {
       expect(second).not.toBe(first);
     });
 
+    it('are a new message once the first has been answered', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      // It had arrived after all, and the Agent has answered it. Now he says it again.
+      act(() => mocks.events!.onMessageNew(serverRow(first.post)));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Anything else?', { created_at: '2030-01-01T00:00:00Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('are a new message long after', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000);
+      const second = send('ok');
+      clock.mockRestore();
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
     it('are a new message once other words were sent, or when they have changed', async () => {
       const [first, second] = await sentWith(answered(500), 'did it arrive? hello?');
       expect(second).not.toBe(first);
