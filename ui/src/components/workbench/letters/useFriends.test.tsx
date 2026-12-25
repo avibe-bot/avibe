@@ -827,7 +827,7 @@ describe('useFriends', () => {
       await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
       await flushMicrotasks(8);
     });
-    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' } });
+    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' }, timedOut: true });
     expect(await withdrawPromise).toEqual({ ok: true });
     expect(postCalls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
     expect(getCount).toBeGreaterThan(baseGets);
@@ -908,5 +908,132 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     expect(result.current.isPending('req_1')).toBe(false);
+  });
+
+  it('supports second-reading find, add with name, edit, request block, and unblock', async () => {
+    const server = createFakeFriendsServer({
+      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      sameOwnerByAvibe: { studio2: true, harbor: false, mystery: null },
+      unknownAvibes: ['nowhere'],
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. findFriend returns found (with same_owner true/false/null), known, self, and refusals.
+    expect(await result.current.findFriend('qa@studio2')).toEqual({
+      ok: true,
+      data: { result: 'found', avibe: 'studio2', same_owner: true },
+    });
+    expect(await result.current.findFriend('qa@mystery')).toEqual({
+      ok: true,
+      data: { result: 'found', avibe: 'mystery', same_owner: null },
+    });
+    expect(await result.current.findFriend('ops@harbor')).toEqual({
+      ok: true,
+      data: { result: 'known', kind: 'friend', id: 'fr_existing_1', name: null },
+    });
+    expect(await result.current.findFriend('main@studio')).toEqual({
+      ok: true,
+      data: { result: 'self' },
+    });
+    expect(await result.current.findFriend('hi@nowhere')).toEqual({
+      ok: false,
+      refusal: { error: 'unknown_avibe' },
+    });
+
+    server.setOwnMailboxOpen(false);
+    expect(await result.current.findFriend('qa@studio2')).toEqual({
+      ok: false,
+      refusal: { error: 'no_own_mailbox' },
+    });
+    server.setOwnMailboxOpen(true);
+
+    // 2. editFriend updates name and remark, and empty clears them.
+    const edited = await act(() =>
+      result.current.editFriend({ id: 'fr_existing_1', name: 'Harbor Ops', remark: 'On-call' }),
+    );
+    expect(edited.ok).toBe(true);
+    expect(result.current.friends[0]).toMatchObject({
+      name: 'Harbor Ops',
+      named: true,
+      remark: 'On-call',
+    });
+
+    // 3. block request moves it to blocked[], then unblock removes it.
+    const blocked = await act(() =>
+      result.current.answerRequest({ id: 'req_1', answer: 'block' }),
+    );
+    expect(blocked.ok).toBe(true);
+    expect(result.current.requests.some((r) => r.id === 'req_1')).toBe(false);
+    expect(result.current.blocked).toHaveLength(1);
+    const blockedId = result.current.blocked[0].id;
+    expect(await result.current.findFriend('books@nimbus')).toEqual({
+      ok: true,
+      data: { result: 'known', kind: 'blocked', id: blockedId, name: 'Nimbus Billing' },
+    });
+
+    const unblocked = await act(() => result.current.unblockFriend(blockedId));
+    expect(unblocked).toEqual({ ok: true });
+    expect(result.current.blocked).toHaveLength(0);
+  });
+
+  it('preserves existing with/last history when edit responds without history and follow-up GET fails (#10)', async () => {
+    const server = createFakeFriendsServer({
+      initial: {
+        friends: [
+          {
+            id: 'fr_hist',
+            avibe: 'harbor',
+            address: 'qa@harbor',
+            name: 'Harbor QA',
+            named: true,
+            remark: null,
+            since: '2026-12-10T09:00:00Z',
+            key_since: '2026-12-10',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
+            last: '2026-12-24T14:55:00Z',
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends/edit') {
+        const res = (await server.handleRequest(path, init))!;
+        const body = (await res.json()) as Record<string, unknown>;
+        // Simulate real server `core/mail_friend_settings.py:118-119`: edit omits history.
+        return new Response(JSON.stringify({ ...body, with: [], last: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.friends[0].with).toHaveLength(1);
+
+    // Make the post-edit background refresh fail with `later` so only the optimistic merge survives.
+    server.setRefusal('list', { error: 'later' });
+    const edited = await act(() =>
+      result.current.editFriend({ id: 'fr_hist', name: 'Harbor Release QA', remark: 'Checked' }),
+    );
+    expect(edited.ok).toBe(true);
+    expect(result.current.friends[0]).toMatchObject({
+      name: 'Harbor Release QA',
+      last: '2026-12-24T14:55:00Z',
+      with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
+    });
   });
 });

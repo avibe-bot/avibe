@@ -19,6 +19,7 @@ from core.services.dispatch import TurnDispatchOutcome
 from core.native_dispatch_phase import (
     DISPATCH_PHASE_ATTEMPTING,
     DISPATCH_PHASE_PREWRITE,
+    claim_prewrite_stop_receipt,
     mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
     prewrite_user_stop_requested,
@@ -3986,13 +3987,25 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
 
 
 @pytest.mark.anyio
-async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(managers):
-    """MESSAGE-DELIVERY-022: a claimed input with no write must not disappear on Stop."""
+@pytest.mark.parametrize("person_stop", [True, False])
+async def test_cancel_without_runtime_resumes_only_eligible_input(managers, person_stop):
+    """MESSAGE-DELIVERY-022: Stop skips this input and starts the next, not a Session pause."""
     manager, _, engine, _, starts = managers
     first = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="please check"), context=_context())
+    if person_stop:
+        later = await manager.deliver(DeliveryRequest(
+            session_id="ses_fsm", priority="p3", content="next question",
+        ), context=_context())
+        assert _row(engine, later.delivery_id)["state"] == "queued"
     manager._active_identity = lambda *_: None
-    assert (await manager.cancel("ses_fsm"))["reason"] == "runtime_gone"
+    assert (await manager.cancel("ses_fsm", person_stop=person_stop))["reason"] == "runtime_gone"
     row = _row(engine, first.delivery_id)
+    if person_stop:
+        assert row["state"] == "retired"
+        successor = _row(engine, later.delivery_id)
+        assert successor["state"] == "claimed"
+        assert starts == [(first.turn_id, "please check"), (successor["turn_id"], "next question")]
+        return
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert row["turn_id"] != first.turn_id
     assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
@@ -4055,9 +4068,9 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert _row(engine, older.delivery_id)["state"] == "queued"
 
 
-@pytest.mark.parametrize("source", ["user", "harness"])
-def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source) -> None:
-    """MESSAGE-DELIVERY-022: Stop ends this dispatch; only the person's input starts again."""
+@pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
+def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source, person_stop) -> None:
+    """MESSAGE-DELIVERY-022: a person's Stop never replays the unwritten input."""
 
     manager, _other, engine, _engine_b, starts = managers
     capture_successor = manager._run
@@ -4072,7 +4085,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         settle_agent_runs_without_result=settle_runs,
     )
     dispatch_entered = asyncio.Event()
-    stop_intent_seen: list[bool] = []
+    stop_intent_seen: list[tuple[bool, bool | None]] = []
 
     async def blocked_prewrite_dispatch(_controller, dispatch_context, *_args, **_kwargs):
         dispatch_evidence = set_dispatch_phase(
@@ -4083,9 +4096,9 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            stop_intent_seen.append(
-                prewrite_user_stop_requested(dispatch_context)
-            )
+            stop_intent_seen.append((
+                prewrite_user_stop_requested(dispatch_context), claim_prewrite_stop_receipt(dispatch_context),
+            ))
             # OpenCode absorbs cancellation after cleaning up its inner request
             # task, so lock that adapter behavior into the shared Stop contract.
             return TurnDispatchOutcome(
@@ -4115,7 +4128,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         manager._run = capture_successor
         if source == "harness":
             manager.in_flight["ses_fsm"].context.platform_specific["task_execution_id"] = "run-stop-prewrite"
-        stopped = await manager.cancel("ses_fsm")
+        stopped = await manager.cancel("ses_fsm", person_stop=person_stop)
         return stopped, str(admitted.turn_id), str(admitted.delivery_id)
 
     stopped, turn_id, delivery_id = asyncio.run(run())
@@ -4129,7 +4142,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert "ses_fsm" not in manager.in_flight
     manager.controller.command_handler.handle_stop.assert_not_awaited()
     manager.controller.emit_agent_message.assert_not_awaited()
-    assert stop_intent_seen == [True]
+    assert stop_intent_seen == [(True, person_stop)]
     assert settle_calls == ([(["run-stop-prewrite"], SETTLED_BY_STOPPED)] if source == "harness" else [])
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
@@ -4137,11 +4150,12 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert turn["state"] == "terminal"
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == SETTLED_BY_STOPPED
-    if source == "user":
+    if source == "user" and not person_stop:
         successor = _row(engine, delivery_id)
         assert (successor["state"], successor["priority"]) == ("claimed", "p1")
         assert starts == [(successor["turn_id"], "stop before native write")]
         return
+    assert not starts
     retired = _row(engine, delivery_id)
     assert retired["state"] == "retired"
     history = json.loads(retired["delivery_history_json"])["events"]
@@ -7876,6 +7890,68 @@ def test_recovery_binds_scheduled_head_from_delivery_provenance(managers) -> Non
     assert binding == ("agent-scheduled", "scheduled", "claude")
 
 
+@pytest.mark.parametrize("backend", ["vibey", "codex"])
+def test_run_route_follows_the_accepted_turn_including_a_later_steer(managers, backend):
+    from sqlalchemy import event
+
+    manager, _, engine, _, starts = managers
+    now = "2026-08-01T00:00:01Z"
+    plans = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def explain(_conn, cursor, statement, params, *_):
+        if statement.startswith("UPDATE agent_runs SET model="):
+            plans.extend(r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, params))
+
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).values(agent_backend=backend, agent_variant=backend))
+    for rid in ("first", "second", "later"):
+        _insert_queued_delivery_with_run(engine, delivery_id=delivery_store.new_delivery_id(), text=rid,
+                                         now=now, run_id=rid, trigger="agent_run")
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).values(model="old", reasoning_effort="high"))
+    assert asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    turn_id = starts[0][0]
+    context = _context()
+    effort = "medium" if backend == "vibey" else None
+    route = {"model": "chosen", "reasoning_effort": effort}
+    context.platform_specific["turn_token"] = turn_id
+    context.platform_specific["vibey_execution" if backend == "vibey" else "run_route"] = route
+    plans.clear()
+    manager.on_native_start(context, backend=backend, runtime_key="key", runtime_turn_id="runtime")
+    assert any("SEARCH agent_runs USING INDEX uq_agent_runs_delivery" in plan for plan in plans), plans
+    with engine.begin() as conn:
+        assert conn.execute(select(agent_runs.c.model, agent_runs.c.reasoning_effort)).all() == [("chosen", effort)] * 3
+        conn.execute(update(agent_sessions).values(model="next", reasoning_effort="medium"))
+    did = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(engine, delivery_id=did, text="steer", now=now, run_id="steer", trigger="agent_run")
+    with engine.begin() as conn:
+        row = delivery_store.get_delivery(conn, did)
+        delivery_store.open_steer_attempt_batch(conn, deliveries=[row], turn_id=turn_id,
+                                                expected_native_turn_id="native", attempt_id="steer-attempt")
+        assert delivery_store.materialize_steer_acceptance(conn, leader_delivery_id=did,
+            expected_attempt_id="steer-attempt", turn_id=turn_id, evidence={})
+        assert conn.execute(select(agent_runs.c.model, agent_runs.c.reasoning_effort).where(
+            agent_runs.c.id == "steer")).one() == ("chosen", effort)
+
+
+def test_optional_run_route_write_cannot_lose_a_task_input(managers):
+    manager, _, engine, _, starts = managers
+    did = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(engine, delivery_id=did, text="task", now="2026-08-01T00:00:01Z",
+                                     run_id="task", trigger="scheduled")
+    assert asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER no_stamp BEFORE UPDATE OF model ON agent_runs "
+                             "BEGIN SELECT RAISE(ABORT, 'failed attribution'); END")
+    context = _context()
+    context.platform_specific.update(turn_token=starts[0][0], run_route={"model": "chosen"})
+    manager.on_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+    assert _row(engine, did)["state"] == "accepted"
+    with engine.connect() as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.id == did)) == "task"
+
+
 def test_fifo_claim_starts_head_whose_agent_run_is_still_queued(
     managers,
 ) -> None:
@@ -10399,6 +10475,108 @@ def test_send_now_does_not_partially_steer_unavailable_attachments(managers, tmp
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize('poll,settle_error,live', [(True, False, False), (False, False, False),
+                                                    (False, True, False), (False, False, True)])
+async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll, settle_error, live, caplog):
+    """A crash between archive commit and Stop must not strand a lost start."""
+    from core.controller import Controller
+    from storage.models import runtime_records
+
+    first, restarted, engine, _, starts = managers
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_fsm').values(
+            agent_backend='opencode', agent_name='opencode', agent_variant='opencode', native_session_id='oc-old',
+        ))
+    admitted = await first.deliver(DeliveryRequest(session_id='ses_fsm', priority='p3', content='old'), context=_context())
+    with engine.begin() as conn:
+        turn = delivery_store.get_turn(conn, admitted.turn_id)
+        assert turn['backend'] == 'opencode'
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+        if poll:
+            conn.execute(runtime_records.insert().values(
+                id='poll', record_type='active_poll', record_key='oc-old', payload_json='{}', created_at='2026', updated_at='2026',
+            ))
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    controller._recover_vibey_agent_runtime_state = AsyncMock()
+    controller.scheduled_task_service = SimpleNamespace(recover_processing_requests=lambda: None)
+    controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock())
+    controller._delivery_recovery_complete = asyncio.Event()
+    if live:
+        restarted._active_identity = lambda backend, sid, turn_id: (turn_id, 'runtime-id')
+    if settle_error:
+        restarted.fail_restored_backend_turn_async = AsyncMock(side_effect=RuntimeError('settle failed'))
+    await controller._recover_runtime_owners()
+    assert controller._delivery_recovery_complete.is_set()
+    if settle_error:
+        assert 'settle failed' in caplog.text
+    with engine.begin() as conn:
+        if poll or settle_error or live:
+            with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
+                workbench_sessions_service.restore_session(conn, 'ses_fsm')
+        else:
+            assert workbench_sessions_service.restore_session(conn, 'ses_fsm')['status'] == 'active'
+            assert delivery_store.get_delivery(conn, admitted.delivery_id)['state'] == 'retired'
+    assert [text for _, text in starts] == ['old']
+
+
+_DURABLE_RECOVERY_BACKENDS = {"vibey", "claude", "codex", "antigravity"}
+
+
+@pytest.mark.parametrize("backend", sorted(_DURABLE_RECOVERY_BACKENDS))
+async def test_archive_orphan_scan_leaves_durable_recovery_owners_alone(managers, backend):
+    from core.controller import Controller
+    from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
+
+    assert _NON_RESTORABLE_RUNTIME_BACKENDS == _DURABLE_RECOVERY_BACKENDS
+    first, restarted, engine, _, _ = managers
+    turn_id, _ = await _activate(first)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(backend=backend))
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    await controller._settle_archived_orphans()
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, turn_id)['state'] == 'active'
+
+
+async def test_terminal_turn_with_uncertain_steer_still_blocks_restore(managers):
+    manager, _, engine, _, _ = managers
+    turn, _ = await _activate(manager)
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN, reason='evidence_unavailable'))
+    result = await manager.deliver(DeliveryRequest(session_id='ses_fsm', priority='p1', content='unknown'), context=_context())
+    with engine.begin() as conn:
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    manager._terminalize_durable_turn(turn, 'canceled', settled_by='stopped')
+    with engine.begin() as conn:
+        assert delivery_store.active_turn(conn, 'ses_fsm') is None
+        assert delivery_store.get_delivery(conn, result.delivery_id)['state'] == 'reconciling_steer'
+        with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
+            workbench_sessions_service.restore_session(conn, 'ses_fsm')
+
+
+async def test_late_completion_cannot_stop_the_restored_chat(managers):
+    manager, _, engine, _, starts = managers
+    old, old_context = await _activate(manager)
+    queued = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="obsolete"), context=_context())
+    with engine.begin() as conn:
+        archived = workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
+    assert archived["archive_turn_id"] == old
+    assert _row(engine, queued.delivery_id)["state"] == "retired"
+    manager._terminalize_durable_turn(old, "canceled", settled_by="stopped")
+    with engine.begin() as conn:
+        workbench_sessions_service.restore_session(conn, "ses_fsm")
+    new, _ = await _activate(manager, text="new request")
+    assert manager.on_native_terminal(old_context, outcome="completed") is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm")["id"] == new
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+    assert [text for _, text in starts] == ["primary", "new request"]
+
+
 def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers) -> None:
     first, restarted, engine, _engine_b, starts = managers
 
@@ -10415,6 +10593,8 @@ def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers)
     )
     with engine.begin() as conn:
         workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
     assert _row(engine, str(admitted.delivery_id))["state"] == "claimed"
     restarted._active_identity = lambda _b, _s, logical: (logical, f"native-{logical}")
     asyncio.run(restarted.recover_durable_delivery_state())

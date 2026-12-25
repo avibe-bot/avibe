@@ -343,6 +343,17 @@ def bots_update(handle):
     return jsonify({"ok": True, "bot": bot.to_payload()})
 
 
+def bots_removal_preview(handle):
+    from core.bots import BotService
+
+    try:
+        with BotService() as service:
+            counts = service.removal_preview(handle, authorization_context=_ui_server()._bot_owner_context())
+        return jsonify({"ok": True, "counts": counts})
+    except Exception as exc:
+        return _bot_error_response(exc)
+
+
 def bots_remove(handle):
     from core.bots import BotService
 
@@ -352,7 +363,8 @@ def bots_remove(handle):
             bot = service.remove_bot(handle, authorization_context=context)
     except Exception as exc:
         return _bot_error_response(exc)
-    return jsonify({"ok": True, "removed": bot.handle, "agent_name": bot.agent.name, "session_id": bot.session_id})
+    return jsonify({"ok": True, "removed": bot.handle, "agent_name": bot.agent.name,
+                    "session_id": bot.session_id, "counts": bot.removal_counts})
 
 
 async def bots_avatar_upload(handle: str, starlette_request: FastAPIRequest):
@@ -416,6 +428,7 @@ def register_agents_bots_routes(app) -> None:
     app.route("/api/bots/set", methods=["POST"])(bots_set)
     app.route("/api/bots/handle-suggestion", methods=["POST"])(bots_handle_suggestion)
     app.route("/api/bots/<handle>", methods=["PATCH"])(bots_update)
+    app.route("/api/bots/<handle>/remove-preview", methods=["GET"])(bots_removal_preview)
     app.route("/api/bots/<handle>", methods=["DELETE"])(bots_remove)
     app.put("/api/bots/{handle}/avatar", include_in_schema=False)(bots_avatar_upload)
     app.route("/api/bots/<handle>/avatar", methods=["GET"])(bots_avatar)

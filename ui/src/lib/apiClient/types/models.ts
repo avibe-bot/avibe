@@ -510,3 +510,27 @@ export type OpencodeMutationResult = {
     catalog?: OpencodeProviderListResult | null;
   };
 };
+
+// GET /api/models/bots (branch feat/bot-supply contract).
+export type ModelBotState = 'ok' | 'waiting' | 'interrupted' | 'none';
+
+export type ModelBotSourceRef = {
+  id: string;
+  display_name: string;
+};
+
+export type ModelBotStatus = {
+  handle: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  state: ModelBotState;
+  retry_at: string | null;
+  reason: string | null;
+  action_source: ModelBotSourceRef | null;
+  current_source: ModelBotSourceRef | null;
+  usual: boolean | null;
+};
+
+export type ModelBotsReadResult =
+  | { available: true; bots: ModelBotStatus[] }
+  | { available: false };

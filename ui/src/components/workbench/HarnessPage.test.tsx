@@ -314,6 +314,10 @@ describe('runTypeLabel / runStatusLabel', () => {
     expect(runTypeLabel('hook_send', key)).toBe('harness.runType.hook_send');
     expect(runTypeLabel(null, key)).toBe('harness.runType.unknown');
     expect(runStatusLabel('canceled', key)).toBe('harness.runStatus.canceled');
+    // Ended is not succeeded: only a command that returned 0 has said so.
+    expect(runStatusLabel('succeeded', key)).toBe('harness.runStatus.succeeded');
+    expect(runStatusLabel('succeeded', key, 0)).toBe('harness.commandSucceeded');
+    expect(runStatusLabel('succeeded', key, 3)).toBe('harness.runStatus.succeeded');
   });
 
   it('shows an unknown value rather than blanking it out', () => {

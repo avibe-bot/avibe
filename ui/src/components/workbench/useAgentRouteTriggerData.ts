@@ -9,9 +9,16 @@ import {
   useRememberedEffortMenus,
   useRememberedFastModel,
   useRememberedModelLabel,
+  type FastModelState,
 } from '../../lib/modelLabelMemory';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { agentDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
+
+export const deriveFastToggleState = (speed: SessionSpeed, fastState: FastModelState) => {
+  const fastOn = speed === 'fast';
+  const fastOffered = fastState === 'offered';
+  return { fastOn, fastOffered, fastActive: fastOn && fastOffered, fastUnconfirmed: fastOn && fastState === 'unconfirmed' };
+};
 
 // The route fields the picker reads. A subset of WorkbenchSession (chat) and of
 // WorkbenchSessionCreate (the create flow), so both can pass their object directly.
@@ -133,17 +140,17 @@ export function useAgentRouteTriggerData({
   const currentEffort = displayValue.reasoning_effort;
   const currentModelLabel = useRememberedModelLabel(backend, currentModel) ?? currentModel;
   const fastControls = compact && Boolean(onSpeedChange);
-  const fastOn = speed === 'fast';
   const effectiveModel = currentModel || displayedAgent?.model || null;
   const rememberedEffortMenus = useRememberedEffortMenus(
     backend,
     Boolean(backend && effectiveModel && currentEffort),
   );
   const displayedEffort = displayEffortForMenu(currentEffort, effectiveModel, rememberedEffortMenus);
-  const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (fastOn || open));
-  const fastOffered = fastState === 'offered';
-  const fastActive = fastControls && fastOn && fastOffered;
-  const fastUnconfirmed = fastControls && fastOn && fastState === 'unconfirmed';
+  const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (speed === 'fast' || open));
+  const { fastOn, fastOffered, fastActive: rawFastActive, fastUnconfirmed: rawFastUnconfirmed } =
+    deriveFastToggleState(speed, fastState);
+  const fastActive = fastControls && rawFastActive;
+  const fastUnconfirmed = fastControls && rawFastUnconfirmed;
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
   const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;

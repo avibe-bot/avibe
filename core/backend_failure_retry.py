@@ -17,7 +17,7 @@ from sqlalchemy.engine import Connection
 from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputSender, admit_input
 from storage import message_deliveries as deliveries, messages_service
-from storage.delivery_states import policy_for
+from storage.delivery_states import DELIVERY_STATES, policy_for
 from storage.message_deliveries import (
     FAILURE_RETRY_HISTORY_KIND,
     failure_retry_binding as retry_binding,
@@ -77,6 +77,17 @@ def _notice(conn: Connection, session_id: str, notice_id: str) -> dict[str, Any]
         raise RetryUnavailable("retry_not_available")
     assert notice is not None
     return notice
+
+
+def _private_retry(conn, notice):
+    from storage import turn_speech
+
+    meta = notice['metadata']
+    if meta.get('retry_owner_only') or turn_speech.private_retry(conn, meta['turn_id']):
+        if turn_speech.snapshot(conn, notice['session_id'], 'vibey') == '{}':
+            raise RetryUnavailable('retry_not_available')
+        return True
+    return False
 
 
 def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, Any]]:
@@ -229,19 +240,34 @@ def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: 
         raise RetryUnavailable("retry_acceptance_unknown")
     # A reserved/unknown input is just as important as an active Turn: it may
     # already have an owner on its way to admission.
+    c = message_deliveries.c
+    live = [state for state in DELIVERY_STATES if policy_for(state).ordering != "terminal"]
     pending = conn.execute(
-        select(message_deliveries.c.id, message_deliveries.c.state, message_deliveries.c.delivery_history_json)
-        .where(message_deliveries.c.session_id == session_id)
-        .where(message_deliveries.c.id.not_in(exclude_ids))
-        .where(message_deliveries.c.state.not_in(("accepted", "retired")))
-    ).all()
-    # Inputs parked behind a failing model wait for exactly this: the next start.
-    if any(
-        policy_for(row.state).ordering != "terminal"
-        and not deliveries.waiting_for_external_input(dict(row._mapping))
-        for row in pending
-    ):
-        raise RetryUnavailable("retry_pending_input")
+        select(c.id, c.state, c.delivery_history_json, c.priority, c.submitted_at)
+        .where(c.session_id == session_id, c.state.in_(live))
+    ).mappings().all()
+
+    # Only an unwritten retry keeps its place. Check the entire retained prefix
+    # both on the press and at admission; later queued inputs wait for that head.
+    def position(row):
+        return row["priority"] != "p1", row["submitted_at"], row["id"]
+
+    last = None
+    if turn["terminal_outcome"] == "not_written":
+        # A sibling removed from the queue meanwhile is terminal, not another owner.
+        retained = [row for row in pending if row["id"] in exclude_ids]
+        if (not retained or any(row["state"] != "queued" for row in retained)
+                or deliveries.active_turn(conn, session_id)):
+            raise RetryUnavailable("retry_pending_input")
+        last = max(map(position, retained))
+    for row in pending:
+        if row["id"] in exclude_ids:
+            continue
+        if last and position(row) > last and deliveries.failure_retry_state(row) == "queued":
+            continue
+        # Inputs parked behind a failing model wait for exactly this: the next start.
+        if row["state"] != "queued" or not deliveries.waiting_for_external_input(row):
+            raise RetryUnavailable("retry_pending_input")
     return turn
 
 
@@ -384,6 +410,7 @@ def reserve_retry(
     envelope: InputEnvelope,
     language: str = "en",
     allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
+    authorization=None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
 
@@ -391,6 +418,11 @@ def reserve_retry(
     is admitted through the input admission entry with its binding as the event.
     """
     notice = _notice(conn, session_id, notice_id)
+    from storage.project_access_service import partner_topic_owner
+
+    private = _private_retry(conn, notice)
+    if private and not partner_topic_owner(authorization):
+        raise RetryUnavailable('retry_not_available')
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
         if allow_retained_input is not None:
@@ -417,6 +449,8 @@ def reserve_retry(
         "source_turn_id": turn["id"],
         "delivery_ids": [row["id"] for row in original] or [delivery_id],
     }
+    if private:
+        binding['retry_owner_only'] = True
     if carried:
         # The Delivery is already admitted. This is a wake, not a new owner.
         binding["carry_wake"] = True
@@ -450,14 +484,21 @@ def reserve_retry(
 
 
 def admission_denial(
-    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None,
+    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None, backend="vibey",
 ) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
+    # A previous not-written claim consumes the one-shot admission, not the privacy constraint.
+    prior = retry_binding(delivery) or {}
+    if prior.get('retry_owner_only') and not prior.get('carry_wake'):
+        from storage import turn_speech
+        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+            return 'retry_not_available'
     binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None
     try:
         notice = _notice(conn, delivery["session_id"], binding["notice_id"])
+        _private_retry(conn, notice)
         if notice["metadata"]["turn_id"] != binding["source_turn_id"]:
             raise RetryUnavailable("retry_stale")
         if (notice["content"].get("failure_retry") or {}).get("delivery_id") not in binding["delivery_ids"]:

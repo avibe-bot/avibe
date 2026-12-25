@@ -200,6 +200,7 @@ class OpenAIChatAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -655,7 +656,6 @@ class OpenAIChatAdapter(ProviderAdapter):
                 translate=translate,
                 successful_wires=request.successful_wires,
                 stream_requests=request.stream_requests,
-                on_upload=request.on_upload,
             )
             del wire, prepared, transformed_messages, loaded_images
             try:

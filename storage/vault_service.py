@@ -11367,6 +11367,10 @@ def retire_legacy_provision_requests(conn: Connection) -> None:
 
 
 def expire_session_requests(conn: Connection, session_id: str, *, reason: str = "request-expired-session-archived") -> int:
+    pending = select(vault_requests.c.id, vault_requests.c.requester, vault_requests.c.delivery).where(vault_requests.c.callback_status == "pending")
+    ids = [row.id for row in conn.execute(pending) if _request_session_id(dict(row._mapping)) == session_id]
+    if ids:
+        conn.execute(vault_requests.update().where(vault_requests.c.id.in_(ids)).values(callback_status="skipped"))
     rows = [
         dict(row)
         for row in conn.execute(
@@ -11379,7 +11383,7 @@ def expire_session_requests(conn: Connection, session_id: str, *, reason: str = 
     ]
     if not rows:
         return 0
-    return _expire_pending_request_rows(conn, rows, reason=reason, delivery_extra={"session_id": session_id})
+    return _expire_pending_request_rows(conn, rows, reason=reason, delivery_extra={"session_id": session_id}, callback_status="skipped")
 
 
 def expire_grants(conn: Connection, *, cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE) -> int:

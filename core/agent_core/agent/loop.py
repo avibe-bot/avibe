@@ -335,10 +335,10 @@ def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None
     if effort not in levels:
         return None
     endpoint = request.endpoint
-    original = sent_effort(endpoint.protocol, endpoint.model_id, effort)
+    original = sent_effort(endpoint.protocol, endpoint.model_id, effort, google_subscription=endpoint.google_subscription)
     for level in reversed(levels[:levels.index(effort)]):
         if level in selected.capabilities.reasoning_efforts:
-            wire = sent_effort(endpoint.protocol, endpoint.model_id, level)
+            wire = sent_effort(endpoint.protocol, endpoint.model_id, level, google_subscription=endpoint.google_subscription)
             if wire and wire != original:
                 return level
     return None
@@ -421,6 +421,7 @@ class Agent:
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
+        speaks_by_send: bool = False,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -434,6 +435,7 @@ class Agent:
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
         self._discard_blank_final = discard_blank_final
+        self._speaks_by_send = speaks_by_send
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -1061,6 +1063,7 @@ class Agent:
         """Build without copying history. Budget-only requests can borrow; hooks and providers need owned messages."""
         self._check_model_route(selected)
         capabilities = selected.capabilities
+        effort = capabilities.effort_aliases.get(self.reasoning_effort or "", self.reasoning_effort)
         tools = dict(self._run_tools if self._run_tools is not None else self._tools)
         request = ModelRequest(
             endpoint=clone_endpoint(selected.endpoint),
@@ -1069,11 +1072,11 @@ class Agent:
             tools=tuple(clone_tool_spec(tool.spec) for tool in tools.values()),
             max_tokens=output_tokens(capabilities, self.max_tokens) if max_tokens is None else max_tokens,
             reasoning_effort=(
-                self.reasoning_effort
-                if capabilities.supports_reasoning is True and self.reasoning_effort in capabilities.reasoning_efforts
+                effort if capabilities.supports_reasoning is True and effort in capabilities.reasoning_efforts
                 else None
             ),
             supports_images=capabilities.supports_images is True,
+            speaks_by_send=self._speaks_by_send,
         )
         return request, tools
 
@@ -1196,12 +1199,6 @@ class Agent:
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
-                upload_size = None
-                if purpose == "conversation" and (capture := getattr(self.models, "capture_request", None)):
-                    hooks = capture(request, self._rows[-1].context_seq if self._rows else 0, self._carry_projection)
-                    if hooks:
-                        uploaded, upload_size = hooks
-                        request = replace(request, on_upload=uploaded)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1234,8 +1231,6 @@ class Agent:
                         if request.stream_requests:
                             cache['stream_requests'] = request.stream_requests
                         self._cache_tracker.finish(cache, served, rows=self._rows)
-                        if upload_size is not None and cache.get('input_tokens'):
-                            upload_size(cache['input_tokens'])
                         if served is not None and served.usage is not None:
                             self.cache_causes, self._cache_fork = (), False
                     self._attempts.append(
@@ -1557,7 +1552,7 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = has_reply(message)
+                    replied = self._speaks_by_send or has_reply(message)
                     # A tool_use stop with only thinking or whitespace has no call to execute.
                     blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
                     response, final = await self._commit_model_message(
@@ -1947,7 +1942,20 @@ class Agent:
             self._ctx.cancel,
             on_progress=progress,
         )
-        execution = asyncio.create_task(self._scope.call(lambda: tool.execute(call.arguments, ctx)))
+        async def execute():
+            from core.speech_route import ENV, shell_call
+
+            ctx.env.pop(ENV, None)
+            if (instance and getattr(self, '_speaks_by_send', False) and call.name in ('bash', 'powershell')):
+                from dataclasses import replace
+
+                if (call.arguments or {}).get('watch') is True:
+                    return await tool.execute(call.arguments, replace(ctx, env={**ctx.env, ENV: ''}))
+                with shell_call(ctx.env, self._ctx.turn_id, instance) as env:
+                    return await tool.execute(call.arguments, replace(ctx, env=env))
+            return await tool.execute(call.arguments, ctx)
+
+        execution = asyncio.create_task(self._scope.call(execute))
         update = None
         try:
             while not execution.done() or not updates.empty():
@@ -2600,6 +2608,7 @@ class Agent:
             scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
             window=window,
             trimmed=bool(skip_units),
+            speaks_by_send=self._speaks_by_send,
         )
 
         def check(message: AssistantMessage, files: Files, final: bool) -> Optional[str]:

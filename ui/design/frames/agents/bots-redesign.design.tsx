@@ -68,6 +68,24 @@ const modelMenus: Record<string, unknown> = {
     models: ['claude-opus-5-5', 'claude-sonnet-5-5'],
     reasoning_options: { 'claude-opus-5-5': efforts('low', 'medium', 'high', 'max'), 'claude-sonnet-5-5': efforts('low', 'medium', 'high') },
   },
+  '/api/config': { platform: 'slack', platforms: { enabled: ['slack'] }, slack: { has_bot_token: true } },
+  ...Object.fromEntries(
+    demoBots.map((bot) => [
+      `/api/bots/${bot.handle}/card`,
+      {
+        ok: true,
+        card: {
+          handle: bot.handle,
+          session_id: bot.session_id,
+          directory: `/Users/lin/.avibe/bots/${bot.handle}`,
+          rooms: { groups: bot.handle === 'cso' ? 2 : 0, direct: bot.handle === 'cso' ? 1 : 0 },
+          running_count: 0,
+          wait_count: 0,
+          waits: [],
+        },
+      },
+    ]),
+  ),
 };
 
 const team: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, api: modelMenus };
@@ -221,7 +239,7 @@ const designFrames = frames([
     height: 900,
     status: 'shipped',
     route: '/agents',
-    fixtures: team,
+    fixtures: { ...team, api: { ...modelMenus, '/api/bots/cso/remove-preview': { ok: true, counts: { tasks: 12, watches: 3, stopped_commands: 1, groups: 2, direct: 1, topics: 3 } } } },
     render: desktop(
       <>
         {page({ selectedName: 'cso', detail: panel(full('cso')) })}

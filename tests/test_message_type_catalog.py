@@ -103,9 +103,11 @@ def test_transcript_types_match_current_constant() -> None:
     assert messages_service.TRANSCRIPT_TYPES == expected
 
 
-def test_searchable_types_match_current_default_query() -> None:
+@pytest.mark.parametrize('owner', [False, True])
+def test_searchable_types_match_current_default_query(owner) -> None:
     from sqlalchemy import create_engine, event
     from storage.models import metadata
+    from vibe.authorization import instance_owner_context
 
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
@@ -118,13 +120,15 @@ def test_searchable_types_match_current_default_query() -> None:
     event.listen(engine, "before_execute", capture)
     try:
         with engine.connect() as connection:
-            messages_service.search_messages(connection, query="catalog-probe")
+            messages_service.search_messages(connection, query="catalog-probe",
+                                              authorization_context=instance_owner_context() if owner else None)
     finally:
         engine.dispose()
 
     expected = ("user", "harness", "annotation", "output", "result", "vault", "interim")
     assert types_with("searchable") == expected
-    assert _message_type_sequences(statements[-1]) == {expected}
+    # Without owner authority the same query also excludes marked private triggers.
+    assert _message_type_sequences(statements[-1]) == ({expected} if owner else {expected, ('harness', 'annotation')})
 
 
 def test_inbox_activity_types_match_current_constant() -> None:
@@ -172,12 +176,15 @@ def test_unread_types_match_current_queries(query: Any) -> None:
     assert types_with("unread") == expected
     # Session counts have two disjoint notice probes: workspace notices
     # and a Bot's first quota ending. Neither makes notify a catalog unread.
+    # They read as the arms of one statement; look into each arm by itself.
+    arms = [arm for statement in connection.statements for arm in getattr(statement, "selects", (statement,))]
     bound = [
-        value for statement in connection.statements
-        for key, value in statement.compile().params.items() if key.startswith("type_")
+        value for arm in arms
+        for key, value in arm.compile().params.items() if key.startswith("type_")
     ]
     if query is messages_service.unread_counts_by_session:
-        workspace, bot = connection.statements[-2:]
+        assert len(connection.statements) == 1
+        workspace, bot = arms[-2:]
         assert "$.quota_bot_ending" in bot.compile().params.values()
         assert "$.quota_bot_ending" not in workspace.compile().params.values()
         assert tuple(bound) == expected + ("notify", "notify")

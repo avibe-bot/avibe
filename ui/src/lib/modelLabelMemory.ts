@@ -267,14 +267,17 @@ export function rememberFastModels(backend: string, models: FastModels): void {
 }
 
 /** Read a backend's fast-tier answer again now, as after a fast turn whose
- *  response may have confirmed or contradicted it. */
+ *  response may have confirmed or contradicted it. A null Hub answer leaves
+ *  any previously remembered good answer untouched. */
 export function refreshFastModels(api: ApiContextType, backend: string): void {
   if (!backend) return;
   fastReadThisLoad.add(backend);
   void import('./backendModels')
     .then(({ fetchBackendFastModels }) => fetchBackendFastModels(api, backend))
     .then(
-      (models) => rememberFastModels(backend, models),
+      (models) => {
+        if (models !== null) rememberFastModels(backend, models);
+      },
       () => undefined,
     );
 }
@@ -283,6 +286,12 @@ const subscribeFast = (listener: () => void) => {
   fastListeners.add(listener);
   return () => fastListeners.delete(listener);
 };
+
+/** True once Model Hub has answered for `backend` (either in this load or storage). */
+export function useFastModelsKnown(backend: string): boolean {
+  const getKnown = () => Boolean(backend && currentFast()[backend] !== undefined);
+  return useSyncExternalStore(subscribeFast, getKnown, getKnown);
+}
 
 /** Where `model` stands on its vendor's fast tier as far as this browser knows;
  *  when `wanted`, reads the backend's answer again once per page load. */

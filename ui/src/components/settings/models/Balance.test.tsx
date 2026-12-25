@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
 import { DirectBalance, NoBalance, RelayBalance } from './Balance';
-import { formatMoney, keyExpiry, limitLeftPct, resetClock } from './balanceProjection';
+import { formatMoney, keyExpiry, limitLeftPct, resetClock, tightestLimit } from './balanceProjection';
 import { BalancePage } from './BalancePage';
 import { modelsApi } from './modelsApi';
 import { readyRegion } from './regionRead';
@@ -73,6 +73,14 @@ describe('balance projection', () => {
     expect(limitLeftPct({ ...limit, limit: null, used_pct: null }, NOW)).toBeNull();
   });
 
+  it('of several used-up limits the last to come back counts, and one without a time is the last', () => {
+    const spent = (period: '5h' | '7d' | '30d', resets_at: string | null) => ({ period, limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at });
+    const [soon, later, unknown] = [spent('5h', at(60)), spent('7d', at(600)), spent('30d', null)];
+    const said = (...limits: BalanceSource['limits']) => tightestLimit(key({ limits }), NOW)?.period;
+    expect([said(soon, later), said(later, soon)]).toEqual(['7d', '7d']);
+    expect([said(soon, unknown), said(unknown, soon)]).toEqual(['30d', '30d']);
+  });
+
   it('names a reset by the clock: today, tomorrow, a weekday, then a date', () => {
     const local = (day: number, hour: number) => new Date(2026, 11, day, hour, 30).getTime();
     const say = (day: number, hour: number) => resetClock(local(day, hour), local(21, 9), 'zh', (time) => `明天 ${time}`);
@@ -120,10 +128,11 @@ describe('RelayBalance', () => {
   it('a read that failed keeps the figure with its age, and the button asks again', async () => {
     const { read } = showRelay(relay({
       state: 'stale', error_key: 'models.balance.error.unavailable', fetched_at: at(-180),
-      balances: [wallet({ state: 'stale' })], sources: [key({ state: 'stale', error_key: 'models.balance.error.unavailable' })],
+      balances: [wallet({ state: 'stale', fetched_at: at(-180) })],
+      sources: [key({ state: 'stale', error_key: 'models.balance.error.unavailable', fetched_at: at(-180) })],
     }));
-    expect(screen.getByText('没查到余额，下面是 3 小时前的数字。')).toBeTruthy();
-    expect(screen.getByText('$128.40')).toBeTruthy();
+    // The amount stays in the sentence, in the words of the row that leads here.
+    expect(screen.getByText('余额 $128.40，3 小时前的数字。')).toBeTruthy();
     expect(screen.getByText('没查到，还是 3 小时前的数字')).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
     expect(read.refresh).toHaveBeenCalledTimes(1);
@@ -147,15 +156,22 @@ describe('RelayBalance', () => {
     expect(screen.getByRole('status').textContent).toBe('暂时查不到还剩多少');
     // Nor do its limits: each key kept from before says how old it is.
     expect(screen.getAllByText(/^没查到，还是/).map((line) => line.textContent)).toEqual(['没查到，还是 2 小时前的数字']);
-    expect(screen.getByText('没查到余额，下面是 3 天前的数字。')).toBeTruthy();
-    expect(screen.getByText('3 天前读的')).toBeTruthy();
-    expect(screen.getByText('$128.40')).toBeTruthy();
+    expect(screen.getByText('余额 $128.40，3 天前的数字。')).toBeTruthy();
+    expect(screen.queryByText('3 天前读的')).toBeNull();
+    expect(screen.getByText('Key B 的密钥')).toBeTruthy();
     const refused = screen.getByRole('button', { name: /Key A/ });
-    expect(within(refused).getByText('供应商拒绝了这把密钥')).toBeTruthy();
+    expect(within(refused).getByText('这把密钥被拒绝了')).toBeTruthy();
     expect(within(refused).queryByText('今天 $6.00')).toBeNull();
     // A limit whose reset has passed says that, not the amount it had before.
     expect(screen.getByText('已重置，等待刷新')).toBeTruthy();
     expect(read.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('an old wallet beside a fresh one is a row with its age, and not in the sentence', () => {
+    showRelay(relay({ balances: [wallet(), wallet({ amount: 42, state: 'stale', fetched_at: at(-3 * 24 * 60), source_ids: ['src_b'] })] }));
+    expect(screen.getByText('余额 $128.40，约够 9 天。')).toBeTruthy();
+    expect(screen.getByText('3 天前读的')).toBeTruthy();
+    expect(screen.getByText('$42.00')).toBeTruthy();
   });
 
   it('a relay whose only key is refused says so beside its old figures', () => {
@@ -163,7 +179,14 @@ describe('RelayBalance', () => {
       state: 'stale', error_key: 'models.balance.error.refused', balances: [wallet({ state: 'stale' })],
       sources: [key({ state: 'stale', error_key: 'models.balance.error.refused' })],
     }));
-    expect(screen.getByText('供应商拒绝了这把密钥')).toBeTruthy();
+    expect(screen.getByText('这把密钥被拒绝了')).toBeTruthy();
+  });
+
+  it('a relay that refused every key at the first read says which on the rows, not in the head', () => {
+    const no = { state: 'error', error_key: 'models.balance.error.refused', fetched_at: null, basis: null } as const;
+    showRelay(relay({ ...no, balances: [], sources: [key(no), key({ ...no, source_id: 'src_b', display_name: 'Key B' })] } as Partial<BalanceAccount>));
+    expect(screen.getByText('暂时查不到还剩多少')).toBeTruthy();
+    expect(screen.getAllByText('这把密钥被拒绝了')).toHaveLength(2);
   });
 
   it('a relay that tells neither a balance nor a limit says only that', () => {
@@ -189,7 +212,7 @@ describe('RelayBalance', () => {
     expect(screen.getAllByRole('meter')).toHaveLength(1);
     expect(screen.getByText('不限，已用 $55.50')).toBeTruthy();
     expect(screen.getByText('不过期')).toBeTruthy();
-    expect(within(screen.getByRole('button', { name: /Key B/ })).getByText('供应商拒绝了这把密钥')).toBeTruthy();
+    expect(within(screen.getByRole('button', { name: /Key B/ })).getByText('这把密钥被拒绝了')).toBeTruthy();
   });
 });
 
@@ -245,16 +268,54 @@ describe('a balance on its own page', () => {
     });
     const fresh = showDirect(plan());
     expect(screen.getByText('62% 剩余')).toBeTruthy();
+    // Under the name stands the limit that ends first; a plan's windows are the plan's, not the key's.
+    expect(screen.getByText('每周 已用完。')).toBeTruthy();
+    expect(screen.getByText('套餐')).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
     expect(screen.getByRole('status').textContent).toBe('5 小时 62% 剩余、每周 已用完');
     fresh.unmount();
     const refused = { state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-180) } as const;
     const { container } = showDirect(plan(refused, refused));
     await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
-    expect(screen.getByRole('status').textContent).toBe('供应商拒绝了这把密钥');
+    expect(screen.getByRole('status').textContent).toBe('这把密钥被拒绝了');
     expect(screen.getAllByText('没查到，还是 3 小时前的数字')).toHaveLength(1);
     await screen.findByText('近 30 天用了');
     expect(container.textContent).not.toMatch(/余额|中转站/);
+  });
+
+  it('a cap of the key is the key\'s, and says when it is reset', async () => {
+    const capped = key({ basis: 'key_limit', limits: [{ period: '1d', limit: 100, used: 25, remaining: 75, used_pct: 25, resets_at: at(60) }] });
+    showDirect(direct({ host: 'openrouter.ai', display_name: 'OpenRouter', balances: [], sources: [capped] }));
+    const clock = resetClock(NOW + 60 * 60_000, NOW, 'zh', (time) => `明天 ${time}`);
+    expect(screen.getByText(`每天 75% 剩余，${clock} 重置。`)).toBeTruthy();
+    expect(screen.getByText('这把密钥')).toBeTruthy();
+    await screen.findByText('近 30 天用了');
+  });
+
+  it('a used-up limit and one without a cap read as part of the sentence, in English too', async () => {
+    await i18n.changeLanguage('en');
+    showDirect(direct({ balances: [], sources: [key({ basis: 'key_limit', limits: [
+      { period: '7d', limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at: null },
+      { period: 'total', limit: null, used: 25.5, remaining: null, used_pct: null, resets_at: null },
+    ] })] }));
+    expect(screen.getByText('Weekly used up.')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Ask again' }));
+    expect(screen.getByRole('status').textContent).toBe('Weekly used up, Total limit unlimited, $25.50 used');
+    await screen.findByText('Used in 30 days');
+    await i18n.changeLanguage('zh');
+  });
+
+  it('a provider that answers with nothing says so, and one without any cap leaves the line out', async () => {
+    const nothing = showDirect(direct({ balances: [], sources: [key()] }));
+    expect(screen.getByText('Avibe 查不到这个供应商的余额。')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
+    expect(screen.getByRole('status').textContent).toBe('Avibe 查不到这个供应商的余额。');
+    nothing.unmount();
+    const { container } = showDirect(direct({ balances: [], sources: [key({ basis: 'key_limit', limits: [
+      { period: 'total', limit: null, used: 25.5, remaining: null, used_pct: null, resets_at: null },
+    ] })] }));
+    expect(container.querySelector('header p')).toBeNull();
+    await screen.findByText('近 30 天用了');
   });
 
   it('an empty second currency is left out', async () => {

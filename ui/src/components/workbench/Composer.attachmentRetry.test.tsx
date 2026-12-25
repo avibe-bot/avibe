@@ -160,36 +160,21 @@ describe('Composer draft retry', () => {
   });
 });
 
-describe('Composer Stop activation', () => {
-  it('MESSAGE-DELIVERY-025 blocks a send click burst from the new Stop control', async () => {
-    vi.useFakeTimers();
-    const onStop = vi.fn();
-
+describe('Composer while a Turn runs', () => {
+  it('MESSAGE-DELIVERY-025 keeps its one send button: a burst of clicks sends once and stops nothing', () => {
+    const onSend = vi.fn();
     const Harness = () => {
       const [busy, setBusy] = useState(false);
-      return (
-        <Composer
-          busy={busy}
-          onSend={() => {
-            setBusy(true);
-          }}
-          onStop={onStop}
-        />
-      );
+      return <Composer busy={busy} onSend={(text) => { onSend(text); setBusy(true); }} />;
     };
-
     render(providers(<Harness />));
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'start' } });
-    fireEvent.click(screen.getByLabelText(en.chat.compose.send));
-    const stop = screen.getByLabelText(en.chat.compose.stop) as HTMLButtonElement;
-
-    expect(stop.disabled).toBe(true);
-    fireEvent.click(stop);
-    expect(onStop).not.toHaveBeenCalled();
-
-    await act(async () => vi.advanceTimersByTime(400));
-    expect(stop.disabled).toBe(false);
-    fireEvent.click(stop);
-    expect(onStop).toHaveBeenCalledTimes(1);
+    const send = screen.getByLabelText(en.chat.compose.send) as HTMLButtonElement;
+    fireEvent.click(send);
+    // The same button, in the same place, which now says that a message waits.
+    expect(screen.getByLabelText(en.chat.compose.queueSend)).toBe(send);
+    expect(send.disabled).toBe(true);
+    fireEvent.click(send);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('start');
   });
 });

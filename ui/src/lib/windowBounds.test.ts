@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { clampToLayer, resizeBounds, EDGE_KEEP, TITLE_KEEP, MIN_H, MIN_W } from './windowBounds';
+import { clampToLayer, fitNewWindow, resizeBounds, EDGE_KEEP, TITLE_KEEP, MIN_H, MIN_W } from './windowBounds';
 
 // Geometry behind the windowing fixes: a window's grabbable titlebar must stay
 // reachable no matter how it is moved (drag), resized, or how the layer shrinks.
@@ -83,5 +83,29 @@ describe('resizeBounds + clampToLayer (north/west edge past the minimum size)', 
     const out = resizeBounds(start, 'se', -5000, -5000);
     expect(out.width).toBe(MIN_W);
     expect(out.height).toBe(MIN_H);
+  });
+});
+
+describe('fitNewWindow', () => {
+  const asked = { x: 264, y: 32, width: 1040, height: 720 };
+
+  it('keeps the size its app asks for where there is room', () => {
+    expect(fitNewWindow(asked, 1440, 900)).toEqual(asked);
+  });
+
+  it('opens smaller, clear of the sidebar, where the right edge or the bottom would be cut', () => {
+    expect(fitNewWindow(asked, 1280, 800)).toEqual({ ...asked, width: 1000 });
+    expect(fitNewWindow(asked, 1440, 700)).toEqual({ ...asked, height: 652 });
+  });
+
+  it('keeps a usable size when it is dropped near the corner, and moves in instead', () => {
+    expect(fitNewWindow({ ...asked, x: 1100, y: 600 }, 1440, 900)).toEqual({ x: 704, y: 404, width: 720, height: 480 });
+    // An app that asks for less is not made larger.
+    expect(fitNewWindow({ x: 1100, y: 600, width: 500, height: 300 }, 1440, 900)).toEqual({ x: 924, y: 584, width: 500, height: 300 });
+  });
+
+  it('is never larger than a very small screen, nor smaller than the smallest window', () => {
+    expect(fitNewWindow(asked, 700, 460)).toEqual({ x: 8, y: 8, width: 676, height: 436 });
+    expect(fitNewWindow(asked, 300, 200)).toEqual({ x: 8, y: 8, width: MIN_W, height: MIN_H });
   });
 });

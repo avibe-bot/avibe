@@ -131,7 +131,7 @@ def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[st
     return result
 
 
-def has_bound_room(engine: Engine, session_id: str) -> bool:
+def has_bound_room(engine: Engine, session_id: str, *, include_topics: bool = True) -> bool:
     """Turn-start offer only. Transport readiness and exact send authorization stay live."""
     handle = bot_handle_for_session_id(session_id)
     if not handle:
@@ -139,9 +139,10 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
-        from storage import topic_list_setting
-        if topics_enabled(conn) or topic_list_setting.enabled(conn):
-            return True  # A first topic may steer this Turn. The offer is not authority to send.
+        if include_topics:
+            from storage import topic_list_setting
+            if topics_enabled(conn) or topic_list_setting.enabled(conn):
+                return True  # A first topic may steer this Turn. The offer is not authority to send.
         return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
 
@@ -221,7 +222,7 @@ def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
 
 
 def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, reply_to: str | None = None,
-          room_envelope: tuple[str, dict[str, str]] | None = None, room_text: str = "") -> dict | None:
+          room_text: str = "") -> dict | None:
     """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
 
     Provider ids can repeat across responses. Keep the claim on the committed
@@ -232,14 +233,23 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")
     previous = func.json_extract(meta, path)
-    topic_message = partner_change = None
+    from storage.background_turn_runs import run_update_event_transaction
+
+    topic_message = prepared = None
+    partner_send = False
     from storage.agent_session_rows import is_partner_topic
-    with engine.begin() as conn:
+    if room_text and receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::'):
+        if is_partner_topic(parse_room(receipt['room']).scope_id):
+            from core.workbench_media import prepare_reply_media
+
+            partner_send = True
+            prepared = prepare_reply_media(room_text)
+    with (run_update_event_transaction(engine) if partner_send else engine.begin()) as conn:
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
         topic_id = None
-        if room_send or room_envelope:
-            # The receipt IS the send (or silent close). Serialize it with route changes.
+        if room_send:
+            # The receipt IS the send. Serialize it with route changes.
             reserve_write_lock(conn)
             room = parse_room(receipt['room'])
             if room.platform == 'avibe' and (room.scope_id.startswith('top_') or is_partner_topic(room.scope_id)):
@@ -251,12 +261,7 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
                     return _public_receipt(saved)
             if not is_partner_topic(topic_id):
                 destination(engine, call.session_id, room, reply_to, transaction=conn)
-            elif room_envelope:
-                raise Refused('unsupported')
-            if not room_envelope or room_envelope[0]:
-                receipt['message_id'] = room_message_id(call.response_seq)
-            if room_envelope:
-                evidence = {**receipt, 'display_text': room_envelope[0]}
+            receipt['message_id'] = room_message_id(call.response_seq)
         value = json.dumps(evidence)
         write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
         if receipt is None:
@@ -264,27 +269,17 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
         if conn.execute(write).rowcount == 1:
             if is_partner_topic(topic_id):
                 from core import partner_topics
-                partner_change = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to)
+                partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to, prepared=prepared)
             elif topic_id and receipt.get('message_id'):
                 from core.topics import record_bot_reply
 
                 topic_message = record_bot_reply(
                     conn, topic_id, receipt, receipt_key=f'{call.response_id}:{path}',
-                    text=room_envelope[0] if room_envelope else room_text, reply_to=reply_to,
+                    text=room_text, reply_to=reply_to,
                 )
-            if room_envelope:
-                from core.message_mirror import persist_room_envelope
-
-                observation = persist_room_envelope(conn, call, *room_envelope, receipt.get('message_id'))
-                if observation is not None:
-                    # One model response can contain several independent reply calls.
-                    value = json.dumps({**evidence, 'silent_envelope': observation})
-                    conn.execute(messages.update().where(*owner).values(metadata_json=func.json_set(meta, path, value)))
         else:
             saved = conn.scalar(select(previous).where(*owner))
             return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}
-    if partner_change:
-        partner_topics.publish(engine, partner_change)
     if topic_message:
         from core.inbox_events import bus
         from core.topics import publish_topic_message

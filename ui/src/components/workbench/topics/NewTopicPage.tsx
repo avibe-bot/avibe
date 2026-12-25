@@ -49,7 +49,7 @@ interface PendingNavigation {
 }
 
 /**
- * A topic not yet begun (ui/design: topics/one-list/phone-new-topic). With whom, and in which
+ * A topic not yet begun (ui/design: topics/plus/phone-new-partner). With whom, and in which
  * Project, was said by the ＋ that led here and stands in the address (`newTopicPath`): this
  * page asks for nothing but the words.
  *
@@ -346,7 +346,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
     <div
       ref={surfaceRef}
       data-new-topic-page=""
-      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
+      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[calc(var(--app-vvh)-var(--macos-stale-login-session-notice-h,0px))] md:bg-transparent"
     >
       {/* Header: Back, and whom it is with. Nothing to visualize, rename, or archive yet. */}
       <div
@@ -437,8 +437,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
             ref={composerRef}
             stageMedia
             layout="stacked"
-            // A partner answers as itself, and takes no files here yet.
-            attachable={who === null}
+            // A partner answers as itself.
             actions={who !== null ? null : (
               <AgentRoutePicker
                 presentation="compact"

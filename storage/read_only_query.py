@@ -32,12 +32,13 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # IM bind codes belong to the Owner's access administration, not query results.
 # Mail is read through recipient-scoped reads or the owner's explicit log.
 # Topics are owner-only, including titles and previews.
-_DENIED_TABLES = frozenset({"topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
-                            "mail_names", "mail_friends", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+_DENIED_TABLES = frozenset({"agent_messages", "agent_message_bodies", "session_message_when", "session_envelopes",
+                            "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
+                            "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
                             "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
                             "message_revision_heads", "message_revisions", "message_revision_splits",
                             "vault_secrets", "vault_standard_upgrade_staged",
-                            "vault_audit_access_snapshots", "remote_account_refs",
+                            "vault_audit_access_snapshots", "remote_account_refs", "remote_device_proofs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
                             "restore_points", "context_versions", "restore_point_budget", "context_roots",
@@ -97,11 +98,25 @@ RECALL_VIEWS = {
         "AS parent_session_id "
         "FROM agent_sessions s"
     ),
-    "transcript": (
-        "SELECT session_id, coalesce(delivered_at, created_at) AS at, author AS role, type AS kind, "
-        f"content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, id AS message_id "
-        "FROM messages WHERE content_text IS NOT NULL AND content_text != ''"
-    ),
+    # Keep a single row when multiple letters became one prompt. The forward
+    # seek picks the first numbered delivery. The reverse equality lets a
+    # number predicate start at the ledger PK and seek one visible Message.
+    # Unary + keeps SQLite from seeking all deliveries of a long Session.
+    "transcript": f"""
+        SELECT m.session_id, coalesce(m.delivered_at,m.created_at) AS at, m.author AS role, m.type AS kind,
+               m.content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, m.id AS message_id, n.number
+        FROM messages m LEFT JOIN main.agent_messages n ON n.number = CASE WHEN m.type='harness' THEN (
+            SELECT a.number FROM message_deliveries d
+            CROSS JOIN agent_runs r ON r.delivery_id=d.id
+            CROSS JOIN main.agent_messages a ON a.run_id=r.id
+            WHERE d.message_id=m.id AND +d.session_id=m.session_id AND a.receiver_session_id=m.session_id
+            ORDER BY d.turn_position,a.number LIMIT 1
+        ) ELSE (SELECT a.number FROM main.agent_messages a
+                WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
+        AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
+            JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))
+        WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != ''
+    """,
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "
         "t.terminal_outcome AS outcome, t.dispatch_text AS input, "
@@ -273,7 +288,13 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         conn.execute('BEGIN')
         recall = Recall(conn, conversation=conversation)
         for name, select in RECALL_VIEWS.items():
-            if name == "skill_events" and not conn.execute(
+            if name == 'transcript' and not conn.execute(
+                "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'"
+            ).fetchone():
+                select = (f'SELECT session_id, coalesce(delivered_at,created_at) AS at, author AS role, type AS kind, '
+                          f'content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, id AS message_id, NULL AS number '
+                          "FROM messages WHERE type != 'topic_removed' AND content_text IS NOT NULL AND content_text != ''")
+            elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():
                 select = events_view(catalogs_available=False)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from config.v2_config import V2Config, config_file_lock
-from core import mail_names
+from contextlib import contextmanager
+
+from config.v2_config import V2Config
+from core import mail, mail_names
 from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
@@ -14,6 +16,7 @@ from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
 from vibe.binding_admission import reset_in_progress
+from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
@@ -40,33 +43,65 @@ def availability(context: AuthorizationContext, config: V2Config | None) -> str 
     return None
 
 
-def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
+def _released(conn):
+    if not letters_released(conn):
+        raise mail_names.Refused("not_offered")
+
+
+def owner_config(context: AuthorizationContext) -> V2Config:
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+    except FileNotFoundError:
+        raise mail_names.Refused("not_paired") from None
+    except (ValueError, OSError):
+        raise mail_names.Refused("later", 503) from None
+    if error := availability(context, config):
+        raise mail_names.Refused(error)
+    return config
+
+
+@contextmanager
+def owner_access(engine, context, *, write=False, history=False):
+    if history:
+        # No pool slot while waiting for config; no config lock while reading history.
+        with engine.connect() as conn:
+            _released(conn)
+        with config_file_lock():
+            config = owner_config(context)
+        with engine.connect() as conn:
+            _released(conn)
+            yield conn, config
+    else:
+        with mail.transaction(engine, outer=config_file_lock()) as conn:
+            _released(conn)
+            if write:
+                # Off takes no writer slot. Recheck under the reservation.
+                reserve_write_lock(conn)
+                _released(conn)
+            yield conn, owner_config(context)
+
+
+def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
 
     def attempt():
-        with config_file_lock(), get_engine().begin() as conn:
-            if not letters_released(conn):
-                raise mail_names.Refused("not_offered")
-            try:
-                config = V2Config.load(recover=False, persist_migrations=False)
-            except FileNotFoundError:
-                raise mail_names.Refused("not_paired") from None
-            except (ValueError, OSError):
-                raise mail_names.Refused("later", 503) from None
-            if error := availability(context, config):
-                raise mail_names.Refused(error)
+        reading = action in ("list", "suggest")
+        with owner_access(get_engine(), context, write=not reading, history=reading) as (conn, config):
+            if action == "suggest":
+                return {"name": mail_names.suggest(conn, data["bot"])}
             if action == "list":
-                bots = mail_names.list_mailboxes(conn)
+                cloud, status = resolve_remote_access(config)
+                if status.error:
+                    raise mail_names.Refused("later", 503)
+                credentials = cloud.runtime_credentials()
+                if not credentials:
+                    raise mail_names.Refused("not_paired")
+                bots = mail_names.list_mailboxes(conn, *credentials[:2])
                 label = instance_label(config)
                 return dict(available=True, avibe=label, bots=bots,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-            if action == "suggest":
-                return {"name": mail_names.suggest(conn, data["bot"])}
-            reserve_write_lock(conn)
-            if not letters_released(conn):
-                raise mail_names.Refused("not_offered")
-            return mail_names.edit(conn, action, data)
+            return mail_names.edit(conn, action, data, label=instance_label(config))
 
     def unavailable(reason):
         return {"available": False, "reason": reason, "avibe": None, "bots": []}, 200
@@ -83,5 +118,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
         if not _is_sqlite_busy(exc):
             raise
         return unavailable("later") if action == "list" else ({"error": "later"}, 503)
+    if ring is not None:
+        try:
+            ring.nudge(wake=True)
+        except Exception:
+            pass  # The edit is committed; neither wake is part of its result.
     publish_mailboxes_updated()
     return result, 200

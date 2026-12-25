@@ -28,9 +28,10 @@ from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
+    is_partner_topic,
     visible_bot_session_ids,
 )
-from core.agent_input import RETRY_HARNESS_SOURCE
+from core.agent_input import UNSHOWN_HARNESS_SOURCES
 from core.notification_categories import (
     CATEGORY_BOT,
     CATEGORY_SESSION,
@@ -40,7 +41,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, revision_display
+from storage import assistant_history, context_visibility, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     agent_runs,
@@ -97,6 +98,12 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
     return instant.astimezone(timezone.utc), str(row_id or "")
+
+
+BOT_PROFILE_EVENT = "bot_profile_changed"
+# Like stop: IDs, these transcript-only rows can be excluded using the
+# covering inbox indexes, without parsing message bodies for every Session.
+BOT_PROFILE_ID_PREFIX = "bot-profile:"
 
 
 def _new_message_id() -> str:
@@ -157,6 +164,7 @@ def _row_to_payload(
 
         # Only project live ownership; stored content cannot advertise a wait.
         content.pop("quota_continuation", None)
+        content.pop("quota_notice", None)
         try:
             text = quota_notices.project(conn, row, metadata, content, plain=plain_quota) or text
         except Exception:
@@ -211,8 +219,11 @@ def _row_to_payload(
         from storage.message_deliveries import public_message_metadata
 
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
+    unsent = metadata.pop('topic_unsent', False) is True and row.get('author') == 'user' and is_partner_topic(row.get('session_id'))
     return {
         **coordinates,
+        **({'unsent': True} if unsent else {}),
+        **({'number': row['number']} if row.get('number') else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
         "session_id": row.get("session_id"),
@@ -436,6 +447,47 @@ def _attach_harness_provenance(
     return payloads
 
 
+def _marked_trigger(rows):
+    # Probe the durable acceptance, not today's switch. A merged Delivery and
+    # a steer both resolve through ix_message_deliveries_message.
+    d, t = message_deliveries, session_turns
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+        d.join(t, t.c.id == d.c.turn_id)
+    ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
+            ).correlate(rows).exists())
+
+
+def _search_visibility(rows, context):
+    from storage.project_access_service import partner_topic_owner
+
+    if partner_topic_owner(context):
+        return ()
+    return (~_marked_trigger(rows),)
+
+
+def project_triggers(conn, rows, context):
+    """One projection for every history window and both live message frames."""
+    from storage.project_access_service import partner_topic_owner
+
+    candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
+    if not candidates or partner_topic_owner(context):
+        return False
+    ids = set(conn.scalars(select(messages.c.id).where(
+        messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
+    for row in candidates:
+        if row.get('id') in ids:
+            kind, _ = _native_harness_provenance(row.get('native_message_id'))
+            if not kind:
+                label = row.get('author_name')
+                kind = label if label in ('watch', 'webhook', 'scheduled', 'hook', 'agent_run',
+                                           'quota_continuation', 'annotation') else row['type']
+            public = {k: row[k] for k in ('id', 'session_id', 'platform', 'type', 'author', 'source',
+                                          'created_at', 'updated_at', 'delivered_at', 'read_at') if k in row}
+            row.clear()
+            row.update(public, author_name=kind, text='', content={}, metadata={})
+    return bool(ids)
+
+
 def _attach_transcript_identity(
     conn: Connection,
     payloads: list[dict[str, Any]],
@@ -447,6 +499,8 @@ def _attach_transcript_identity(
     One entry point for enrichments so every transcript window inherits them
     together instead of picking up whichever one its neighbour happened to call.
     """
+    project_triggers(conn, payloads, authorization_context)
+    room_numbers.attach(conn, payloads)
     enriched = attach_sender_labels(
         conn,
         _attach_harness_provenance(
@@ -539,7 +593,7 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
 
 def _in_chat(table):
     from storage.message_deliveries import TOPIC_INPUT
-    return table.c.id.not_like(TOPIC_INPUT + '%')
+    return and_(table.c.id.not_like(TOPIC_INPUT + '%'), table.c.type != 'topic_removed')
 
 
 def _readable_session_filter(conn, scope_ids, include_visible_bots, topics=False):
@@ -710,6 +764,7 @@ def search_messages(
     include_archived: bool = False,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
+    authorization_context=None,
     hidden_session_ids: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Global message-content search, grouped by session.
@@ -758,8 +813,15 @@ def search_messages(
     effective_limit = min(max(int(limit), 1), 200)
     # Search is narrower than the inbox. Project archive is independent of
     # session archive; legacy scopes without settings remain enabled.
+    from storage import project_access_service, topic_list_setting
+    context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
+    visibility = project_access_service.history_visibility(context)
+    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
+        from storage.models import scopes
+        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
+        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
     access = [
-        agent_sessions.c.visibility == "foreground",
+        visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
     ]
     if not include_archived:
@@ -782,11 +844,15 @@ def search_messages(
     def match(rows):
         return (
             rows.c.platform == platform,
-            _in_chat(rows), *context_visibility.visible(_mask, rows),
+            _in_chat(rows), *context_visibility.visible(_mask, rows), *_search_visibility(rows, authorization_context),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
-            # A Retry press's input draws no row, so it is never a search hit.
-            or_(rows.c.type != HARNESS_TYPE, rows.c.author_name.is_(None), rows.c.author_name != RETRY_HARNESS_SOURCE),
+            # Text the chat never shows is never a search hit.
+            or_(
+                rows.c.type != HARNESS_TYPE,
+                rows.c.author_name.is_(None),
+                rows.c.author_name.not_in(UNSHOWN_HARNESS_SOURCES),
+            ),
         )
 
     def run_sql_query(rows: Any, *, session_driven: bool = False) -> list[Mapping[str, Any]]:
@@ -879,9 +945,12 @@ def search_messages(
     # Group by session, preserving the newest-match-first row order: the first
     # time a session appears is its most-recent match, so insertion order already
     # ranks sessions by recency and matches stay newest-first within each.
+    # Keep the indexed lookup page-wide, even if every hit belongs to a different room.
+    hits = [dict(row) for row in rows]
+    room_numbers.attach(conn, hits)
     grouped: dict[str, dict[str, Any]] = {}
     total = 0
-    for row in rows:
+    for row in hits:
         session_id = row["session_id"]
         bucket = grouped.get(session_id)
         if bucket is None:
@@ -901,6 +970,7 @@ def search_messages(
                 "source": row["source"],
                 "type": row["type"],
                 "created_at": row["created_at"],
+                **({'number': row['number']} if 'number' in row else {}),
                 "snippet": build_snippet(row["content_text"], cleaned),
             }
         )
@@ -1027,8 +1097,7 @@ def _is_searchable_transcript_row(
     msg_type = str(row.get("type") or "")
     if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
-    if msg_type == HARNESS_TYPE and row.get("author_name") == RETRY_HARNESS_SOURCE:
-        # A Retry press's input draws no row; its notice's button says "Retried".
+    if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
     if (
         msg_type == NOTIFY_TYPE
@@ -1079,6 +1148,7 @@ def find_in_session(
         )
         .where(messages.c.session_id == session_id)
         .where(_in_chat(messages), messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
+        .where(*_search_visibility(messages, authorization_context))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
@@ -1086,6 +1156,7 @@ def find_in_session(
     projected: dict[str, str] | None = None
     revisions = revision_display.Projection(conn, authorization_context)
     matched: list[dict[str, Any]] = []
+    numbered_hits = []
     total = 0
 
     result = conn.execute(stmt).mappings()
@@ -1108,7 +1179,7 @@ def find_in_session(
                     from storage import quota_notices
 
                     if projected is None:
-                        projected = quota_notices.display_wait(conn, session_id)
+                        projected = quota_notices.display_wait(conn, session_id, timed=False)
                     if projected is not None:
                         text = projected.get(row["id"]) or quota_notices.plain_text(conn, session_id, row["id"], metadata) or text
                 if not text:
@@ -1156,10 +1227,13 @@ def find_in_session(
                     continue
                 matched.append({'message_id': entry['id'], 'count': count,
                                 **revisions.take(entry['content'], session_id, entry['type'])})
+                if entry['type'] in room_numbers.WORD_TYPES:
+                    numbered_hits.append(matched[-1])
                 total += count
     finally:
         result.close()
 
+    room_numbers.attach(conn, numbered_hits, session_id)
     return {"matches": matched, "total": total}
 
 def _message_write_metadata(
@@ -1232,6 +1306,16 @@ def append(
     now = canonical_message_timestamp(_utc_now_iso())
     assert now is not None
     from storage.message_deliveries import TOPIC_INPUT
+    if author == 'agent' and row_metadata.get('event') == 'backend_failure':
+        from storage.turn_speech import private_retry
+
+        if private_retry(conn, row_metadata.get('turn_id')):
+            from storage.quota_episode import UNREAD
+            from storage.turn_speech import private_question
+
+            # He asked in a topic and this line is all he hears. Tell him, not an earlier main-chat author.
+            row_metadata.update({'retry_owner_only': True, UNREAD: True,
+                                 '_web_push_topic_input': private_question(conn, row_metadata['turn_id'])})
     payload = {
         "id": (TOPIC_INPUT if private_topic else "") + _new_message_id(),
         "scope_id": scope_id,
@@ -1252,6 +1336,8 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
+    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+        payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:
         payload["context_seq"] = context_seq
@@ -1259,6 +1345,8 @@ def append(
 
     conn.execute(messages.insert().values(**payload))
     stamp_message(conn, session_id, payload["id"])
+    if not row_metadata.get('delivery_suppressed'):
+        room_numbers.record(conn, payload)
     # The live ``message.new`` is this payload: a workspace failure notice names its
     # Session (``failure_source``) here, as a later transcript read does.
     linked_notice = resolved_type == NOTIFY_TYPE and (
@@ -1281,7 +1369,7 @@ def get_message(
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
-    query = select(messages).where(messages.c.id == message_id)
+    query = select(messages).where(messages.c.id == message_id, messages.c.type != 'topic_removed')
     if session_id is not None:
         query = query.where(messages.c.session_id == session_id)
     row = conn.execute(query).mappings().first()
@@ -1290,6 +1378,7 @@ def get_message(
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
+    room_numbers.attach(conn, [row])
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1335,12 +1424,13 @@ def get_native_message(
         select(messages)
         .where(messages.c.platform == platform)
         .where(scope_predicate)
-        .where(messages.c.native_message_id == native_message_id)
+        .where(messages.c.native_message_id == native_message_id, messages.c.type != 'topic_removed')
         .limit(1)
     ).mappings().first()
     if row is None:
         return None
     payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
+    room_numbers.attach(conn, [payload])
     return assistant_history.present_message_authors(conn, [payload])[0]
 
 
@@ -1427,6 +1517,7 @@ def promote_suppressed_native_message(
     if previous.session_id != session_id:
         bump_display(conn, previous.session_id)
     stamp_message(conn, session_id, promoted.id)
+    room_numbers.promoted(conn, promoted.id)
     return get_native_message(
         conn,
         platform=platform,
@@ -1508,7 +1599,7 @@ def _history_streams(conn, session_id, allowed):
             SELECT a, (SELECT min(type) FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = a AND session_id = :sid AND type > t)
             FROM streams WHERE t IS NOT NULL
-        ) SELECT a, t FROM streams WHERE t IS NOT NULL
+        ) SELECT a, t FROM streams WHERE t IS NOT NULL AND t != 'topic_removed'
     """
     stmt = text(sql) if allowed is None else text(sql + " AND t IN :types").bindparams(
         bindparam("types", value=allowed, expanding=True)
@@ -1609,6 +1700,7 @@ def activity_message_filter(types, table=messages):
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
     return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+                c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
@@ -1701,7 +1793,7 @@ def list_session_messages(
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
     membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
-    anchor_membership = context_visibility.visible(_mask, messages, context=True)
+    anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
@@ -2023,7 +2115,7 @@ def unread_counts(
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)))
-    # Workspace notices have no scope, so their branch cannot contribute here.
+    # Workspace notices and private topic answers have no scope, so neither branch contributes here.
     counts: dict[str, int] = {}
     for predicate in _unread_catalog_predicates():
         for scope, count in conn.execute(query.where(predicate)).all():
@@ -2040,6 +2132,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    session_ids: Iterable[str] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -2056,6 +2149,8 @@ def unread_counts_by_session(
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
+    if session_ids is not None:
+        query = query.where(messages.c.session_id.in_(list(session_ids)))
     if readable_sessions is not None:
         query = query.where(
             messages.c.session_id.in_(
@@ -2074,10 +2169,11 @@ def unread_counts_by_session(
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
+    # The branches are disjoint: one statement, and each arm still seeks its own index.
+    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session)]
     counts: dict[str, int] = {}
-    for predicate in unread_message_predicates(only_session):
-        for session_id, count in conn.execute(query.where(predicate)).all():
-            counts[session_id] = counts.get(session_id, 0) + int(count)
+    for session_id, count in conn.execute(union_all(*arms)).all():
+        counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
 
 
@@ -2139,11 +2235,12 @@ def unread_summary(
         for predicate in _unread_catalog_predicates()
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
-    if workspace_predicate is not None:
+    special = [_bot_ending_predicate()] if workspace_predicate is not None else []
+    for predicate in special:
         arms.append(
             select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
                    messages.c.session_id.label("session_id"), func.count().label("cnt"))
-            .where(_unread_platform_filter(platform), _bot_ending_predicate(), *hidden_filters)
+            .where(_unread_platform_filter(platform), predicate, *hidden_filters)
             .group_by(messages.c.platform, messages.c.session_id)
             .having(_session_not_excluded(topics))
         )
@@ -2415,6 +2512,7 @@ def list_inbox_sessions(
         query = query.where(msg.c.type.in_(bindparam(
             "type", types, expanding=True, literal_execute=True, unique=True,
         )))
+        query = query.where(msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"))
         if types == INBOX_ACTIVITY_TYPES:
             query = query.where(msg.c.id.not_like("stop:%"))
         if input_only:
@@ -2646,6 +2744,7 @@ def list_inbox_sessions(
     candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
                         older.c.metadata_json).where(
         older.c.session_id == page.session_id,
+        older.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
         _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
     ).correlate(limited_sessions)
     if platform is not None:
@@ -2702,7 +2801,7 @@ def list_inbox_sessions(
             from storage import quota_notices
 
             sid, mid = row["session_id"], row["preview_id"]
-            live = quota_notices.display_wait(conn, sid)
+            live = quota_notices.display_wait(conn, sid, timed=False)
             if live is not None:
                 preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
         if not preview and row["preview_json"]:
@@ -2782,7 +2881,6 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    from storage.agent_session_rows import is_partner_topic
     from storage import topic_list_setting
     topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
     rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1)["sessions"]
@@ -2899,10 +2997,11 @@ def list_messages_for_inbox_scope(
 
     query = (
         select(messages)
-        .where(messages.c.scope_id == scope_id)
+        .where(messages.c.scope_id == scope_id, messages.c.type != 'topic_removed')
         .order_by(transcript_order_value().desc(), messages.c.id.desc())
         .limit(min(max(int(limit), 1), 50))
     )
     revisions = revision_display.Projection(conn)
     rows = [_row_to_payload(dict(row), revisions=revisions) for row in conn.execute(query).mappings().all()]
+    room_numbers.attach(conn, rows)
     return assistant_history.present_message_authors(conn, rows)

@@ -93,6 +93,53 @@ def test_topic_list_server_catalog_contract(lang: str) -> None:
         assert not re.search(r"\b[Ss]essions?\b", text), f"{lang}: leftover Session in topicList.{key}"
 
 
+@pytest.mark.parametrize("lang", ("en", "zh"))
+def test_root_chat_start_refusals_are_localized_before_session_creation(management_http, monkeypatch, tmp_path, lang):
+    from config import workdirs
+    from core.vibe_agents import VibeAgentStore
+    from storage import sessions_service
+    from storage.models import agents
+    from sqlalchemy import select
+
+    _set_switch(True)
+    owner = management_http("owner")
+    monkeypatch.setattr(ui_server, "_request_ui_language", lambda: lang)
+    store = VibeAgentStore()
+    try:
+        store.ensure_builtin_default_agents(["codex"])
+        store.set_default_agent_name("codex")
+    finally:
+        store.close()
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        before = set(conn.scalars(select(agent_sessions.c.id)).all())
+
+    def refused(status, code, key):
+        response = owner("POST", "/api/sessions", payload={"project_id": None})
+        body = response.get_json()
+        assert response.status_code == status
+        expected = i18n_t(key, lang)
+        assert expected != key and expected != i18n_t(key, "zh" if lang == "en" else "en")
+        assert (body["code"], body["message"]) == (code, expected)
+        assert body["error"] == {"code": code, "message": expected}
+        with engine.connect() as conn:
+            assert set(conn.scalars(select(agent_sessions.c.id)).all()) == before
+
+    blocked = tmp_path / "private-folder"
+    blocked.write_bytes(b"not a directory")
+    monkeypatch.setattr(sessions_service, "root_chat_workdir", lambda: str(blocked))
+    refused(500, "root_chat_workdir_unavailable", "error.rootChatWorkdirUnavailable")
+
+    def deny(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(workdirs, "ensure_workdir", deny)
+    refused(403, "root_chat_workdir_unavailable", "error.rootChatWorkdirUnavailable")
+    with engine.begin() as conn:
+        conn.execute(agents.update().values(enabled=0))
+    refused(404, "root_chat_default_agent_missing", "error.rootChatDefaultAgentMissing")
+
+
 def test_switch_read_uses_db_not_events_cache_and_fails_back_safely(management_http) -> None:
     engine = get_cached_sqlite_engine()
     _set_switch(True)

@@ -399,10 +399,18 @@ HTTP status its error handling keys on.
   Even a comment resets the wait. The Hub does not replay output; the
   existing same-Turn continuation can resume a thinking-only interruption.
   A healthy translated stream silent that long would also be cut.
-- A failure that reaches Vibey before any model output, at least 600 s after
-  its request was sent, ends the turn: it is neither replayed nor continued.
-  Sent again, the request would most likely wait as long again, and Model Hub
-  has already retried what its recovery window allows.
+- A failure before model output after 600 s normally ends the turn. Elapsed
+  time alone cannot authorize a replay. An ordinary pin handback keeps its
+  existing portable retry.
+- Exception: a pinned Anthropic thread `create` or `continue` can spend one
+  same-Source, thread-free full request if the Hub reports a full first-byte
+  cut on that single hop. Even a ping disqualifies this exception. The first
+  request may still be billed; no token counts are inferred from silence.
+  The discarded send is audited as for other thread failures. A second
+  cut ends as `stalled`; the full replacement cannot fail over or request
+  another retry. A hosted `pause_turn` is part of an answer, not a retry:
+  the normal pinned continuation rules apply. A service restart keeps its
+  own bounded resume policy.
 
 ### Residuals
 

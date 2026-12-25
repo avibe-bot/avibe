@@ -164,6 +164,7 @@ class HostedTool:
     #: call. A re-resolve can move the Turn to another Source, and the gateway answers only the hop it now holds.
     route: Callable[[], ModelEndpoint] = field(repr=False)
     client: Optional[httpx.AsyncClient] = field(default=None, repr=False)
+    speaks_by_send: bool = False
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         del ctx
@@ -177,13 +178,17 @@ class HostedTool:
         elif route is not None and route.route_switch is not None:
             hosted = replace(hosted, route_switch=route.route_switch)
         query = arguments.get("query")
-        return _result(self.spec.name, hosted, query=query if isinstance(query, str) else None)
+        return _result(
+            self.spec.name, hosted, query=query if isinstance(query, str) else None, speaks_by_send=self.speaks_by_send,
+        )
 
 
-def _result(tool: str, hosted: HostedResult, *, query: Optional[str]) -> ToolResult:
+def _result(
+    tool: str, hosted: HostedResult, *, query: Optional[str], speaks_by_send: bool = False,
+) -> ToolResult:
     """A hosted call's result: its record, and the text the model reads, rendered as a replayed call's is."""
 
-    text = record_text(tool, hosted.record, query=query)
+    text = record_text(tool, hosted.record, query=query, speaks_by_send=speaks_by_send)
     failed = hosted.record.status in ("failed", "incomplete")
     details = {"hosted_route_switch": hosted.route_switch} if hosted.route_switch is not None else {}
     return ToolResult(content=(TextBlock(text),), is_error=failed, hosted=hosted, details=details)
@@ -271,6 +276,8 @@ def _hosted_result(tool: str, body: Any) -> HostedResult:
 def hosted_tools(
     router: HubModelRouter,
     client: Optional[httpx.AsyncClient] = None,
+    *,
+    speaks_by_send: bool = False,
 ) -> tuple[Tool, ...]:
     """Freeze search and fetch declarations in Model Hub order; execute on the current hop."""
 
@@ -282,6 +289,6 @@ def hosted_tools(
         return router.current.endpoint
 
     return tuple(
-        HostedTool(hosted_tool_spec(name), route, client)
+        HostedTool(hosted_tool_spec(name), route, client, speaks_by_send=speaks_by_send)
         for name in frozen.hosted_tools if name != "web_fetch" or v2_config.WEB_FETCH_ACTIVE
     )

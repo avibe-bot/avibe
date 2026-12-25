@@ -7,6 +7,7 @@ import { BalancePage } from '@/components/settings/models/BalancePage';
 import type { BalanceAccount, BalanceSource, BalanceSummary, Source, UsageReport } from '@/components/settings/models/types';
 
 import { frames, type FrameSpec } from '../../frame';
+import { settingsConfig } from '../settings/fixtures';
 import { consolePage, phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import { at, baseApi, ok } from './fixtures';
 
@@ -43,14 +44,25 @@ const stale: BalanceAccount = {
   balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-180) })),
   sources: wallet.sources.map((source) => ({ ...source, state: 'stale' as const, error_key: 'models.balance.error.unavailable', fetched_at: at(-180) })),
 };
-// One key was refused days ago, another still answers: the old wallet keeps its own age.
-const mixed: BalanceAccount = {
+// Two keys with limits of their own, and one of the three on the wallet refused: the others still tell it, so it is fresh.
+const keys: BalanceAccount = {
   ...wallet,
-  balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-60 * 24 * 3), source_ids: ['src_claude'] })),
+  balances: wallet.balances.map((item) => ({ ...item, source_ids: ['src_grok', 'src_deepseek'] })),
   sources: [
-    { ...claude, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3) },
-    { ...gpt, basis: 'key_limit', expiry_known: true, limits: [{ period: '1d', limit: 20, used: 1.4, remaining: 18.6, used_pct: 7, resets_at: null }] },
+    { ...claude, basis: 'key_limit', expiry_known: true, expires_at: at(60 * 24 * 67), limits: [
+      { period: '5h', limit: 10, used: 1.2, remaining: 8.8, used_pct: 12, resets_at: at(210) },
+      { period: '1d', limit: 20, used: 7.6, remaining: 12.4, used_pct: 38, resets_at: at(60 * 10) },
+    ] },
+    { ...gpt, basis: 'key_limit', expiry_known: true, limits: [{ period: '7d', limit: 50, used: 29.5, remaining: 20.5, used_pct: 59, resets_at: at(60 * 50) }] },
+    grok,
+    { ...key({ source_id: 'src_deepseek', display_name: 'DeepSeek', vendor: 'deepseek' }), state: 'error', error_key: 'models.balance.error.refused', fetched_at: null, basis: null },
   ],
+};
+// The only key of a relay, refused three days ago.
+const refused: BalanceAccount = {
+  ...wallet, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3),
+  balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-60 * 24 * 3), source_ids: ['src_claude'] })),
+  sources: [{ ...claude, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3) }],
 };
 const direct: BalanceAccount = {
   ...wallet, id: 'bal_0000000000000002', kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
@@ -77,7 +89,7 @@ const capped: BalanceAccount = {
   ...direct, id: 'bal_0000000000000004', host: 'openrouter.ai', display_name: 'OpenRouter', balances: [],
   sources: [key({
     source_id: 'src_openrouter', display_name: 'OpenRouter', vendor: 'openrouter', basis: 'key_limit', expiry_known: true, today_spend: 1.2, month_spend: null,
-    limits: [{ period: '30d', limit: 100, used: 25.5, remaining: 74.5, used_pct: 25.5, resets_at: null }],
+    limits: [{ period: 'total', limit: 100, used: 25.5, remaining: 74.5, used_pct: 25.5, resets_at: null }],
   })],
 };
 
@@ -106,10 +118,12 @@ const balanceApi = (accounts: BalanceAccount[]) => ({
   '/api/models/sources': ok({ sources }),
 });
 
+/** No saved language, so the phone shell keeps the frame's (zh or en) rather than adopting zh. */
+const anyLanguage = { ...settingsConfig, language: undefined };
 /** One account at its own address, as a row of 智能 opens it. */
 const at390 = (name: string, title: string, id: string, accounts: BalanceAccount[], height = 844): FrameSpec => ({
   name: `${name}-phone`, title: `余额 · ${title} · 手机`, width: 390, height, status: 'shipped', route: `/balance/${id}`,
-  fixtures: workbenchFixtures(balanceApi(accounts)), render: phoneShell('/balance/:id', <BalancePage />),
+  fixtures: workbenchFixtures({ ...balanceApi(accounts), '/api/config': anyLanguage }), render: phoneShell('/balance/:id', <BalancePage />),
 });
 const wide = (name: string, title: string, id: string, accounts: BalanceAccount[], height = 720): FrameSpec => ({
   name, title: `余额 · ${title}`, width: 1192, height, status: 'shipped', route: `/balance/${id}`,
@@ -121,7 +135,8 @@ const designFrames = frames([
   wide('relay', '中转站', wallet.id, [wallet]),
   at390('relay-limits', '中转站，密钥有限额', limits.id, [limits]),
   at390('relay-stale', '中转站，没查到', stale.id, [stale]),
-  at390('relay-mixed', '中转站，一把密钥被拒', mixed.id, [mixed], 1000),
+  at390('relay-keys', '中转站，几把密钥，一把被拒', keys.id, [keys], 1280),
+  at390('relay-refused', '中转站，唯一的密钥被拒', refused.id, [refused]),
   at390('direct', '直连的供应商', direct.id, [direct]),
   wide('direct', '直连的供应商', direct.id, [direct]),
   at390('direct-none', '不提供余额查询的供应商', 'src_xai', []),

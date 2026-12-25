@@ -26,6 +26,7 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.workdirs import ensure_workdir
+from core.inbox_events import publish_bots_changed
 from core.read_attribution import track_read_op
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
@@ -75,6 +76,7 @@ from storage.models import (
     session_who_lines,
     session_status,
     session_digest_runs,
+    session_envelopes,
     state_meta,
 )
 from storage.session_reclaim import (
@@ -87,7 +89,6 @@ from storage.session_reclaim import (
     reconcile_explicit_overrides,
     retire_session_delivery_owners,
 )
-from storage.session_envelopes import delete_for_session as delete_session_envelopes
 from storage.settings_service import make_scope_id, upsert_scope
 
 
@@ -1327,7 +1328,20 @@ class SQLiteSessionsService:
             result = conn.execute(statement)
             if result.rowcount and (agent_id or agent_name):
                 assistant_history.remember_binding(conn, session_id)
-            return bool(result.rowcount)
+            handle = self._sync_turn_bot(conn, session_id, result.rowcount)
+        if handle:
+            publish_bots_changed(handle)
+        return bool(result.rowcount)
+
+    @staticmethod
+    def _sync_turn_bot(conn, session_id, changed):
+        if changed and is_bot_session_id(session_id):
+            from core.bots import bot_handle_for_session_id
+            from storage.workbench_sessions_service import sync_bot_route
+
+            # The turn already wrote the Session, even if its Agent needed no update.
+            if sync_bot_route(conn, session_id) is not None:
+                return bot_handle_for_session_id(session_id)
 
     def succeed_retired_session_route(
         self,
@@ -1366,7 +1380,10 @@ class SQLiteSessionsService:
                     **values, updated_at=_utc_now_iso()
                 )
             )
-            return bool(result.rowcount)
+            handle = self._sync_turn_bot(conn, session_id, result.rowcount)
+        if handle:
+            publish_bots_changed(handle)
+        return bool(result.rowcount)
 
     def bind_agent_session_by_id(
         self,
@@ -3026,6 +3043,8 @@ def _delete_agent_session_rows(
                 .where(message_deliveries.c.session_id == session_id)
                 .limit(1)
             ).first()
+            or conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE sender_session_id=? OR receiver_session_id=? LIMIT 1',
+                                    (session_id, session_id)).first()
         )
         # A message-less return or intermediate fork can still own the
         # boundary/ancestry of another Session. Preserve that link like history.
@@ -3080,7 +3099,7 @@ def _delete_agent_session_rows(
             agent_events.c.visibility == "trace",
             agent_events.c.event_type.in_(EVENT_TYPES),
         ))
-        delete_session_envelopes(conn, session_id)
+        conn.execute(session_envelopes.delete().where(session_envelopes.c.session_id == session_id))
         removed = bool(
             conn.execute(
                 agent_sessions.delete().where(agent_sessions.c.id == session_id)

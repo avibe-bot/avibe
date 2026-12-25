@@ -311,12 +311,26 @@ beforeEach(() => {
   mocks.api.markSessionRead.mockResolvedValue({ ok: true });
   mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
   mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_before_id: null });
-  mocks.apiFetch.mockResolvedValue(
-    new Response(JSON.stringify({ ok: true, id: 'msg_user_1' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    }),
-  );
+  mocks.apiFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+    const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) as { text?: string; metadata?: Record<string, unknown> } : {};
+    return new Response(
+      JSON.stringify(
+        makeMsg('msg_user_1', {
+          author: 'user',
+          type: 'user',
+          source: 'user',
+          text: parsed.text ?? '',
+          content: { text: parsed.text ?? '' },
+          metadata: parsed.metadata ?? {},
+          created_at: '2026-12-22T07:07:00Z',
+        }),
+      ),
+      {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
+  });
 });
 
 afterEach(() => {

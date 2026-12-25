@@ -188,3 +188,24 @@ def test_each_run_press_enqueues_without_rearming_or_consuming_the_schedule(wait
     assert len(persisted) == 2 and set(persisted) == {r["run"]["id"] for r in results}
     assert not store.get_scheduled_task("paused")["enabled"]
     assert store.get_scheduled_task("command")["next_run_at"] == "2099-01-01T01:00:00+00:00"
+
+
+def test_is_command_flag_without_exposing_command_text(waits):
+    store, client, sid = waits
+    at = "2099-01-01T01:00:00Z"
+    secret_cmd = "python3 /private/secret_probe.py --token-hint"
+    store.upsert_scheduled_task(definition(
+        id="msg-task", name="Named message", session_id=sid, schedule_type="at", run_at=at,
+        enabled=True, message="Hello partner",
+    ))
+    store.upsert_scheduled_task(definition(
+        id="cmd-task", name="Named command", session_id=sid, schedule_type="at", run_at=at,
+        enabled=True, shell_command=secret_cmd,
+    ))
+    rows = {row["id"]: row for row in page(client, group="waiting")["waits"]}
+    assert rows["msg-task"]["is_command"] is False
+    assert rows["cmd-task"]["is_command"] is True
+    assert "shell_command" not in rows["cmd-task"]
+    assert "command" not in rows["cmd-task"]
+    assert secret_cmd not in str(rows["cmd-task"])
+

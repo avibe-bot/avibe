@@ -48,6 +48,7 @@ async def preview_wire_request(
         request.messages, target=endpoint_origin(request.endpoint),
         supports_images=request.supports_images, protocol=protocol,
         media_loader=media_loader, cancel=CancelToken(), endpoint=request.endpoint,
+        speaks_by_send=request.speaks_by_send,
     )
     if isinstance(prepared, ProviderError):
         return prepared

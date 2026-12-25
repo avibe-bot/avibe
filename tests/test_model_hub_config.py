@@ -2509,6 +2509,64 @@ def test_a_gemini_key_on_the_openai_compatible_endpoint_moves_to_gemini_on_load(
     _assert_valid("source.schema.json", persisted["src_gemini0001"])
 
 
+def test_gemini_subscription_changes_only_the_wire_and_keeps_its_oauth_binding(tmp_path, monkeypatch):
+    from core.handlers.model_hub.adapter import SourceBinding
+    from vibe.model_hub_runtime.adapter import hub_subscription_serving_protocol
+    from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine = EngineStateStore(tmp_path / "engine-state")
+    ref = engine.bind_oauth_credential("src_gemini0001", "gemini", "fixture.json")
+    grant = engine.credential_metadata(ref)
+    source = ModelHubSourceConfig(
+        id="src_gemini0001", kind="subscription", vendor="gemini", display_name="My plan", protocol="openai_chat",
+        supply_channel="hub", billing="monthly", state=ModelHubSourceStateConfig(status="standby"),
+        models=[ModelHubModelConfig(id="gemini-4-neon-high", provenance="discovered")], credential_ref=ref,
+    )
+    old = SourceBinding(source.id, source.vendor, source.protocol, None, ref, ("vibey",), (source.models[0].id,))
+    before, = engine.sync_sources([old])
+    payload = api.config_to_payload(default_config(), include_secrets=True, include_internal=True)
+    payload["model_hub"]["sources"] = [source.to_payload()]
+    path = tmp_path / "config.json"
+    original = json.dumps(payload)
+    path.write_text(original, encoding="utf-8")
+    moved, = V2Config.load(config_path=path).model_hub.sources
+    assert path.read_text(encoding="utf-8") == original
+    assert moved.to_payload() == {**source.to_payload(), "protocol": "google"}
+    assert hub_subscription_serving_protocol("gemini") == moved.protocol
+    config = V2Config.load(config_path=path, persist_migrations=True)
+    assert path.read_text(encoding="utf-8") == original
+    config.show_duration = not config.show_duration
+    config.save(config_path=path)
+    saved = json.loads(path.read_bytes())
+    assert saved["model_hub"]["sources"] == [source.to_payload()]
+    assert saved["show_duration"] == config.show_duration
+    assert config.model_hub.sources[0].protocol == "google"
+    assert api.config_to_payload(config)["model_hub"]["sources"] == [source.to_payload()]
+    assert V2Config.load(config_path=path).model_hub.sources[0].to_payload() == moved.to_payload()
+    # A new sign-in writes the same document through the Hub store, not the runtime wire.
+    default_config().save()
+    store = V2ModelHubConfigStore()
+    store.save(config.model_hub)
+    hub_path = tmp_path / "config" / "config.json"
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [source.to_payload()]
+    assert store.load().sources[0].protocol == "google"
+    config.model_hub.sources[0].account_label = "refreshed"
+    store.save(config.model_hub)
+    updated = api.save_config({"show_duration": True, "model_hub": {"sources": []}})
+    assert updated.model_hub.sources[0].protocol == "google"
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [
+        {**source.to_payload(), "account_label": "refreshed"},
+    ]
+    after, = engine.sync_sources([replace(old, protocol=moved.protocol)])
+    assert (after.protocol, after.prefix, after.credential_ref) == ("google", before.prefix, ref)
+    rolled_back, = engine.sync_sources([old])
+    assert rolled_back == before
+    assert engine.credential_metadata(ref) == grant
+    with pytest.raises(EngineStateError, match="does not match"):
+        engine.sync_sources([replace(old, protocol="google", source_id="src_gemini0002")])
+
+
 def test_config_reload_does_not_overwrite_config_changed_before_replace(
     monkeypatch,
     tmp_path,

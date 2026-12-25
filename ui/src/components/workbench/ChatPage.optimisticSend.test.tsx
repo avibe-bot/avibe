@@ -367,7 +367,7 @@ beforeEach(() => {
   mocks.api.recoverSessionDraftAfterRejectedSend.mockResolvedValue(undefined);
   mocks.api.setSessionDraft.mockResolvedValue({ ok: true });
   mocks.apiFetch.mockImplementation((url: string, init?: RequestInit) => {
-    if (init?.method === 'POST' && (url === `/api/sessions/${SESSION}/messages` || url === `/api/sessions/${BOT_SESSION}/messages`)) {
+    if (init?.method === 'POST' && [SESSION, BOT_SESSION, 'sesb'].some((id) => url === `/api/sessions/${id}/messages`)) {
       const reply = deferred<Response>();
       posts.push({ body: JSON.parse(String(init.body)), reply });
       return reply.promise;
@@ -757,7 +757,7 @@ describe('ChatPage optimistic send', () => {
     await waitFor(() => expect(sendingRows()).toHaveLength(0));
   });
 
-  it('withdraws the row and shows the archived error when the chat was archived', async () => {
+  it('withdraws the row, drops the draft when held back, and shows the archived error when the chat was archived', async () => {
     await openChat();
     const { post, result } = send('one more thing');
 
@@ -769,6 +769,7 @@ describe('ChatPage optimistic send', () => {
     await expect(result).resolves.toBeUndefined();
     expect(rowsOf('one more thing')).toHaveLength(0);
     expect(screen.getByText('chat.archived.sendBlocked')).toBeTruthy();
+    expect(mocks.api.cacheSessionDraft).not.toHaveBeenCalled();
     expect(mocks.api.convergeSessionArchived).toHaveBeenCalledWith(SESSION);
   });
 
@@ -794,6 +795,159 @@ describe('ChatPage optimistic send', () => {
     expect(rowsOf('lost in transit')).toHaveLength(0);
     expect(screen.getByText('Failed to fetch')).toBeTruthy();
     expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION);
+  });
+
+  it('keeps a message the server holds until it can hand it over in the chat, says so when it lasts, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    // Shown once, and as a row of the chat: the queue strip draws none of its own.
+    const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
+    expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
+    expect(rows()).toHaveLength(1);
+    // Nothing works on it yet.
+    expect(mocks.composer!.busy).toBe(false);
+    await waitFor(() => expect(document.querySelector('[data-undelivered]')).toBeTruthy(), { timeout: 7_000 });
+    expect(rows()).toHaveLength(1);
+
+    // Handed over: the row it becomes takes its place, and the mark goes, also before the queue is read again.
+    act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
+    expect(document.querySelector('[data-undelivered]')).toBeNull();
+  }, 12_000);
+
+  it('leaves a Turn alone that started before the answer said that the message waits', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    act(() => mocks.events!.onTurnStart({ session_id: SESSION }));
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    expect(mocks.composer!.busy).toBe(true);
+  });
+
+  it('keeps a held message where it was sent, above what came after it', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    act(() => mocks.events!.onMessageNew(message('m9', 'a late answer', { created_at: new Date(Date.parse(held.created_at) + 60_000).toISOString() })));
+    const mine = await screen.findByText('while nobody is there');
+    expect(mine.compareDocumentPosition(screen.getByText('a late answer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('says the same words again as a new message once the server has refused the first for certain', async () => {
+    await openChat();
+    const first = send('did it arrive?');
+    await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+    await act(async () => first.result);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [serverRow(first.post, 'd1', { type: null as never, state: 'retired', unconfirmed: true, unsent: true })] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    await screen.findByText('chat.queue.unconfirmed.unsent');
+    const again = send('did it arrive?');
+    expect(again.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+  });
+
+  describe('the same words sent again after an answer', () => {
+    const sentWith = async (answer: Response | Error, again = 'did it arrive?') => {
+      await openChat();
+      const first = send('did it arrive?');
+      await act(async () => (answer instanceof Error ? first.post.reply.reject(answer) : first.post.reply.resolve(answer)));
+      await first.result;
+      const second = send(again);
+      return [first.post.body.metadata.client_message_id, second.post.body.metadata.client_message_id];
+    };
+    const answered = (status: number, body: object = {}) => Response.json(body, { status });
+
+    it.each([
+      ['an error after which the server may hold them', () => answered(500)],
+      ['a message that is held and not yet handed over', () => answered(503, { dispatch_error: 'dispatch_pending' })],
+      ['no answer at all', () => new Error('Failed to fetch')],
+    ])('are the same message after %s', async (_name, answer) => {
+      const [first, second] = await sentWith(answer());
+      expect(second).toBe(first);
+    });
+
+    it.each([
+      ['a message the server has taken back', () => answered(502, { state: 'retired', dispatch_error: 'internal_unavailable' })],
+      ['a refusal', () => answered(409, { code: 'bot_unavailable' })],
+    ])('are a new message after %s', async (_name, answer) => {
+      const [first, second] = await sentWith(answer());
+      expect(second).not.toBe(first);
+    });
+
+    it('are a new message once the first has been answered', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      // It had arrived after all, and the Agent has answered it. Now he says it again.
+      act(() => mocks.events!.onMessageNew(serverRow(first.post)));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Anything else?', { created_at: '2030-01-01T00:00:00Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('are a new message once they were answered in one row with others that had waited', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      // The row the Turn took carries the id of the first of them only.
+      act(() => mocks.events!.onMessageNew(message('m8', 'look at this\nok', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Done.', { created_at: '2030-01-01T00:00:01Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('stay the same message when another row only contains them', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      act(() => mocks.events!.onMessageNew(message('m8', 'book it', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Done.', { created_at: '2030-01-01T00:00:01Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('stay the same message when an older send in another chat fails meanwhile', async () => {
+      await openChat();
+      const inA = send('from chat a');
+      const chatB = bootstrap([message('b1', 'chat b answer', { session_id: 'sesb' })]);
+      mocks.api.getSessionBootstrap.mockResolvedValue({ ...chatB, session: { ...chatB.session, id: 'sesb' } });
+      act(() => screen.getByRole('button', { name: 'open chat b' }).click());
+      await screen.findByText('chat b answer');
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      await act(async () => inA.post.reply.reject(new Error('Failed to fetch')));
+      await inA.result;
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('are a new message long after', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000);
+      const second = send('ok');
+      clock.mockRestore();
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('are a new message once other words were sent, or when they have changed', async () => {
+      const [first, second] = await sentWith(answered(500), 'did it arrive? hello?');
+      expect(second).not.toBe(first);
+    });
   });
 
   it('locks a quick reply at once and gives it back when the server already had the answer', async () => {
@@ -1161,6 +1315,86 @@ describe('ChatPage send while the agent is busy', () => {
     expect(sendingLineOf('sent while painted')).toHaveLength(0);
     expect(queueRowsOf('sent while painted')).toHaveLength(0);
     expect(transcriptRowsOf('sent while painted')).toHaveLength(1);
+  });
+
+  it('keeps the user words in the transcript when a 202 POST answer lacks message text and hands over to the durable row', async () => {
+    await seededChat();
+    const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tailRead.promise);
+
+    const { post, result } = send('sent before empty 202');
+    expect(sendingLineOf('sent before empty 202')).toHaveLength(1);
+
+    // Server raced acceptance: 202 payload carries the real id with wiped snapshot fields.
+    await act(async () => post.reply.resolve(Response.json({
+      id: 'd1',
+      delivery_id: 'd1',
+      state: 'accepted',
+      delivery_state: 'claimed',
+      queued: false,
+      type: null,
+      author: null,
+      text: '',
+    }, { status: 202 })));
+    await act(async () => result);
+
+    // The pending send moves into the transcript with the user's words — never an empty bubble.
+    expect(sendingLineOf('sent before empty 202')).toHaveLength(0);
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+    expect(document.querySelector('[data-message-id="d1"]')).toBeNull();
+
+    // Failure notice arrives before the user row is materialized over the tail read.
+    act(() => mocks.events!.onMessageNew(message('n1', 'SMOKE_CONTROLLED_AGENT_ERROR', {
+      type: 'notify',
+      author: 'agent',
+      source: 'agent',
+      created_at: '2026-11-01T08:00:08Z',
+    })));
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+
+    // Reconcile brings the durable row with the real id and exact user text.
+    const durable = serverRow(post, 'd1');
+    await act(async () => tailRead.resolve({
+      messages: [message('m1', 'cached answer'), durable],
+      next_after_id: null,
+    }));
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+    expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
+  });
+
+  it('never replaces an already-streamed user row with an empty 202 POST answer', async () => {
+    await seededChat();
+    const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tailRead.promise);
+
+    const { post, result } = send('streamed before empty 202');
+    const durable = serverRow(post, 'd1');
+    act(() => mocks.events!.onMessageNew(durable));
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+
+    await act(async () => post.reply.resolve(Response.json({
+      id: 'd1',
+      delivery_id: 'd1',
+      state: 'accepted',
+      delivery_state: 'claimed',
+      queued: false,
+      type: null,
+      author: null,
+      text: '',
+    }, { status: 202 })));
+    await act(async () => result);
+
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
+
+    await act(async () => tailRead.resolve({
+      messages: [message('m1', 'cached answer'), durable],
+      next_after_id: null,
+    }));
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
   });
 });
 

@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this computer.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
           "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
@@ -2414,6 +2414,8 @@
         "title": "Balance",
         "relay": "Relay",
         "thisKey": "This key",
+        "keyOf": "Key of {{name}}",
+        "plan": "Plan",
         "relaySources": "Sources on this relay",
         "models_one": "{{model}}",
         "models_other": "{{model}} and others, {{count}} in all",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "{{amount}} left, about {{count}} days.",
           "amountUnderADay": "{{amount}} left, less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
+          "amountOld": "{{amount}} left, figure from {{ago}}.",
+          "limit": "{{name}} {{left}}.",
+          "limitClock": "{{name}} {{left}}, {{clock}}.",
           "limitsOnly": "The relay reports the limits of these keys, not a balance.",
           "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
           "nothing": "The relay does not report a balance."
@@ -2452,6 +2457,8 @@
           "left": "{{pct}}% left",
           "spent": "Used up",
           "unlimited": "Unlimited, {{used}} used",
+          "spentInline": "used up",
+          "unlimitedInline": "unlimited, {{used}} used",
           "back": "back {{time}}",
           "resets": "resets {{time}}",
           "tomorrow": "tomorrow {{time}}"
@@ -4512,7 +4519,7 @@
     },
     "balance": {
       "error": {
-        "refused": "The provider refused this key",
+        "refused": "This key was refused",
         "rate_limited": "Checks are limited. This will be checked again later.",
         "unsupported": "The provider doesn't report what is left for this key",
         "unavailable": "Can't check what is left right now",
@@ -5137,6 +5144,9 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
+    "unscopedSessions": {
+      "title": "Not in a Project"
+    },
     "addProject": "Open project",
     "addSession": "New session in this project",
     "projectActions": "Project actions",
@@ -5162,17 +5172,33 @@
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
     "archiveSession": {
-      "title": "Archive this session permanently?",
-      "body": "“{{name}}” will be permanently archived and can't be restored.",
+      "title": "Archive \"{{name}}\"?",
+      "body": "You can bring it back later with everything in it.",
+      "bodyWithDetail": "You can bring it back later with everything in it. {{detail}}",
+      "endsTasks": "Its Tasks are deleted.",
+      "endsWatches": "Its Watches are deleted.",
+      "endsShowPage": "Its Show Page goes offline.",
+      "endsTasksWatches": "Its Tasks and Watches are deleted.",
+      "endsTasksShowPage": "Its Tasks are deleted and its Show Page goes offline.",
+      "endsWatchesShowPage": "Its Watches are deleted and its Show Page goes offline.",
+      "endsTasksWatchesShowPage": "Its Tasks and Watches are deleted and its Show Page goes offline.",
       "checking": "Checking linked resources…",
-      "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
-      "reclaimIntro": "These linked resources will be permanently deleted:",
+      "previewError": "Couldn't verify linked Tasks, Watches, Show Page, or running work — archiving will still end them.",
+      "reclaimIntro": "Will also end:",
       "reclaimTasks": "{{n}} scheduled task(s)",
       "reclaimWatches": "{{n}} watch(es)",
       "reclaimRuns": "{{n}} in-progress run(s)",
       "reclaimQueued": "{{n}} queued message(s)",
-      "noReclaim": "No scheduled tasks or watches are linked to this session.",
-      "confirm": "Archive permanently"
+      "noReclaim": "No running work or queued messages.",
+      "confirm": "Archive",
+      "permanent": {
+        "title": "Archive this session permanently?",
+        "body": "“{{name}}” will be permanently archived and can't be restored.",
+        "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
+        "reclaimIntro": "These linked resources will be permanently deleted:",
+        "noReclaim": "No scheduled tasks or watches are linked to this session.",
+        "confirm": "Archive permanently"
+      }
     },
     "projectsEmpty": "Add a project to get started",
     "projectsLoading": "Loading projects…",
@@ -5887,7 +5913,13 @@
     "headerSummaryPlatform": "{{platform}} · {{active}} active · {{discovered}} discovered",
     "noChannelsForSearch": "No groups match your search.",
     "discordNeedsGuild": "Pick a Discord guild from the Discord tab to see channels here.",
-    "platformDisabled": "Platform disabled — enable it in Settings to see groups."
+    "platformDisabled": "Platform disabled — enable it in Settings to see groups.",
+    "filteredByBot": "Showing groups bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreDirectChats_one": "{{count}} more direct chat",
+    "moreDirectChats_other": "{{count}} more direct chats",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noChannelsForBot": "No groups are bound to {{name}}."
   },
   "summary": {
     "eyebrow": "Summary",
@@ -6166,7 +6198,13 @@
     "remarkHintCustom": "Custom",
     "remarkReset": "Clear remark",
     "remarkClear": "Clear remark name",
-    "remarkSaveFailed": "Failed to save remark name"
+    "remarkSaveFailed": "Failed to save remark name",
+    "filteredByBot": "Showing direct chats bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreGroups_one": "{{count}} more group",
+    "moreGroups_other": "{{count}} more groups",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noUsersForBot": "No direct chats are bound to {{name}}."
   },
   "bindCode": {
     "title": "Bind Codes",
@@ -6465,7 +6503,24 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off."
+      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "stops": {
+        "waits_one": "The {{count}} Task or Watch it set stops",
+        "waits_other": "The {{count}} Tasks and Watches it set stop",
+        "waitsOnly": "{{waits}}.",
+        "waitsAndRooms": "{{waits}}, and no one answers any more in {{where}}.",
+        "roomsOnly": "No one answers any more in {{where}}.",
+        "groups_one": "{{count}} group",
+        "groups_other": "{{count}} groups",
+        "direct_one": "{{count}} direct chat",
+        "direct_other": "{{count}} direct chats",
+        "topics_one": "{{count}} topic",
+        "topics_other": "{{count}} topics",
+        "comma": "{{first}}, {{second}}",
+        "and": "{{first}} and {{second}}",
+        "commands_one": "{{count}} running command will be stopped and will not start again.",
+        "commands_other": "{{count}} running commands will be stopped and will not start again."
+      }
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6486,16 +6541,18 @@
       "avatar": "Choose an avatar",
       "role": "What it handles",
       "rolePlaceholder": "e.g. Audits dependencies and permissions, and reports every Monday",
-      "roleHint": "Goes into its instructions; you can change it later on the Agents page.",
+      "roleHint": "Goes into its instructions; you can change it later in Edit profile.",
       "handleGenerating": "Generating a handle…",
       "handleHint": "Generated for @ mentions and the CLI",
       "handleLocked": "The Agent name, locked while it is a Bot",
       "handleFrozen": "Fixed once the Bot exists",
       "handleEdit": "Edit handle",
       "handleInvalid": "Use 2 to 24 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen.",
-      "advancedFollows": "Advanced: model follows {{name}} ({{model}})",
+      "advancedFollows": "Advanced: same model {{name}} uses now ({{model}})",
+      "advancedInherited": "Advanced: model {{model}}",
+      "advancedPlain": "Advanced",
       "advancedModel": "Advanced: model {{model}}",
-      "followMain": "Follow {{name}}'s model",
+      "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
       "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
@@ -6586,6 +6643,13 @@
       "setAsBot": "Set as Bot",
       "openConversation": "Open conversation",
       "editProfile": "Edit profile"
+    },
+    "settings": {
+      "memoryFolder": "Memory folder",
+      "chatApps": "Chat apps",
+      "noBoundRooms": "None",
+      "noChatAppsConnected": "No chat apps connected",
+      "readFailed": "Unavailable right now"
     }
   },
   "editor": {
@@ -6743,11 +6807,12 @@
       "paused": "Paused",
       "finished": "Finished"
     },
+    "commandSucceeded": "Succeeded",
     "runStatus": {
       "all": "All",
       "queued": "Queued",
       "running": "Running",
-      "succeeded": "Succeeded",
+      "succeeded": "Finished",
       "failed": "Failed",
       "canceled": "Canceled"
     },
@@ -6952,6 +7017,72 @@
       "weekdaySeparator": ", "
     }
   },
+  "waits": {
+    "title": "Timers & waits",
+    "subtitle": "What partners and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "emptyAll": "Nothing scheduled yet. Tell a partner what you want to schedule or wait for.",
+    "kind": {
+      "task": "Timer",
+      "watch": "Wait"
+    },
+    "group": {
+      "problem": "Problems"
+    },
+    "row": {
+      "lastRunFailed": "Last run failed",
+      "repeatedFailures": "failed several times in a row"
+    },
+    "duration": {
+      "seconds": "{{value}}s",
+      "minutes": "{{value}}m",
+      "hours": "{{value}}h",
+      "days": "{{value}}d"
+    },
+    "when": {
+      "dateTime": "{{month}}/{{day}} {{time}}",
+      "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
+    },
+    "runsRow": "Run history",
+    "ownerFilter": {
+      "chip": "Only: {{name}}",
+      "clear": "Clear filter"
+    },
+    "createDialog": {
+      "kindLabel": "What to create"
+    },
+    "backToContacts": "Contacts",
+    "loadErrorInitial": "Couldn't load the list.",
+    "loadError": "Couldn't refresh the list; showing the last loaded items.",
+    "open": {
+      "loadError": "Couldn't load this item.",
+      "notFound": "This item could not be found; it may have been deleted.",
+      "when": "When",
+      "scheduleWithZone": "{{schedule}} ({{timezone}})",
+      "owner": "Owner",
+      "lastRuns": "Recent runs",
+      "noRuns": "No runs yet",
+      "runsLoadError": "Couldn't load recent runs.",
+      "runOk": "Succeeded",
+      "runFailed": "Failed",
+      "why": "Why it stopped or failed",
+      "consecutiveFailures": "Failed {{count}} times in a row.",
+      "lastExitCodeSentence": "Last exit code {{code}}.",
+      "more": "More",
+      "id": "ID",
+      "expand": "Show full text",
+      "collapse": "Show less"
+    },
+    "action": {
+      "pause": "Pause",
+      "resume": "Resume",
+      "runNow": "Run now",
+      "runningNow": "Starting…",
+      "runStarted": "Started running.",
+      "runQueued": "Its owner is busy; this run is queued behind it.",
+      "runFailed": "Couldn't start the run. Try again.",
+      "retry": "Retry"
+    }
+  },
   "chat": {
     "browserHandover": {
       "online": "Browser handover · Online",
@@ -6963,8 +7094,17 @@
     "back": "Back",
     "untitled": "Untitled session",
     "archived": {
+      "label": "Archived",
+      "restore": "Bring back",
+      "archiveUnfinished": "It is still finishing up. Try again in a moment.",
+      "cannotRestore": "This Session can't be brought back.",
+      "notFound": "This Session is no longer here.",
+      "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
+      "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
+      "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed."
+      "editBlocked": "This session is archived and can no longer be changed.",
+      "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
       "quote": "Quote",
@@ -7015,8 +7155,8 @@
         "public": "Fully public"
       },
       "sharingHelp": {
-        "private": "Only you can access this page",
-        "limited": "Only people in the list can access",
+        "private": "Only people with access to this Avibe can open it",
+        "limited": "People on the list and anyone with access to this Avibe can open it",
         "public": "Anyone can access without signing in"
       },
       "shareAudience": "People with access",
@@ -7203,6 +7343,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
+    "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
@@ -7218,6 +7359,13 @@
       "cancel": "Don't continue",
       "cancelFailed": "Couldn't cancel. You can try again."
     },
+    "quotaNotice": {
+      "writeAgain": "{{line}} Your message has no answer yet. Send it again once it is back.",
+      "plain": "{{source}} quota used up.",
+      "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
+      "waiting": "{{source}} quota used up. This Session continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this Session continues by itself then."
+    },
     "collapse": "Collapse",
     "harnessGroup": {
       "count": "{{count}} Harness messages",
@@ -7230,6 +7378,7 @@
       "earlier_other": "{{count}} earlier notices"
     },
     "turnInProgress": "A turn is already running — wait for the reply.",
+    "stopNow": "Stop now",
     "stopFailed": "Couldn't reach the agent to stop it — it may still be running.",
     "source": {
       "scheduled": "Scheduled task",
@@ -7252,8 +7401,10 @@
       "vaultDeleteExpired": "Deletion request expired",
       "turnCarry": {
         "stopped": "The user stopped the previous Turn. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
-        "failed": "The previous Turn failed before handling the messages below.",
-        "failed_user": "The previous Turn failed before answering the user's last message and before handling the messages below."
+        "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
+        "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
+        "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
+        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled."
       },
       "agentFallback": "agent"
     },
@@ -7333,7 +7484,6 @@
       "send": "Send",
       "queueSend": "Send to queue",
       "sending": "Sending…",
-      "stop": "Stop",
       "attach": "Attach files",
       "voice": "Voice input",
       "voiceShortcutHint": "Press {{shortcut}} for voice input, press it again to finish, or press Esc to cancel",
@@ -7689,6 +7839,8 @@
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
+        "unsent": "Not sent",
+        "unsentReason": "Not sent: {{reason}}",
         "sendAgain": "Send again",
         "remove": "Remove"
       },
@@ -8849,6 +9001,11 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
+      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
+      "reads": {
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
+        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
+      },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
       "emailPlaceholder": "name@example.com",
@@ -8864,24 +9021,26 @@
       "emptyBody": "This Avibe has not published any Projects yet.",
       "dialogTitle": "Project access · {{name}}",
       "dialogBody": "Choose who can open and use this Project.",
+      "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
+      "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
       "bindingRequired": "Add at least one binding for restricted access.",
       "bindingCount": "{{count}} binding",
       "bindingCount_other": "{{count}} bindings",
       "modes": {
         "inherit": "Inherit Avibe access",
         "restricted": "Restricted",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "modeHelp": {
         "inherit": "Everyone who can use this Avibe can use the Project.",
-        "restricted": "Only the selected users, domains, and groups can use the Project.",
-        "owner_only": "Only the Avibe owner can use the Project."
+        "restricted": "Only the selected users, domains, and groups, plus the owner and Members, can use the Project. Its Show Pages are not covered by this rule.",
+        "owner_only": "Only the owner and Members can use the Project."
       },
       "audience": {
         "inherit": "Uses Avibe roles",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "narrowTitle": "Narrow Project access?",
       "narrowBody": "Some people may lose access as soon as this policy is applied."
@@ -9627,6 +9786,7 @@
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
+      "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
       "updatedNamed": "{{name}} updated",
@@ -10455,8 +10615,8 @@
     }
   },
   "topics": {
+    "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
-    "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
     "menu": {
       "move": "Move to…",
@@ -10477,6 +10637,114 @@
       "inProject": "New in {{name}}",
       "temporary": "Temporary Agent",
       "partnerGone": "This Bot is no longer here. Go back and choose again."
+    }
+  },
+  "intelligence": {
+    "title": "Intelligence",
+    "add": "Add",
+    "sections": {
+      "partners": "Bots",
+      "quota": "Quota",
+      "balance": "Balance"
+    },
+    "subtitle": {
+      "viewerEmpty": "No Bots to talk to yet.",
+      "viewerUnread": "Cannot read Bots now.",
+      "viewerCount_one": "{{count}} Bot.",
+      "viewerCount_other": "{{count}} Bots.",
+      "noSourcesSingle": "No model source yet: {{name}} cannot answer now.",
+      "noSourcesAll": "No model source yet: your Bots cannot answer now.",
+      "unknown": "Cannot read model status now.",
+      "stopped_one": "{{name}} has no model available now.",
+      "stopped_other": "{{names}} have no model available now.",
+      "stoppedUntil_one": "{{name}} has no model available now, back at {{time}}.",
+      "stoppedUntil_other": "{{names}} have no model available now, back at {{time}}.",
+      "stoppedUntilDay_one": "{{name}} has no model available now, back {{time}}.",
+      "stoppedUntilDay_other": "{{names}} have no model available now, back {{time}}.",
+      "stoppedCause_one": "{{name}} has no model available now: {{cause}}.",
+      "stoppedCause_other": "{{names}} have no model available now: {{cause}}.",
+      "noModel_one": "{{name}} has no model yet.",
+      "noModel_other": "{{names}} have no model yet.",
+      "okSingle": "{{name}} has a model.",
+      "okAll_one": "All {{count}} Bot has a model.",
+      "okAll_other": "All {{count}} Bots have a model.",
+      "quotaEmptyOne": "The {{name}} subscription is used up.",
+      "quotaEmptyOneUntil": "The {{name}} subscription is used up, back at {{time}}.",
+      "quotaEmptyOneUntilDay": "The {{name}} subscription is used up, back {{time}}.",
+      "quotaEmptyMany": "{{count}} subscriptions are used up.",
+      "quotaEmptyManyUntil": "{{count}} subscriptions are used up, earliest back at {{time}}.",
+      "quotaEmptyManyUntilDay": "{{count}} subscriptions are used up, earliest back {{time}}.",
+      "quotaNamedAccount": "{{name}} ({{account}})",
+      "balanceLowRelay_one": "The relay's balance lasts about {{count}} more day.",
+      "balanceLowRelay_other": "The relay's balance lasts about {{count}} more days.",
+      "balanceLowDirect_one": "{{name}}'s balance lasts about {{count}} more day.",
+      "balanceLowDirect_other": "{{name}}'s balance lasts about {{count}} more days.",
+      "balanceTodayRelay": "The relay's balance runs out today.",
+      "balanceTodayDirect": "{{name}}'s balance runs out today."
+    },
+    "partner": {
+      "noModel": "No model yet",
+      "modelEffort": "{{model}} · {{effort}}",
+      "nowVia": "now via {{source}}",
+      "withVia": "{{base}} · now via {{source}}",
+      "stopped": "No model now",
+      "stoppedUntil": "No model now · back at {{time}}",
+      "stoppedUntilDay": "No model now · back {{time}}",
+      "stoppedCause": "No model now · {{cause}}",
+      "cause": {
+        "credentialExpiredNamed": "{{source}} needs sign-in",
+        "credentialExpired": "Sign-in required",
+        "balanceExhaustedNamed": "{{source}} is out of balance",
+        "balanceExhaustedRelay": "Relay balance is empty",
+        "balanceExhausted": "Out of balance",
+        "noModel": "No model selected",
+        "noSource": "No model source",
+        "hubDisabled": "Model gateway is off"
+      }
+    },
+    "quota": {
+      "usedUp": "Used up",
+      "leftPct": "{{pct}}% left",
+      "resets": "resets {{time}}",
+      "backAt": "back {{time}}",
+      "tomorrow": "tomorrow {{time}}",
+      "accountFallback": "Account {{index}}",
+      "reauthAged": "Sign-in expired · data from {{age}}",
+      "staleAged": "Cannot be read now · data from {{age}}",
+      "sectionUnread": "Cannot read quota now.",
+      "resetCards": "Reset cards ×{{count}}",
+      "window": {
+        "session": "5-hour",
+        "weekly": "Weekly",
+        "monthly": "Monthly",
+        "modelSession": "{{model}} 5-hour",
+        "modelWeekly": "{{model}} weekly",
+        "primary": "Primary",
+        "secondary": "Secondary"
+      }
+    },
+    "balance": {
+      "relay": "Relay",
+      "daysLeft_one": "about {{count}} day",
+      "daysLeft_other": "about {{count}} days",
+      "runsOutToday": "runs out today",
+      "staleFigure": "figure from {{age}}",
+      "sectionUnread": "Cannot read balance now."
+    },
+    "doors": {
+      "gateway": "Model gateway",
+      "modelCount_one": "{{count}} model",
+      "modelCount_other": "{{count}} models",
+      "sourceCount_one": "{{count}} source",
+      "sourceCount_other": "{{count}} sources",
+      "gatewayOk": "{{models}} · {{sources}} OK",
+      "gatewayFailing_one": "{{count}} source fails",
+      "gatewayFailing_other": "{{count}} sources fail",
+      "gatewayEmpty": "No source yet",
+      "gatewayUnread": "Cannot be read now",
+      "running": "Running",
+      "templates": "Agent templates",
+      "unread": "Cannot be read now"
     }
   },
   "letters": {
@@ -10589,6 +10857,209 @@
         "cancel": "Keep open",
         "failed": "Could not close the mailbox. Try again."
       }
+    }
+  },
+  "archived": {
+    "title": "Archived",
+    "entry": "Archived · {{count}}",
+    "empty": "No archived sessions.",
+    "partnerInProject": "{{partner}} · {{project}}"
+  },
+  "contacts": {
+    "title": "Contacts",
+    "friends": "Friends",
+    "none": "None",
+    "list": {
+      "loadFailed": "Cannot read the list right now; trying again soon."
+    },
+    "header": {
+      "nothingNew": "Nothing new.",
+      "problemWaits_one": "{{count}} timer has a problem.",
+      "problemWaits_other": "{{count}} timers have a problem.",
+      "waitingRequests_one": "{{count}} friend request waiting.",
+      "waitingRequests_other": "{{count}} friend requests waiting.",
+      "bothParts": "{{first}} {{second}}"
+    },
+    "partner": {
+      "lastTurnFailed": "Last turn failed"
+    },
+    "waitsRow": {
+      "label": "Timers and waits",
+      "problem": "{{count}} failing"
+    },
+    "card": {
+      "openConversation": "Open conversation",
+      "settings": "Settings",
+      "doing": "Working on now",
+      "writtenByItself": "In its own words",
+      "writtenByItselfWithTime": "In its own words · {{time}}",
+      "interrupt": "What may interrupt it",
+      "interruptEmpty": "It has not written this yet. To have it write a line, tell it.",
+      "interruptHint": "Other Bots see this when they message it. Your messages always arrive at once. To change it, just tell it.",
+      "waits": "Waiting on",
+      "allWaits": "All {{count}}",
+      "runningSessions": "Running sessions",
+      "loadFailed": "Could not load this card. Try again in a moment.",
+      "notFound": "This Bot is not in your contacts.",
+      "dealings": "Exchanging letters with",
+      "dealingLineWithTime_one": "{{address}} · {{count}} letter · {{time}}",
+      "dealingLineWithTime_other": "{{address}} · {{count}} letters · {{time}}",
+      "dealingLine_one": "{{address}} · {{count}} letter",
+      "dealingLine_other": "{{address}} · {{count}} letters"
+    },
+    "mailFriends": {
+      "addButton": "Add",
+      "requestsRow": "Friend requests",
+      "blockedSection": "Blocked",
+      "inviteHint": "Give a friend or colleague one of your Bots' addresses: when they send a friend request and you agree, you're friends. You can also tap \"Add\" and enter their address.",
+      "myOtherAvibe": "My other Avibe",
+      "row": {
+        "stopped": "Its key changed; letters have stopped",
+        "paused": "Paused",
+        "dealingWithTime": "Writing with {{partner}} · {{time}}",
+        "dealing": "Writing with {{partner}}",
+        "noDealings": "No letters yet",
+        "sentWaiting": "Waiting for them to agree",
+        "sentNoAnswer": "No response after 30 days",
+        "sentHeldBack": "Cannot verify keys right now; request held",
+        "justBecameFriends": "Became friends · {{time}}"
+      },
+      "card": {
+        "kindOther": "Someone else's Bot · on {{avibe}}",
+        "kindOwn": "Bot on another Avibe of yours · My other Avibe",
+        "kindUnknown": "On {{avibe}}",
+        "dealingsTitle": "Who is writing with it",
+        "noDealings": "No letters yet",
+        "dealingLettersWithTime_one": "{{count}} letter · {{time}}",
+        "dealingLettersWithTime_other": "{{count}} letters · {{time}}",
+        "dealingLetters_one": "{{count}} letter",
+        "dealingLetters_other": "{{count}} letters",
+        "addressLabel": "Address",
+        "keyLabel": "Mail key",
+        "keySince": "Unchanged since {{date}}",
+        "keyStoppedShort": "Its key changed; letters have stopped.",
+        "sinceLabel": "Friends",
+        "addedByOwner": "{{date}}, added by you",
+        "addedByBot": "{{date}}, added by {{bot}}",
+        "addedByThem": "{{date}}, requested by them, approved by you",
+        "addedByOwnerNoDate": "Added by you",
+        "addedByBotNoDate": "Added by {{bot}}",
+        "addedByThemNoDate": "Requested by them, approved by you",
+        "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
+        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"No longer friends\" and add it again.",
+        "edit": "Edit name and note",
+        "remove": "No longer friends",
+        "removing": "Removing…",
+        "notFound": "This friend is not in your contacts.",
+        "loadFailed": "Could not read this entry right now; try again in a moment."
+      },
+      "edit": {
+        "title": "Edit name and note",
+        "nameLabel": "Name",
+        "remarkLabel": "Note (optional)",
+        "save": "Save",
+        "footnote": "Only on this Avibe. The other side is not told.",
+        "saveFailed": "Not saved. Try again."
+      },
+      "sent": {
+        "requestLabel": "Request",
+        "byOwner": "sent by you",
+        "byBot": "proposed by {{bot}}, approved by you",
+        "summaryWithNote": "{{when}}, {{by}}: “{{note}}”",
+        "summaryPlain": "{{when}}, {{by}}",
+        "waitingNote": "Once they agree, both sides can write to each other.",
+        "heldBackNote": "It will be sent automatically once keys can be verified.",
+        "withdraw": "Withdraw request",
+        "withdrawing": "Withdrawing…",
+        "sendAgain": "Send again",
+        "sendingAgain": "Sending…",
+        "notFound": "This request is no longer waiting."
+      },
+      "requests": {
+        "title": "Friend requests",
+        "empty": "No friend requests.",
+        "subtitleBoth": "{{total}} waiting for you: {{incoming}} from outside, {{proposals}} from your Bots.",
+        "claimedName": "Calls itself “{{name}}”",
+        "wantsPartner": "For {{partner}}",
+        "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
+        "warningOtherAvibe": "This is not your friend {{avibe}}; it is another Avibe now using that name.",
+        "keyChangedOn": "Its key is not the one you knew before. Ask its owner some other way first.",
+        "agree": "Agree",
+        "decline": "Decline",
+        "block": "Block",
+        "blockConfirmPrompt": "Block {{address}}? Future friend requests from it will not appear, and it will not be told.",
+        "blockConfirmAction": "Block",
+        "cannotCheck": "Cannot verify keys right now",
+        "ignoreHint": "Do nothing: it disappears after 30 days, and the other side is not notified.",
+        "proposalTitle": "{{partner}} wants to add {{address}}",
+        "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
+        "loadFailed": "Could not load friend requests. Try again in a moment.",
+        "metaJoin": "{{first}} · {{second}}",
+        "subtitleIncomingOnly_one": "1 wants to write to your Bots. Letters arrive only after you agree.",
+        "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
+        "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
+        "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
+        "staleChanged": "This request is no longer waiting."
+      },
+      "blocked": {
+        "rowLine": "Blocked",
+        "subtitle": "Blocked · {{date}}, by you",
+        "subtitlePlain": "Blocked · Blocked by you",
+        "unblock": "Unblock",
+        "unblocking": "Unblocking…",
+        "notFound": "This entry is no longer blocked."
+      },
+      "add": {
+        "title": "Add friend",
+        "addressLabel": "Their address",
+        "addressPlaceholder": "e.g. qa@harbor",
+        "nameLabel": "What you call it",
+        "namePlaceholder": "Optional",
+        "noteLabel": "Say a few words (optional)",
+        "notePlaceholder": "e.g. Who you are and why you'd like to connect",
+        "submit": "Add friend",
+        "submitting": "Sending…",
+        "openExisting": "Open",
+        "findChecking": "Checking…",
+        "findFound": "Found {{avibe}}. Whether {{local}} is there will only be known when they reply.",
+        "findOwn": "This is another Avibe of yours. Add it once too: agree on that Avibe.",
+        "findSelf": "This is this Avibe itself.",
+        "findNotFound": "No Avibe named {{avibe}} was found.",
+        "findNeedBothHalves": "An address needs both halves: name@their-avibe.",
+        "findKnownFriend": "Already in your contacts: {{name}}.",
+        "findKnownSent": "You already sent a request; waiting for them to agree.",
+        "findKnownRequest": "It has already sent a friend request; waiting for you to agree.",
+        "findKnownBlocked": "You blocked it.",
+        "findLater": "Cannot check right now. Try again in a moment.",
+        "footer": "Want them to add you first? Give them one of your Bots' addresses: they send a request, and you agree.",
+        "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
+        "confirmSubmit": "Send anyway",
+        "findEmailUnsupported": "Today you can only add Bots on Avibe.",
+        "findInvalidFormat": "Invalid address format: name@their-avibe.",
+        "retryFind": "Try again"
+      },
+      "refusal": {
+        "invalidAddress": "An address needs both halves: name@their-avibe.",
+        "unknownAvibe": "No such Avibe was found.",
+        "self": "This is this Avibe itself.",
+        "alreadyFriend": "Already in your contacts.",
+        "alreadyAsked": "You already sent a request; waiting for them to agree.",
+        "noOwnMailbox": "Open a mailbox for one of your Bots first.",
+        "limit": "Too many requests sent. Try again later.",
+        "limitWithWait": "Too many requests sent. Try again in about {{minutes}} min.",
+        "changed": "This entry has just changed.",
+        "findLimit": "Too many lookups. Try again in a moment.",
+        "findLimitWithWait": "Too many lookups. Try again in about {{minutes}} min.",
+        "timedOut": "No answer came back. It is not known whether it took effect.",
+        "failedAdd": "Could not send. Try again.",
+        "failedEdit": "Not saved. Try again.",
+        "failedRemove": "Could not remove. Try again.",
+        "failedWithdraw": "Could not withdraw. Try again.",
+        "failedBlock": "Could not block. Try again.",
+        "failedUnblock": "Could not unblock. Try again.",
+        "failedGeneric": "Could not complete this. Try again."
+      },
+      "listLoadFailed": "Cannot read friends right now; try again in a moment."
     }
   }
 }

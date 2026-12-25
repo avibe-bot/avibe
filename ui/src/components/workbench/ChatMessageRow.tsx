@@ -3,7 +3,7 @@ import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info, RotateCcw, Trash2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
@@ -13,11 +13,12 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -220,6 +221,9 @@ export type MessageRowProps = {
     drawnRevision?: number | null,
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  /** His message in a partner's topic that never went out: send it again, or take it away. */
+  onSendUnsentAgain?: (message: WorkbenchMessage) => void;
+  onRemoveUnsent?: (message: WorkbenchMessage) => void;
   /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
@@ -285,6 +289,49 @@ function UndeliveredMark() {
     return () => clearTimeout(timer);
   }, []);
   return due ? <span data-undelivered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.undelivered')}</span> : null;
+}
+
+/** Under his message in a partner's topic that he stopped before the partner had it: it never goes by
+ *  itself. The words and buttons of the main chat's row for the same thing (ChatUnconfirmedRows). */
+function UnsentMark({ message, onSendAgain, onRemove }: {
+  message: WorkbenchMessage;
+  onSendAgain?: (message: WorkbenchMessage) => void;
+  onRemove?: (message: WorkbenchMessage) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <span data-unsent="" className="flex flex-wrap items-center justify-end gap-1.5">
+      <span role="status" className="flex items-center gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
+        <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+        {t('chat.queue.unconfirmed.unsent')}
+      </span>
+      {onSendAgain && (
+        <Button
+          type="button"
+          variant="text"
+          size="sm"
+          onClick={() => onSendAgain(message)}
+          className="h-10 gap-1.5 border border-mint/40 bg-mint-soft/60 px-3 md:h-7 md:px-2.5 md:text-xs"
+        >
+          <RotateCcw className="size-3.5" aria-hidden="true" />
+          {t('chat.queue.unconfirmed.sendAgain')}
+        </Button>
+      )}
+      {onRemove && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => onRemove(message)}
+          aria-label={t('chat.queue.unconfirmed.remove')}
+          title={t('chat.queue.unconfirmed.remove')}
+          className="size-10 text-muted hover:bg-destructive/10 hover:text-destructive-ink md:size-7"
+        >
+          <Trash2 className="size-3.5" aria-hidden="true" />
+        </Button>
+      )}
+    </span>
+  );
 }
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -377,6 +424,8 @@ const MessageRowInner = memo(function MessageRowInner({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onSendUnsentAgain,
+  onRemoveUnsent,
   onQuotaContinuationSettled,
   onResetConversation,
   retryDisabled,
@@ -400,12 +449,12 @@ const MessageRowInner = memo(function MessageRowInner({
   followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
-  const { instanceKind } = useInstanceAuthorization();
+  const { instanceKind, capabilities } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const fallbackVisitRevisions = useMemo(() => createVisitRevisionTracker(), []);
   const revisionTracker = visitRevisions ?? fallbackVisitRevisions;
@@ -744,6 +793,21 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    // Work that took a message from the owner's own topic: running it again says that message again.
+    const retryFailure = message.metadata?.retry_owner_only === true && !capabilities.is_instance_owner
+      ? undefined
+      : onFailureRetry;
+    const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
+    const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
+    // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
+    // itself, a restart says in its own words what became of the work, a notice from another Session or
+    // a task in the background is not about this work, and one that names no Turn is about a message
+    // in a topic that never started.
+    const brokeOff = isBackendFailureNotice(message)
+      && typeof message.metadata?.turn_id === 'string'
+      && message.metadata?.replayed !== true
+      && message.metadata?.detached !== true
+      && !failureSource && !continuationPending && quotaBody === null;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -751,15 +815,15 @@ const MessageRowInner = memo(function MessageRowInner({
             <Bell className="mt-px size-3 shrink-0" />
             <span className="flex min-w-0 flex-col">
               <span className="min-w-0 break-words">
-                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : 'chat.notifyLabel')}</span>
+                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : brokeOff ? 'chat.brokeOffLabel' : 'chat.notifyLabel')}</span>
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
-                {resultPresentation.body && (
+                {notifyBody && (
                   <span className="font-normal text-gold-ink/80">
                     {' · '}
                     {findQuery
-                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                      ? splitTextForFind(notifyBody, findQuery, findActiveOccurrence).map((part, idx) =>
                           part.kind === 'plain' ? (
                             <Fragment key={idx}>{part.text}</Fragment>
                           ) : (
@@ -776,7 +840,7 @@ const MessageRowInner = memo(function MessageRowInner({
                             </mark>
                           ),
                         )
-                      : resultPresentation.body}
+                      : notifyBody}
                   </span>
                 )}
               </span>
@@ -795,7 +859,7 @@ const MessageRowInner = memo(function MessageRowInner({
               message={message}
               readOnly={readOnly}
               disabled={retryDisabled}
-              onRetry={continuationPending ? undefined : onFailureRetry}
+              onRetry={continuationPending ? undefined : retryFailure}
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
                 while that continuation is pending the notice offers to cancel it instead. */}
@@ -806,12 +870,12 @@ const MessageRowInner = memo(function MessageRowInner({
                 onSettled={onQuotaContinuationSettled}
               />
             )}
-            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
+            {retryFailure && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}
                 readOnly={readOnly}
                 disabled={retryDisabled}
-                onRetry={onFailureRetry}
+                onRetry={retryFailure}
               />
             )}
             {onResetConversation && (
@@ -868,7 +932,8 @@ const MessageRowInner = memo(function MessageRowInner({
             )}
           </div>
         ) : senderHead ? null : time}
-        {message.delivery_pending ? <UndeliveredMark /> : null}
+        {message.unsent ? <UnsentMark message={message} onSendAgain={onSendUnsentAgain} onRemove={onRemoveUnsent} />
+          : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;

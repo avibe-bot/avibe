@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "另一个对话",
+      "other": {
+        "name": "{actor}把「{old}」改名为「{new}」",
+        "avatar": "{actor}给「{old}」换了头像",
+        "both": "{actor}把「{old}」改名为「{new}」，还换了头像"
+      },
+      "self": {
+        "name": "{actor}给自己改名为「{new}」",
+        "avatar": "{actor}换了自己的头像",
+        "both": "{actor}给自己改名为「{new}」，还换了头像"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Agent 是谁",
@@ -394,9 +409,11 @@
         "queueHoldExpired": "[Avibe Harness] 本次 run 在所属 session 的 turn 队列后面排队过久，始终没有开始执行。请检查该 session 是否有卡住的 turn，然后重新触发这次 run。"
       },
       "privateCallback": {
-        "ended": "本次运行已结束。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "failed": "本次运行失败。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "canceled": "本次运行已取消。接手这条消息的回合回复的是用户，没有给你写回内容。"
+        "ended": "本次运行已结束。",
+        "failed": "本次运行失败。",
+        "canceled": "本次运行已取消。",
+        "personInput": "这一轮里也有用户发来的消息，所以这里不显示它的文字。",
+        "unknown": "这一轮里可能也有用户发来的消息，所以这里不显示它的文字。"
       },
       "fallbackResult": {
         "canceled": "本次 run 在产出结果前被取消，因此没有结果。",
@@ -615,6 +632,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "这个伙伴的对话还没有建好，暂时不能调整速度。",
     "settingsConflict": {
       "message": "这些设置打开后，Agent 路由已发生变化。",
       "hint": "请重新加载设置后再次修改。"
@@ -666,7 +684,7 @@
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },
-    "sessionArchived": "该会话已归档，无法再修改。",
+    "sessionArchived": "该会话已归档。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "configuredAssistant": {
       "agentRemoved": "{agent} 用的助手已被移除。请换一个 Agent。",
@@ -679,6 +697,8 @@
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
+    "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",
@@ -822,6 +842,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
     "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
     "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
+    "backendProcessTerminatedRetryable": "{backend} 意外退出了，可以重试。",
+    "backendProcessTerminated": "{backend} 意外退出了。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -1153,6 +1175,7 @@
     },
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
+      "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
       "waitCanceled": "已停止，额度恢复后不会自动继续。"
     }
   },
@@ -1313,7 +1336,7 @@
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
         "desktopTargetUnverified": "Avibe 无法确认桌面操作将发往哪个窗口。请重新观察桌面。",
         "desktopUnavailable": "Windows 桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
-        "desktopSceneUnavailable": "Avibe 无法观察 Mac 桌面。请用户检查电脑操作所需的权限后再观察。",
+        "desktopSceneUnavailable": "Avibe 无法观察桌面。请让用户在 Avibe 设置中查看“电脑操作”的状态，然后重新观察。",
         "protectedWindow": "Avibe 无法操作这个受 Windows 保护的窗口。",
         "unverifiedWindow": "Avibe 无法确认这个 Windows 窗口属于哪个应用。请重新观察后再操作。",
         "administratorRuntimeRefused": "Avibe 正以管理员身份运行，电脑操作已关闭。请正常重新打开 Avibe。",
@@ -1602,9 +1625,15 @@
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
       "quota": "{source} 额度已用完。",
-      "quota_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复。",
+      "quota_reset": "{source} 额度已用完，{duration}恢复。",
       "quota_continue": "{source} 额度已用完，恢复后自动继续。",
-      "quota_continue_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复，届时自动继续。",
+      "quota_continue_reset": "{source} 额度已用完，{duration}恢复，届时自动继续。",
+      "quota_duration_few_minutes": "几分钟后",
+      "quota_duration_minutes": "约 {count} 分钟后",
+      "quota_duration_hour": "约 1 小时后",
+      "quota_duration_hours": "约 {count} 小时后",
+      "quota_duration_day": "约 1 天后",
+      "quota_duration_days": "约 {count} 天后",
       "ended": "本次模型请求未完成，自动恢复已结束。你可以稍后重试或切换模型。"
     },
     "launch": {
@@ -2380,11 +2409,15 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
+  "partnerTopic": {
+    "notSent": "话题里有消息没有发出。",
+    "startFailed": "没能启动，话题里有消息没有发出。"
+  },
   "topicList": {
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",
       "projectArchived": "这个项目已归档，无法在其中新建话题。",
-      "sessionArchived": "该话题已归档，无法再修改。",
+      "sessionArchived": "该话题已归档。",
       "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该话题。请稍后重试。",
       "sessionFork": {
         "agentUnavailable": {

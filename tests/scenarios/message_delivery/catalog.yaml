@@ -173,13 +173,15 @@ scenarios:
     layer: contract
     test: tests/test_agent_steering.py::test_message_delivery_021_opencode_preserves_native_order_and_recovers_exact_part
   - id: MESSAGE-DELIVERY-022
-    name: Stop ends a starting Turn and immediately continues a person's definitively unwritten input with the same id
+    name: A person's Stop retires the starting Turn's unwritten input without delaying the next message
     status: covered
     kind: lifecycle
     layer: contract
     test:
       - tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
-      - tests/test_session_delivery_fsm.py::test_stop_without_runtime_starts_the_same_unwritten_person_input_next
+      - tests/test_session_delivery_fsm.py::test_cancel_without_runtime_resumes_only_eligible_input
+      - tests/test_ui_session_stream.py::test_person_stop_before_write_preserves_one_resend_per_delivery
+      - tests/test_partner_topic_talk.py::test_person_stop_retires_unwritten_topic_privately
   - id: MESSAGE-DELIVERY-023
     name: Prewrite Stop releases its runtime gate before a same-runtime successor enters
     status: covered
@@ -193,7 +195,7 @@ scenarios:
     layer: contract
     test: tests/test_ui_session_stream.py::test_message_delivery_024_claimed_active_input_survives_transcript_reload
   - id: MESSAGE-DELIVERY-025
-    name: The send gesture cannot activate the newly rendered Stop control
+    name: The send gesture cannot stop a Turn, since the composer holds no Stop control
     status: covered
     kind: regression
     layer: contract

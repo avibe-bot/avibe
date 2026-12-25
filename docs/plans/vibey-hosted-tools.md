@@ -664,7 +664,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
      Use listed `executor_models` as hints (exact, then newest dated snapshot), then discovered light families
      by tier and descending natural version. With no light model, prefer the lowest cached first-party sum of
      standard input and output rates, then newest eligible model. Never fetch for resolution or invent a model.
-     Antigravity's search-only Google wire stays limited to discovered Gemini Flash-Lite; the agent keeps Chat.
+     Antigravity uses Google throughout; only a separate Flash-Lite executor declares Google Search.
      Check both native declarations and frozen slots with future generations, shuffled inventory, retired rows,
      mixed modalities, and a renamed, priced model (MH-HOSTED-001/005).
   2. Order: the turn's frozen effective order, which is the user's `executor_order` when set, then the remaining

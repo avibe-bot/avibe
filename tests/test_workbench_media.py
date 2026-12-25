@@ -12,6 +12,7 @@ import struct
 import zlib
 from datetime import datetime, timezone
 from email.message import Message
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -677,6 +678,30 @@ def test_rewrite_commonmark_owned_destination_preserves_source_syntax(tmp_path, 
     with engine.connect() as conn:
         rows = conn.execute(select(media_objects)).mappings().all()
     assert [row["local_path"] for row in rows] == [str(report.resolve())]
+
+
+def test_rewrite_continues_after_path_resolution_fails(tmp_path, sqlite_schema_db_factory):
+    db = tmp_path / "vibe.sqlite"
+    sqlite_schema_db_factory(db)
+    bad, good = tmp_path / "loop.txt", tmp_path / "report.txt"
+    bad.write_bytes(b"unresolvable")
+    good.write_bytes(b"report")
+    first = f"[loop]({bad.as_uri()})"
+    resolve = Path.resolve
+
+    def resolve_path(path, *args, **kwargs):
+        if path == bad:
+            raise RuntimeError("symlink loop")
+        return resolve(path, *args, **kwargs)
+
+    with create_sqlite_engine(db).begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        with patch.object(Path, "resolve", resolve_path):
+            out = rewrite_agent_media(
+                conn, scope_id=scope_id, session_id="sess_x", text=f"{first} [report]({good.as_uri()})"
+            )
+        token = conn.execute(select(media_objects.c.token)).scalar_one()
+    assert out == f"{first} [report](/api/media/{token})"
 
 
 def test_rewrite_failure_preserves_original_destination_source(tmp_path, sqlite_schema_db_factory):

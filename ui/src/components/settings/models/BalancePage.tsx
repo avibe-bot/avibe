@@ -56,7 +56,8 @@ const Balance: React.FC<{ id: string }> = ({ id }) => {
     ? sources?.find((source) => source.id === lastSourceId) ?? null
     : null;
   const shown = account !== null || silent !== null;
-  React.useEffect(() => { if (shown) headingRef.current?.focus(); }, [shown]);
+  const silentShown = silent !== null;
+  React.useEffect(() => { if (shown) headingRef.current?.focus(); }, [shown, silentShown]);
   // Only a read made for this address can say that it names nothing.
   const nothing = !shown && (sources !== null || sourcesFailed) && balance.answered === id && !balance.summary?.pending?.includes(id);
 

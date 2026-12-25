@@ -48,8 +48,11 @@ const RUN_STATUSES = ['queued', 'running', 'succeeded', 'failed', 'canceled'] as
 
 // Human words for a run status. Same map feeds the detail pill and the status
 // segments; an unrecognised status still prints rather than blanking out.
-export function runStatusLabel(status: string | null | undefined, t: TFunction): string {
+/** That an Agent's Run ended says nothing about what came of it: "finished". Only a command that
+ *  returned 0 has said itself that it succeeded. */
+export function runStatusLabel(status: string | null | undefined, t: TFunction, exitCode?: number | null): string {
   if (!status) return '—';
+  if (status === 'succeeded' && exitCode === 0) return t('harness.commandSucceeded');
   const known = RUN_STATUSES.find((value) => value === status);
   return known ? t(`harness.runStatus.${known}`) : status;
 }

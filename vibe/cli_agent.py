@@ -417,7 +417,16 @@ def cmd_agent_update(args):
                 code="no_agent_changes",
                 hint="Pass at least one editable field. Agent name and backend are immutable.",
             )
-        agent = cli._agent_store().update(args.name, **kwargs)
+        store = cli._agent_store()
+        if ("model" in kwargs or "reasoning_effort" in kwargs) and cli.caller_context_from_env():
+            from core.bots import bot_from_agent
+            from vibe.cli_session import _bot_session_refusal
+
+            if bot := bot_from_agent(store.require_manageable(args.name)):
+                with store.engine.connect() as conn:
+                    if refusal := _bot_session_refusal(conn, bot.session_id):
+                        raise refusal
+        agent = store.update(args.name, **kwargs)
         cli._print_cli_payload("agent", agent=cli._agent_payload(agent), **cli._agent_value_warning_fields(agent))
         return 0
     except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
@@ -1012,6 +1021,9 @@ def cmd_agent_run(args):
     home = cli._invocation_home(args)
     if home is not None:
         arguments["invocation_home"] = home
+    speech_call = cli.os.environ.get("AVIBE_SPEECH_CALL", "")
+    if speech_call:
+        arguments["speech_call"] = speech_call
     request = new_request("agent.run", arguments)
     wait = getattr(args, "wait_timeout", None)
     wait = wait if isinstance(wait, (int, float)) and math.isfinite(wait) else 1800.0
@@ -1058,10 +1070,31 @@ def _enqueue_agent_run(
         AGENT_RUN_DELIVERY_STEER,
         resolve_session_id_target,
     )
+    from core.send_address import AddressError, resolve_run_address, sender_address, unknown_address
+    from core.scheduled_tasks import UnresolvableSessionTarget
+    from storage.agent_mailbox import keep_message, older_waiting
+    from storage.agent_messages import WrongAnswer
+    from storage.db import get_cached_sqlite_engine
     from vibe import cli
+    from vibe.cli_send import refusal_text
 
     reserved_session_id: Optional[str] = None
+    request = None
+    address = None
+    sending = hasattr(args, "send_address")
+    kept = None
+
+    def waiting(number):
+        if number and source_actor:
+            try:
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    return older_waiting(conn, source_actor, session_id, number)
+            except Exception:
+                cli.logger.warning('Could not check older waiting messages after admission')
+        return None
+
     try:
+        address = resolve_run_address(args)
         bot_target = bool((getattr(args, "bot", None) or "").strip())
         agent_title = getattr(args, "title", None)
         # Resolving a Bot can prepare its permanent Session. Reject before that, even for an explicit clear.
@@ -1252,8 +1285,6 @@ def _enqueue_agent_run(
             from core.services import sessions as sessions_service
 
             # Persist the same route decision as session update, including clearing an incompatible inherited effort.
-            from storage.db import get_cached_sqlite_engine
-
             with get_cached_sqlite_engine().begin() as conn:
                 sessions_service.update_session(
                     conn,
@@ -1262,6 +1293,26 @@ def _enqueue_agent_run(
                     authorization_context=caller_authorization,
                 )
         source_kind, source_actor, parent_run_id, provenance_metadata = _agent_run_source_from_caller(caller_context)
+        if sending and args.later:
+            from core.services.sessions import require_session_turn_authority
+            from storage.agent_session_rows import reserve_write_lock
+
+            if not source_actor:
+                return dict(ok=False, code='needs_session'), None
+            with get_cached_sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                require_session_turn_authority(conn, source_actor)
+                require_session_turn_authority(conn, session_id)
+                response = keep_message(conn, source_actor, session_id, message, answers=address.answers, no_reply=args.no_reply)
+            kept = response.get('number') if response['ok'] else None
+            if older := waiting(kept):
+                response.update(older)
+            return response, None
+        if address and address.answers is not None:
+            provenance_metadata["answers"] = address.answers
+        if source_actor:
+            with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                provenance_metadata["message_sender"] = sender_address(conn, source_actor)
         if fork_result:
             provenance_metadata = {
                 **provenance_metadata,
@@ -1288,9 +1339,9 @@ def _enqueue_agent_run(
             agent_name=agent.name if agent else None,
             agent_id=agent.id if agent else None,
             agent_backend=agent.backend if agent else None,
-            # An existing Session's run never carries an override (``_validate_run_session_policy``).
-            model=effective_model,
-            reasoning_effort=effective_effort,
+            # A queued message has not picked a Turn yet. Keep only a requested or forked route.
+            model=effective_model if fork_result or model_override or effort_override else None,
+            reasoning_effort=effective_effort if fork_result or model_override or effort_override else None,
             session_policy=session_policy,
             session_key=session_key,
             session_id=session_id,
@@ -1312,6 +1363,7 @@ def _enqueue_agent_run(
             "run": cli._present_fields(
                 {
                     "id": request.id,
+                    "number": request.metadata.get("message_number"),
                     "status": "queued",
                     "run_type": request.request_type,
                     "agent_name": agent.name if agent else None,
@@ -1322,13 +1374,36 @@ def _enqueue_agent_run(
                 }
             ),
         }
+        if line := getattr(request, 'message_when', None):
+            (payload if sending else payload['run'])['when'] = line
+        if older := waiting(request.metadata.get('message_number')):
+            (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id
-    except Exception:
+    except Exception as exc:
         if reserved_session_id:
             cli._release_cli_session_reservation(
                 reserved_session_id,
                 reason="Agent Run enqueue failed before its Session reservation was adopted",
             )
+        if sending and (request is not None or kept):
+            # The Run is committed. A failed projection cannot turn it into a refusal.
+            from core.send_address import SendConfirmationLost
+
+            raise SendConfirmationLost from exc
+        if isinstance(exc, WrongAnswer) and address:
+            raise cli.TaskCliError(refusal_text(exc.code, address.name, address.answers), code=exc.code) from exc
+        if sending:
+            code = getattr(exc, "code", None)
+            if isinstance(exc, UnresolvableSessionTarget):
+                if exc.reason == "archived":
+                    return {"ok": False, "code": "archived"}, None
+                if exc.reason == "missing":
+                    code = "session_not_found"
+            if code in {"unknown_address", "bot_not_found", "session_not_found"}:
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    return unknown_address(conn), None
+        if isinstance(exc, AddressError):
+            raise cli.TaskCliError(refusal_text(exc.code, exc.name, exc.suffix), code=exc.code) from exc
         raise
 
 
