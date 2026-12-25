@@ -8,10 +8,13 @@
 //                       message, where 「还没送达」 stands, in the main chat and in a topic
 //   unanswered-line(-topic)  the same fact as a quiet line where the answer would have stood, in the
 //                       look of 「已停止」: both say that the work ended and nothing is left to do
+//   goes-on             a run broke off and the Session goes on by itself: the quiet line that says so,
+//                       then the answer
 // Nothing here is new markup; each line is a shipped one carrying the proposed words, until the rows have
 // types and fields of their own:
 //   the quiet line       the shipped line of a changed profile (`bot_profile_changed`, ui/design:
-//                        chat/bot-profile-changed)
+//                        chat/bot-profile-changed); the line of a Session that goes on is built in the
+//                        same classes
 //   the box              the shipped queue strip holding a message for an explicit send, its title and
 //                        its hint proposed through the `copy` fixture
 //   the failure line     the shipped notice, its label proposed through `copy`
@@ -35,6 +38,7 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 // ----- The words -----
 
 const STOPPED = pick('已停止', 'Stopped');
+const GOES_ON = pick('前面有一轮出错中断了，接着做没做完的。', 'An earlier run broke off with an error. Going on with what was still open.');
 const UNANSWERED = { zh: '这一轮结束了，没有回答', en: 'This run ended without an answer.' };
 const copy = {
   interrupted: { 'chat.notifyLabel': { zh: '中断了', en: 'Interrupted' } },
@@ -67,13 +71,22 @@ const half = botMessage(
 );
 
 /** The quiet line, by the shipped row of a changed profile. */
-const quiet = (id: string, text: string): WorkbenchMessage => ({
-  ...botMessage('ses_main', id, 'agent', text, 1),
+const quiet = (id: string, text: string, minutesAgo = 1): WorkbenchMessage => ({
+  ...botMessage('ses_main', id, 'agent', text, minutesAgo),
   author: 'system',
   source: 'system',
   type: 'notify',
   metadata: { event: 'bot_profile_changed' },
 });
+
+/** The answer that came after all. */
+const whole = botMessage(
+  'ses_main',
+  'm_whole',
+  'agent',
+  pick('这周要发的有三项：试用登录、新的发布清单模板、桌面端的签名。清单放在发布频道了。', 'Three things ship this week: trial sign-in, the new checklist template and the Desktop signature. The checklist is in the release channel.'),
+  1,
+);
 
 const turnId = 'turn_broken_demo';
 const broken: WorkbenchMessage = {
@@ -163,6 +176,7 @@ const designFrames = frames([
     { ...topic([...topicBefore, userSays(topicAsk, 3, { delivery_pending: true })]), copy: copy.unanswered },
     afterTheMark,
   ),
+  inMain('goes-on-phone', '出错中断之后，自己接着做', mainChat([...before, ask, quiet('m_goes_on', GOES_ON, 2), whole])),
   inMain('unanswered-line-phone', '伙伴没有回答：安静的一行', mainChat([...before, ask, quiet('m_unanswered', pick(UNANSWERED.zh, UNANSWERED.en))])),
   inTopic(
     'unanswered-line-topic-phone',
