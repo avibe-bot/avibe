@@ -214,6 +214,27 @@ async def test_the_same_request_opens_one_topic_and_a_later_shell_none(talk, vib
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('then', ['unavailable', 'timeout', 'unknown'])
+async def test_an_opening_without_an_answer_is_never_called_refused(vibe, monkeypatch, then):
+    """The first request may have opened it before the service went away. Saying no would bring a second topic."""
+    lost = internal_client.InternalServerTimeout()
+    answers = [lost, {'unavailable': internal_client.InternalServerUnavailable(), 'timeout': lost,
+                      'unknown': {'execution': 'execution_unknown', 'exit_code': 1, 'payload': {'ok': False}}}[then]]
+    keys = []
+
+    def ask(payload, **_):
+        keys.append(payload['arguments']['operation_key'])
+        if isinstance(answer := answers.pop(0), Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', ask)
+    assert await vibe('topic', 'new', '--title', 'T', words='x') == (
+        'Not certain: no clear answer came from the service. `vibe topic` shows how it stands.')
+    assert len(keys) == 2 and keys[0] == keys[1]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_for_somebody_else_than_the_owner_gets_nothing(talk, vibe, speaking, monkeypatch):  # noqa: F811
     _pair_instance()
     for role, source in (('member', 'invitation'), ('owner', 'organization_group')):

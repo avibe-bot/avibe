@@ -247,18 +247,21 @@ def cmd_topic(args: Any) -> int:
             if not args.project and not args.no_project:
                 return _refuse(verb, _REFUSED["no_place"])
             arguments["project"] = args.project
-    response = None
+    response, asked = None, False
     for _ in range(2):  # Each verb may be asked again: a second request for the same opening finds the first.
         try:
             response = internal_client.control_request_sync(
                 new_request(f"topic.{verb}", arguments).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
         except internal_client.InternalServerUnavailable:
+            if asked:
+                break  # It may have done it before it went away.
             return _refuse(verb, "the Avibe service is not running.")
         except internal_client.InternalServerTimeout:
+            asked = True
             continue
         if response["execution"] != "execution_unknown":
             break
-        response = None
+        response, asked = None, True
     if response is None:
         if verb not in _NOT:
             return _error("No answer from the Avibe service. Try again.")
