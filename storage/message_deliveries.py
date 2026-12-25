@@ -1400,6 +1400,7 @@ def cas_delivery(
     if (values.get("state") == "queued" and values.get("priority") == "p3"
             and current["priority"] == "p1" and _person_to_bot(conn, current)):
         next_values["priority"] = "p1"
+    topic_unsent = person_stopped
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
             # A person's Stop of a proven unwritten start leaves an unsent input;
@@ -1412,6 +1413,9 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
+            topic_unsent = person_stopped or refused or (
+                history_event.get('kind') == 'start' and history_event.get('outcome') == 'not_written'
+            )
             if (person_stopped or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
@@ -1431,7 +1435,7 @@ def cas_delivery(
         revision_replies.transition(conn, current, values['state'], history_event or {})
     if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
         from core import partner_topics
-        partner_topics.retire(conn, current, person_stopped=person_stopped)
+        partner_topics.retire(conn, current, unsent=topic_unsent)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop

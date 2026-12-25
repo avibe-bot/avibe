@@ -1062,6 +1062,14 @@ def _web_push_owner_metadata_for_message(
     ):
         return None, {}
     session_id, result_insertion_order = agent_row[0], agent_row[1]
+    from storage.quota_episode import UNREAD
+
+    meta = _parse_metadata(agent_row[3])
+    if meta.get(UNREAD) and '_web_push_topic_input' in meta:
+        # Only the original sender, never an earlier main-chat author, even if the input is gone.
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == meta['_web_push_topic_input'],
+                          messages.c.author == 'user', messages.c.platform == 'avibe'))
+        return session_id, _parse_metadata(raw)
     if session_id == WORKSPACE_NOTICE_SESSION_ID:
         # The last-resort routes supply a creator field even when its value is
         # empty. The general failure ladder also ends here but has no marker.

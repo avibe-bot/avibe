@@ -268,7 +268,7 @@ def _quota_notice(turn, cut):
 
 
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, quota_notice=None, person_stopped=False, answer_to=None):
+            prepared=None, quota_notice=None, person_stopped=False, answer_to=None, unsent=False):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -288,7 +288,12 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         return None
     lang = meta['language'] = pending[match[0]][1] if match else meta.get('language', 'en')
     for did in match:
-        del pending[did]
+        mid, _ = pending.pop(did)
+        if unsent:
+            # The topic already owns the user's text and files. Settle that same row.
+            m = messages.c
+            conn.execute(messages.update().where(m.id == mid, m.session_id == sid, m.author == 'user').values(
+                metadata_json=func.json_set(m.metadata_json, '$.topic_unsent', func.json('true'))))
     status = 'running' if pending else 'idle'
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
@@ -336,10 +341,10 @@ def _defer(conn, change, *, retired=None, push=True):
         conn.info[PENDING].append((*change, retired, push))
 
 
-def retire(conn, row, *, person_stopped=False):
+def retire(conn, row, *, unsent=False):
     if sid := origin(row):
-        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, person_stopped=person_stopped):
-            _defer(conn, change, retired=row['id'], push=not person_stopped)
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, silent=unsent, unsent=unsent):
+            _defer(conn, change, retired=row['id'], push=not unsent)
 
 
 def _said(conn, turn):

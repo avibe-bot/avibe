@@ -8987,6 +8987,7 @@ class SessionTurnManager:
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
                 ).scalar_one_or_none()
                 initial_batch = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                failed_topic = None
                 if evidence_kind in {
                     "agent_run_terminal_before_native_dispatch", "terminal_run_before_native_dispatch", "restart_unknown_start",
                 }:
@@ -9251,8 +9252,16 @@ class SessionTurnManager:
                                 run_ids and receipt.get("requires_explicit_retry")
                                 and any(_is_watch_report_row(row) for row in run_rows)
                             )
+                            # A private topic has no shared Send Now queue. Exhaustion
+                            # settles its own message, never a hidden held Delivery.
+                            topic_exhausted = (receipt.get("requires_explicit_retry") is True
+                                               and initial["id"].startswith(delivery_store.TOPIC_INPUT))
+                            if (topic_exhausted and evidence_kind == 'definitive_prewrite_failure'
+                                    and settled_by != SETTLED_BY_STOPPED and not person_stop and not retire_unwritten
+                                    and session_status == 'active'):
+                                failed_topic = initial
                             next_state = "queued"
-                            if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted:
+                            if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted or topic_exhausted:
                                 next_state = "retired"
                             attempt_outcome = "canceled" if unsent else retire_unwritten_attempt_outcome
                             definitive = self._record_definitive_delivery_attempt(
@@ -9295,6 +9304,11 @@ class SessionTurnManager:
                     evidence=evidence,
                 )
                 if settled.get("changed"):
+                    if failed_topic and all(delivery_store._owner_topic(row) for row in initial_batch):
+                        from storage import quota_episode
+
+                        settled['quota_effect'] = quota_episode.failed_topic_start(
+                            conn, settled['turn'], failed_topic, (evidence or {}).get('reason'), self._controller_language())
                     self._record_turn_carry_notices(conn, session_id, turn_id, settled)
                     if outcome == "completed" and settled.get("outage_trial"):
                         self._close_recovered_outage(conn, settled["outage_trial"])

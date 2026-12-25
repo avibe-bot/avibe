@@ -466,14 +466,18 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
     assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
 
 
-def test_person_stop_retires_unwritten_topic_privately(talk):
-    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
+def test_person_stop_retires_unwritten_topic_privately(talk, management_http, published):
+    """MESSAGE-DELIVERY-022: only the originating topic message carries the unsent fact."""
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
-    from vibe.i18n import t
+    from tests.test_partner_topic_media import upload
 
     engine, owner, wakes = talk
-    sid = create(owner)
-    send(owner, sid)
+    sid, other = create(owner), create(owner)
+    url = f'/api/sessions/{sid}'
+    card = upload(owner, sid)
+    quote = '> private quote\n\ncheck the file'
+    body = {'text': quote, 'content': {'attachments': [card]}, 'metadata': {'client_message_id': 'original'}}
+    original = owner('POST', url + '/messages', payload=body).get_json()
     start(engine, wakes)
     partner_id = wakes[0]['session_id']
     manager = SessionTurnManager(_Controller(), build_context=_context)
@@ -486,7 +490,119 @@ def test_person_stop_retires_unwritten_topic_privately(talk):
         assert store.get_delivery(conn, wakes[0]['id'])['state'] == 'retired'
         assert not store.list_queued(conn, partner_id, include_steering=True)
     assert status(owner, sid) == 'idle'
-    assert history(engine, sid)[1] == ('error', t('partnerTopic.personStopped', 'en'))
+    assert history(engine, sid) == [('user', quote)]  # also readable on downgrade
+    assert not owner('GET', f'/api/sessions/{partner_id}/messages').get_json()['messages']
+    assert original['delivery_pending'] and 'unsent' not in original
+    assert ('queue.updated', {'session_id': sid}) not in published
+    item, = [data for event, data in published if event == 'message.updated' and data['id'] == original['id']]
+    duplicate = owner('POST', url + '/messages', payload=body).get_json()
+    for msg in (item, duplicate, *(owner('GET', url + suffix).get_json()['messages'][0]
+                                   for suffix in ('/messages', '/bootstrap'))):
+        assert msg['id'] == original['id'] and msg['unsent'] is True and not msg.get('delivery_pending')
+        assert msg['text'] == quote and msg['content']['attachments'] == [card]
+    for foreign in (partner_id, other, sid):
+        base = f'/api/sessions/{foreign}'
+        assert not owner('GET', base + '/queue').get_json()['queued']
+        if foreign != sid:
+            assert original['id'] not in owner('GET', base + '/messages').text
+    for denied in (management_http('member'), management_http('owner', access_source='organization_group')):
+        for suffix in ('/messages', '/bootstrap', '/messages/find?q=private'):
+            assert denied('GET', url + suffix).status_code == 404
+    body['metadata']['client_message_id'] = 'resend:' + item['id']
+    one, two = [page('POST', url + '/messages', payload=body).get_json() for page in (owner, management_http('owner'))]
+    assert original['id'] != one['id'] == two['id']
+    assert original['delivery_id'] != one['delivery_id'] == two['delivery_id']
+    assert one['session_id'] == sid and one['text'] == quote and one['content']['attachments'] == [card]
+    assert wakes[-1]['session_id'] == partner_id and len(history(engine, sid)) == 2
+    assert 'unsent' not in one and one['delivery_pending']
+    assert status(owner, sid) == 'running'
+
+
+@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown', 'mixed', 'disabled',
+                                  'model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted'])
+def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monkeypatch, management_http):
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from tests.test_partner_topic_media import path_of, post, upload
+    from storage import messages_service
+
+    engine, owner, wakes = talk
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
+    sid = create(owner, 'main')
+    if case == 'refused':
+        card = upload(owner, sid)
+        question = post(owner, sid, [card]).get_json()
+        path_of(engine, card['token']).unlink()
+    else:
+        question = send(owner, sid)
+    delivery, = wakes
+    did = delivery['id']
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    if case == 'refused':
+        with run_update_event_transaction(engine) as conn:
+            assert not path_of(engine, card['token']).exists()
+            assert store.retire_not_written(conn, delivery['session_id'], did, reason='invalid_input_before_fifo_claim')
+    else:
+        if case == 'mixed':
+            wakes.append(main_delivery(engine))
+        tid = start(engine, wakes)
+        if case == 'unknown':
+            with engine.begin() as conn:
+                assert store.mark_start_unknown(conn, tid, expected_version=store.get_turn(conn, tid)['version'],
+                                                receipt={'reason': 'lost_receipt'})
+            manager._active_identity = lambda *_: None
+            assert asyncio.run(manager.cancel(delivery['session_id'], person_stop=True))['ok']
+        elif case == 'forced':
+            manager._settle_durable_prewrite_failure(tid, outcome='invalid_input', failure_evidence={'retire_input': True})
+        elif case == 'disabled' or case.startswith('model_'):
+            if case == 'disabled':
+                manager.controller.config.language = 'zh'
+            manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', failure_evidence={
+                'requires_explicit_retry': True, 'reason': 'model_hub_disabled' if case == 'disabled' else case,
+                'terminal_error': 'private detail'})
+        else:
+            for attempt in range(3):
+                manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
+                if attempt < 2:
+                    assert not push.called and not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+                    assert status(owner, sid) == 'running'
+                    with engine.connect() as conn:
+                        batch = [store.get_delivery(conn, r['id']) for r in wakes]
+                    assert all(r['state'] == 'queued' for r in batch)
+                    tid = start(engine, batch, tid=f'retry_{attempt}')
+    assert status(owner, sid) == 'idle'
+    row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'][0]
+    assert row['id'] == question['id'] and not row.get('delivery_pending')
+    assert bool(row.get('unsent')) == (case != 'unknown')
+    if case != 'unknown':
+        assert [kind for kind, _ in history(engine, sid)] == ['user']
+        assert any(e == 'message.updated' and r.get('unsent') for e, r in published)
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, did)['state'] == 'retired'
+    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    if case == 'unknown':
+        # Existing uncertain-write reporting is separate from a failed start.
+        assert not shared and all(call.args[0]['session_id'] == sid for call in push.call_args_list)
+        return
+    if case in ('refused', 'forced', 'mixed'):
+        assert not shared and not push.called
+        return
+    line, = shared
+    assert line['type'] == 'notify' and line['metadata']['failure_id'] == 'turn:' + tid
+    assert 'turn_id' not in line['metadata'] and '_web_push_' not in str(line)
+    assert all(secret not in str(line) for secret in (sid, question['id'], 'A question', 'private detail'))
+    assert line['metadata'].get('failure_next_step') == ('models' if case.startswith('model_') else None)
+    if case == 'disabled':
+        assert '模型网关' in line['text'] and line['text'].endswith('话题里有消息没有发出。')
+    else:
+        assert line['text'] == "Couldn't start. A message in a topic was not sent."
+    assert [r['id'] for e, r in published if e == 'message.new' and r.get('type') == 'notify'] == [line['id']]
+    assert [call.args[0]['id'] for call in push.call_args_list] == [line['id']]
+    with engine.connect() as conn:
+        assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
+        assert web_push_notifications._web_push_user_keys_for_message(conn, line['id']) == [
+            json.loads(conn.scalar(select(messages.c.metadata_json).where(messages.c.id == question['id'])))['_web_push_user_key']]
 
 
 @pytest.mark.parametrize('claimed', [False, True])

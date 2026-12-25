@@ -231,8 +231,10 @@ def _row_to_payload(
         from storage.message_deliveries import public_message_metadata
 
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
+    unsent = metadata.pop('topic_unsent', False) is True and row.get('author') == 'user' and is_partner_topic(row.get('session_id'))
     return {
         **coordinates,
+        **({'unsent': True} if unsent else {}),
         **({'number': row['number']} if row.get('number') else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
