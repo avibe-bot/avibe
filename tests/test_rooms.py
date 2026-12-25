@@ -358,19 +358,22 @@ def test_the_first_words_name_a_topic_in_every_list(talk, monkeypatch):  # noqa:
     assert [(data['session_id'], data['title'], data['visibility']) for data in named] == [(sid, 'First words', 'topic')]
 
 
-def test_a_topic_named_by_its_first_words_reads_names_not_marks(talk):  # noqa: F811
+def test_a_topic_named_by_its_first_words_reads_names_not_marks(talk, tmp_path):  # noqa: F811
     from storage import projects_service, workbench_sessions_service
 
     engine, owner, _ = talk
     sid = create(owner, 'main')
     send(owner, sid, '@<bot:research> look at this')
     assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == '@Research look at this'
-    # A private chat keeps its title to itself: a topic may be read by a whole Project.
+    # Another chat keeps its title to itself: this name stays, and is read by a whole Project, when that chat is closed to it.
     with engine.begin() as conn:
-        private = workbench_sessions_service.create_session(conn, scope_id=None, agent_backend='vibey', title='Private matter')['id']
-    sid = create(owner, 'main')
-    send(owner, sid, f'Like #<{private}>')
-    assert 'Private' not in owner('GET', f'/api/sessions/{sid}').get_json()['title']
+        scope = projects_service.create_project(conn, str(tmp_path))['scope_id']
+        others = [workbench_sessions_service.create_session(conn, scope_id=place, agent_backend='vibey', title='Private matter')['id']
+                  for place in (None, scope)]
+    for other in others:
+        sid = create(owner, 'main')
+        send(owner, sid, f'Like #<{other}> there')
+        assert owner('GET', f'/api/sessions/{sid}').get_json()['title'].split() == ['Like', 'there']
 
 
 @pytest.mark.asyncio
