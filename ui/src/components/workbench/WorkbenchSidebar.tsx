@@ -17,6 +17,7 @@ import {
   Inbox,
   KeyRound,
   Loader2,
+  MessageSquare,
   Pencil,
   Plus,
   Search,
@@ -1538,10 +1539,11 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
                   aria-expanded={unscopedExpanded}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                 >
-                  <ChevronDown
+                  {/* Matches Project rows (no chevron): a quiet MessageSquare sits in the folder slot so names align. */}
+                  <MessageSquare
                     className={clsx(
-                      'size-3.5 shrink-0 text-muted transition-transform',
-                      !unscopedExpanded && '-rotate-90',
+                      'size-3.5 shrink-0',
+                      unscopedExpanded ? 'text-cyan-ink' : 'text-muted',
                     )}
                   />
                   <span className="flex-1 truncate text-[12px] font-medium text-foreground">

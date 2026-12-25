@@ -42,10 +42,10 @@ import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
 import { WindowManagerProvider } from '@/context/WindowManagerProvider';
 import { WorkbenchInboxProvider } from '@/context/WorkbenchInboxProvider';
-import { UNSCOPED_SESSIONS_KEY } from '@/context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY, useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
-import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import { clearLocalSnapshots, setLocalSnapshotPrincipal, writeLocalSnapshot } from '@/lib/localSnapshots';
 import { readExpandedProjects, rememberExpandedProjects } from '@/lib/projectExpansionSnapshot';
 import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ProjectsPage } from './ProjectsPage';
@@ -84,6 +84,7 @@ const makeSession = (
   visibility: 'foreground',
   pinned: false,
   agent_status: 'idle',
+  unread: 0,
   workdir: '/tmp/root',
   native_session_id: null,
   created_at: '2026-12-20T00:00:00Z',
@@ -361,10 +362,12 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     // Positioned behind the last Project in DOM order.
     expect(projectHeader.compareDocumentPosition(unscopedHeader) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // No project-only controls on the group header (no ⋯, no +, no folder icon).
+    // No project-only controls on the group header (no ⋯, no +, no folder icon, no chevron).
     expect(within(group).queryByLabelText('项目操作')).toBeNull();
     expect(within(group).queryByLabelText('在该项目新建会话')).toBeNull();
     expect(group.querySelector('svg.lucide-folder, svg.lucide-folder-open')).toBeNull();
+    expect(unscopedHeader.querySelector('svg.lucide-chevron-down')).toBeNull();
+    expect(unscopedHeader.querySelector('svg.lucide-message-square')).not.toBeNull();
 
     // Folded by default; top Inbox badge includes standalone unread (3 + 2 = 5).
     expect(unscopedHeader.getAttribute('aria-expanded')).toBe('false');
@@ -435,6 +438,8 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(within(group).getByText('2+')).toBeTruthy();
     expect(within(group).queryByLabelText('项目操作')).toBeNull();
     expect(group.querySelector('svg.lucide-folder, svg.lucide-folder-open')).toBeNull();
+    expect(toggleBtn.querySelector('svg.lucide-chevron-down')).toBeNull();
+    expect(toggleBtn.querySelector('svg.lucide-message-square')).not.toBeNull();
 
     // Open and persist expansion.
     fireEvent.click(toggleBtn);
@@ -443,9 +448,10 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
       expect(await readExpandedProjects()).toContain(UNSCOPED_SESSIONS_KEY);
     });
 
-    // Remount remembers the open group without pruning UNSCOPED_SESSIONS_KEY.
+    // Remount remembers the open group without pruning UNSCOPED_SESSIONS_KEY,
+    // and NEVER sends UNSCOPED_SESSIONS_KEY to getWorkbenchProjectsBootstrap.
     first.unmount();
-    await rememberExpandedProjects([UNSCOPED_SESSIONS_KEY]);
+    await rememberExpandedProjects([UNSCOPED_SESSIONS_KEY, 'proj_alpha']);
     const mock2 = makeMockApi();
     renderWithProviders(<ProjectsPage />, mock2.api);
     await waitFor(() => {
@@ -455,6 +461,10 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
       expect(btn.getAttribute('aria-expanded')).toBe('true');
     });
     await screen.findByText('散落的置顶会话');
+    const bootstrapCalls = (mock2.api.getWorkbenchProjectsBootstrap as ReturnType<typeof vi.fn>).mock.calls;
+    for (const [params] of bootstrapCalls) {
+      expect(params?.projectIds ?? []).not.toContain(UNSCOPED_SESSIONS_KEY);
+    }
   });
 
   it('hides the group completely when empty or unread, and keeps prior rows on a failed refresh', async () => {
@@ -531,12 +541,12 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(document.querySelector('[data-unscoped-sessions-group]')).toBeNull();
   });
 
-  it('gathers SSE triggers (null scope, member session, created, archived, restored, unread, experiments, reconnect) into coalesced refreshes', async () => {
+  it('gathers SSE triggers cleanly and ignores scoped created/restored, non-group archived, partner sessions, and unread events', async () => {
     const mock = makeMockApi({
       unscopedPages: [
-        { sessions: [makeSession('ses_u1', '第一条')], next_before_id: null },
-        { sessions: [makeSession('ses_u1', '第一条'), makeSession('ses_u2', '新来的')], next_before_id: null },
-        { sessions: [makeSession('ses_u2', '新来的')], next_before_id: null },
+        { sessions: [makeSession('sesu10001', '第一条')], next_before_id: null },
+        { sessions: [makeSession('sesu10001', '第一条'), makeSession('sesu20002', '新来的')], next_before_id: null },
+        { sessions: [makeSession('sesu20002', '新来的')], next_before_id: null },
       ],
     });
     renderWithProviders(<WorkbenchSidebar />, mock.api);
@@ -549,12 +559,26 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     await screen.findByText('第一条');
     expect(mock.listSessions.mock.calls.filter(([p]) => p?.unscoped)).toHaveLength(1);
 
-    // Burst of 5 triggers in the same tick -> coalesced into ONE unscoped=1 read.
+    // Point 4: scoped created/restored, archived outside group, partner session/topic,
+    // and inbox.unread.changed MUST NOT trigger any unscoped=1 read.
     await act(async () => {
       mock.handlers.forEach((h) => {
-        h.onSessionActivity?.({ session_id: 'ses_u2', scope_id: null, event: 'created' });
-        h.onSessionActivity?.({ session_id: 'ses_u2', scope_id: null, event: 'restored' });
-        h.onInboxUnreadChanged?.({ session_id: 'ses_u2', unread: 1 });
+        h.onSessionActivity?.({ session_id: 'sesproj0001', scope_id: 'avibe::project::proj_alpha', event: 'created' });
+        h.onSessionActivity?.({ session_id: 'sesproj0002', scope_id: 'avibe::project::proj_alpha', event: 'restored' });
+        h.onSessionActivity?.({ session_id: 'sesother0001', scope_id: null, event: 'archived' });
+        h.onSessionActivity?.({ session_id: 'ses_main', scope_id: null, event: 'created' });
+        h.onSessionActivity?.({ session_id: 'top12345', scope_id: null, event: 'created', visibility: 'topic' });
+        h.onInboxUnreadChanged?.({ session_id: 'sesu10001', unread: 2 });
+      });
+      await new Promise((r) => setTimeout(r, 220));
+    });
+    expect(mock.listSessions.mock.calls.filter(([p]) => p?.unscoped)).toHaveLength(1);
+
+    // Burst of valid triggers in the same tick -> coalesced into ONE unscoped=1 read.
+    await act(async () => {
+      mock.handlers.forEach((h) => {
+        h.onSessionActivity?.({ session_id: 'sesu20002', scope_id: null, event: 'created' });
+        h.onSessionActivity?.({ session_id: 'sesu20002', scope_id: null, event: 'restored' });
         h.onConnected?.();
       });
       announceExperimentsChanged();
@@ -563,11 +587,11 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(mock.listSessions.mock.calls.filter(([p]) => p?.unscoped)).toHaveLength(2);
     await screen.findByText('新来的');
 
-    // Member session moves into a Project (non-null scope_id for ses_u1 currently in group) -> triggers refresh.
+    // Member session moves into a Project (non-null scope_id for sesu10001 currently in group) -> triggers refresh.
     await act(async () => {
       mock.handlers.forEach((h) => {
         h.onSessionActivity?.({
-          session_id: 'ses_u1',
+          session_id: 'sesu10001',
           scope_id: 'avibe::project::proj_alpha',
           event: 'updated',
         });
@@ -577,6 +601,392 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(mock.listSessions.mock.calls.filter(([p]) => p?.unscoped)).toHaveLength(3);
     await waitFor(() => expect(screen.queryByText('第一条')).toBeNull());
     expect(screen.getByText('新来的')).toBeTruthy();
+  });
+
+  it('Point 1: ignores older server answers carrying Project rows without unread (no group, no cursor)', async () => {
+    const legacyRow = { ...makeSession('ses_legacy_proj', '旧服务端返回的项目会话', { project_id: 'proj_alpha', scope_id: 'avibe::project::proj_alpha' }) };
+    delete (legacyRow as Partial<WorkbenchSession>).unread;
+    const mock = makeMockApi({
+      unscopedPages: [{ sessions: [legacyRow], next_before_id: 'ses_legacy_proj' }],
+    });
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    await waitFor(() => expect(mock.listSessions).toHaveBeenCalledWith({ unscoped: true, limit: 8, cache: false }));
+    await screen.findByText('项目甲');
+    expect(document.querySelector('[data-unscoped-sessions-group]')).toBeNull();
+  });
+
+  it('Point 2: keeps actions consumers stable across unscoped reads, skips redundant state updates, and preserves cold-start snapshot paint', async () => {
+    const storedProject = makeProject('proj_snap', '快照项目');
+    await writeLocalSnapshot('projects:bootstrap', 1, { projects: [storedProject] });
+
+    let resolveBootstrap!: (val: { projects: WorkbenchProject[]; sessions: Record<string, never> }) => void;
+    const mock = makeMockApi({
+      projects: [storedProject],
+      unscopedPages: [
+        { sessions: [makeSession('ses_stable', '稳定会话', { unread: 0 })], next_before_id: null },
+        { sessions: [makeSession('ses_stable', '稳定会话', { unread: 0 })], next_before_id: null },
+      ],
+    });
+    (mock.api.getWorkbenchProjectsBootstrap as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise((resolve) => { resolveBootstrap = resolve; }),
+    );
+
+    let actionsRenders = 0;
+    let treeRendersAfterFirstLoad = 0;
+    let firstLoaded = false;
+
+    const ActionsSpy = () => {
+      actionsRenders += 1;
+      useWorkbenchProjectsActions();
+      return null;
+    };
+
+    const TreeSpy = () => {
+      const tree = useWorkbenchProjectsTree();
+      const { activateUnscoped } = tree;
+      React.useEffect(() => activateUnscoped?.(), [activateUnscoped]);
+      const rows = tree.sessionsOf(UNSCOPED_SESSIONS_KEY).sessions;
+      if (firstLoaded) treeRendersAfterFirstLoad += 1;
+      return (
+        <div>
+          <span data-testid="snap-projects">{(tree.projects ?? []).map((p) => p.display_name).join(',')}</span>
+          <span data-testid="snap-unscoped">{(rows ?? []).map((r) => r.title).join(',')}</span>
+        </div>
+      );
+    };
+
+    renderWithProviders(
+      <>
+        <ActionsSpy />
+        <TreeSpy />
+      </>,
+      mock.api,
+    );
+
+    // Cold-start stored snapshot paints even while bootstrap is still pending and unscoped lands!
+    await waitFor(() => expect(screen.getByTestId('snap-projects').textContent).toBe('快照项目'));
+    await waitFor(() => expect(screen.getByTestId('snap-unscoped').textContent).toBe('稳定会话'));
+    expect(actionsRenders).toBe(1);
+
+    // Identical re-read produces ZERO actions re-renders AND ZERO tree re-renders!
+    firstLoaded = true;
+    await act(async () => {
+      mock.handlers.forEach((h) => h.onConnected?.());
+      await new Promise((r) => setTimeout(r, 220));
+    });
+    expect(mock.listSessions.mock.calls.filter(([p]) => p?.unscoped)).toHaveLength(2);
+    expect(actionsRenders).toBe(1);
+    expect(treeRendersAfterFirstLoad).toBe(0);
+
+    await act(async () => {
+      resolveBootstrap({ projects: [storedProject], sessions: {} });
+    });
+  });
+
+  it('Point 3: re-reads on re-activation (leaving and coming back) keeping loaded length and picking up new rows', async () => {
+    const page1 = [
+      makeSession('ses_a1', '第一页甲'),
+      makeSession('ses_a2', '第一页乙'),
+    ];
+    const page2 = [makeSession('ses_a3', '第二页丙')];
+    const refreshed = [
+      makeSession('ses_a0', '离开期间新来的'),
+      ...page1,
+      ...page2,
+    ];
+    let refreshCount = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (params?.unscoped) {
+        if (params.beforeId === 'ses_a2') {
+          return { sessions: page2, next_before_id: null };
+        }
+        refreshCount += 1;
+        if (refreshCount === 1) return { sessions: page1, next_before_id: 'ses_a2' };
+        return { sessions: refreshed, next_before_id: null };
+      }
+      return { sessions: [], next_before_id: null };
+    });
+
+    const Host = ({ show }: { show: boolean }) => (show ? <ProjectsPage /> : <div data-testid="away">away</div>);
+    const { rerender } = render(
+      <ToastProvider>
+        <ApiContext.Provider value={mock.api}>
+          <NotificationPreferencesProvider>
+            <BotRosterProvider>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <RouterProvider
+                      router={createMemoryRouter(
+                        [
+                          {
+                            path: '*',
+                            element: (
+                              <InstanceAuthorizationContext.Provider
+                                value={{
+                                  remote: false,
+                                  instanceKind: 'local',
+                                  instanceRole: 'owner',
+                                  capabilities: FULL_CAPABILITIES,
+                                  readerPrincipal: 'local',
+                                  topicList: false,
+                                  reviseLatest: false,
+                                  letters: false,
+                                }}
+                              >
+                                <UnsavedChangesProvider>
+                                  <DockProvider>
+                                    <WindowManagerProvider>
+                                      <Host show={true} />
+                                    </WindowManagerProvider>
+                                  </DockProvider>
+                                </UnsavedChangesProvider>
+                              </InstanceAuthorizationContext.Provider>
+                            ),
+                          },
+                        ],
+                        { initialEntries: ['/projects'] },
+                      )}
+                    />
+                  </BotsContext.Provider>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterProvider>
+          </NotificationPreferencesProvider>
+        </ApiContext.Provider>
+      </ToastProvider>,
+    );
+
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: /不在项目里的会话/ }));
+    await screen.findByText('第一页甲');
+    fireEvent.click(within(group).getByRole('button', { name: '加载更多' }));
+    await screen.findByText('第二页丙');
+
+    // Simulate leaving ProjectsPage (unmounting consumer) then coming back inside the same provider!
+    const routerAway = createMemoryRouter(
+      [
+        {
+          path: '*',
+          element: (
+            <InstanceAuthorizationContext.Provider
+              value={{
+                remote: false,
+                instanceKind: 'local',
+                instanceRole: 'owner',
+                capabilities: FULL_CAPABILITIES,
+                readerPrincipal: 'local',
+                topicList: false,
+                reviseLatest: false,
+                letters: false,
+              }}
+            >
+              <UnsavedChangesProvider>
+                <DockProvider>
+                  <WindowManagerProvider>
+                    <Host show={false} />
+                  </WindowManagerProvider>
+                </DockProvider>
+              </UnsavedChangesProvider>
+            </InstanceAuthorizationContext.Provider>
+          ),
+        },
+      ],
+      { initialEntries: ['/chat/ses_a1'] },
+    );
+    const routerBack = createMemoryRouter(
+      [
+        {
+          path: '*',
+          element: (
+            <InstanceAuthorizationContext.Provider
+              value={{
+                remote: false,
+                instanceKind: 'local',
+                instanceRole: 'owner',
+                capabilities: FULL_CAPABILITIES,
+                readerPrincipal: 'local',
+                topicList: false,
+                reviseLatest: false,
+                letters: false,
+              }}
+            >
+              <UnsavedChangesProvider>
+                <DockProvider>
+                  <WindowManagerProvider>
+                    <Host show={true} />
+                  </WindowManagerProvider>
+                </DockProvider>
+              </UnsavedChangesProvider>
+            </InstanceAuthorizationContext.Provider>
+          ),
+        },
+      ],
+      { initialEntries: ['/projects'] },
+    );
+
+    rerender(
+      <ToastProvider>
+        <ApiContext.Provider value={mock.api}>
+          <NotificationPreferencesProvider>
+            <BotRosterProvider>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <RouterProvider router={routerAway} />
+                  </BotsContext.Provider>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterProvider>
+          </NotificationPreferencesProvider>
+        </ApiContext.Provider>
+      </ToastProvider>,
+    );
+    await screen.findByTestId('away');
+
+    rerender(
+      <ToastProvider>
+        <ApiContext.Provider value={mock.api}>
+          <NotificationPreferencesProvider>
+            <BotRosterProvider>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <RouterProvider router={routerBack} />
+                  </BotsContext.Provider>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterProvider>
+          </NotificationPreferencesProvider>
+        </ApiContext.Provider>
+      </ToastProvider>,
+    );
+
+    await screen.findByText('离开期间新来的');
+    expect(screen.getByText('第二页丙')).toBeTruthy();
+    expect(refreshCount).toBe(2);
+  });
+
+  it('Point 5: a newer status patch while a read is in flight is not overwritten and triggers one follow-up read', async () => {
+    let resolveInFlight!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    let calls = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (!params?.unscoped) return { sessions: [], next_before_id: null };
+      calls += 1;
+      if (calls === 1) {
+        return { sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'running' })], next_before_id: null };
+      }
+      if (calls === 2) {
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
+      }
+      return { sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'idle' })], next_before_id: null };
+    });
+
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '不在项目里的会话' }));
+    await screen.findByText('状态测试');
+    expect(within(group).getByTitle('运行中')).toBeTruthy();
+
+    // Start a re-read whose server response left BEFORE the session went idle.
+    await act(async () => {
+      mock.handlers.forEach((h) => h.onConnected?.());
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(calls).toBe(2);
+
+    // Newer SSE status='idle' arrives while read #2 is still in flight.
+    act(() => {
+      mock.handlers.forEach((h) => h.onSessionStatus?.({ session_id: 'ses_dot', agent_status: 'idle' }));
+    });
+    await waitFor(() => expect(within(group).getByTitle('空闲')).toBeTruthy());
+
+    // Now stale read #2 answers with agent_status: 'running' -> MUST NOT overwrite 'idle', AND triggers read #3!
+    await act(async () => {
+      resolveInFlight({
+        sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'running' })],
+        next_before_id: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(group).getByTitle('空闲')).toBeTruthy();
+    expect(within(group).queryByTitle('运行中')).toBeNull();
+    await waitFor(() => expect(calls).toBe(3));
+    expect(within(group).getByTitle('空闲')).toBeTruthy();
+  });
+
+  it('Point 6: Load more pressed while a re-read is in flight remembers the wish and pages on right after it', async () => {
+    let resolveReread!: (val: { sessions: WorkbenchSession[]; next_before_id: string | null }) => void;
+    let unscopedRefreshCalls = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (!params?.unscoped) return { sessions: [], next_before_id: null };
+      if (params.beforeId) {
+        return { sessions: [makeSession('ses_p2', '第二页补上来的')], next_before_id: null };
+      }
+      unscopedRefreshCalls += 1;
+      if (unscopedRefreshCalls === 1) {
+        return {
+          sessions: [makeSession('ses_p1', '第一页')],
+          next_before_id: 'ses_p1',
+        };
+      }
+      return new Promise((resolve) => {
+        resolveReread = resolve;
+      });
+    });
+
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '不在项目里的会话' }));
+    await screen.findByText('第一页');
+
+    // Trigger re-read #2 and keep it in flight.
+    await act(async () => {
+      mock.handlers.forEach((h) => h.onConnected?.());
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(unscopedRefreshCalls).toBe(2);
+
+    // Press Load more while re-read #2 is in flight -> remembered, not dropped!
+    fireEvent.click(within(group).getByRole('button', { name: '加载更多' }));
+
+    // Resolve re-read #2 -> automatically pages on with fresh cursor and appends page 2!
+    await act(async () => {
+      resolveReread({
+        sessions: [makeSession('ses_p1', '第一页')],
+        next_before_id: 'ses_p1_fresh',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(mock.listSessions).toHaveBeenCalledWith({
+        unscoped: true,
+        limit: 8,
+        beforeId: 'ses_p1_fresh',
+        cache: false,
+      });
+    });
+    await screen.findByText('第二页补上来的');
   });
 });
 

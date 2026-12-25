@@ -3,7 +3,7 @@
 // sidebar and phone, built from shipped components.
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
-import { UNSCOPED_SESSIONS_KEY } from '@/context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 
 import { frames } from '../../frame';
 import { demoProjects, demoSessions, mainBot, session } from '../../shell/fixtures';
@@ -54,10 +54,8 @@ const designFrames = frames([
     fixtures: {
       projects: demoProjects,
       bots: [mainBot],
-      sessionsByProject: {
-        ...demoSessions,
-        [UNSCOPED_SESSIONS_KEY]: unscopedSessions,
-      },
+      sessionsByProject: demoSessions,
+      unscopedSessions,
       expandedProjects: ['proj_avibe', UNSCOPED_SESSIONS_KEY],
       moreSessions: [UNSCOPED_SESSIONS_KEY],
       unreadBySession: { ses_unscoped_pin: 2 },
@@ -73,10 +71,8 @@ const designFrames = frames([
     fixtures: {
       projects: demoProjects,
       bots: [mainBot],
-      sessionsByProject: {
-        ...demoSessions,
-        [UNSCOPED_SESSIONS_KEY]: unscopedSessions,
-      },
+      sessionsByProject: demoSessions,
+      unscopedSessions,
       expandedProjects: ['proj_avibe'],
       unreadBySession: { ses_unscoped_pin: 2 },
     },
@@ -93,10 +89,8 @@ const designFrames = frames([
       {},
       {
         projects: phoneProjects,
-        sessionsByProject: {
-          ...phoneSessions,
-          [UNSCOPED_SESSIONS_KEY]: unscopedSessions,
-        },
+        sessionsByProject: phoneSessions,
+        unscopedSessions,
         expandedProjects: ['proj_avibe', UNSCOPED_SESSIONS_KEY],
         moreSessions: [UNSCOPED_SESSIONS_KEY],
         unreadBySession: { ses_demo_cache: 1, ses_unscoped_pin: 2 },
@@ -115,10 +109,8 @@ const designFrames = frames([
       {},
       {
         projects: phoneProjects,
-        sessionsByProject: {
-          ...phoneSessions,
-          [UNSCOPED_SESSIONS_KEY]: unscopedSessions,
-        },
+        sessionsByProject: phoneSessions,
+        unscopedSessions,
         expandedProjects: ['proj_avibe'],
         moreSessions: [UNSCOPED_SESSIONS_KEY],
         unreadBySession: { ses_demo_cache: 1, ses_unscoped_pin: 2 },

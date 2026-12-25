@@ -9,6 +9,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  MessageSquare,
   Pencil,
   Plus,
   RotateCw,
@@ -791,10 +792,11 @@ const LegacyProjectsPage: React.FC = () => {
                 aria-expanded={open}
                 className="flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
               >
-                <ChevronDown
+                {/* Matches Project rows (no chevron): a quiet MessageSquare sits in the folder slot so names align. */}
+                <MessageSquare
                   className={clsx(
-                    'size-4 shrink-0 text-muted transition-transform',
-                    !open && '-rotate-90',
+                    'size-4 shrink-0',
+                    open ? 'text-cyan-ink' : 'text-muted',
                   )}
                 />
                 <span className="min-w-0 flex-1 truncate text-sm font-semibold">

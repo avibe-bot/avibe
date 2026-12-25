@@ -239,7 +239,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   // /admin renders a project, so nothing there should pay for the bootstrap —
   // neither on load nor on an SSE reconnect.
   const { active, isActive, activate } = useConsumerActivation();
-  const unscoped = useUnscopedSessions(api);
+  const { state: unscopedState, actions: unscoped } = useUnscopedSessions(api);
   const [projects, setProjects] = useState<WorkbenchProject[] | null>(null);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [isReorderingProjects, setIsReorderingProjects] = useState(false);
@@ -912,7 +912,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     // The first live list brings the first page of every open project with it, in
     // the same round trip: one restored, or one opened on the painted snapshot. A
     // later list leaves the windows alone, since a bootstrap page REPLACES one.
-    const open = liveProjectIdsRef.current === null ? [...new Set([...expandedRef.current, ...stored])] : [];
+    const open = liveProjectIdsRef.current === null
+      ? [...new Set([...expandedRef.current, ...stored])].filter((id) => id !== UNSCOPED_SESSIONS_KEY)
+      : [];
     try {
       const result = await api.getWorkbenchProjectsBootstrap(open.length > 0
         ? { cache: options?.cache, projectIds: open, status: 'active', limit: SESSIONS_PAGE_SIZE }
@@ -1203,7 +1205,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     openProjects: async () => {
       // The first list waits for the projects the reader left open, as the bootstrap does.
       const stored = await (pendingExpansion() ?? []);
-      return [...new Set([...expandedRef.current, ...placesOnScreenRef.current.keys(), ...stored])];
+      return [...new Set([...expandedRef.current, ...placesOnScreenRef.current.keys(), ...stored])]
+        .filter((id) => id !== UNSCOPED_SESSIONS_KEY);
     },
     isOpen: (projectId) => expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId),
     unreadKnown: () => inboxStore?.getSnapshot().unreadLoaded === true,
@@ -1747,7 +1750,6 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       },
       onInboxUnreadChanged: (data) => {
         if (isTopicListOn()) topics.onUnread(data);
-        else unscoped.onUnreadChanged();
       },
     });
     return disconnect;
@@ -1779,9 +1781,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         return next;
       });
       if (projectId === UNSCOPED_SESSIONS_KEY) {
-        if (willExpand && !isTopicListOn() && (unscoped.state.sessions === null || unscoped.state.error)) {
-          void unscoped.refresh();
-        }
+        if (willExpand && !isTopicListOn()) unscoped.ensureLoaded();
         return;
       }
       if (willExpand) {
@@ -2279,10 +2279,10 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const rowsShown: Record<string, ProjectSessionsState> = topicsOn ? shownTopics.groups : sessions;
   const sessionsOf = useCallback(
     (projectId: string) => {
-      if (projectId === UNSCOPED_SESSIONS_KEY) return topicsOn ? EMPTY_SESSIONS : unscoped.state;
+      if (projectId === UNSCOPED_SESSIONS_KEY) return topicsOn ? EMPTY_SESSIONS : unscopedState;
       return rowsShown[projectId] ?? EMPTY_SESSIONS;
     },
-    [rowsShown, topicsOn, unscoped.state],
+    [rowsShown, topicsOn, unscopedState],
   );
   const isExpanded = useCallback((projectId: string) => expanded.has(projectId), [expanded]);
   const creatingSession = useCallback((projectId: string) => creating.has(projectId), [creating]);

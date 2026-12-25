@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApiContextType, WorkbenchEventHandlers, WorkbenchSession } from './ApiContext';
 import type { ProjectSessionsState } from './WorkbenchProjectsContext';
 import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
+import { isBotSessionId } from '@/lib/bots';
 import { orderProjectSessions } from '@/lib/sessionPinning';
 import { isTopicListOn } from '@/lib/topicList/switchStore';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
@@ -22,17 +23,83 @@ const EMPTY_UNSCOPED: ProjectSessionsState = {
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
 
+function isSupportedUnscopedPage(rows: WorkbenchSession[]): boolean {
+  // Older servers ignore `unscoped=1` and return rows without `unread` (often
+  // belonging to Projects). Require `unread: number` on every returned row so
+  // an older server never duplicates Project chats into this group.
+  return rows.length === 0 || rows.every((row) => typeof row.unread === 'number');
+}
+
+function sameSessionRow(a: WorkbenchSession, b: WorkbenchSession): boolean {
+  return (
+    a.id === b.id &&
+    a.scope_id === b.scope_id &&
+    a.project_id === b.project_id &&
+    a.title === b.title &&
+    a.pinned === b.pinned &&
+    a.agent_status === b.agent_status &&
+    a.context_edited === b.context_edited &&
+    a.unread === b.unread &&
+    a.status === b.status &&
+    a.native_session_id === b.native_session_id &&
+    a.last_active_at === b.last_active_at &&
+    a.updated_at === b.updated_at
+  );
+}
+
+function sameUnscopedState(a: ProjectSessionsState, b: ProjectSessionsState): boolean {
+  if (
+    a.cursor !== b.cursor ||
+    a.loading !== b.loading ||
+    a.loadingMore !== b.loadingMore ||
+    a.error !== b.error
+  ) {
+    return false;
+  }
+  if (a.sessions === b.sessions) return true;
+  if (!a.sessions || !b.sessions || a.sessions.length !== b.sessions.length) return false;
+  for (let i = 0; i < a.sessions.length; i += 1) {
+    if (!sameSessionRow(a.sessions[i], b.sessions[i])) return false;
+  }
+  return true;
+}
+
+export interface UnscopedSessionsActions {
+  activate: () => () => void;
+  isActive: () => boolean;
+  hasSession: (sessionId: string) => boolean;
+  refresh: (opts?: { forceFirstPage?: boolean }) => Promise<void>;
+  ensureLoaded: () => void;
+  scheduleRefresh: () => void;
+  loadMore: () => void;
+  discard: () => void;
+  patchRow: (sessionId: string, patch: (session: WorkbenchSession) => WorkbenchSession, reorder?: boolean) => void;
+  removeRow: (sessionId: string) => void;
+  onActivity: (data: SessionActivityPayload) => void;
+  onReconnected: () => void;
+  onSwitchChanged: (topicListOn: boolean) => void;
+}
+
 /**
  * Legacy-list state for the "Not in a Project" (``不在项目里的会话``) group.
  *
+ * Returns ``{ state, actions }`` with ``actions`` referentially stable across
+ * data updates so provider callbacks, action consumers, and snapshot effects
+ * never re-run when unscoped rows land or refresh.
+ *
  * Strictly inert while the topic-list switch is on: no reads, no timers, no
  * listeners run. While the switch is off and an authorized consumer (owner or
- * member, never a viewer) activates it via ``activate``, it reads
- * ``GET /api/sessions?unscoped=1`` on demand, supports cursor pagination, keeps
- * prior rows on failed refreshes, and gathers SSE/reconnect/experiments triggers
- * into coalesced refreshes.
+ * member, never a viewer) activates it via ``actions.activate``, it reads
+ * ``GET /api/sessions?unscoped=1`` on every activation, guards against older
+ * servers that ignore ``unscoped=1``, supports cursor pagination (including
+ * pressing Load more while a re-read is in flight), fences in-flight reads
+ * against newer local patches/removals, keeps prior rows on failed refreshes,
+ * and gathers SSE/reconnect/experiments triggers into coalesced refreshes.
  */
-export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
+export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): {
+  state: ProjectSessionsState;
+  actions: UnscopedSessionsActions;
+} {
   const { active, isActive, activate } = useConsumerActivation();
   const [state, setState] = useState<ProjectSessionsState>(EMPTY_UNSCOPED);
   const stateRef = useRef(state);
@@ -41,7 +108,15 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
   const inFlightRef = useRef(false);
   const loadingMoreRef = useRef(false);
   const pendingRefreshRef = useRef(false);
+  const pendingLoadMoreRef = useRef(false);
+  const mutatedDuringFlightRef = useRef(false);
   const refreshTimerRef = useRef<{ timer: ReturnType<typeof setTimeout>; firstAt: number } | null>(null);
+
+  const commitState = useCallback((next: ProjectSessionsState) => {
+    if (sameUnscopedState(stateRef.current, next)) return;
+    stateRef.current = next;
+    setState(next);
+  }, []);
 
   const clearRefreshTimer = useCallback(() => {
     const existing = refreshTimerRef.current;
@@ -55,6 +130,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
     [],
   );
 
+  const runLoadMoreRef = useRef<() => void>(() => {});
+
   // Refreshed asynchronously only (never calls setState before `await`) so calling
   // it from mount / activation effects never trips react-hooks/set-state-in-effect.
   const runRefresh = useCallback(
@@ -67,6 +144,7 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
       clearRefreshTimer();
       inFlightRef.current = true;
       pendingRefreshRef.current = false;
+      mutatedDuringFlightRef.current = false;
       const gen = ++generationRef.current;
       const loadedCount = opts?.forceFirstPage ? 0 : (stateRef.current.sessions?.length ?? 0);
       const limit = Math.max(PAGE_SIZE, Math.min(MAX_REFRESH_LIMIT, loadedCount || PAGE_SIZE));
@@ -77,35 +155,83 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
           cache: false,
         });
         if (gen !== generationRef.current || isTopicListOn()) return;
-        const next: ProjectSessionsState = {
-          sessions: res.sessions,
-          cursor: res.next_before_id,
+        // A newer patch/removal arrived while this read was in flight: do not
+        // overwrite the newer local state with an older server snapshot; the
+        // queued follow-up refresh in `finally` will converge cleanly.
+        if (mutatedDuringFlightRef.current) return;
+
+        const rawRows = Array.isArray(res?.sessions) ? res.sessions : [];
+        if (!isSupportedUnscopedPage(rawRows)) {
+          // Older server ignored `unscoped=1` (rows lack `unread`): no group, no cursor.
+          commitState({
+            sessions: [],
+            cursor: null,
+            loading: false,
+            loadingMore: false,
+            error: false,
+          });
+          return;
+        }
+        const unscopedOnly = rawRows.filter((row) => row.scope_id === null);
+        const hadScopedRow = unscopedOnly.length !== rawRows.length;
+        const nextCursor = hadScopedRow ? null : (res.next_before_id ?? null);
+        const keepLoadingMore = pendingLoadMoreRef.current && nextCursor !== null;
+        commitState({
+          sessions: unscopedOnly,
+          cursor: nextCursor,
           loading: false,
-          loadingMore: false,
+          loadingMore: keepLoadingMore,
           error: false,
-        };
-        stateRef.current = next;
-        setState(next);
+        });
       } catch {
         if (gen !== generationRef.current || isTopicListOn()) return;
         // Failed read keeps whatever rows it already had (or stays null/hidden if unread).
         setState((prev) => {
-          const next = { ...prev, loading: false, loadingMore: false, error: true };
+          const next = {
+            ...prev,
+            loading: false,
+            loadingMore: pendingLoadMoreRef.current && prev.cursor !== null ? prev.loadingMore : false,
+            error: true,
+          };
+          if (sameUnscopedState(prev, next)) return prev;
           stateRef.current = next;
           return next;
         });
       } finally {
         inFlightRef.current = false;
-        if (pendingRefreshRef.current && gen === generationRef.current && isActive() && !isTopicListOn()) {
-          pendingRefreshRef.current = false;
-          queueMicrotask(() => {
-            void runRefresh();
-          });
+        if (gen === generationRef.current && isActive() && !isTopicListOn()) {
+          if (pendingRefreshRef.current) {
+            pendingRefreshRef.current = false;
+            queueMicrotask(() => {
+              void runRefresh();
+            });
+          } else if (pendingLoadMoreRef.current) {
+            pendingLoadMoreRef.current = false;
+            if (stateRef.current.cursor) {
+              queueMicrotask(() => {
+                runLoadMoreRef.current();
+              });
+            } else {
+              setState((prev) => {
+                if (!prev.loadingMore) return prev;
+                const next = { ...prev, loadingMore: false };
+                stateRef.current = next;
+                return next;
+              });
+            }
+          }
         }
       }
     },
-    [api, clearRefreshTimer, isActive],
+    [api, clearRefreshTimer, commitState, isActive],
   );
+
+  const ensureLoaded = useCallback(() => {
+    if (isTopicListOn() || !isActive()) return;
+    if (stateRef.current.sessions === null || stateRef.current.error) {
+      void runRefresh();
+    }
+  }, [isActive, runRefresh]);
 
   const scheduleRefresh = useCallback(() => {
     if (isTopicListOn() || !isActive()) return;
@@ -129,11 +255,24 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
 
   const loadMore = useCallback(() => {
     if (isTopicListOn() || !isActive()) return;
+    if (inFlightRef.current) {
+      // Remember a Load more click made while a re-read is in flight so paging
+      // continues automatically once the re-read finishes.
+      pendingLoadMoreRef.current = true;
+      setState((prev) => {
+        if (prev.loadingMore) return prev;
+        const next = { ...prev, loadingMore: true };
+        stateRef.current = next;
+        return next;
+      });
+      return;
+    }
     const cursor = stateRef.current.cursor;
-    if (!cursor || loadingMoreRef.current || inFlightRef.current) return;
+    if (!cursor || loadingMoreRef.current) return;
     loadingMoreRef.current = true;
     const gen = generationRef.current;
     setState((prev) => {
+      if (prev.loadingMore) return prev;
       const next = { ...prev, loadingMore: true };
       stateRef.current = next;
       return next;
@@ -147,17 +286,29 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
       })
       .then((res) => {
         if (gen !== generationRef.current || isTopicListOn()) return;
+        const rawRows = Array.isArray(res?.sessions) ? res.sessions : [];
+        if (!isSupportedUnscopedPage(rawRows)) {
+          setState((prev) => {
+            const next = { ...prev, cursor: null, loadingMore: false };
+            stateRef.current = next;
+            return next;
+          });
+          return;
+        }
+        const unscopedOnly = rawRows.filter((row) => row.scope_id === null);
+        const hadScopedRow = unscopedOnly.length !== rawRows.length;
         setState((prev) => {
           const existing = prev.sessions ?? [];
           const seen = new Set(existing.map((s) => s.id));
-          const merged = [...existing, ...res.sessions.filter((s) => !seen.has(s.id))];
+          const merged = [...existing, ...unscopedOnly.filter((s) => !seen.has(s.id))];
           const next: ProjectSessionsState = {
             sessions: merged,
-            cursor: res.next_before_id,
+            cursor: hadScopedRow ? null : (res.next_before_id ?? null),
             loading: false,
             loadingMore: false,
             error: false,
           };
+          if (sameUnscopedState(prev, next)) return prev;
           stateRef.current = next;
           return next;
         });
@@ -165,6 +316,7 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
       .catch(() => {
         if (gen !== generationRef.current || isTopicListOn()) return;
         setState((prev) => {
+          if (!prev.loadingMore) return prev;
           const next = { ...prev, loadingMore: false };
           stateRef.current = next;
           return next;
@@ -175,59 +327,78 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
       });
   }, [api, isActive]);
 
+  useEffect(() => {
+    runLoadMoreRef.current = loadMore;
+  }, [loadMore]);
+
   const discard = useCallback(() => {
     clearRefreshTimer();
     generationRef.current += 1;
     inFlightRef.current = false;
     loadingMoreRef.current = false;
     pendingRefreshRef.current = false;
-    stateRef.current = EMPTY_UNSCOPED;
-    setState(EMPTY_UNSCOPED);
-  }, [clearRefreshTimer]);
+    pendingLoadMoreRef.current = false;
+    mutatedDuringFlightRef.current = false;
+    commitState(EMPTY_UNSCOPED);
+  }, [clearRefreshTimer, commitState]);
 
   const patchRow = useCallback(
     (sessionId: string, patch: (session: WorkbenchSession) => WorkbenchSession, reorder = false) => {
       if (isTopicListOn()) return;
-      setState((prev) => {
-        if (!prev.sessions) return prev;
-        let changed = false;
-        const mapped = prev.sessions.map((row) => {
-          if (row.id !== sessionId) return row;
-          const next = patch(row);
-          if (next !== row) changed = true;
-          return next;
-        });
-        if (!changed) return prev;
-        const sessions = reorder ? orderProjectSessions(mapped) : mapped;
-        const nextState = { ...prev, sessions };
-        stateRef.current = nextState;
-        return nextState;
+      const cur = stateRef.current;
+      if (!cur.sessions) return;
+      let changed = false;
+      const mapped = cur.sessions.map((row) => {
+        if (row.id !== sessionId) return row;
+        const next = patch(row);
+        if (next !== row) changed = true;
+        return next;
       });
+      if (!changed) return;
+      const sessions = reorder ? orderProjectSessions(mapped) : mapped;
+      const nextState = { ...cur, sessions };
+      stateRef.current = nextState;
+      setState(nextState);
+      if (inFlightRef.current || loadingMoreRef.current) {
+        mutatedDuringFlightRef.current = true;
+        pendingRefreshRef.current = true;
+      }
     },
     [],
   );
 
   const removeRow = useCallback((sessionId: string) => {
     if (isTopicListOn()) return;
-    setState((prev) => {
-      if (!prev.sessions || !prev.sessions.some((s) => s.id === sessionId)) return prev;
-      const nextState = { ...prev, sessions: prev.sessions.filter((s) => s.id !== sessionId) };
-      stateRef.current = nextState;
-      return nextState;
-    });
+    const cur = stateRef.current;
+    if (!cur.sessions || !cur.sessions.some((s) => s.id === sessionId)) return;
+    const nextState = { ...cur, sessions: cur.sessions.filter((s) => s.id !== sessionId) };
+    stateRef.current = nextState;
+    setState(nextState);
+    if (inFlightRef.current || loadingMoreRef.current) {
+      mutatedDuringFlightRef.current = true;
+      pendingRefreshRef.current = true;
+    }
   }, []);
 
   const onActivity = useCallback(
     (data: SessionActivityPayload) => {
       if (isTopicListOn()) return;
+      // Partner main chats and partner topics never belong in this group.
+      if (isBotSessionId(data.session_id) || data.visibility === 'topic') return;
+
       const inGroup = hasSession(data.session_id);
-      const isUnscopedEvent = data.scope_id == null;
-      const isLifecycle = data.event === 'created' || data.event === 'archived' || data.event === 'restored';
-      if (!inGroup && !isUnscopedEvent && !isLifecycle) return;
+      const isNullScope = data.scope_id === null;
+
+      if (data.event === 'created' || data.event === 'restored') {
+        if (isNullScope) scheduleRefresh();
+        return;
+      }
 
       if (data.event === 'archived') {
-        if (inGroup) removeRow(data.session_id);
-        if (inGroup || isUnscopedEvent) scheduleRefresh();
+        if (inGroup) {
+          removeRow(data.session_id);
+          scheduleRefresh();
+        }
         return;
       }
 
@@ -253,22 +424,17 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
           if (hasPinned) scheduleRefresh();
           return;
         }
-        // A chat may have moved into or out of a Project (scope_id null or previously in group).
-        if (inGroup || isUnscopedEvent) scheduleRefresh();
+        // Move into or out of a Project: either it stood in the group or now has null scope.
+        if (inGroup || isNullScope) scheduleRefresh();
         return;
       }
 
-      if (inGroup || isUnscopedEvent || isLifecycle) {
+      if (inGroup || isNullScope) {
         scheduleRefresh();
       }
     },
     [hasSession, patchRow, removeRow, scheduleRefresh],
   );
-
-  const onUnreadChanged = useCallback(() => {
-    if (isTopicListOn()) return;
-    scheduleRefresh();
-  }, [scheduleRefresh]);
 
   const onReconnected = useCallback(() => {
     if (isTopicListOn()) return;
@@ -285,12 +451,11 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
     [discard, isActive, runRefresh],
   );
 
-  // Initial load when an authorized legacy consumer mounts while the switch is off.
+  // Re-read on every activation (cold start, phone Back from chat, desktop Back
+  // from Settings) while keeping existing rows and loaded length on screen.
   useEffect(() => {
     if (!active || isTopicListOn()) return;
-    if (stateRef.current.sessions === null) {
-      void runRefresh({ forceFirstPage: true });
-    }
+    void runRefresh();
   }, [active, runRefresh]);
 
   // Re-read on experiments.changed while active and the topic-list switch is off.
@@ -308,38 +473,39 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>) {
   // Clean up any pending debounce timer on unmount.
   useEffect(() => () => clearRefreshTimer(), [clearRefreshTimer]);
 
-  return useMemo(
+  // Stable handle with functions ONLY (never depends on `state`).
+  const actions = useMemo<UnscopedSessionsActions>(
     () => ({
-      state,
       activate,
       isActive,
       hasSession,
       refresh: runRefresh,
+      ensureLoaded,
       scheduleRefresh,
       loadMore,
       discard,
       patchRow,
       removeRow,
       onActivity,
-      onUnreadChanged,
       onReconnected,
       onSwitchChanged,
     }),
     [
-      state,
       activate,
       isActive,
       hasSession,
       runRefresh,
+      ensureLoaded,
       scheduleRefresh,
       loadMore,
       discard,
       patchRow,
       removeRow,
       onActivity,
-      onUnreadChanged,
       onReconnected,
       onSwitchChanged,
     ],
   );
+
+  return { state, actions };
 }
