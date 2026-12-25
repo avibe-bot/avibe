@@ -42,7 +42,7 @@ pinned engine (CLIProxyAPI v8.0.30, `5be2cdab`):
   they cite).
 - **Price** (Gemini 3 and later): per search query the model runs, 5,000 free a month across those models, then
   $14 per 1,000. One request may run several queries (two in the probe).
-- **The engine's Chat translation loses Gemini state**: the Gemini→Chat response translator drops every
+- **On that old pin**: the Gemini→Chat response translator drops every
   `thoughtSignature`, so a Chat client never holds one to send back, and the Chat→Gemini request translator then
   writes `skip_thought_signature_validator` on each call (the Antigravity translator writes it on every call
   unconditionally); neither sets `includeServerSideToolInvocations` or converts server-side tool parts or grounding
@@ -179,7 +179,7 @@ of each other once PR 1 is merged.
 
 ## 6. Known limits
 
-- A Gemini subscription (Antigravity) is served by the engine over Chat only; it keeps Exa/Tavily search.
+- Gemini subscriptions use `google`, but run Google Search separately on their own executor.
 - Source links in Google's grounding are redirect URLs; the card shows the domain as title.
 - Google Search has no positive evidence yet (§4).
 - A search whose answer comes in a later response lists no sources on its own card; the answer cites them (§4).

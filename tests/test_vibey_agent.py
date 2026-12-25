@@ -6743,8 +6743,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert hop['first_output_ms'] == (400000 if shape == 'ping' else 290000)
 
 
+@pytest.mark.parametrize("protocol", ["openai_chat", "google"])
 async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
-    engine, session, tmp_path, published, continuation_policy, monkeypatch,
+    engine, session, tmp_path, published, continuation_policy, monkeypatch, protocol,
 ) -> None:
     """MH-RUNTIME-013: only the Turn resumes after output, not the Hub or a request retry."""
     from aiohttp import web
@@ -6765,8 +6766,8 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     # Keep the real HTTP idle and request-retry clocks, but don't charge runner
     # scheduling to the Turn's separate post-cut continuation window.
     monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
-    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
-    source.base_url = "https://example.invalid/v1"
+    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol=protocol, model_id="gemini-4-neon-high")
+    source.base_url = None if protocol == "google" else "https://example.invalid/v1"
     service = _vibey_service(tmp_path, [source])
     gateway = ModelHubTurnGateway(service)
     harness = _Harness(engine, tmp_path, "telegram", [], providers=registry_providers(media_loader=None))
@@ -6777,14 +6778,17 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     cancelled = asyncio.Event()
 
     async def respond(incoming: web.Request) -> web.StreamResponse:
-        sent.append((await incoming.json())["messages"])
+        sent.append((await incoming.json())["contents" if protocol == "google" else "messages"])
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(incoming)
         await response.write(b": metadata\n\n")
         if len(sent) == 2:
             # Metadata is not model output. This longer prelude must survive.
             await asyncio.sleep(idle * 1.2)
-        await response.write(b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}\n\n')
+        if protocol == "google":
+            await response.write(b'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]}}]}\n\n')
+        else:
+            await response.write(b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}\n\n')
         if len(sent) == 1:
             try:
                 await asyncio.Event().wait()
@@ -6795,11 +6799,13 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
         await asyncio.sleep(idle * 0.7)
         await response.write(b": keep-alive\n\n")
         await asyncio.sleep(idle * 0.7)
-        await response.write(_TEXT_STREAMS["openai_chat"][1].encode())
+        await response.write(_TEXT_STREAMS[protocol][1].encode())
         return response
 
     try:
         async with loopback_engine(tmp_path, service, respond):
+            if protocol == "google":
+                source.kind = "subscription"
             await asyncio.wait_for(harness.agent.handle_message(request), timeout=6)
     finally:
         await gateway.close()

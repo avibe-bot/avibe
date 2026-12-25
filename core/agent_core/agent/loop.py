@@ -335,10 +335,10 @@ def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None
     if effort not in levels:
         return None
     endpoint = request.endpoint
-    original = sent_effort(endpoint.protocol, endpoint.model_id, effort)
+    original = sent_effort(endpoint.protocol, endpoint.model_id, effort, google_subscription=endpoint.google_subscription)
     for level in reversed(levels[:levels.index(effort)]):
         if level in selected.capabilities.reasoning_efforts:
-            wire = sent_effort(endpoint.protocol, endpoint.model_id, level)
+            wire = sent_effort(endpoint.protocol, endpoint.model_id, level, google_subscription=endpoint.google_subscription)
             if wire and wire != original:
                 return level
     return None
@@ -1063,6 +1063,7 @@ class Agent:
         """Build without copying history. Budget-only requests can borrow; hooks and providers need owned messages."""
         self._check_model_route(selected)
         capabilities = selected.capabilities
+        effort = capabilities.effort_aliases.get(self.reasoning_effort or "", self.reasoning_effort)
         tools = dict(self._run_tools if self._run_tools is not None else self._tools)
         request = ModelRequest(
             endpoint=clone_endpoint(selected.endpoint),
@@ -1071,8 +1072,7 @@ class Agent:
             tools=tuple(clone_tool_spec(tool.spec) for tool in tools.values()),
             max_tokens=output_tokens(capabilities, self.max_tokens) if max_tokens is None else max_tokens,
             reasoning_effort=(
-                self.reasoning_effort
-                if capabilities.supports_reasoning is True and self.reasoning_effort in capabilities.reasoning_efforts
+                effort if capabilities.supports_reasoning is True and effort in capabilities.reasoning_efforts
                 else None
             ),
             supports_images=capabilities.supports_images is True,

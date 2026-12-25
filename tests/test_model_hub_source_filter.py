@@ -423,7 +423,7 @@ async def test_a_source_filtered_antigravity_turn_runs_through_hooks(tmp_path, h
     service.engine_stamp = "model-hub-engine-v8.1.28-3"
     antigravity = ModelHubSourceConfig(
         id="src_antigravity1", kind="subscription", vendor="gemini", display_name="Gemini",
-        protocol="openai_chat", supply_channel="hub", billing="monthly",
+        protocol="google", supply_channel="hub", billing="monthly",
         state=ModelHubSourceStateConfig(status="standby"),
         models=[ModelHubModelConfig(id=model, provenance="discovered")
                 for model in ("gemini-4-neon-high", "gemini-3.5-flash-lite")],

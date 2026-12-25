@@ -580,13 +580,14 @@ def _antigravity_upstream(probe: str):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):  # noqa: N802 - http.server API
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             seen.append({"path": self.path, "at": time.monotonic()})
             if self.path.startswith("/v1internal:fetchAvailableModels"):
                 if probe == "failure":
                     body, status = b'{"error":{"code":503,"message":"fixture outage"}}', 503
                 else:
-                    time.sleep(_ANTIGRAVITY_PROBE_DELAY)
+                    if probe == "delayed_success":
+                        time.sleep(_ANTIGRAVITY_PROBE_DELAY)
                     entitled = [model for model in _ANTIGRAVITY_IDS if model != _ANTIGRAVITY_NOT_ENTITLED]
                     body = json.dumps({"models": {model: {} for model in entitled}}).encode()
                     status = 200
@@ -596,6 +597,8 @@ def _antigravity_upstream(probe: str):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if probe == "native":
+                seen[-1]["body"] = json.loads(raw)
             chunk = {"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
                                                   "finishReason": "STOP"}],
                                   "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1,
@@ -738,7 +741,7 @@ async def test_antigravity_source_refresh_right_after_engine_start(tmp_path, mon
         ) as adapter,
     ):
         adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream))
-        source = _source("src_gemini0001", "Gemini subscription", vendor="gemini", protocol="openai_chat",
+        source = _source("src_gemini0001", "Gemini subscription", vendor="gemini", protocol="google",
                          model_id="gemini-3-flash")
         source.kind = "subscription"
         source.billing = "monthly"
@@ -764,3 +767,58 @@ async def test_antigravity_source_refresh_right_after_engine_start(tmp_path, mon
     assert first["ok"] and "gemini-3-flash" in first["models"], first
     assert second["ok"] and _ANTIGRAVITY_NOT_ENTITLED not in second["models"], second
     assert second["source_state"][0] == "standby", second
+
+
+async def test_gemini_subscription_keeps_agent_tools_and_effort_on_the_native_wire(tmp_path, monkeypatch):
+    """MH-HOSTED-001: the real executor still wraps functions without enabling mixed Google Search."""
+    from core.agent_core.ai.google import GoogleAdapter
+    from core.agent_core.ai.provider import Done, ModelRequest
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.messages import TextBlock, UserMessage
+    from core.agent_core.tools.base import ToolSpec
+    from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+    from modules.agents.vibey.models import selection_from_hop
+    from vibe.model_hub_runtime.adapter import hub_subscription_serving_protocol
+
+    name = "antigravity-native-fixture.json"
+    with (
+        _antigravity_upstream("native") as (upstream, seen),
+        _isolated_engine_adapter(
+            tmp_path, monkeypatch, extra_engine_env={"ANTIGRAVITY_MODEL_ENDPOINT_URL": upstream},
+        ) as adapter,
+    ):
+        source = _source("src_gemini0001", "Gemini", vendor="gemini", model_id="gemini-3-flash",
+                         protocol=hub_subscription_serving_protocol("gemini"))
+        source.kind, source.billing = "subscription", "monthly"
+        state = adapter.state_store
+        source.credential_ref = state.bind_oauth_credential(source.id, source.vendor, name)
+        prefix = state.credential_metadata(source.credential_ref)["prefix"]
+        state.write_oauth_auth_file(name, _antigravity_grant(upstream, prefix=prefix))
+        store = MemoryModelHubStore(_vibey_service(tmp_path, [source]).store.config)
+        service = service_for(tmp_path, store, adapter)
+        await service.runtime_start()
+        gateway = ModelHubTurnGateway(service)
+        provider = GoogleAdapter(gateway=True)
+        try:
+            router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+            hop = await router.resolve_hop("menu-alias", process_scope="vibey:native", turn_id="native")
+            endpoint = selection_from_hop(hop).endpoint
+            assert endpoint.protocol == "google" and endpoint.hosted_tools["web_search"].mode == "proxy"
+            request = ModelRequest(
+                endpoint, "fixture instructions", (UserMessage((TextBlock(text="hello"),)),),
+                (ToolSpec("read", "Read a file", {"type": "object"}),), 8192, reasoning_effort="high",
+            )
+            events = [event async for event in provider.stream(request, CancelToken())]
+            assert isinstance(events[-1], Done), events[-1]
+            assert events[-1].message.content[0].text == "ok"
+            body, = [item["body"] for item in seen if "streamGenerateContent" in item["path"]]
+            assert body["model"] == "gemini-3-flash" and body["requestType"] == "custom_agent"
+            sent = body["request"]
+            assert sent["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH", "includeThoughts": True}
+            assert "fixture instructions" in sent["systemInstruction"]["parts"][0]["text"]
+            assert any(fn["name"] == "call_mcp_tool" for t in sent["tools"] for fn in t["functionDeclarations"])
+            assert not any("googleSearch" in tool for tool in sent["tools"])
+        finally:
+            await provider.aclose()
+            await gateway.close()
