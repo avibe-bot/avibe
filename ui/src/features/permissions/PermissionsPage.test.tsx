@@ -9,6 +9,10 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { PermissionsApiError } from './api';
+import en from '@/i18n/en.json';
+import topicsEn from '@/i18n/topicList/en.json';
+import topicsZh from '@/i18n/topicList/zh.json';
+import zh from '@/i18n/zh.json';
 import { PermissionsPage } from './PermissionsPage';
 import { requiresAccessNarrowing } from './policy';
 import type {
@@ -254,6 +258,57 @@ describe('PermissionsPage state model', () => {
     expect(await screen.findByText('permissions.access.publicTitle')).toBeTruthy();
     expect(screen.getByText('permissions.access.publicBody')).toBeTruthy();
     expect(screen.queryByText('permissions.access.emptyBody')).toBeNull();
+  });
+
+  it('says what somebody let in can read, by the role that is chosen', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
+    expect(screen.getByText('permissions.access.reads.viewer')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.member')).toBeNull();
+    // A Viewer only reads.
+    expect(screen.queryByText('permissions.access.memberDoes')).toBeNull();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
+    expect(screen.getByText('permissions.access.memberDoes')).toBeTruthy();
+    expect(screen.getByText('permissions.access.reads.member')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.viewer')).toBeNull();
+  });
+
+  it.each([
+    ['viewer', 'viewer'],
+    ['editor', 'member'],
+    ['member', 'member'],
+  ] as const)('an entry of today with the role %s is told what a %s reads', async (role, sentence) => {
+    const policy = response();
+    policy.projection.access.entries = [{ kind: 'email', value: 'sara@example.com', role }];
+    api.getPermissions.mockResolvedValue(policy);
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.editAccess' }));
+    expect(screen.getByText(`permissions.access.reads.${sentence}`)).toBeTruthy();
+  });
+
+  it('keeps each sentence with its role and its rule in both languages', () => {
+    // Only a Viewer is held back by a restricted Project; a Member reads that one too.
+    expect(en.permissions.access.reads.viewer).toContain("you haven't restricted");
+    expect(en.permissions.access.reads.member).not.toContain('restricted');
+    expect(zh.permissions.access.reads.viewer).toContain('没有单独限制');
+    expect(zh.permissions.access.reads.member).toContain('所有项目');
+    for (const help of [en.permissions.projects.modeHelp.restricted, en.permissions.projects.modeHelp.owner_only]) expect(help).toContain('Members');
+    for (const help of [zh.permissions.projects.modeHelp.restricted, zh.permissions.projects.modeHelp.owner_only]) expect(help).toContain('管理者');
+    expect(topicsEn.permissions.projects.reads).toContain('every topic');
+    expect(topicsZh.permissions.projects.reads).toContain('所有话题');
+  });
+
+  it('says in the Project rule that earlier chats are read too', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
+    fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
+    expect(screen.getByText('permissions.projects.reads')).toBeTruthy();
   });
 
   it('keeps the public audience visible alongside explicit assignments', async () => {

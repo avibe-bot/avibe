@@ -590,6 +590,10 @@ function AccessEntryDialog({
                 { id: 'member', label: t('permissions.roles.member') },
               ]}
             />
+            <p className="text-[12px] leading-5 text-muted">
+              {role === 'member' ? <span className="block">{t('permissions.access.memberDoes')}</span> : null}
+              {t(role === 'member' ? 'permissions.access.reads.member' : 'permissions.access.reads.viewer')}
+            </p>
           </div>
         </div>
         <DialogFooter>
@@ -790,7 +794,10 @@ function ProjectAccessDialog({
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>{t('permissions.projects.dialogTitle', { name: project?.display_name })}</DialogTitle>
-            <DialogDescription>{t('permissions.projects.dialogBody')}</DialogDescription>
+            <DialogDescription>
+              {t('permissions.projects.dialogBody')}
+              <span className="block">{t('permissions.projects.reads')}</span>
+            </DialogDescription>
           </DialogHeader>
           {conflict ? <Notice tone="warning" icon={AlertTriangle} title={t('permissions.states.conflictTitle')} body={t(refreshRequired ? error === 'permissions_pairing_changed' ? 'permissions.states.pairingChangedBody' : 'permissions.states.conflictRefreshBody' : 'permissions.states.conflictBody')} /> : null}
           {error ? <Notice tone="danger" icon={ShieldX} title={t('permissions.states.errorTitle')} body={t(`permissions.errors.${error}`, { defaultValue: t('permissions.errors.generic') })} /> : null}
@@ -801,6 +808,8 @@ function ProjectAccessDialog({
                 value={mode}
                 onChange={setMode}
                 ariaLabel={t('permissions.projects.accessRule')}
+                // Three rules in one row: on a phone a long name takes a second line, not the next column.
+                className="max-sm:h-auto max-sm:min-h-9 max-sm:[&>button]:whitespace-normal max-sm:[&>button]:px-2 max-sm:[&>button]:py-1.5 max-sm:[&>button]:leading-tight"
                 options={[
                   { id: 'inherit', label: t('permissions.projects.modes.inherit') },
                   { id: 'restricted', label: t('permissions.projects.modes.restricted') },

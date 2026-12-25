@@ -463,6 +463,7 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
+        str(spec.get('wake_topic_id') or ''),
     )
 
 
@@ -1396,6 +1397,11 @@ class SessionTurnManager:
                 evidence = {}
         except (TypeError, ValueError, json.JSONDecodeError):
             evidence = {}
+        if str(turn.get("initial_delivery_id") or "").startswith(delivery_store.TOPIC_INPUT):
+            with self._sqlite_engine().connect() as conn:
+                if delivery_store.topic_only(conn, turn_id):
+                    # As in the dispatcher: the answer stands in the topic, not in the Runs everybody may list.
+                    evidence["result_text"] = ""
         try:
             accepts_retire_job = False
             if not retire_job:
@@ -3977,6 +3983,9 @@ class SessionTurnManager:
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
+        from core.partner_topics import wake_topic
+
+        wake = delivery_store.delivery_admission_context(deliveries[0]) if wake_topic(deliveries) else None
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -4078,7 +4087,7 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec) for spec in harness_sources],
+                "harness_sources": [harness_source(spec, wake=wake) for spec in harness_sources],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
@@ -11040,8 +11049,8 @@ class SessionTurnManager:
         existing = pending_map.get(logical_turn_id)
         if existing is not None and not existing.task.done():
             return existing.task
-        execution_raw = payload.get("vibey_execution")
-        execution = dict(execution_raw) if backend == "vibey" and isinstance(execution_raw, dict) else None
+        execution_raw = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = dict(execution_raw) if isinstance(execution_raw, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)
@@ -11140,8 +11149,8 @@ class SessionTurnManager:
         session_id = self.controller._session_id_from_context(context) if self.controller else None
         if not logical_turn_id or not session_id:
             return None
-        execution = payload.get("vibey_execution")
-        execution = execution if backend == "vibey" and isinstance(execution, dict) else None
+        execution = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = execution if isinstance(execution, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)

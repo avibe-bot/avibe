@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 
-import { isBackendFailureNotice } from './chatMessageTypes';
+import { canCarryQuotaNotice } from './chatMessageTypes';
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 const HAS_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
@@ -20,7 +20,7 @@ type QuotaNoticePayload = {
 };
 
 function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | null {
-  if (!isBackendFailureNotice(message)) return null;
+  if (!canCarryQuotaNotice(message)) return null;
   const content = message.content;
   if (!content || typeof content !== 'object') return null;
   const raw = content as {
@@ -73,6 +73,14 @@ export function formatQuotaNoticeBody(
 ): string | null {
   const payload = readQuotaNotice(message);
   if (!payload) return null;
+  // In a topic nothing goes on by itself unless the row says so, and there is no Retry beside it.
+  if (message.type === 'error' && !payload.waiting) {
+    return t('chat.quotaNotice.writeAgain', { line: quotaLine(payload, t, language, timed) });
+  }
+  return quotaLine(payload, t, language, timed);
+}
+
+function quotaLine(payload: QuotaNoticePayload, t: TFunction, language: string, timed: boolean): string {
   const reset = timed ? parseFutureLocalReset(payload.resetAt) : null;
   if (!reset) {
     return t(payload.waiting ? 'chat.quotaNotice.waiting' : 'chat.quotaNotice.plain', {
