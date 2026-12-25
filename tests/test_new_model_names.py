@@ -203,8 +203,9 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatc
     service, backend = native.service, native.backend
     config = service._clone_config(service.store.load())
     [source], agent = config.sources, config.agents[backend]
+    guess = {"claude": "claude-opus-9-8", "codex": "gpt-9-guess"}[backend]
     dated = source.last_discovered_at
-    for name, provenance in (("an-earlier-releases-guess", "discovered"), ("typed-by-hand", "manual"),
+    for name, provenance in ((guess, "discovered"), ("typed-by-hand", "manual"),
                              ("taken-off-the-menu", "discovered"), ("taken-off-the-source", "discovered")):
         source.models.append(ModelHubModelConfig(
             id=name, provenance=provenance, discovered_at=dated if provenance == "discovered" else None,
@@ -215,7 +216,7 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatc
 
     # models.dev knowing the guess is no reason either; a name its vendor retired stays out wherever it is read.
     described = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
-    service.models_dev_catalog = lambda: {VENDORS[backend]: {"models": {"an-earlier-releases-guess": described}}}
+    service.models_dev_catalog = lambda: {VENDORS[backend]: {"models": {guess: described}}}
     retired = service._withdrawn_builtin_model_ids
     monkeypatch.setattr(service, "_withdrawn_builtin_model_ids", lambda of: retired(of) | {"retired-by-its-vendor"})
 
@@ -299,7 +300,7 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
         await asyncio.wait({other})
 
     asyncio.run(meanwhile())
-    assert asked == ["claude", "codex"] and withdrawn == ["claude", "codex"]
+    assert sorted(asked) == ["claude", "codex"] and withdrawn == ["claude", "codex"]
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

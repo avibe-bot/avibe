@@ -2112,10 +2112,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         ask = asyncio.ensure_future(listing())
         self._native_asks[ask] = backend
+        ask.add_done_callback(self._native_asks.pop)  # Until it has ended, it may hold the lease.
         try:
             await asyncio.wait({ask})
         finally:
-            del self._native_asks[ask]
             if not ask.done():
                 ask.cancel()
                 await asyncio.wait({ask})
