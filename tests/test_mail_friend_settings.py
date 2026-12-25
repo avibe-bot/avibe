@@ -24,7 +24,7 @@ from vibe.authorization import AuthorizationContext, can_receive_workbench_event
 from vibe.mail_friends import request_friends
 
 ROOT = "/api/mail/friends"
-VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "unblock")
+VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock")
 
 
 def _api(homes, home, action="list", status=200, **kwargs):
@@ -54,8 +54,9 @@ def _lines(book, bot):
 def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
     for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
-        for path in (ROOT, ROOT + "/count"):
+        for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local"):
             assert call("GET", path).status_code == 403
+        assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
     client = ui_server.app.test_client()
@@ -76,6 +77,10 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
     config.save()
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     assert client.get(ROOT + "/count").get_json() == {"waiting": 0}
+    assert client.get("/api/mail/quiet").get_json() == {"count": 0, "senders": []}
+    assert client.get("/api/mail/quiet/letter?id=a&id=b").status_code == 403
+    assert client.get("/api/mail/quiet/letter?id=missing").status_code == 409
+    assert client.request("POST", "/api/mail/quiet/hand_over", headers=headers, json={"id": "missing"}).status_code == 409
     assert client.get(ROOT).get_json() == dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     for data, error in [({"address": "x"}, "invalid_address"), ({"address": "bob@two", "note": "n\nx"}, "invalid_request"),
                         ({"address": "bob@two", "confirmed": 1}, "invalid_request"),
@@ -534,6 +539,7 @@ def test_friend_event_bypasses_the_exchange_deadline(homes, monkeypatch):
     supervisor._loop.call_soon_threadsafe.side_effect = lambda fn, *args: fn(*args)
     monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
     work.service = Mock(lane_busy=False)
+    work.service.friends_dirty.return_value = True
     work.service.tick.return_value = 30
     work._due = homes.elapsed + 30
     work._tick()
@@ -574,10 +580,16 @@ def test_card_identity_survives_confirmation_name_and_stopped_key_recovery(homes
     one, two, request = _ask(homes)
     sent, = _api(homes, "One")["sent"]
     uid = sent["id"]
+    asked = datetime.fromisoformat(sent["at"]).date()
+    homes.relay.advance(2 * 86400)
     two.answer(request, "agree")
     _next(homes, "Two")
     _next(homes, "One")
-    assert _api(homes, "One")["friends"][0]["id"] == uid
+    agreed = homes.relay.now
+    assert (agreed.date() - asked).days == 2
+    promoted, = _api(homes, "One")["friends"]
+    assert (promoted["id"], promoted["since"]) == (uid, agreed.isoformat())
+    homes.relay.advance(86400)
     assert _api(homes, "One", "edit", id=uid, name="Desk")["id"] == uid
     saved = homes.relay.keys["Two"]
     other = homes.relay.keys["One"]
@@ -586,7 +598,7 @@ def test_card_identity_survives_confirmation_name_and_stopped_key_recovery(homes
             prior = mail_friends._friend(conn, one.scope, saved.instance_id)
             mail_friends.observed(conn, one.binding, peer, prior, mail._now())
         row, = _api(homes, "One")["friends"]
-        assert (row["id"], row["name"], row["state"]) == (uid, "Desk", state)
+        assert (row["id"], row["name"], row["state"], row["since"]) == (uid, "Desk", state, agreed.isoformat())
 
 
 def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):

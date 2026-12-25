@@ -6682,6 +6682,10 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/quiet", include_in_schema=False)
+@app.get("/api/mail/quiet/letter", include_in_schema=False)
+@app.post("/api/mail/quiet/hand_over", include_in_schema=False)
+@app.post("/api/mail/friends/block", include_in_schema=False)
 @app.get("/api/mail/friends", include_in_schema=False)
 @app.get("/api/mail/friends/count", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
@@ -6709,8 +6713,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if action == "suggest":
-                if len(query.multi_items()) != 1 or "bot" not in query:
+            if action in ("suggest", "letter"):
+                field = "id" if action == "letter" else "bot"
+                if len(query.multi_items()) != 1 or field not in query:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6718,13 +6723,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count"):
+                if action not in ("suggest", "count", "quiet", "letter"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            if path.startswith("/api/mail/friends"):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
