@@ -66,7 +66,9 @@ class Recall:
         self.db.execute(f'CREATE TEMP VIEW {name} AS SELECT * FROM temp.{private}')
 
     def view(self, name, select):
-        if self.mask and name == 'sessions':
+        if name == 'transcript':
+            self._view(name, select)
+        elif self.mask and name == 'sessions':
             # Parentage belongs to the Session. A creation Run may have no
             # Delivery. Expose its parent ID, never the raw Run or its text.
             self._view(name, select)
@@ -78,6 +80,10 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
+        if table == 'agent_messages' and database == 'main':
+            # The public name could also be an untrusted CTE. Only the private
+            # projection created after the statement was supplied may read it.
+            return bool(source and source == self.sources.get('transcript'))
         return (self.mask and self.mask.lookup and not source and database == 'main'
                 and table in {'agent_events', 'context_versions', 'context_message_epochs'})
 
