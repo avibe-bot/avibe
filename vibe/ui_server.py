@@ -15816,7 +15816,7 @@ async def sessions_messages_create(session_id: str):
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row['id'],
                                      unverified=bool(reply and reply.unverified))
-            if not (answer_action or retry_for or keep_draft):
+            if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id, authorization)
             workbench_sessions_service.touch_session(conn, session_id)
@@ -16619,6 +16619,9 @@ def sessions_draft_set(session_id: str):
                 current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
                 return jsonify({"ok": True, "draft": _session_draft_payload(current)})
             current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
+            if not message_deliveries.owns_draft(getattr(g, "authorization_context", None)):
+                # Not stored: the page reads the blank answer as unsaved and keeps the text in its browser.
+                return jsonify({"ok": True, "draft": _session_draft_payload(current)})
             current_updated_at = (current or {}).get("updated_at")
             if (
                 (not expected_supplied and current_updated_at is not None)

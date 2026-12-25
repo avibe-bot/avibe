@@ -620,12 +620,12 @@ export const ChatPage: React.FC = () => {
       try {
         const forked = await api.forkSession(sessionId);
         if (!forked?.id) return;
-        // setSessionDraft returns {ok:false} for a non-OK response (it doesn't
-        // throw), so check it before navigating — don't strand the user in a
-        // fork with an empty composer and a lost selection.
+        // setSessionDraft returns {ok:false} when the server did not store the
+        // text (it doesn't throw). This browser usually still holds it, and the
+        // fork then opens with it; only a lost selection keeps the user here.
         // Trailing space so typing continues separated from the quote.
         const saved = await api.setSessionDraft(forked.id, quoteText(text) + ' ');
-        if (!saved?.ok) {
+        if (!saved?.ok && !api.getCachedSessionDraft(forked.id)) {
           showToast(t('chat.selection.askFailed'), 'error');
           return;
         }
