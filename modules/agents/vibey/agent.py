@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 import httpx
 from sqlalchemy import and_, literal_column, or_, select, text as sql_text, union
@@ -106,7 +106,7 @@ from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, r
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
-from core.reply_enhancer import process_reply, strip_silent_blocks
+from core.reply_enhancer import process_reply, strip_cut_controls, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
@@ -174,6 +174,11 @@ _NO_OUTPUT_CAP = 1 << 30
 _LOGGED_DIAGNOSTIC_CHARS = 500
 #: The served hop names what the gateway's ``x-avibe-served-hop`` header said, so it is bounded and kept on the line.
 _LOGGED_HOP_CHARS = 200
+
+
+def _visible(message: AssistantMessage) -> Callable[[str], str]:
+    """What hides a response's controls from its display: one that broke off can end inside a control."""
+    return strip_cut_controls if message.stop_reason in ("error", "aborted") else strip_silent_blocks
 
 
 def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
@@ -1576,7 +1581,8 @@ class VibeyAgent(BaseAgent):
             # ToolStarted/ToolFinished (or its compatibility trace).
             message = run.responses.get(event.message_id)
             broke_off = message is not None and message.stop_reason in ("error", "aborted") and not message.tool_calls
-            if not broke_off or render_text(message).strip():
+            half = broke_off and bool(self._display_source(message, final=False).strip())
+            if half or not broke_off:
                 await self._release_half(run)
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
@@ -1592,8 +1598,7 @@ class VibeyAgent(BaseAgent):
             elif event.superseded:
                 await self._emit_reply(run, event.message_id)
             elif broke_off:
-                if render_text(message).strip():
-                    run.half = event.message_id
+                run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
         elif isinstance(event, ToolStarted):
@@ -2335,7 +2340,7 @@ class VibeyAgent(BaseAgent):
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return error_text(kind, self._language())
-        return strip_silent_blocks(value)
+        return _visible(message)(value)
 
     async def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str,
@@ -2552,7 +2557,7 @@ class VibeyAgent(BaseAgent):
         body, bundle = register_text_citations(
             blocks,
             unresolved_label=i18n_t("message.citationUnresolved", self._language()),
-            transform=strip_silent_blocks,
+            transform=_visible(message),
         )
         if final and not body.strip():
             return self._display_source(message, final=True, replied=replied), None

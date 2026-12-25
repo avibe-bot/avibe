@@ -6,6 +6,7 @@ import pytest
 
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import text
+from core.reply_enhancer import strip_cut_controls
 from storage import agent_activity_service
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -39,7 +40,12 @@ def _shown(harness):
     ([_cut(LONG), _cut("Two."), [Done(assistant("Whole."))]], ["Whole."], [LONG, "Two."]),
     ([_cut(LONG), _cut("Two."), _cut(again=False)], ["Two.", "notify"], [LONG]),
     ([_cut("<silent>priv", again=False)], ["notify"], []),
-], ids=["short", "long", "tried_again", "tried_twice", "last_half", "silent"])
+    ([_cut("Half.\n\n<silent>priv", again=False)], ["Half.", "notify"], []),
+    ([_cut('Half.\n<envelope subject="Private', again=False)], ["Half.", "notify"], []),
+    ([_cut('<envelope subject="Private', again=False)], ["notify"], []),
+    ([_cut("One."), _cut("<sil"), _cut(again=False)], ["One.", "notify"], []),
+], ids=["short", "long", "tried_again", "tried_twice", "last_half", "silent", "ends_silent", "ends_in_envelope",
+        "only_envelope", "cut_name_after_a_half"])
 async def test_only_the_half_the_turn_ended_on(
     engine, session, tmp_path, published, continuation_policy, scripts, chat, activity,  # noqa: F811
 ):
@@ -50,6 +56,19 @@ async def test_only_the_half_the_turn_ended_on(
     assert len(harness.provider.requests) == len(scripts)
 
 
+@pytest.mark.parametrize("cut,shown", [
+    ("Hi.\n<silent>secret", "Hi."), ("<silent>a</silent>Hi.", "Hi."), ("Hi.\n<silent", "Hi."), ("Hi. <si", "Hi."),
+    ("Hi.<silent>a</sil", "Hi."), ("Hi.\n</Silent", "Hi."), ('Hi.\n<envelope subject="a > b', "Hi."),
+    ('Hi.\n<envelope subject="a" /', "Hi."), ("Hi.\n<enve", "Hi."), ('<envelope subject="a"', ""),
+    # Not ours, not cut, or code: the text stays as written.
+    ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("Use <details", "Use <details"),
+    ('Hi.\n<envelope subject="a"/>', 'Hi.\n<envelope subject="a"/>'), ("Write `<silent>` and", "Write `<silent>` and"),
+    ("```\n<envelope subject", "```\n<envelope subject"), ("Hi.", "Hi."), ("", ""),
+])
+def test_a_control_cut_in_the_middle_is_not_shown(cut, shown):
+    assert strip_cut_controls(cut) == shown
+
+
 async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
     engine, session, tmp_path, published, continuation_policy,  # noqa: F811
 ):
@@ -57,8 +76,10 @@ async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
     harness = _Harness(engine, tmp_path, "avibe", [_cut("Half.")])
     request = harness.request("write")
     running = asyncio.create_task(harness.agent.handle_message(request))
-    while not harness.rows("assistant"):
+    run = None
+    while run is None or run.continuation_started_at is None:  # Waiting to try again, not still breaking off.
         await asyncio.sleep(0.01)
+        run = getattr(harness.agent._runtimes.get(SESSION), "run", None)
     assert await harness.agent.handle_stop(request)
     await asyncio.wait_for(running, 5)
     assert _shown(harness) == (["Half."], []) and harness.controller.terminals[0]["settled_by"] == "stopped"

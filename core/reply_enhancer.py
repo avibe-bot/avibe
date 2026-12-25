@@ -798,6 +798,20 @@ def strip_silent_blocks(text: str) -> str:
     return _strip_silent_blocks_with_mask(text)[0]
 
 
+#: A ``<silent>`` or ``<envelope/>`` control the text broke off inside, down to two characters of its name.
+_CUT_CONTROL_RE = re.compile(
+    r"</?(?:s(?:i(?:l(?:en?)?)?)?|e(?:n(?:v(?:e(?:l(?:op?)?)?)?)?)?|silent[^>\r\n]*|envelope(?![^\r\n]*/>)[^\r\n]*)\Z",
+    re.IGNORECASE,
+)
+
+
+def strip_cut_controls(text: str) -> str:
+    """What a reader may see of an answer that broke off: no silent text, and no control cut in its middle."""
+    visible, markdown_mask = _strip_silent_blocks_with_mask(text)
+    cut = _CUT_CONTROL_RE.search(markdown_mask)
+    return visible[:cut.start()].rstrip() if cut else visible
+
+
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:
     """Remove controls and retain the original Markdown eligibility mask."""
     ranges, markdown_mask = _reply_markdown_source(text)
