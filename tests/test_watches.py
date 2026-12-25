@@ -5579,8 +5579,8 @@ def test_replacing_a_done_waiter_rearms_it_but_renaming_does_not():
 
 
 def test_done_requires_a_forever_waiter_and_an_exact_stderr_line():
-    once = SimpleNamespace(mode="once", id="wat_9", metadata={})
-    forever = SimpleNamespace(mode="forever", id="wat_9", metadata={})
+    once = SimpleNamespace(mode="once", id="wat_9", metadata={}, retry_exit_codes=[])
+    forever = SimpleNamespace(mode="forever", id="wat_9", metadata={}, retry_exit_codes=[])
     assert "AVIBE_WATCH_DONE_EXIT_CODE" not in _cycle_env(once)
     assert _cycle_env(forever)["AVIBE_WATCH_DONE_EXIT_CODE"] == "65"
     marker = "avibe-watch: done"
@@ -5783,16 +5783,16 @@ def test_the_cycle_environment_carries_the_watch_and_its_delivery_count() -> Non
     reads as "nothing delivered yet" -- the direction that reports a staged event twice
     rather than advancing past one that never left.
     """
-    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={})) == {
+    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={}, retry_exit_codes=[])) == {
         WATCH_ID_ENV: "wat_9",
         LAST_DELIVERY_ENV: "",
     }
-    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: 3})) == {
+    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: 3}, retry_exit_codes=[])) == {
         WATCH_ID_ENV: "wat_9",
         LAST_DELIVERY_ENV: "3",
     }
     for broken in ("3", True, 0, -1, None, {"count": 3}):
-        assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: broken})) == {
+        assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: broken}, retry_exit_codes=[])) == {
             WATCH_ID_ENV: "wat_9",
             LAST_DELIVERY_ENV: "",
         }
