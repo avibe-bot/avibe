@@ -357,7 +357,7 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
         const lockY = 844 - parseFloat(lockEl!.style.bottom);
         fireEvent.pointerMove(button, { pointerId: 1, pointerType: 'touch', clientX: lockX, clientY: lockY });
         fireEvent.pointerUp(button, { pointerId: 1, pointerType: 'touch', clientX: lockX, clientY: lockY });
-        expect(screen.getByRole('button', { name: en.voice.send })).toBeTruthy();
+        expect(document.querySelector('[data-voice-target="send"]')).toBeTruthy();
       };
 
       // 1) Locked without sound: no send hint at 5 s beside "No sound from the microphone"; appears when sound arrives at 7 s, and 4:30 warning shows as always.
