@@ -205,6 +205,92 @@ class _StubController:
         )
 
 
+@pytest.mark.parametrize("case", [
+    "aborted_streaming", "aborted_tools", "partial", "retry", "provider", "api_text", "quota", "auth",
+    "later_turn", "new_client", "budget", "diagnostic", "execution", "no_token",
+    "stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "exec_error", "mixed_errors",
+])
+async def test_late_claude_result_after_an_unanswered_interrupt(case):
+    controller = _StubController()
+    controller._get_session_key = lambda _: "session"
+    controller.emit_agent_message = AsyncMock()
+    controller.session_handler.active_sessions = {"key"}
+    agent = ClaudeAgent(controller)
+    token = None if case == "no_token" else "first"
+    ctx = SimpleNamespace(user_id="U", channel_id="C", platform_specific={"turn_token": token})
+    pending = SimpleNamespace(context=ctx)
+    agent._pending_requests["key"] = [pending]
+    message = type("ResultMessage", (), {
+        "subtype": "success", "is_error": True, "duration_ms": 1, "result": "The first words of an answer",
+    })()
+    if case.startswith("aborted_"):
+        message.terminal_reason = case
+    elif case == "provider":
+        message.api_error_status = 503
+    elif case == "api_text":
+        message.result = "API Error: 503 provider unavailable"
+    elif case == "auth":
+        message.result = "OAuth authentication failed."
+    elif case == "quota":
+        pending._claude_rejected_window = SimpleNamespace()
+    elif case == "budget":
+        message.subtype = "error_max_budget_usd"
+    elif case == "execution":
+        message.terminal_reason = "max_turns"
+    elif case == "diagnostic":
+        message.errors = ["Failed to connect to the server"]
+    elif case in {"stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "mixed_errors",
+                  "exec_error", "later_turn", "new_client", "no_token", "retry"}:
+        # Claude Code can send the partial answer only in an Assistant frame.
+        # The error Result has no text and can include unrelated log lines.
+        message.subtype, message.result = "error_during_execution", None
+        message.errors = ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]
+        if case == "exec_error":
+            message.errors = ["queryParams builder failed"]
+        elif case in {"logged", "mixed_errors"}:
+            message.errors.append("Error: connection lost")
+        if case not in {"legacy", "legacy_login_answer", "exec_error", "mixed_errors"}:
+            message.terminal_reason = "aborted_tools" if case == "tool" else "aborted_streaming"
+        agent._last_assistant_text["key"] = (
+            "First open the login page" if case.endswith("login_answer") else "The first words of an answer"
+        )
+
+    class Client:
+        interrupt = AsyncMock(side_effect=TimeoutError("no acknowledgement"))
+        disconnect = AsyncMock()
+
+        async def receive_messages(self):
+            yield message
+
+    client = controller.claude_sessions["key"] = Client()
+    request = SimpleNamespace(context=ctx, composite_session_id="key", stop_failure_reason=None)
+    controller.receiver_tasks["key"] = asyncio.current_task()
+    assert not await agent.handle_stop(request)
+    assert agent._ambiguous_interrupt_keys()["key"] == (client, token)
+    if case == "later_turn":
+        # The reused receiver still has the old token. The pending owner does not.
+        pending.context = SimpleNamespace(platform_specific={"turn_token": "next"})
+    elif case == "new_client":
+        client = controller.claude_sessions["key"] = Client()
+    elif case == "retry":
+        ctx.platform_specific["retry_interrupt_turn"] = token
+        assert not await agent.handle_stop(request)
+        assert client.interrupt.await_count == 2
+    controller.emit_agent_message.reset_mock()
+    await agent._receive_messages(client, "session", "/tmp/work", ctx, composite_key="key")
+    calls = controller.emit_agent_message.await_args_list
+    assert "key" not in agent._pending_requests and "key" not in agent._ambiguous_interrupt_keys()
+    if case in {"aborted_streaming", "aborted_tools", "partial", "retry", "stream", "tool", "legacy", "logged",
+                "login_answer", "legacy_login_answer"}:
+        assert [c.args[1] for c in calls] == ["result"]
+        assert calls[0].kwargs["level"] == "silent" and not calls[0].args[2]
+        output = calls[0].kwargs["output"]
+        assert output.settled_by == "stopped" and not output.completes_run
+    else:
+        assert [c.args[1] for c in calls] == ["notify", "result"]
+        assert calls[-1].kwargs["is_error"]
+
+
 class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
     def assert_backend_failure_emitted(self, emitter, context, display_text, diagnostic):
         self.assertEqual(emitter.await_count, 2)
