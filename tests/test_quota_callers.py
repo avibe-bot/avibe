@@ -62,18 +62,44 @@ def accept(h, trial):
         return store.materialize_start_acceptance(conn, turn_id=trial, evidence={})
 
 
-def finish(h, trial, status="succeeded"):
-    _turn_reply(h, trial, "successor reply")
+def finish(h, trial, status="succeeded", reply="successor reply"):
+    _turn_reply(h, trial, reply)
     ids = []
     with h.engine.begin() as conn:
         ids = store.accepted_agent_run_ids_for_turn(conn, trial)
         store.terminalize_turn(conn, trial, outcome="completed" if status == "succeeded" else "failed",
                                settled_by="terminal_result", evidence_kind="terminal_result",
-                               evidence={"settles_run": True, "result_text": "successor reply"})
+                               evidence={"settles_run": True, "result_text": reply})
     # Recovery must settle from this Turn even if the original dispatcher died.
     h.gate._reconcile_terminal_agent_runs()
     h.gate._reconcile_terminal_agent_runs()
     assert [h.requests.get_run(rid)["status"] for rid in ids] == [status] * len(ids)
+
+
+def test_only_the_waiting_sender_gets_the_quota_successor(callers):
+    h = callers
+    first = dispatch(h)
+    cut(h, _accept(h, first, finish=False))
+    other = dispatch(h, "sesC")
+    failed = _accept(h, other, finish=False)
+    finish(h, failed, "failed", "other failure")
+    assert h.requests.get_run(first.id)["wait_state"] == "waiting_for_quota"
+    trial = claim(h)
+    accept(h, trial)
+    with h.engine.connect() as conn:
+        assert store.accepted_agent_run_ids_for_turn(conn, failed) == [other.id]
+        assert store.accepted_agent_run_ids_for_turn(conn, trial) == [first.id]
+        text = store.get_turn(conn, trial)["dispatch_text"]
+        assert text.startswith("Your earlier Turn was cut at ")
+        assert "#<sesA>" in text and "sesC" not in text and "other failure" not in text
+    finish(h, trial)
+    assert [h.requests.get_run(rid)["result_text"] for rid in (first.id, other.id)] == ["successor reply", "other failure"]
+    assert [r.session_id for r in events(h, "waiting")] == ["sesA"]
+    assert not events(h, "stopped")
+    assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"].endswith("successor reply")
+    assert "other failure" not in receipt["prompt"]
 
 
 def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
@@ -550,9 +576,15 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         with h.engine.connect() as conn:
             assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         return
+    if outcome == "succeeded":
+        other = dispatch(h, "sesC")
+        finish(h, _accept(h, other, finish=False), "failed", "other failure")
     trial = claim(h)
     accept(h, trial)
     finish(h, trial, "failed" if outcome == "self" else outcome)
+    if outcome == "succeeded":
+        assert h.requests.get_run(other.id)["result_text"] == "other failure"
+        assert not events(h, "stopped")
     saved = h.requests.get_run(fire.id)
     assert saved["deliver_key"] == "avibe::channel::sesC"
     assert saved["result_text"] == "successor reply"

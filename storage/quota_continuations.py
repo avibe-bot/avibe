@@ -256,8 +256,9 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> Harnes
     if cut["reply"] or cut["model_output_possible"] or cut["tool_calls"] or cut["tool_results"]:
         count = cut["tool_results"]
         activity = f"written output and completed {count} tool call{'s' if count != 1 else ''}"
+    position = "earlier" if cut.get("intervening_failure") else "last"
     text = (
-        f"Your last Turn was cut at {at}: the quota of {source} ran out before it finished. "
+        f"Your {position} Turn was cut at {at}: the quota of {source} ran out before it finished. "
         f"Before the cut it had {activity}.\n"
         f"The route is available again since {format_harness_time(available.astimezone())}."
     )
@@ -295,21 +296,23 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
         return None
     if cut.get("quota_delivery_id") != owner["id"]:
         return None
-    # A definitive no-write (including a lost trial before its native fence)
-    # never took the Session forward. Any other intervening ending did.
-    # Seek this Session, then compare insertion order. The Turn shape constraint
-    # equates a non-null outcome with a terminal state; a claim also counts live work.
-    later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut
+    # A failed Turn changes which Turn we describe, not who is waiting. A
+    # completed or canceled one ends the wait. Never claim alongside live work.
+    # Compare insertion order: later failures must not mask an intervening end.
+    later = conn.scalar(text("""SELECT MAX(later.terminal_outcome IS NOT 'failed') FROM session_turns AS cut
         CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
         AND later.initial_delivery_id NOT LIKE :topic
-        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL) LIMIT 1
+        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL)
     """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%"})
-    return None if later else (turn, cut)
+    if later:
+        return None
+    # NULL means no intervening work; zero means only failures. Never persist this hint.
+    return turn, {**cut, "intervening_failure": later == 0}
 
 
 def current_cut(conn: Connection, owner: Row) -> Row | None:
-    """A reservation is not evidence. Only the Session's actual last ending is."""
+    """Only a proven, still eligible cut can be claimed."""
     ending = current_ending(conn, owner)
     return ending[1] if ending else None
 

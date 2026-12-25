@@ -251,6 +251,11 @@ async def test_retiring_the_conversation_clears_the_action_and_receipt(episode, 
     context, _ = await _accept(gate, sid, "go")
     await _fail(gate, context, 0)
     if retirement == "reset":
+        _, other = await _accept(gate, sid, "other question")
+        gate._terminalize_durable_turn(other, "failed", settled_by="result", evidence_kind="terminal_result",
+                                       evidence={"output_provenance": {"error_kind": "network"}})
+        with engine.connect() as conn:
+            assert "quota_continuation" in messages_service.get_message(conn, asks[0]["message_id"])["content"]
         result = await SQLiteTranscriptStore(engine).reset_conversation(sid, notice="reset")
         assert result["ok"]
     else:
