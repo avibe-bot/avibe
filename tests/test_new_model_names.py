@@ -335,6 +335,44 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
     assert sorted(asked) == ["claude", "codex"] and withdrawn == ["claude", "codex"]
 
 
+@pytest.mark.parametrize("backend", VENDORS)
+def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tmp_path, monkeypatch, backend):
+    """Two witnesses say who made a model our map cannot place: a vendor's own subscription, and its own description."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    vendor, claude = VENDORS[backend], "claude-opus-9-9"
+    google = _source("src_google0001", ("breeze-1", claude), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("known-before",), kind="subscription", vendor=vendor)
+    key = _source("src_apikey0001", ("mistral-key-1", "gust-1"), vendor=vendor)
+    config = _config([google, own, key])
+    config.agents["vibey"] = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
+    for name in (backend, "vibey"):
+        config.agents[name].mode, config.agents[name].sources.order = "hub", [google.id, own.id, key.id]
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    service.models_dev_catalog = lambda: {
+        "a-reseller": {"models": {name: {**chat, "name": "Resold"} for name in ("zephyr-1", "breeze-1", "gust-1", "resold-1")}},
+        vendor: {"models": {"zephyr-1": {**chat, "name": "Zephyr"}, "gust-1": chat}},
+        "anthropic": {"models": {claude: chat, **({"zephyr-1": {**chat, "name": "Zephyr"}} if backend == "claude" else {})}},
+        "google": {"models": {"breeze-1": {**chat, "name": "Breeze"}, claude: chat}},
+    }
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == []
+
+    before = _menu(service, backend)
+    for listing in store.load().sources[:2]:
+        listing.models += [ModelHubModelConfig(id=name, provenance="discovered") for name in ("zephyr-1", "resold-1")]
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["zephyr-1"]
+    asyncio.run(service.backfill_subscription_models())
+    # On its maker's own menu, and on nobody's for a name only a reseller describes, a key lists, or another vendor made.
+    added = {name for name in _menu(service, backend) if name not in before}
+    assert added == {"zephyr-1", *([claude] if backend == "claude" else [])}
+    [row] = [row for row in store.load().agents[backend].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.display_name) == (f"{vendor}/zephyr-1", "Zephyr")
+
+    described = service._models_dev_descriptions([claude, "breeze-1", "gust-1"], store.load().sources)
+    assert {name: (match["provider_id"], match["first_party"]) for name, match in described.items()} == {
+        claude: ("anthropic", True), "breeze-1": ("google", True), "gust-1": ("a-reseller", False)}
+
+
 @pytest.mark.usefixtures("in_process_cli_control")
 @pytest.mark.parametrize("name", ["claude-opus-9-9", "gpt-9", "gemini-9-new", "zephyr-1"])
 @pytest.mark.parametrize("backend", MODEL_HUB_BACKENDS)

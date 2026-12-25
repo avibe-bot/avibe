@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from bisect import bisect_left
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable
@@ -677,8 +677,10 @@ def _preferred_copy(
     model_id: str,
     copies: list[tuple[Any, str, dict[str, Any]]],
     vendor_map: dict[str, Any],
+    listed_by: Collection[str] = (),
 ) -> dict[str, Any]:
-    first_party_vendor = _first_party_vendor(model_id, vendor_map)
+    first_party_vendor = _first_party_vendor(model_id, vendor_map) or next(
+        (provider for _, provider, _ in copies if provider in listed_by), None)
     _score, _vendor_id, row = min(
         copies,
         key=lambda item: _vendor_rank(
@@ -809,8 +811,13 @@ def _lookup(
     *,
     variants: bool = True,
     suggestions: tuple[str, ...] = (),
+    listed_by: Mapping[str, Collection[str]] = {},
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Resolve identities and optional text suggestions from one catalog admission pass."""
+    """Resolve identities and optional text suggestions from one catalog admission pass.
+
+    ``listed_by`` names the vendors whose own subscriptions list an id. One that also describes it made it, where our
+    map does not know the family.
+    """
     ids = tuple(dict.fromkeys(model_ids))
     if not ids or not catalog:
         return {}, []
@@ -836,7 +843,7 @@ def _lookup(
         best = min(rank for rank, _, _ in copies)
         same = [copy for copy in copies if copy[0] == best]
         # Distinct literal prefixes of one ID cannot tie at the same length.
-        row = _preferred_copy(same[0][2]["model_id"], same, vendor_map)
+        row = _preferred_copy(same[0][2]["model_id"], same, vendor_map, listed_by.get(key, ()))
         if best[0] == 2:
             authorities = [c for c in same if not row["first_party"] or c[1] == row["provider_id"]]
             if any(other[field] != row[field] for _, _, other in authorities for field in _PARAMETER_FIELDS):
@@ -867,9 +874,11 @@ def _lookup(
     return matches, rows[:MODELS_DEV_MAX_MATCHES]
 
 
-def models_dev_metadata_matches(model_ids: Iterable[str], catalog: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def models_dev_metadata_matches(
+    model_ids: Iterable[str], catalog: Mapping[str, Any], *, listed_by: Mapping[str, Collection[str]] = {},
+) -> dict[str, dict[str, Any]]:
     """A registered exact match or a guarded base, keyed by the unchanged requested ID."""
-    return _lookup(model_ids, catalog)[0]
+    return _lookup(model_ids, catalog, listed_by=listed_by)[0]
 
 
 def text_only_model_ids(

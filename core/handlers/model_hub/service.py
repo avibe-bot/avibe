@@ -484,6 +484,21 @@ def _described_as_fit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     )
 
 
+def _listed_by_subscriptions(sources: Iterable[ModelHubSourceConfig]) -> dict[str, set[str]]:
+    """The models.dev providers of the vendors whose own subscription lists a model. A key's vendor may resell it."""
+
+    from vibe.model_hub_runtime.api_key_vendors import official_models_dev_provider
+
+    listed: dict[str, set[str]] = {}
+    for source in sources:
+        if source.kind == "subscription":
+            provider = official_models_dev_provider(source.vendor, None) or source.vendor
+            for model in source.models:
+                if model.provenance == "discovered" and not model.retired:
+                    listed.setdefault(model.id, set()).add(provider)
+    return listed
+
+
 def _first_party_agent_model(match: Mapping[str, Any]) -> bool:
     return (
         match.get("match_kind") == "exact"
@@ -5221,7 +5236,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
         listed = [model.id for model in discovered]
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[asked.vendor])
-        described = await asyncio.to_thread(self._models_dev_descriptions, listed, fetch_catalog=False)
+        described = await asyncio.to_thread(
+            self._models_dev_descriptions, listed, [replace(asked, models=discovered)], fetch_catalog=False)
         withdrawn = await asyncio.to_thread(self._withdrawn_builtin_model_ids, backend)
         async with self._mutation_lock:
             previous = self.store.load()
@@ -5878,7 +5894,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 reasoning_efforts = list(family.members)
         return suppliers, display_name, reasoning_efforts
 
-    def _models_dev_descriptions(self, model_ids: list[str], *, fetch_catalog: bool = True) -> dict[str, dict]:
+    def _models_dev_descriptions(
+        self, model_ids: list[str], sources: Iterable[ModelHubSourceConfig], *, fetch_catalog: bool = True,
+    ) -> dict[str, dict]:
         """Conservative models.dev descriptions for provider candidates; empty when unknown.
 
         The description is optional: an unreadable catalog leaves every
@@ -5891,7 +5909,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         try:
             catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True)
-            return models_dev_metadata_matches(model_ids, catalog)
+            return models_dev_metadata_matches(model_ids, catalog, listed_by=_listed_by_subscriptions(sources))
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a read
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}
@@ -6039,7 +6057,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # whatever order a provider's listing happens to use (often alphabetical,
         # which puts the oldest models on top).
         provider_ids = self._flagship_first(provider_ids)
-        described = self._models_dev_descriptions(provider_ids)
+        described = self._models_dev_descriptions(provider_ids, config.sources)
         for model_id in provider_ids:
             candidate = self._provider_candidate(
                 config,
@@ -6255,7 +6273,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 carried.append(served)
         if not carried:
             return
-        described = self._models_dev_descriptions(carried, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(carried, config.sources, fetch_catalog=fetch_catalog)
         for model_id in carried:
             candidate = self._provider_candidate(
                 config,
@@ -6321,7 +6339,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
             if served is not None and served not in model_ids:
                 model_ids.append(served)
-        described = self._models_dev_descriptions(model_ids, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(model_ids, config.sources, fetch_catalog=fetch_catalog)
         rows = []
         for model_id in model_ids:
             match = described.get(model_id)
@@ -6362,7 +6380,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # The flagship among them when the built-in menus know one, so a new install
         # starts on what the wizard recommends rather than on a listing's first row.
         listed = self._flagship_first(listed)
-        described = self._models_dev_descriptions(listed, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(listed, config.sources, fetch_catalog=fetch_catalog)
         for model_id in listed:
             match = described.get(model_id)
             if match is None or not _described_as_fit_for_agent_turns(match):
@@ -6489,12 +6507,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         the backends whose catalog changed.
         """
 
-        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(self.store.load())}
+        config = self.store.load()
+        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(config)}
         if not wanted:
             return []
         # The copy is parsed off the loop and outside the lock; the rows are
         # read again under it.
-        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), config.sources)
         if not described:
             return []
         async with self._mutation_lock:
@@ -6546,10 +6565,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     async def backfill_subscription_models(self) -> list[BackendName]:
         """Append newly listed first-party models as ordinary provider rows; never remove one."""
-        wanted = {mid for _, mid in self._unadded_subscription_models(self.store.load())}
+        config = self.store.load()
+        wanted = {mid for _, mid in self._unadded_subscription_models(config)}
         if not wanted:
             return []
-        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), config.sources)
         matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
         if not matches:
             return []
