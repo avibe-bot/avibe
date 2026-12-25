@@ -87,8 +87,8 @@ def test_upgrade_preserves_waiting_body_and_original_number_through_rollback(db)
     kept = keep(db, 'after update')
     path = Path(db.url.database)
     db.dispose()
-    command.downgrade(migrations.alembic_config(path), '20261225_0140')
-    migrations.run_migrations(path, revision='20261225_0141')
+    command.downgrade(migrations.alembic_config(path), '20261225_0142')
+    migrations.run_migrations(path, revision='20261225_0143')
     assert box(db)['unread'] == 1
     assert read(db, ALICE+'/'+str(kept['number']))['items'][0]['text'] == 'after update'
 
