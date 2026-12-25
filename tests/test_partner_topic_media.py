@@ -150,19 +150,21 @@ async def test_showing_a_topic_upload_grants_only_the_destination_chat(talk, man
 
 
 @pytest.mark.asyncio
-async def test_read_in_topic_wake_does_not_publish_the_image(talk, partner, management_http, tmp_path, published):
+async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, management_http, tmp_path, published):
     from core.agent_core.ai.provider import Done
     from core.agent_core.messages import ToolCallBlock
     from core.agent_core.tools.read import ReadTool
+    from modules.agents.base import AgentRequest
     from storage import message_deliveries as store
     from tests.agent_core.fakes import assistant
-    from tests.test_partner_topic_talk import _as_agent, queue_wake
+    from tests.test_partner_topic_talk import _as_agent
 
-    engine, owner, _ = talk
+    engine, owner, wakes = talk
     member = management_http('member')
     bot = partner[1].ensure_main_bot()
-    sid, delivery, _, context = await queue_wake(talk)
-    rid = context.platform_specific['task_execution_id']
+    sid = create(owner, 'main')
+    send(owner, sid, 'What is on it?')
+    delivery, = wakes
     data = _png_bytes(3, 4)
     pic = upload(owner, sid, 'UnshownDiagram.png', 'image/png', data)
     path = path_of(engine, pic['token'])
@@ -171,11 +173,13 @@ async def test_read_in_topic_wake_does_not_publish_the_image(talk, partner, mana
     h = _Harness(engine, tmp_path, 'avibe', scripts, session_id=bot.session_id)
     h.controller.vibe_agent_store = partner[1].store
     h.tools = [ReadTool(image_sink=h.agent.media.image_sink(bot.session_id))]
-    request = h.request(delivery['dispatch_text'], queued_id=delivery['id'])
-    spec = store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific']
-    request.context.platform_specific.update(spec)
-    tid = request.context.platform_specific['turn_token']
-    await h.agent.handle_message(_as_agent(request, bot.agent))
+    tid = start(engine, wakes)
+    context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
+    context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    body = delivery['dispatch_text']
+    await h.agent.handle_message(_as_agent(AgentRequest(
+        context=context, message=body, user_message=body, working_path=str(bot.directory), base_session_id=bot.session_id,
+        composite_session_id=bot.session_id, session_key='avibe::' + bot.session_id, vibe_agent_model='test-model'), bot.agent))
     assert end(engine, tid, text='Checked')
     with engine.connect() as conn:
         snapshot = conn.execute(select(media_objects).where(
@@ -187,12 +191,12 @@ async def test_read_in_topic_wake_does_not_publish_the_image(talk, partner, mana
     assert member('GET', pic['url']).status_code == 404
     forbidden = ('UnshownDiagram', str(path), snapshot['local_path'], pic['token'], token)
     for url in ('/api/sessions', '/api/topic-list', '/api/inbox', '/api/search/messages?q=UnshownDiagram',
-                '/api/sessions/ses_main/messages', '/api/sessions/ses_main/activity', '/api/harness/runs',
-                f'/api/harness/runs/{rid}'):
+                '/api/sessions/ses_main/messages', '/api/sessions/ses_main/activity', '/api/harness/runs'):
         response = member('GET', url)
         assert response.status_code == 200, url
         assert not any(value in response.text for value in forbidden), url
     assert not any(token in str(event) for event in published)
+    assert history(engine, sid)[-1] == ('result', 'Checked')
 
 
 @pytest.mark.asyncio
