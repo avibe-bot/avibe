@@ -10867,7 +10867,7 @@
         "noDealings": "还没有来往",
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
-        "keySince": "从 {{date}} 起没有变过",
+        "keySince": "从 {{date}}起没有变过",
         "keyStoppedShort": "它换了钥匙，信停了。",
         "sinceLabel": "好友",
         "addedByOwner": "{{date}}，你加的",
