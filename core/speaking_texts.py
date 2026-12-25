@@ -71,6 +71,9 @@ T15_CHECKPOINT_FULL_REPLY = "This one is for you, not a closing note: write it i
 #: Row 20 — ``--sync`` error text (exit 1) when a caller has no address for a marked partner to answer.
 T20_SYNC_NO_ADDRESS = "{handle} ended its Turn and sent nothing to this command. It can only answer an address."
 
+#: Row 22 — last sentence of the quota-continuation note under the mark (replaces the ``<silent>`` line).
+T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
+
 #: Row 23 — hosted generated-image note under the mark ("in your reply" -> "in the words you send").
 T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![caption]({uri}) in the words you send."
 

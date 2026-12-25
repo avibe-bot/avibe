@@ -117,13 +117,13 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "sent_room_echo",
         "no_topic_error",
         "no_live_turn_error",
-        "T22_QUOTA_CONTINUATION_DONE",
     ):
         assert not hasattr(speaking_texts, removed)
     assert (
         speaking_texts.sync_no_address_message("product")
         == "product ended its Turn and sent nothing to this command. It can only answer an address."
     )
+    assert speaking_texts.T22_QUOTA_CONTINUATION_DONE == "If that work is done by now, send nothing."
 
 
 def test_coding_prompt_off_unchanged_and_on_drops_final_reply_rule():
