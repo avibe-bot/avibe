@@ -52,7 +52,16 @@ const CHAT_ID = 'sesk7m2x9qf4c';
 const chat = () => chatFixtures({
   session: { id: CHAT_ID, title: pick('官网文案改版', 'New copy for the website'), project_id: null },
   messages: [userSays(asked, 3), agentSays(pick('好，我先看一眼现状。', "All right, I'll look at where things stand first."), 1)],
-  api: { ...api, [`/api/sessions/${CHAT_ID}/browser-handovers`]: { handovers: [] } },
+  api: {
+    ...api,
+    [`/api/sessions/${CHAT_ID}/browser-handovers`]: { handovers: [] },
+    '/api/topic-list': {
+      root: { rows: [], next: null, total: 0, unread: 0, unread_rest: 0 },
+      projects: demoProjects.map((project) => ({ ...project, total: 0, unread: 0 })),
+      open: {},
+      unread_projects: {},
+    },
+  },
   extra: shell,
 });
 const openMenu = 'role=button[name="{t:workbench.sessionActions}"]';
