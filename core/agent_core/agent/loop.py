@@ -328,6 +328,10 @@ def _same_hop(fresh: ModelEndpoint, refused: ModelEndpoint) -> bool:
     )
 
 
+def _hop(endpoint: ModelEndpoint) -> tuple[Optional[str], str]:
+    return endpoint.source_identity, endpoint.model_id
+
+
 def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None:
     """One supported step down, skipping aliases with identical wire behavior. Never turn thinking off."""
     levels = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -467,6 +471,8 @@ class Agent:
         # changes, so the answer holds for the Agent's life (C-9 section 7, the memo).
         self._typed: dict[str, Optional[str]] = {}
         self._typed_failure: Optional[Exception] = None
+        # The hops that rejected a request with an effort nobody states for their model.
+        self._refuses_effort: set[tuple[Optional[str], str]] = set()
         # The run's attempt ledger (C-9): every model attempt, in order.
         self._attempts: list[_Attempt] = []
         # Only until the normal transcript/audit owner records this attempt. A Stop may close
@@ -1064,6 +1070,12 @@ class Agent:
         self._check_model_route(selected)
         capabilities = selected.capabilities
         effort = capabilities.effort_aliases.get(self.reasoning_effort or "", self.reasoning_effort)
+        # Where nobody states the levels, the chosen one goes out until the Source refuses it (``_model``).
+        takes = (
+            effort in capabilities.reasoning_efforts
+            if capabilities.reasoning_efforts
+            else _hop(selected.endpoint) not in self._refuses_effort
+        )
         tools = dict(self._run_tools if self._run_tools is not None else self._tools)
         request = ModelRequest(
             endpoint=clone_endpoint(selected.endpoint),
@@ -1071,10 +1083,7 @@ class Agent:
             messages=messages,
             tools=tuple(clone_tool_spec(tool.spec) for tool in tools.values()),
             max_tokens=output_tokens(capabilities, self.max_tokens) if max_tokens is None else max_tokens,
-            reasoning_effort=(
-                effort if capabilities.supports_reasoning is True and effort in capabilities.reasoning_efforts
-                else None
-            ),
+            reasoning_effort=(effort or None) if capabilities.supports_reasoning is not False and takes else None,
             supports_images=capabilities.supports_images is True,
             speaks_by_send=self._speaks_by_send,
         )
@@ -1268,6 +1277,20 @@ class Agent:
                         )
                         else None
                     )
+                    # The level may be what the Source rejects, and nobody said it takes one: the request goes out once
+                    # more without it, so an unknown level never costs the Turn. An overflow counts, before the history
+                    # is shrunk for it: a level can raise ``max_tokens`` past what a small model has.
+                    drop_effort = (
+                        isinstance(terminal, ProviderError)
+                        and terminal.kind in {"invalid_request", "overflow"}
+                        and rerender is None
+                        and not streamed
+                        and (terminal.partial is None or not terminal.partial.content)
+                        and request.reasoning_effort is not None
+                        and not route.capabilities.reasoning_efforts
+                        and _hop(route.endpoint) not in self._refuses_effort
+                    )
+                    relieve = relieve and not drop_effort
                     # Only a refusal that would end the Turn as a failure: no text shown and no pending input that
                     # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
                     # tool calls are never run before admission, so nothing of this request has reached the user.
@@ -1287,14 +1310,14 @@ class Agent:
                     # failed narration and consuming a separate transcript-continuation budget.
                     delay = (
                         self.retry.delay(terminal, retries=retries, streamed=streamed, elapsed_s=time.monotonic() - started)
-                        if isinstance(terminal, ProviderError) and not relieve and rerender is None
+                        if isinstance(terminal, ProviderError) and not relieve and rerender is None and not drop_effort
                         else None
                     )
                     if delay is not None and terminal.after_thinking:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    if delay is None and not relieve and rerender is None and not refusal_retry:
+                    if delay is None and not relieve and rerender is None and not refusal_retry and not drop_effort:
                         if refusal_retried:
                             outcome = (
                                 "failed"
@@ -1337,6 +1360,16 @@ class Agent:
                     selected = route
                     continue
                 terminal = replace(terminal, partial=None)
+                if drop_effort:
+                    self._refuses_effort.add(_hop(route.endpoint))
+                    logger.info(
+                        "Request rejected; sending it without the reasoning effort nobody states for this model: "
+                        "session=%s model=%s effort=%s detail=%s",
+                        self.session_id, route.endpoint.model_id, request.reasoning_effort, terminal.message,
+                    )
+                    retries, started, retry_error = 0, time.monotonic(), None
+                    selected = route
+                    continue
                 if rerender is not None:
                     await self._save_refusals()
                 if rerender == "same":

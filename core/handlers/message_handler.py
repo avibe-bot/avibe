@@ -527,7 +527,7 @@ class MessageHandler(BaseHandler):
                     try:
                         if not session_target.get("reasoning_effort"):
                             effective_reasoning_effort = await self._inherited_effort_for_model(
-                                agent_name, effective_model, effective_reasoning_effort,
+                                agent_name, effective_model, effective_reasoning_effort, own_model=inherited_model,
                             )
                             inherited_reasoning_effort = effective_reasoning_effort
                         materialize(
@@ -2214,9 +2214,12 @@ class MessageHandler(BaseHandler):
         return str(backend) if is_agent_backend(str(backend)) else None
 
     async def _inherited_effort_for_model(
-        self, backend: str, model: str | None, effort: str | None,
+        self, backend: str, model: str | None, effort: str | None, *, own_model: str | None = None,
     ) -> str | None:
-        """Resolve an inherited effort before pinning the route the header and Turn share."""
+        """Resolve an inherited effort before pinning the route the header and Turn share.
+
+        ``own_model`` is the model the effort was chosen with: on it, a level nobody states is still that choice.
+        """
         if not model or not effort:
             return effort
         from config.v2_config import MODEL_HUB_BACKENDS
@@ -2247,7 +2250,7 @@ class MessageHandler(BaseHandler):
             return None if menu.get("authoritative") else effort
         offered = list(entry.get("reasoning_efforts") or [])
         if not offered:
-            return None
+            return effort if entry.get("efforts_unstated") and model == own_model else None
         if effort in offered or effort in (entry.get("effort_aliases") or {}):
             return effort
         from core.session_route_succession import _nearest_effort

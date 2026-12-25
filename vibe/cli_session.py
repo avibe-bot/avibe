@@ -691,7 +691,12 @@ def _check_session_route(
     allowed = list(entry.get("reasoning_efforts") or []) if entry else None
     accepted = _accepted_efforts(entry) if entry else None
     if reasoning_effort:
-        if allowed is not None and accepted is not None and reasoning_effort not in accepted and (allowed or authoritative):
+        if entry and entry.get("efforts_unstated"):
+            notes.append(
+                f"nobody states which reasoning efforts '{target_model}' takes; '{reasoning_effort}' is sent, "
+                "and left out if the provider rejects it"
+            )
+        elif allowed is not None and accepted is not None and reasoning_effort not in accepted and (allowed or authoritative):
             message = (
                 f"reasoning effort '{reasoning_effort}' is not offered for model '{target_model}'"
                 + (f"; it offers {', '.join(allowed)}" if allowed else "; it takes none")
@@ -706,7 +711,11 @@ def _check_session_route(
                 )
             notes.append(message)
         writes["reasoning_effort"] = reasoning_effort
-    elif model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted:
+    elif (
+        model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted
+        # Naming the same model again changes nothing about a level chosen for it.
+        and not (model == current.get("model") and entry.get("efforts_unstated"))
+    ):
         writes["reasoning_effort"] = None
         notes.append(
             f"reasoning effort '{current['reasoning_effort']}' is not offered for '{model}', so it was cleared and the "
