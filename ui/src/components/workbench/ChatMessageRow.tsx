@@ -30,6 +30,7 @@ import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
+import { QuietLine } from './QuietLine';
 import { RoleAvatar } from './RoleAvatar';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
@@ -338,6 +339,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         )}
       </div>
     );
+  }
+
+  if (row.kind === 'quiet') {
+    return <div data-message-id={message.id} className={rowClass('')}><QuietLine ending={message.type} at={message.created_at} /></div>;
   }
 
   if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {

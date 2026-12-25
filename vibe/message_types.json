@@ -113,6 +113,14 @@
       "transcript": true,
       "searchable": true,
       "render": "muted"
+    },
+    "turn_stopped": {
+      "transcript": true,
+      "render": "quiet"
+    },
+    "turn_failed_at_rest": {
+      "transcript": true,
+      "render": "quiet"
     }
   }
 }

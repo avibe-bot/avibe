@@ -39,6 +39,8 @@ _ENUM_PROPERTIES = {
         "muted",
         "status",
         "activity",
+        # A line that says how a piece of work ended; the page has the words, the row has none.
+        "quiet",
     },
 }
 _PROPERTY_NAMES = _BOOL_PROPERTIES | _LIST_PROPERTIES | set(_ENUM_PROPERTIES)

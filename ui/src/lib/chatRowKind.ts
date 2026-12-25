@@ -39,6 +39,8 @@ export type ChatRowKind =
   | { kind: 'agent' }
   | { kind: 'system' }
   | { kind: 'harness' }
+  // Where a piece of work ended (a Stop, an error after the last words): a line, nobody's message.
+  | { kind: 'quiet' }
   | { kind: 'user' };
 
 type ChatRowFields = {
@@ -67,6 +69,7 @@ export function chatRowKind(message: ChatRowFields): ChatRowKind {
   ) {
     return { kind: 'agent' };
   }
+  if (specFor(message.type).render === 'quiet') return { kind: 'quiet' };
   // A phase boundary and an ``interim`` narration share the muted Agent bubble:
   // both are the agent's words that do not end the Turn.
   if (isBoundaryMessage(message) || specFor(message.type).render === 'muted') return { kind: 'boundary' };

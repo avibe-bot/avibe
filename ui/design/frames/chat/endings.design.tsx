@@ -1,6 +1,7 @@
-// The partner's work ended without an answer to his message: one quiet centred line where the answer would
-// have stood, in the look of the other endings, with the time the work ended. In the main chat, and in a
-// topic, where two of his messages stayed open and one line says so for both. Every sentence is made up.
+// How a piece of work ended without the answer he waits for: one quiet centred line with its time, where it
+// ended, the same for each. He pressed Stop; it ended without an answer (in a topic, where two of his
+// messages stayed open, one line says so for both); an error ended it after its last words. Every sentence
+// is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
@@ -29,6 +30,19 @@ const mainRows = [
   open(botMessage('ses_main', 'm_ask', 'user', pick('把这周的发布清单发一下。', 'Share this week’s release checklist.'), 3)),
 ];
 
+const ending = (type: string) => ({ ...botMessage('ses_main', 'm_end', 'system' as never, '', 2), author: 'system' as const, source: 'system' as const, type });
+const mainPhone = (name: string, title: string, rows: WorkbenchMessage[]) => ({
+  width: 390,
+  height: 844,
+  status: 'proposed' as const,
+  name,
+  title: `手机 · 主对话：${title}`,
+  route: '/chat/ses_main',
+  fixtures: { ...teamFixtures, botStatus: {}, unreadBySession: {}, api: { ...agentsApi, ...botConversationApi(main, team, rows) } },
+  render: () => <PhoneConversation />,
+});
+const asked = { ...mainRows[2], unanswered: undefined, unanswered_at: undefined };
+
 const second = userSays(pick('修完告诉我一声。', 'Tell me when it is done.'), 2);
 const topicRows = [
   userSays(pick('飞书那边的语音消息丢了，帮我看看', 'Voice messages from Lark get lost. Can you look into it?'), 9),
@@ -40,17 +54,16 @@ const topicRows = [
 const PHONE = { width: 390, height: 844, status: 'proposed' as const };
 
 const designFrames = frames([
+  mainPhone('stopped-phone', '已停止', [mainRows[0], mainRows[1], asked, ending('turn_stopped')]),
+  mainPhone('unanswered-phone', '结束了，没有回答', mainRows),
+  mainPhone('failed-at-rest-phone', '说完这句就出错中断了', [
+    mainRows[0], mainRows[1], asked,
+    botMessage('ses_main', 'm_look', 'agent', pick('我先看一眼。', 'Let me look first.'), 3),
+    ending('turn_failed_at_rest'),
+  ]),
   {
     ...PHONE,
-    name: 'main-phone',
-    title: '手机 · 主对话：结束了，没有回答',
-    route: '/chat/ses_main',
-    fixtures: { ...teamFixtures, botStatus: {}, unreadBySession: {}, api: { ...agentsApi, ...botConversationApi(main, team, mainRows) } },
-    render: () => <PhoneConversation />,
-  },
-  {
-    ...PHONE,
-    name: 'topic-phone',
+    name: 'unanswered-topic-phone',
     title: '手机 · 话题里：两条消息都没有回答，只说一次',
     route: chatRoute(TOPIC_ID),
     fixtures: chatFixtures({

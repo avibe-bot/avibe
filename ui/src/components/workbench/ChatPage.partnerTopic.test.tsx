@@ -431,9 +431,19 @@ describe('a topic with a partner', () => {
     const mark = () => document.querySelector('[data-unanswered]')?.textContent ?? null;
     expect(mark()).toBeNull();
     act(() => mocks.events!.onMessageUpdated(asked({ unanswered: true })));
-    expect(mark()).toBe('bots.conversation.unanswered');
+    expect(mark()).toBe('chat.endings.unanswered');
     act(() => mocks.events!.onMessageUpdated(asked()));
     expect(mark()).toBeNull();
+  });
+
+  it.each([['turn_stopped', 'chat.endings.stopped'], ['turn_failed_at_rest', 'chat.endings.failedAtRest']])('says in one quiet line where the work ended: %s', async (type, words) => {
+    mount(topic, [message('m1', TOPIC, { text: 'Let me look first.' }), message('q1', TOPIC, { type, author: 'system', source: 'system', text: null as never, created_at: '2026-12-25T01:00:00Z' })]);
+    const line = (await screen.findByText(words)).closest('[data-message-id]')!;
+    expect(line.getAttribute('data-message-id')).toBe('q1');
+    expect(line.querySelector('time')?.dateTime).toBe('2026-12-25T01:00:00Z');
+    expect(line.querySelector('button')).toBeNull();
+    // No stand-in for a missing text, and no bubble.
+    expect(line.textContent).not.toContain('—');
   });
 
   it('draws one line, with its time, behind the last of the messages the same end left open', async () => {

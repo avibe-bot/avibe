@@ -6577,7 +6577,6 @@
       "delivering": "Delivering · {{count}}",
       "notDelivered": "Not delivered yet · {{count}}",
       "undelivered": "Not delivered yet",
-      "unanswered": "Ended without an answer",
       "busy": "{{name}} is busy…",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
@@ -7279,6 +7278,11 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "scrollToBottom": "Scroll to latest",
+    "endings": {
+      "stopped": "Stopped",
+      "unanswered": "Ended without an answer",
+      "failedAtRest": "Broke off with an error after this"
+    },
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",
     "unreadJumpChip_one": "{{count}} new message",

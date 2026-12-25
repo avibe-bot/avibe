@@ -26,7 +26,7 @@ import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, 
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
-import { UnansweredLine } from './UnansweredLine';
+import { QuietLine } from './QuietLine';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -1037,7 +1037,7 @@ export const Transcript = memo(function Transcript({
           followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
-        {unansweredEnds.has(message.id) && <UnansweredLine at={message.unanswered_at} />}
+        {unansweredEnds.has(message.id) && <div data-unanswered="" className="flex w-full"><QuietLine ending="unanswered" at={message.unanswered_at} /></div>}
       </>
     );
   };
