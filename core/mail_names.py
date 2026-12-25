@@ -14,7 +14,8 @@ from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_b
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
 from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
 
-_RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
+_RESERVED = frozenset({"abuse", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
+                       "webmaster"})
 _KEEP = timedelta(days=30)
 
 
@@ -25,6 +26,12 @@ class Refused(ValueError):
         self.body = {"error": code, **details}
 
 
+def _reserved(name: str) -> bool:
+    # Hyphens make another name, not another meaning: `no-reply`, `av-ibe-team`.
+    bare = name.replace("-", "")
+    return bare in _RESERVED or "avibe" in bare
+
+
 def check_name(name: str) -> None:
     if not isinstance(name, str) or not 2 <= len(name) <= 32:
         raise Refused("name_invalid", 422, rule="length")
@@ -32,7 +39,7 @@ def check_name(name: str) -> None:
         raise Refused("name_invalid", 422, rule="chars")
     if name.startswith("-") or name.endswith("-"):
         raise Refused("name_invalid", 422, rule="hyphen")
-    if name in _RESERVED:
+    if _reserved(name):
         raise Refused("name_reserved", 422)
 
 
@@ -134,7 +141,7 @@ def suggest(conn: Connection, bot: str) -> str:
     if display is None:
         raise Refused("changed")
     base = fallback_handle_base(display)[:32].rstrip("-")
-    if len(base) < 2 or base in _RESERVED or base == "main":
+    if len(base) < 2 or _reserved(base) or base == "main":
         base = "mail"
     taken = set(conn.scalars(select(names.c.name)))
     candidate = base

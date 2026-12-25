@@ -197,9 +197,16 @@ def test_reset_probe_reads_open_names_even_when_paused_without_creating_or_waiti
 
 
 def test_names_have_one_exact_spelling_and_no_implicit_handles():
-    for name in ("a", "", "9" * 33, "éx", "UP", "aa\n", "a_b", "-a", "a-", "postmaster", "abuse", "mailer-daemon", "noreply"):
-        with pytest.raises(mail_names.Refused):
+    for name in ("a", "", "9" * 33, "éx", "UP", "aa\n", "a_b", "-a", "a-"):
+        with pytest.raises(mail_names.Refused, match="name_invalid"):
             mail_names.check_name(name)
+    for name in ("postmaster", "hostmaster", "webmaster", "abuse", "mailer", "mailer-daemon", "noreply", "no-reply",
+                 "donotreply", "do-not-reply", "root", "avibe", "avibe-support", "my-avibe", "av-ibe"):
+        with pytest.raises(mail_names.Refused, match="name_reserved"):
+            mail_names.check_name(name)
+    # The part behind the @ says whose they are.
+    for name in ("support", "security", "billing", "rooty", "mailers"):
+        mail_names.check_name(name)
     for name in ("0a", "22", "0" + "-" * 30 + "1"):
         mail_names.check_name(name)
 

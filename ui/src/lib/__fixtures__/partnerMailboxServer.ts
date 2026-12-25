@@ -14,7 +14,7 @@ import {
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const SERVER_RESERVED = new Set(['postmaster', 'abuse', 'mailer-daemon', 'noreply']);
+const SERVER_RESERVED = new Set(['abuse', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'webmaster']);
 
 export type FakeMailboxAction = 'list' | 'suggest' | 'open' | 'add' | 'change' | 'close';
 
@@ -58,7 +58,8 @@ function checkServerName(
   if (/[^a-z0-9-]/.test(name)) return { status: 422, refusal: { error: 'name_invalid', rule: 'chars' } };
   if (name.startsWith('-') || name.endsWith('-')) return { status: 422, refusal: { error: 'name_invalid', rule: 'hyphen' } };
   if (name.length < 2 || name.length > 32) return { status: 422, refusal: { error: 'name_invalid', rule: 'length' } };
-  if (SERVER_RESERVED.has(name)) return { status: 422, refusal: { error: 'name_reserved' } };
+  const bare = name.replaceAll('-', '');
+  if (SERVER_RESERVED.has(bare) || bare.includes('avibe')) return { status: 422, refusal: { error: 'name_reserved' } };
   for (const other of state.bots) {
     for (const item of other.names) {
       if (item.name !== name) continue;
