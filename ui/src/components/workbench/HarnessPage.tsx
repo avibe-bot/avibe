@@ -10,12 +10,9 @@ import {
   Eye,
   History,
   Plus,
-  Play,
-  Pause,
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
-  Trash2,
   XCircle,
   Loader2,
   Clock,
@@ -55,6 +52,7 @@ import { PlatformIcon } from '../visual/PlatformIcon';
 import { CreateViaChatDialog } from './CreateViaChatDialog';
 import type { CreateViaChatKind } from './CreateViaChatDialog';
 import { CapabilityTabs } from './CapabilityTabs';
+import { HarnessRowActions } from './HarnessRowActions';
 import { useIncrementalList } from './useIncrementalList';
 import { SearchBox } from '../ui/search-box';
 import {
@@ -1332,71 +1330,12 @@ function DefinitionRowInner<T extends HarnessTask | HarnessWatch>({
           </div>
         </div>
       </button>
-      <RowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
+      <HarnessRowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
     </div>
   );
 }
 
 const DefinitionRow = memo(DefinitionRowInner) as typeof DefinitionRowInner;
-
-interface RowActionsProps {
-  enabled: boolean;
-  pending: boolean;
-  onToggle: () => void;
-  onDelete: () => void;
-}
-
-// Desktop-only hover action cluster. Mobile opens the detail panel first, where
-// destructive/enable controls are explicit instead of invisible row hit targets.
-const RowActions: React.FC<RowActionsProps> = memo(function RowActions({ enabled, pending, onToggle, onDelete }) {
-  const { t } = useTranslation();
-  return (
-    <div className="pointer-events-none hidden items-center gap-1 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 md:flex">
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggle();
-        }}
-        disabled={pending}
-        aria-label={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        title={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border transition',
-          enabled
-            ? 'border-edge text-muted hover:text-foreground bg-field hover:bg-field-hover'
-            : 'border-mint/40 bg-mint/[0.08] text-mint-ink hover:brightness-110',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        {pending ? (
-          <Loader2 className="size-3 animate-spin" />
-        ) : enabled ? (
-          <Pause className="size-3" />
-        ) : (
-          <Play className="size-3" />
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-        disabled={pending}
-        aria-label={t('harness.row.delete')}
-        title={t('harness.row.delete')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border border-edge text-muted transition bg-field hover:bg-field-hover',
-          'hover:border-pink/40 hover:bg-pink/[0.08] hover:text-pink-ink',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        <Trash2 className="size-3" />
-      </button>
-    </div>
-  );
-});
 
 /** What to print for a command task that stores no working directory of its own.
  *

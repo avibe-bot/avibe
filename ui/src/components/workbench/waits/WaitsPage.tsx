@@ -16,6 +16,8 @@ import {
 } from '../../../context/ApiContext';
 import { useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
+import { useToast } from '../../../context/ToastContext';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { Bot } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
 import { useKnownEffortMenus } from '../../../lib/modelLabelMemory';
@@ -34,6 +36,7 @@ import {
   openedWaitGroup,
   waitSelectionKey,
   type WaitKey,
+  type WaitRowViewModel,
 } from './waitsModel';
 import { WaitOpenView, type WaitRunNowFeedback } from './WaitOpenView';
 import { WaitsPageView } from './WaitsPageView';
@@ -140,6 +143,7 @@ function WaitsPageContent() {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
+  const { showToast } = useToast();
   const { bots, displayName } = useBots();
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
@@ -174,7 +178,10 @@ function WaitsPageContent() {
   const detailError = activeOpened?.error ?? null;
   const runsError = activeOpened?.runsError ?? null;
 
-  const [mutating, setMutating] = useState(false);
+  // The one Task or Watch whose change is out (`task:<id>`).
+  const [mutatingKey, setMutatingKey] = useState<string | null>(null);
+  const mutating = mutatingKey !== null;
+  const [rowToDelete, setRowToDelete] = useState<WaitRowViewModel | null>(null);
   // Per-task in-flight run-now keys so switching A -> B -> A keeps A held until A settles.
   const [runningNowKeys, setRunningNowKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [runNowFeedbackByKey, setRunNowFeedbackByKey] = useState<Record<string, WaitRunNowFeedback>>({});
@@ -950,20 +957,20 @@ function WaitsPageContent() {
     );
   }, [navigate, setSearchParams]);
 
-  const handleTogglePause = useCallback(async () => {
-    if (!openedItem || !openedKind || mutating || !canEdit) return;
-    const currentGroup = openedWaitGroup(openedItem, openedKind);
-    if (currentGroup === 'finished') return;
-    if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
-    if (isConsumedOneShot(openedItem, openedKind)) return;
-    const isPaused =
-      currentGroup === 'paused' ||
-      (openedKind === 'task' && openedItem.enabled === false) ||
-      (currentGroup === 'problem' && openedItem.enabled === false);
-    const nextEnabled = isPaused;
-    const target: WaitKey = { kind: openedKind, id: openedItem.id };
+  /** Said on the opened one where it is open; for a row alone there is only the toast. */
+  const failWaitAction = useCallback((target: WaitKey, err: unknown) => {
+    const text = errorMessage(err) ?? String(err);
     const itemKey = waitSelectionKey(target.kind, target.id);
-    setMutating(true);
+    if (selectionRef.current?.kind === target.kind && selectionRef.current?.id === target.id) {
+      setActionErrorState({ key: itemKey, value: text });
+    } else {
+      showToast(text, 'error');
+    }
+  }, [selectionRef, showToast]);
+
+  const setWaitEnabled = useCallback(async (target: WaitKey, nextEnabled: boolean) => {
+    const itemKey = waitSelectionKey(target.kind, target.id);
+    setMutatingKey(itemKey);
     setActionErrorState({ key: itemKey, value: null });
     setRunNowFeedbackByKey((prev) => {
       if (!(itemKey in prev)) return prev;
@@ -983,11 +990,24 @@ function WaitsPageContent() {
       }
       await Promise.all(refreshes);
     } catch (err) {
-      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
+      failWaitAction(target, err);
     } finally {
-      setMutating(false);
+      setMutatingKey(null);
     }
-  }, [api, canEdit, fetchOpenedRef, mutating, openedItem, openedKind, selectionRef]);
+  }, [api, failWaitAction, fetchOpenedRef, selectionRef]);
+
+  const handleTogglePause = useCallback(async () => {
+    if (!openedItem || !openedKind || mutating || !canEdit) return;
+    const currentGroup = openedWaitGroup(openedItem, openedKind);
+    if (currentGroup === 'finished') return;
+    if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
+    if (isConsumedOneShot(openedItem, openedKind)) return;
+    const isPaused =
+      currentGroup === 'paused' ||
+      (openedKind === 'task' && openedItem.enabled === false) ||
+      (currentGroup === 'problem' && openedItem.enabled === false);
+    await setWaitEnabled({ kind: openedKind, id: openedItem.id }, isPaused);
+  }, [canEdit, mutating, openedItem, openedKind, setWaitEnabled]);
 
   const handleRunNow = useCallback(async () => {
     if (!openedItem || openedKind !== 'task' || !canEdit) return;
@@ -1031,11 +1051,9 @@ function WaitsPageContent() {
     }
   }, [api, canEdit, fetchOpenedRef, openedItem, openedKind, selectionRef, t]);
 
-  const handleDelete = useCallback(async () => {
-    if (!openedItem || !openedKind || mutating || !canEdit) return;
-    const target: WaitKey = { kind: openedKind, id: openedItem.id };
+  const deleteWait = useCallback(async (target: WaitKey) => {
     const itemKey = waitSelectionKey(target.kind, target.id);
-    setMutating(true);
+    setMutatingKey(itemKey);
     setActionErrorState({ key: itemKey, value: null });
     try {
       if (target.kind === 'task') {
@@ -1062,11 +1080,20 @@ function WaitsPageContent() {
       }
       await fetchListRef.current({ background: false, forceApply: true });
     } catch (err) {
-      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
+      failWaitAction(target, err);
     } finally {
-      setMutating(false);
+      setMutatingKey(null);
     }
-  }, [api, canEdit, mutating, navigate, openedItem, openedKind, selectionRef, setSearchParams]);
+  }, [api, failWaitAction, navigate, selectionRef, setSearchParams]);
+
+  const handleDelete = useCallback(async () => {
+    if (!openedItem || !openedKind || mutating || !canEdit) return;
+    await deleteWait({ kind: openedKind, id: openedItem.id });
+  }, [canEdit, deleteWait, mutating, openedItem, openedKind]);
+
+  const handleRowPause = useCallback((row: WaitRowViewModel) => {
+    if (!mutating && row.pauseAction) void setWaitEnabled({ kind: row.kind, id: row.id }, row.pauseAction === 'resume');
+  }, [mutating, setWaitEnabled]);
 
   const hasLoadedOnce = listData !== null;
   const initialLoading = !firstAttemptSettled && !hasLoadedOnce;
@@ -1117,6 +1144,9 @@ function WaitsPageContent() {
         loadMoreSentinelRef={loadMoreSentinelRef}
         selectedKey={selectionKey}
         onSelect={handleSelect}
+        onRowPause={canEdit ? handleRowPause : undefined}
+        onRowDelete={canEdit ? setRowToDelete : undefined}
+        pendingKey={mutatingKey}
         detail={detailNode}
         onOpenCreate={canCreate ? () => setCreateOpen(true) : undefined}
         runsTo="/harness?tab=runs"
@@ -1130,6 +1160,20 @@ function WaitsPageContent() {
         onListPointerDown={onListPointerDown}
         onListPointerUp={onListPointerUp}
       />
+      {rowToDelete ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => { if (!open) setRowToDelete(null); }}
+          title={t('harness.row.delete')}
+          description={t(rowToDelete.kind === 'task' ? 'harness.row.deleteConfirmTask' : 'harness.row.deleteConfirmWatch', { name: rowToDelete.title })}
+          confirmLabel={t('harness.row.delete')}
+          destructive
+          onConfirm={async () => {
+            await deleteWait({ kind: rowToDelete.kind, id: rowToDelete.id });
+            setRowToDelete(null);
+          }}
+        />
+      ) : null}
       {createOpen ? (
         <CreateViaChatDialog kind="task" chooseKind onClose={() => setCreateOpen(false)} />
       ) : null}

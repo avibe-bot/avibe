@@ -18,6 +18,7 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { isSettingsRoutePath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useVisibleNow } from '@/lib/useVisibleNow';
+import { LazyGlobalPromptsDialog } from '@/components/workbench/LazyGlobalPromptsDialog';
 
 import {
   deriveBalanceRows,
@@ -193,6 +194,7 @@ export function IntelligencePage({
   const canReadRunning = capabilities.can_use_agents;
   const canReadTemplates = capabilities.can_manage_agents || capabilities.can_use_agents;
 
+  const [showGlobalPrompts, setShowGlobalPrompts] = useState(false);
   const [pointerHeld, setPointerHeld] = useState(false);
   const [heldQuotaOrder, setHeldQuotaOrder] = useState<string[] | null>(null);
   const [heldBalanceOrder, setHeldBalanceOrder] = useState<string[] | null>(null);
@@ -829,34 +831,40 @@ export function IntelligencePage({
   }, [navigate]);
 
   return (
-    <IntelligencePageView
-      wide={wide}
-      loading={initialLoading}
-      topSlot={topSlot}
-      subtitle={subtitle}
-      partners={partners}
-      quota={quotaRows}
-      quotaStatus={quotaSectionStatus}
-      balance={balanceRows}
-      balanceStatus={balanceSectionStatus}
-      gateway={gateway}
-      running={canReadRunning ? runningCount : null}
-      templates={templateCount}
-      now={now}
-      canManageBots={canManageBots}
-      canReadModels={canReadModels}
-      canReadRunning={canReadRunning}
-      canReadTemplates={canReadTemplates}
-      selectedHandle={selectedHandle}
-      detail={detail}
-      onAddPartner={handleAddPartner}
-      onSelectPartner={handleSelectPartner}
-      onOpenQuota={handleOpenSettingsRoute}
-      onOpenBalance={handleOpenBalance}
-      onOpenGateway={handleOpenGateway}
-      onOpenRunning={handleOpenRunning}
-      onOpenTemplates={handleOpenTemplates}
-      onPointerHoldChange={handlePointerHoldChange}
-    />
+    <>
+      <IntelligencePageView
+        wide={wide}
+        loading={initialLoading}
+        topSlot={topSlot}
+        subtitle={subtitle}
+        partners={partners}
+        quota={quotaRows}
+        quotaStatus={quotaSectionStatus}
+        balance={balanceRows}
+        balanceStatus={balanceSectionStatus}
+        gateway={gateway}
+        running={canReadRunning ? runningCount : null}
+        templates={templateCount}
+        now={now}
+        canManageBots={canManageBots}
+        canReadModels={canReadModels}
+        canReadRunning={canReadRunning}
+        canReadTemplates={canReadTemplates}
+        selectedHandle={selectedHandle}
+        detail={detail}
+        onAddPartner={handleAddPartner}
+        onGlobalPrompts={capabilities.can_manage_agents ? () => setShowGlobalPrompts(true) : undefined}
+        onSelectPartner={handleSelectPartner}
+        onOpenQuota={handleOpenSettingsRoute}
+        onOpenBalance={handleOpenBalance}
+        onOpenGateway={handleOpenGateway}
+        onOpenRunning={handleOpenRunning}
+        onOpenTemplates={handleOpenTemplates}
+        onPointerHoldChange={handlePointerHoldChange}
+      />
+      {showGlobalPrompts ? (
+        <LazyGlobalPromptsDialog open onClose={() => setShowGlobalPrompts(false)} />
+      ) : null}
+    </>
   );
 }

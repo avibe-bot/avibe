@@ -225,6 +225,8 @@ export type WaitRowViewModel = {
   problem: boolean;
   /** True only for command Tasks when the server reports `is_command: true`. */
   isCommand: boolean;
+  /** What its row can do about the waiting itself, by the rules of the opened one. */
+  pauseAction: 'pause' | 'resume' | null;
 };
 
 export type WaitDoesItem = {
@@ -449,6 +451,14 @@ function formatWaitRowWhen(
   return t('harness.lifecycle.waiting');
 }
 
+function rowPauseAction(row: HarnessWaitRow, group: HarnessWaitGroup): 'pause' | 'resume' | null {
+  if (group === 'finished' || row.lifecycle_state === 'finished') return null;
+  if (row.lifecycle_state === 'paused') return 'resume';
+  // At work on its last time: nothing is left to pause.
+  if (row.lifecycle_state === 'running' && (row.kind === 'watch' || !row.next_run_at)) return null;
+  return 'pause';
+}
+
 export function formatWaitRow(
   row: HarnessWaitRow,
   opts: {
@@ -482,6 +492,7 @@ export function formatWaitRow(
     subtitle,
     problem,
     isCommand,
+    pauseAction: rowPauseAction(row, group),
   };
 }
 

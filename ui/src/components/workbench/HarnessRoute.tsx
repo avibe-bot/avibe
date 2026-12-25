@@ -1,7 +1,7 @@
 import { useSearchParams } from 'react-router-dom';
 
 import { HarnessPage, WaitsPage } from '../../routePages';
-import { isHarnessRunsRoute } from './harnessTabs';
+import { isHarnessRunsRoute } from '../../lib/harnessRoutes';
 
 /**
  * Route controller for `/harness`:

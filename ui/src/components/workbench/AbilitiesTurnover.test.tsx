@@ -69,7 +69,7 @@ vi.mock('../../routePages', () => ({
 
 import { AgentsRoute } from './AgentsRoute';
 import { HarnessRoute } from './HarnessRoute';
-import { isHarnessRunsRoute } from './harnessTabs';
+import { isHarnessRunsRoute } from '../../lib/harnessRoutes';
 
 const TEAM: Bot[] = [
   {
