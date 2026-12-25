@@ -67,7 +67,7 @@ const designFrames = frames([
   { name: 'phone-partner-topic', title: '手机 · 和伙伴的话题：标题下面是伙伴的名字，回答带按钮', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(false), render: chatPhone },
   { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
   { name: 'phone-chat-menu', title: '手机 · 临时 Agent 的话题里：⋯ 里有「移到…」', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu], render: chatPhone },
-  { name: 'phone-chat-move', title: '手机 · 从话题里移到别处：先是「不放进项目」，然后是项目', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu, 'text="{t:topics.menu.move}"'], render: chatPhone },
+  { name: 'phone-chat-move', title: '手机 · 从话题里移到别处：先是「不放进项目」，然后是项目', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu, 'text="{t:topics.menu.move}"'], wait: 1200, render: chatPhone },
   {
     name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'shipped', route: '/',
     fixtures: workbenchFixtures(api, shell),
