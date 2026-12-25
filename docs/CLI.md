@@ -178,7 +178,7 @@ instance Owner.
 
 ### Changes run in the service
 
-`vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
+`vibe send`, `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
 `vibe watch add|update|pause|resume|remove`, `vibe session update|send-now`,
 `vibe session queue remove`, and `vibe runs cancel` hand the parsed command to
 the running Avibe service, which checks the caller and applies it. Reading
@@ -188,7 +188,8 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
   write offline or start the service. `execution: not_executed` means nothing
   was applied: `service_unavailable` when no service answered, and
   `unsupported_operation` from a running service too old for the command. Start
-  or update the service explicitly, then try again.
+  or update the service explicitly, then try again. `vibe send` prints one
+  sentence instead.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
@@ -1167,6 +1168,45 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
+### `vibe send`
+
+Send a numbered message to an existing Bot or Session of this Avibe. The message
+text comes from standard input (prefer a quoted heredoc `<<'MSG_END'`) or
+`--text-file FILE` (`-` reads standard input). Nothing goes behind the address
+on the command line.
+
+This command needs the running service; see
+[Changes run in the service](#changes-run-in-the-service). Use `vibe agent run`
+to create or fork a Session or to wait with `--sync`.
+
+```bash
+vibe send product <<'MSG_END'
+The build is done.
+MSG_END
+vibe send product/50414 --when next <<'MSG_END'
+Merged and verified.
+MSG_END
+vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+```
+
+- `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
+  `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
+  sent to your Session. An existing Session id shadows a Bot handle of the same
+  spelling.
+- `--when now` (default) joins the running Turn or starts one; `--when next`
+  queues the message behind the running Turn.
+- `--no-reply` marks informational messages: no answer and no read receipt are
+  wanted.
+- On success, stdout prints one line (`Sent to product as 50415.` or
+  `Sent to product as 50415, answering 50414.`). Refusals (`Not sent: ...`) and
+  uncertain outcomes (`Not certain: ...`, exit 1; it may have been sent, so check
+  before you send it again) print one line on stderr.
+- The receiver sees `[Harness: message from product/50414]`,
+  `[Harness: message from sesr3l8q5w2n7/50414]`,
+  `[Harness: message from product/50414, answers your 50412]`, or
+  `[Harness: message 50414 from the CLI]`; several messages merged into one Turn
+  list their labels separated by `; `.
+
 ### `vibe agent run`
 
 Run an Agent directly. Runs are async by default and do not store a scheduled
@@ -1245,7 +1285,7 @@ The values the new Session will run on (each override over the default it
 would otherwise keep) are checked against the same menu `vibe session models`
 shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
-The command prints one `run` object: its `id`, `status`, `run_type`,
+The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
 `no_reply` is included when set. `--sync` replaces this with the finished run
 record; historical callback fields remain readable in stored records.
