@@ -121,8 +121,37 @@ def test_the_lane_reads_no_history(homes, post, judge):  # noqa: F811
 
     plans = _plans(homes, look)
     reads = [plan for plan in plans if "mail_" in plan]
-    assert len(reads) == 5 and "SCAN" not in str(reads) and "TEMP B-TREE" not in str(plans), plans
+    assert len(reads) == 4 and "SCAN" not in str(reads) and "TEMP B-TREE" not in str(plans), plans
     assert all("kind=?" in plan or "mail_letters USING" in plan and "(id=?)" in plan for plan in reads), plans
+
+
+def test_a_lost_answer_is_not_asked_for_again(homes, post, judge):  # noqa: F811
+    post()
+
+    def dies():
+        raise asyncio.CancelledError
+
+    judge.says = dies
+    with pytest.raises(asyncio.CancelledError):
+        judge.run()
+    judge.says = "scam"
+    judge.run()
+    assert len(judge.asked) == 1 and _last(homes).quiet is None
+
+
+def test_nothing_is_left_on_the_list_of_what_he_dealt_with(homes, shell, post, judge):  # noqa: F811
+    from core import mail_quiet
+
+    for n in range(4):
+        post(**{"from": f"a{n}@acme.example"})
+    rows = _rows(homes, "Two")
+    shell("Two", "inbox", "read", "a0@acme.example")
+    _two(homes, "block", id=rows[1].id)
+    _two(homes, "add", address="a2@acme.example")
+    with homes.services["Two"].engine.begin() as conn:
+        mail_quiet._delete(conn, [rows[3].id])
+    judge.run()
+    assert judge.asked == [] and judge.scan(limit=8, occupied=frozenset(), cursor=None) == ([], False)
 
 
 def test_a_partner_without_a_model_costs_nothing(homes, post, judge):  # noqa: F811

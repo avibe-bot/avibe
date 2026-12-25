@@ -46,11 +46,15 @@ def later(conn, uid, now) -> None:
                                       due_at=(now + _FRESH).isoformat(), payload_json="{}"))
 
 
-def _candidate():
+def _oldest():
+    return select(work.c.slot).filter_by(**_WORK).order_by(work.c.slot).limit(1)
+
+
+def _still(uid):
+    """The letter, if a word about it still matters."""
     c = letters.c
-    return select(c.id, c.to_bot, c.from_addr, c.peer_instance_id, c.subject, c.body, c.outside).select_from(work).filter_by(**_WORK).join(
-        letters, c.id == work.c.slot).where(
-        c.stranger == "outside", c.quiet.is_(None), c.read_at.is_(None))
+    return select(c.id, c.to_bot, c.from_addr, c.peer_instance_id, c.subject, c.body, c.outside).where(
+        c.id == uid, c.stranger == "outside", c.quiet.is_(None), c.read_at.is_(None), c.date > (mail._now() - _FRESH).isoformat())
 
 
 def question(row) -> str:
@@ -92,40 +96,35 @@ class JunkJudge:
         if occupied or cursor:
             return [], False
         with self._engine().connect() as conn:
-            if not mail_names.outside_released(conn) or not conn.scalar(_candidate().limit(1)):
+            if not mail_names.outside_released(conn) or not conn.scalar(_oldest()):
                 return [], False
         return [RuntimeWorkItem("junk", "junk")], False
 
     def _next(self):
-        """The oldest one, and the model of whom it was written to. The day's budget is spent before the question."""
+        """The oldest letter on the list, and the model of whom it was written to. It is off the list and the day's
+        budget spent before the question, so nothing is ever asked twice, also when the answer is lost."""
         with mail.transaction(self._engine()) as conn:
             reserve_write_lock(conn)
-            conn.execute(work.delete().filter_by(**_WORK).where(work.c.due_at <= mail._now().isoformat()))
-            row = conn.execute(_candidate().order_by(work.c.slot).limit(1)).first()
-            if not mail_names.outside_released(conn) or not row:
+            if not mail_names.outside_released(conn) or not (uid := conn.scalar(_oldest())):
+                return None, None
+            conn.execute(work.delete().filter_by(**_WORK, slot=uid))
+            if not (row := conn.execute(_still(uid)).first()):
                 return None, None
             model = next((str(b.agent.model or "").strip() for b in list_bots_in(conn) if b.handle == row.to_bot), "")
-            if not model or not _spend(conn, row, mail._now()):
-                self._done(conn, row)
-                return row, None
-            return row, model
+            return row, model if model and _spend(conn, row, mail._now()) else None
 
-    @staticmethod
-    def _done(conn, row) -> None:
-        conn.execute(work.delete().filter_by(**_WORK, slot=row.id))
-
-    def _settle(self, row, word: str | None) -> None:
+    def _lower(self, uid: str, word: str) -> None:
         c = letters.c
         with mail.transaction(self._engine()) as conn:
             reserve_write_lock(conn)
-            self._done(conn, row)
-            if word in _LOWERS and conn.execute(letters.update().where(
-                    c.id == row.id, c.read_at.is_(None), c.quiet.is_(None), c.stranger == "outside").values(quiet=word)).rowcount:
+            if conn.execute(letters.update().where(
+                    c.id == uid, c.read_at.is_(None), c.quiet.is_(None), c.stranger == "outside").values(quiet=word)).rowcount:
                 conn.execution_options(mail_friends_changed=True)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         row, model = await asyncio.to_thread(self._next)
-        if not row or model is None:
+        if model is None:
             return
         answer = await ask(self.controller, model=model, purpose="mail_junk", system=SYSTEM, prompt=question(row), budget_seconds=SECONDS)
-        await asyncio.to_thread(self._settle, row, verdict(answer))
+        if (word := verdict(answer)) in _LOWERS:
+            await asyncio.to_thread(self._lower, row.id, word)
