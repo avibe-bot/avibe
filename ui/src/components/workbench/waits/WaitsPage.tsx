@@ -29,6 +29,7 @@ import {
   dedupeWaitsRows,
   formatOpenedWait,
   formatWaitRow,
+  isConsumedOneShot,
   mergeWaitsPages,
   openedWaitGroup,
   waitSelectionKey,
@@ -954,13 +955,7 @@ function WaitsPageContent() {
     const currentGroup = openedWaitGroup(openedItem, openedKind);
     if (currentGroup === 'finished') return;
     if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
-    const isConsumedOneShotTask =
-      openedKind === 'task' &&
-      Boolean(openedItem.retired_at) &&
-      !openedItem.next_run_at &&
-      ((openedItem as HarnessTask).schedule_type === 'at' ||
-        (!(openedItem as HarnessTask).cron && Boolean((openedItem as HarnessTask).run_at)));
-    if (isConsumedOneShotTask) return;
+    if (isConsumedOneShot(openedItem, openedKind)) return;
     const isPaused =
       currentGroup === 'paused' ||
       (openedKind === 'task' && openedItem.enabled === false) ||

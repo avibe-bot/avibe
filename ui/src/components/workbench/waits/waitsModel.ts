@@ -975,6 +975,14 @@ function formatOpenedMore(
   return more;
 }
 
+/** A one-time Task whose single scheduled fire is executing already has `enabled: false` and
+ *  `retired_at` set: it is consumed, not paused, so 「继续」 is never offered. */
+export function isConsumedOneShot(item: HarnessTask | HarnessWatch, kind: 'task' | 'watch'): boolean {
+  if (kind !== 'task' || !item.retired_at || item.next_run_at) return false;
+  const task = item as HarnessTask;
+  return task.schedule_type === 'at' || (!task.cron && Boolean(task.run_at));
+}
+
 export function formatOpenedWait(
   item: HarnessTask | HarnessWatch,
   kind: 'task' | 'watch',
@@ -1002,14 +1010,7 @@ export function formatOpenedWait(
   } = opts;
   const waitGroup = openedWaitGroup(item, kind);
   const isRunning = item.lifecycle_state === 'running';
-  // A one-time Task whose single scheduled fire is executing already has `enabled: false`
-  // and `retired_at` set; it is consumed (not paused), so 「继续」 must never be offered.
-  const isConsumedOneShotTask =
-    kind === 'task' &&
-    Boolean(item.retired_at) &&
-    !item.next_run_at &&
-    ((item as HarnessTask).schedule_type === 'at' ||
-      (!(item as HarnessTask).cron && Boolean((item as HarnessTask).run_at)));
+  const isConsumedOneShotTask = isConsumedOneShot(item, kind);
   const isSchedulingPaused =
     !isConsumedOneShotTask &&
     (waitGroup === 'paused' ||
