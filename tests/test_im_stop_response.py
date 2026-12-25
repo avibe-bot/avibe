@@ -2452,3 +2452,120 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
     deliver.assert_not_awaited()
     deliver_bot.assert_not_awaited()
 
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+@pytest.mark.parametrize("behind", ["nothing", "person", "task"])
+async def test_room_stop_whose_turn_ended_by_itself_says_so_once(managers, lang, backend, entry, behind, monkeypatch):
+    """The answer ended between the press and the signal. What runs next is not his Stop's, and is not broken."""
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _context
+    from tests.test_workbench_stop_wait import SID, _active, _bind, _queue_task
+
+    gate, _, engine, _, starts = managers
+    await _active(gate, backend)
+    old, _ = starts.pop()
+    if behind == "task":
+        _queue_task(engine)
+    elif behind == "person":
+        queued = await gate.deliver(DeliveryRequest(session_id=SID, priority="p3", content="Next"), context=_context())
+        assert queued.state == "queued"
+    probe = gate._probe_stop_writer
+
+    async def finish():
+        monkeypatch.setattr(gate, "_probe_stop_writer", probe)
+        await gate._terminalize_durable_turn_async(old, "completed", settled_by="result", evidence_kind="terminal_result")
+        await gate._resume_post_terminal(SID)
+        if behind != "nothing":
+            await _bind(gate, backend, _context(), starts[0][0], "next")
+
+    monkeypatch.setattr(gate, "_probe_stop_writer", finish)
+    signal = gate.controller.command_handler.handle_stop
+    press, send = _build_real_room_stop_press(gate, lang, "telegram", entry, monkeypatch)
+    await press("m_first")
+    text = get_translator(lang)
+    expected = f"ℹ️ {text('command.stop.noActiveSession')}" if behind == "nothing" else text("error.stopFailedShort")
+    assert [call.args[1] for call in send.await_args_list] == [expected]
+    signal.assert_not_awaited()
+    if behind != "nothing":
+        # A second press stops the work that runs now, without a second sentence of this kind.
+        await press("m_second")
+        signal.assert_awaited_once()
+        assert signal.await_args.args[0].platform_specific["turn_token"] == starts[0][0]
+        assert send.await_count == 1
+
+
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stop_before_the_message_was_written_stays_as_it_is(managers, entry, monkeypatch):
+    """This Stop worked, although its status is "stale_released" and the requeued message runs again."""
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from core.services.dispatch import TurnDispatchOutcome
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _context
+
+    gate, _, _, _, _ = managers
+    entered, results = asyncio.Event(), []
+
+    async def blocked(_controller, context, *_args, **_kwargs):
+        set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return TurnDispatchOutcome(error=None, settled_by=None, backend_dispatch_attempted=False)
+
+    capture = gate._run
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", blocked)
+    monkeypatch.setattr(gate, "_run", type(gate)._run.__get__(gate))
+    await gate.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="early"), context=_context())
+    await asyncio.wait_for(entered.wait(), 3)
+    gate._run = capture
+    cancel = gate.cancel
+
+    async def watched(*args, **kwargs):
+        results.append(await cancel(*args, **kwargs))
+        return results[-1]
+
+    gate.cancel = watched
+    press, send = _build_real_room_stop_press(gate, "en", "telegram", entry, monkeypatch)
+    await press("m_early")
+    assert (results[0]["status"], results[0]["reason"]) == ("stale_released", "prewrite_canceled")
+    assert send.await_count == 0
+
+
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stop_whose_program_is_gone_stays_as_it_is(managers, entry, monkeypatch):
+    gate, _, engine, _, _ = managers
+    await _activate_with_backend(gate, engine, "codex")
+    gate._active_identity = lambda *_: None
+    gate.controller.command_handler.handle_stop = AsyncMock(return_value=False)
+    cancel, results = gate.cancel, []
+
+    async def watched(*args, **kwargs):
+        results.append(await cancel(*args, **kwargs))
+        return results[-1]
+
+    gate.cancel = watched
+    press, send = _build_real_room_stop_press(gate, "en", "telegram", entry, monkeypatch)
+    await press("m_gone")
+    assert (results[0]["status"], results[0]["reason"]) == ("stale_released", "runtime_gone")
+    assert send.await_count == 0
+
+
+@pytest.mark.parametrize("successor", [True, False])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_late_room_stop_respects_the_suppress_flag(entry, successor):
+    result = {"ok": True, "session_id": "ses_1", "status": "stale_released", "successor_running": successor}
+    if entry == "slash":
+        handler, _, send = _slash_handler(cancel_result=result)
+        ctx = _slash_context()
+        ctx.platform_specific["suppress_stop_no_active_notice"] = True
+        await handler.handle_im_stop(ctx)
+    else:
+        handler, _, send = _inline_handler(cancel_result=result)
+        ctx = _inline_context()
+        ctx.platform_specific["suppress_stop_no_active_notice"] = True
+        assert await handler._handle_inline_stop(ctx) is True
+    assert send.await_count == 0

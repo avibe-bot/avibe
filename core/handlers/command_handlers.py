@@ -1171,6 +1171,15 @@ class CommandHandlers(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send IM joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too.
+                        await self._say_stop_came_late(
+                            context, successor_running=result["successor_running"] is True,
+                            idle_context=self._get_channel_context(context),
+                            idle_key=("command.stop.noActiveSessionSlackSlash" if _is_slack_slash_command(context)
+                                      else "command.stop.noActiveSession"),
+                        )
+                        return False
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
