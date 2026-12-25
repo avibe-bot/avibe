@@ -798,9 +798,10 @@ def strip_silent_blocks(text: str) -> str:
     return _strip_silent_blocks_with_mask(text)[0]
 
 
-_CONTROL_START_RE = re.compile(r"<(?:silent|envelope)(?![\w-])", re.IGNORECASE)
-_WHOLE_ENVELOPE_RE = re.compile(
-    r'<envelope(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*/>', re.IGNORECASE
+#: A whole envelope is taken in one piece: what its values quote opens nothing.
+_CONTROL_RE = re.compile(
+    r'(?P<whole><envelope(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*/>)|<(?:silent|envelope)(?![\w-])',
+    re.IGNORECASE,
 )
 #: The name of a control cut at the very end, down to two letters of it, or its closing tag.
 _CUT_CONTROL_NAME_RE = re.compile(
@@ -815,8 +816,7 @@ def strip_cut_controls(text: str) -> str:
     harmless words lost than a private one shown.
     """
     visible, markdown_mask = _strip_silent_blocks_with_mask(text)
-    starts = _CONTROL_START_RE.finditer(markdown_mask)
-    cut = next((start for start in starts if not _WHOLE_ENVELOPE_RE.match(markdown_mask, start.start())), None)
+    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
     cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
     return visible[:cut.start()].rstrip() if cut else visible
 
