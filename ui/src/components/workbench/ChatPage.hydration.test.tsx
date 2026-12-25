@@ -1909,6 +1909,60 @@ describe('ChatPage transcript hydration', () => {
     },
   );
 
+  it('stands the steps of a partner between the words it said, live and once its work has ended', async () => {
+    const at = (second: number) => `2026-08-15T00:00:${String(second).padStart(2, '0')}Z`;
+    const row = (type: string, id: string, second: number) => ({
+      ...projectedMessage(id, `${id} text`), author: 'agent', source: 'agent', type, created_at: at(second), metadata: { turn_id: 'turn' },
+    });
+    const block = (id: string, anchor: string, position: 'before' | 'after'): TurnActivityGroupWire => ({
+      id, anchor_message_id: anchor, anchor_position: position, open: false, status: 'done', steps: 1, duration_ms: 1000,
+    });
+    const groups: TurnActivityGroupWire[] = [];
+    const stored: WorkbenchMessage[] = [{ ...projectedMessage('ask', 'ask text'), created_at: at(0) }];
+    mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+    mocks.api.getSessionActivity.mockImplementation(async () => ({ groups: [...groups] }));
+    mocks.api.getTurnState.mockResolvedValue({ ...idleTurnState, foreground: 'running', in_flight: true });
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrapPayload('session-new'),
+      config: { ui: { show_agent_activity: true } },
+      turn_state: { ...idleTurnState, foreground: 'running', in_flight: true },
+      messages: stored,
+    });
+    mocks.api.listSessionMessages.mockImplementation(async () => ({ messages: [...stored], next_after_id: null, next_before_id: null }));
+    const { container } = render(
+      <MemoryRouter initialEntries={['/chat/session-new']}>
+        <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText('ask text');
+    const say = async (message: ReturnType<typeof row>) => {
+      if (message.type === 'result') stored.push(message);
+      act(() => mocks.events?.onMessageNew(message));
+      await act(async () => {});
+    };
+    await say(row('assistant', 'step-1', 1));
+    expect(screen.getByText('chat.agentActivity.running')).toBeTruthy();
+    groups.push(block('g1', 'word-1', 'before'));
+    await say(row('result', 'word-1', 2));
+    await say(row('assistant', 'step-2', 3));
+    // It is still at work: what it does now is a block of its own, below the word.
+    expect(screen.getByText('chat.agentActivity.running')).toBeTruthy();
+    expect(screen.queryByText('step-1 text')).toBeNull();
+    groups.push(block('g2', 'word-2', 'before'));
+    await say(row('result', 'word-2', 4));
+    await say(row('assistant', 'step-3', 5));
+    groups.push(block('g3', 'word-2', 'after'));
+    mocks.api.getTurnState.mockResolvedValue(idleTurnState);
+    act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+    await waitFor(() => expect(screen.getAllByText(/chat\.agentActivity\.label/)).toHaveLength(3));
+    expect(screen.queryByText('chat.agentActivity.running')).toBeNull();
+    expect(screen.queryByText('chat.agentActivity.interrupted')).toBeNull();
+    const order = container.textContent!.match(/ask text|word-\d text|chat\.agentActivity\.label/g);
+    expect(order).toEqual([
+      'ask text', 'chat.agentActivity.label', 'word-1 text', 'chat.agentActivity.label', 'word-2 text', 'chat.agentActivity.label',
+    ]);
+  });
+
   it('keeps completed Activity history lazy and separate from the running card', async () => {
     const group: TurnActivityGroupWire = {
       id: 'completed', anchor_message_id: null, anchor_position: 'before',
