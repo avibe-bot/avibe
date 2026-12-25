@@ -164,16 +164,32 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
 @pytest.mark.parametrize("native", VENDORS, indirect=True)
 def test_the_efforts_a_cli_states_for_a_new_model_are_the_ones_offered(native, capsys):
     backend, service, name = native.backend, native.service, NEW[native.backend][0]
-    efforts = ["high", "persistent"]  # Neither the protocol's list nor any of ours has this pair.
-    native.cli.lists(name, supportedEffortLevels=efforts, supported_reasoning_levels=[{"effort": e} for e in efforts])
-    asyncio.run(service.refresh_source(SOURCE))
-    asyncio.run(service.reconcile_source_reasoning_tiers())  # A restart keeps what the CLI stated.
 
-    menu = api.route_menu_options(backend, hub_agent_reader=service.get_agent_sources)
-    assert [entry["reasoning_efforts"] for entry in menu["models"] if entry["value"] == name] == [efforts]
+    def after_the_cli_states(*efforts):
+        native.cli.lists(name, **({"supportedEffortLevels": efforts,
+                                   "supported_reasoning_levels": [{"effort": e} for e in efforts]} if efforts else {}))
+        asyncio.run(service.refresh_source(SOURCE))
+        asyncio.run(service.reconcile_source_reasoning_tiers())  # A restart keeps what the CLI stated.
+        menu = api.route_menu_options(backend, hub_agent_reader=service.get_agent_sources)
+        [offered] = [entry["reasoning_efforts"] for entry in menu["models"] if entry["value"] == name]
+        return offered
+
+    protocols = after_the_cli_states()
+    assert "high" in protocols
+    # A later CLI may say more, say it differently, or fall silent; the menu follows each time.
+    assert after_the_cli_states("low", "high") == ["low", "high"]
+    assert after_the_cli_states() == protocols
+    efforts = ["high", "persistent"]  # Neither the protocol's list nor any of ours has this pair.
+    assert after_the_cli_states(*efforts) == efforts
     _switch_a_session(native.engine, service, backend, name, capsys, "--reasoning-effort", "persistent")
     assert _row(native.engine, "sesaaa")[1] == "persistent"
     assert asyncio.run(native.router.resolve(backend, name)).reasoning_efforts == tuple(efforts)
+
+    config = service._clone_config(service.store.load())
+    [row] = [row for row in config.agents[backend].models if row.id == name]
+    row.reasoning_efforts = ["high"]  # A person's own choice for the menu is not the CLI's to change.
+    asyncio.run(service._save_config(config))
+    assert after_the_cli_states("low", "high") == ["high"]
 
 
 def _sign_in_again(native):

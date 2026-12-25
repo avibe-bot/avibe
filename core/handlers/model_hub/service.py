@@ -5233,15 +5233,26 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             agent = config.agents[backend]
             known = withdrawn.union(
                 agent.removed_model_ids, (row.id for row in agent.models), (row.id for row in source.models if row.retired))
-            added = [
-                candidate[0] for model_id in listed
-                if source.id in agent.sources.order and model_id not in known
-                and (candidate := self._provider_candidate(config, backend, model_id, described.get(model_id)))
-            ]
-            agent.models.extend(added)
+
+            def derived(of: ModelHubConfig, model_id: str) -> ModelHubBackendModelConfig | None:
+                candidate = self._provider_candidate(of, backend, model_id, described.get(model_id))
+                return candidate[0] if candidate is not None else None
+
+            changed = False
+            for row in agent.models:
+                # A row that still holds the efforts its Source gave it follows the Source; one a person set stays.
+                if row.origin != "provider" or row.id not in listed:
+                    continue
+                before, after = derived(previous, row.id), derived(config, row.id)
+                if before and after and row.reasoning_efforts == before.reasoning_efforts != after.reasoning_efforts:
+                    row.reasoning_efforts, changed = after.reasoning_efforts, True
+            for model_id in listed:
+                if source.id in agent.sources.order and model_id not in known and (row := derived(config, model_id)):
+                    agent.models.append(row)
+                    changed = True
             await self._commit_synced(previous, config)
             self._record_reasoning_tier_overrides(source, overrides)
-            if added:
+            if changed:
                 await self._refresh_backend_catalog(backend)
 
     def _merge_discovered_models(
