@@ -15732,8 +15732,9 @@ async def sessions_messages_create(session_id: str):
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
             else:
-                if where.topic:
-                    topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs)
+                if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
+                    # Every list that shows it hears its first name.
+                    switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
@@ -15812,7 +15813,7 @@ async def sessions_messages_create(session_id: str):
         try:
             _publish_session_update_activity(broker, session_id=session_id, session=switched["session"])
         except Exception:
-            logger.warning("Could not publish committed retry switch", exc_info=True)
+            logger.warning("Could not publish the changed Session", exc_info=True)
     if retry_for:
         # Retained pre-write input comes from its immutable Delivery, including
         # attachments. The controller independently reconstructs the same input.
@@ -16057,6 +16058,7 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
 
     from core import browser_channel_runtime, device_channel_release
     from core.mobile_health_contract import MobileError
+    from storage import project_access_service, rooms
     from vibe import internal_client
 
     scope = request._request.scope
@@ -16064,7 +16066,7 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
     authority = _request_authorization_context()
     if authority is None or not authority.can_chat:
         return projection.reject("forbidden", 403)
-    payload = {"session_id": session_id}
+    payload = {}
     if authority.is_remote:
         if not authority.subject or not authority.instance_id:
             return projection.reject("forbidden", 403)
@@ -16079,6 +16081,14 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
     allowed = await _session_db(_projects_engine().connect, _session_can_chat, authority, session_id)
     if not allowed:
         return projection.reject("not_found", 404)
+
+    def where(conn):
+        return rooms.place(conn, session_id).person or session_id, project_access_service.can_read_partner_topic(conn, authority)
+
+    # The browser is lent to the partner. Who reads its topics sees each card in its room; anybody else has all of his here.
+    payload["session_id"], reads_topics = await _session_db(_projects_engine().connect, where)
+    if reads_topics and hold_id is None:
+        payload["room"] = session_id
     # The outer output fence uses this only to distinguish a proven Off from
     # a temporary unavailable response for this authorized projection.
     identity = getattr(g, "remote_session_identity", None) or {}

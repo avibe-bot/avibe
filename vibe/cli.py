@@ -6378,12 +6378,39 @@ def _vault_cli_session_id(args, *, caller_env=None) -> str | None:
     return _default_session_id_from_caller(context)
 
 
+def _add_vault_topic_arg(parser) -> None:
+    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...) instead of your main chat")
+
+
+def _own_topic(conn, session_id: str | None, topic: str) -> str:
+    """Where the partner wants a card seen. A wrong topic is refused before anybody is asked."""
+    from storage import rooms
+    from storage.resource_access_service import resolve_resource_access_context
+
+    if rooms.card_topic(conn, resolve_resource_access_context(), session_id, topic) is None:
+        raise TaskCliError(f"{topic} is not an open topic of this Session", code="room_not_found")
+    return topic
+
+
+def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
+    topic = (getattr(args, "topic", None) or "").strip()
+    if not topic:
+        return {}
+    engine = _open_vault_engine(read_only=True)
+    try:
+        with engine.connect() as conn:
+            return {"topic": _own_topic(conn, session_id, topic)}
+    finally:
+        engine.dispose()
+
+
 def _vault_cli_requester(args) -> dict:
     requester = {"source": "agent-cli", "pid": os.getpid()}
     requester.update(_vault_caller_metadata())
     session_id = _vault_cli_session_id(args)
     if session_id:
         requester["session_id"] = session_id
+    requester.update(_vault_card_topic(args, session_id))
     skill = (getattr(args, "skill", None) or "").strip()
     if skill:
         requester["skill"] = skill
@@ -7360,6 +7387,7 @@ def _vault_cli_delivery_context(args, *, mode: str, **extra) -> tuple[dict, dict
     if session_id:
         requester["session_id"] = session_id
         delivery["session_id"] = session_id
+    requester.update(_vault_card_topic(args, session_id))
     reason = (getattr(args, "reason", None) or "").strip()
     if reason:
         requester["reason"] = reason
@@ -9947,9 +9975,10 @@ def cmd_vault_fetch(args):
     )}
     if getattr(args, "provision_request_id", None) is not None:
         arguments["provision_request_id"] = args.provision_request_id
-    raw_reason = getattr(args, "reason", None)
-    if isinstance(raw_reason, str) and raw_reason.strip():
-        arguments["reason"] = raw_reason.strip()
+    for key in ("reason", "topic"):
+        raw = getattr(args, key, None)
+        if isinstance(raw, str) and raw.strip():
+            arguments[key] = raw.strip()
     arguments.update(caller_pid=os.getpid(), no_approval_wait=original_no_approval_wait)
     output = getattr(args, "output", None)
     try:
@@ -17847,6 +17876,7 @@ def build_parser(*, account_browser: bool = False):
         "--no-callback", action="store_true",
         help="Don't auto-resume this Session after the decision; check it with 'vibe vault await'",
     )
+    _add_vault_topic_arg(vault_remove_parser)
     _add_json_noop(vault_remove_parser)
 
     vault_generate_parser = vault_subparsers.add_parser(
@@ -17942,6 +17972,7 @@ def build_parser(*, account_browser: bool = False):
     vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_grant_id_arg(vault_run_parser)
     _add_vault_approval_wait_args(vault_run_parser)
+    _add_vault_topic_arg(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
 
@@ -17970,6 +18001,7 @@ def build_parser(*, account_browser: bool = False):
     vault_fetch_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_grant_id_arg(vault_fetch_parser)
     _add_vault_approval_wait_args(vault_fetch_parser)
+    _add_vault_topic_arg(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
     vault_access_parser = vault_subparsers.add_parser(
@@ -17994,6 +18026,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="Don't auto-resume this Session when the request resolves (you'll re-check it yourself)",
     )
+    _add_vault_topic_arg(vault_access_parser)
     _add_json_noop(vault_access_parser)
 
     vault_sign_parser = vault_subparsers.add_parser(
@@ -18054,6 +18087,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="No auto-resume; use 'vault await'",
     )
+    _add_vault_topic_arg(vault_sign_parser)
     _add_json_noop(vault_sign_parser)
 
     vault_await_parser = vault_subparsers.add_parser(
@@ -18147,6 +18181,7 @@ def build_parser(*, account_browser: bool = False):
     _add_vault_grant_id_arg(vault_totp_parser)
     vault_totp_parser.add_argument("--approval-wait", type=float, default=None, metavar="SECS", help="Seconds to wait for approval if required")
     vault_totp_parser.add_argument("--no-approval-wait", action="store_true", help="Return approval_required immediately instead of waiting")
+    _add_vault_topic_arg(vault_totp_parser)
     _add_json_noop(vault_totp_parser)
 
     vault_key_parser = vault_subparsers.add_parser(
@@ -18223,6 +18258,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="Don't auto-resume this Session when the secret is provided (you'll re-check it yourself)",
     )
+    _add_vault_topic_arg(vault_request_parser)
     _add_json_noop(vault_request_parser)
 
     show_parser = subparsers.add_parser(

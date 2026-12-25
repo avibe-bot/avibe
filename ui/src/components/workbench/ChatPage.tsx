@@ -434,7 +434,7 @@ export const ChatPage: React.FC = () => {
   const writable = canChat && !readOnly;
   // A partner is one person with many rooms: its main chat, and its topics. A conversation with it is the
   // same in each, by the same code. A topic only differs as a room: it has a title of its own, can be moved
-  // and archived, and has no Show Page or cards yet.
+  // and archived, and has no Show Page yet.
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
@@ -4983,8 +4983,8 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped, and given its model, by who manages it.
-  const canStop = writable && offlineSessionId !== sessionId && working && !(isBotTarget && !canManageBots);
+  // A partner is stopped, and given its model, by who manages it. A topic is known as one before the list of partners is.
+  const canStop = writable && offlineSessionId !== sessionId && working && !((isBotTarget || partnerTopic) && !canManageBots);
   const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot));
   const composeActions = useMemo(
     () =>
@@ -5371,7 +5371,7 @@ export const ChatPage: React.FC = () => {
           enabled={bannerEnabled === true && details.backgroundTasks}
           inBotConversation={botConversation}
         />
-        {writable && !partnerTopic && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
+        {writable && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
         {/* Archive reclaims all unsent input (queued rows, pending rows, draft),
             so an archived chat loads with an empty queue. A stale tab can still be
             holding pre-archive rows, and every button here writes: Send now POSTs

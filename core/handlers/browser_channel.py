@@ -27,7 +27,9 @@ from storage import browser_handover as store, device_channel_registry as regist
 from storage import browser_handover_grants as grants, browser_handover_receipts as receipts, message_deliveries as deliveries
 from storage.models import browser_account_links, message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
-from vibe.authorization import AuthorizationContext
+from storage.resource_access_service import resolve_resource_access_context
+from storage.rooms import card_topic
+from vibe.authorization import AuthorizationContext, instance_owner_context
 from vibe.remote_access import accepted_link_account_context
 
 REQUEST_TTL = 5 * 60
@@ -413,9 +415,9 @@ class BrowserChannel:
                 return {"type": "hold.ended"}
             return self._clear_ended_grant(connection, row, as_reply=True)
 
-    async def chat_handovers(self, caller: CallerContext) -> list[dict]:
+    async def chat_handovers(self, caller: CallerContext, room: str | None = None) -> list[dict]:
         async with self._lock:
-            rows = await asyncio.to_thread(_chat_grants, caller, generation=self.generation)
+            rows = await asyncio.to_thread(_chat_grants, caller, room, generation=self.generation)
             return [
                 {"hold_id": row["id"], "online": self._chat_browser_online(row),
                  "waiting_for_user": row["wait_started_at"] is not None}
@@ -471,7 +473,7 @@ class BrowserChannel:
         self._send(connection, {"type": "hold.ended", "hold_id": event.hold_id, "reason": event.reason})
         connection.account_changed.set()
 
-    async def create(self, caller: CallerContext, device_id: str) -> dict:
+    async def create(self, caller: CallerContext, device_id: str, topic: str | None = None) -> dict:
         chain = _chain(caller)
         connection = self._by_device.get(device_id)
         if connection is None or connection.closed.is_set():
@@ -487,7 +489,8 @@ class BrowserChannel:
             request_id = "bhreq_" + secrets.token_hex(16)
             values = dict(id=request_id, connection_id=connection.id, device_id=device_id,
                           account_id=connection.admission.link.account_id, session_id=caller.session_id,
-                          run_chain_id=chain, target=secrets.token_hex(16), expires_at=int(time.time()) + REQUEST_TTL)
+                          run_chain_id=chain, target=secrets.token_hex(16), expires_at=int(time.time()) + REQUEST_TTL,
+                          topic_id=topic)
             await self._write_operation(_store_offer, connection.admission, caller, values, admission=connection.admission)
             self.holds.register_handover(request_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             self._pending.setdefault((caller.session_id, chain), set()).add(request_id)
@@ -998,10 +1001,10 @@ def _require_grant_subject(db, caller, row, generation):
         raise MobileError("account_changed", 403)
 
 
-def _chat_grants(caller, *, generation):
+def _chat_grants(caller, room, *, generation):
     with devices._preflight_read() as db:
         visible = []
-        for row in grants.active_for_session(db, caller.session_id):
+        for row in grants.active_for_session(db, caller.session_id, room):
             try:
                 _require_grant_subject(db, caller, row, generation)
             except MobileError:
@@ -1129,6 +1132,7 @@ def _accept_grant(db, request, admission, click, now):
         "pairing_epoch": admission.owner.pairing_epoch, "key_fingerprint": account.key_fingerprint,
         "nonce_digest": nonce_digest, "session_id": hold.session_id,
         "root_turn_id": hold.root_run_chain_id, "owner_turn_id": hold.root_run_chain_id,
+        "topic_id": request["topic_id"],
     })
     return hold
 
@@ -1348,8 +1352,14 @@ def _store_offer(admission, caller, values, *, decision, scope):
         _require_offer_account(admission, caller, config.remote_access.vibe_cloud.instance_kind)
         if not _active_session(db, caller.session_id):
             raise MobileError("target_changed", 409)
+        topic = values["topic_id"]
+        # On whose behalf the partner asks: a topic he may not see is answered like one that is not there.
+        reader = resolve_resource_access_context(caller.resource_user_context or {}) if caller.is_remote else instance_owner_context()
+        if topic is not None and card_topic(db, reader, caller.session_id, topic) is None:
+            raise MobileError("room_not_found", 404)
         name = admission.owner.instance_name or admission.owner.instance
-        store.create(db, {**values, "instance_name": name, "chat_title": _chat_title(db, admission, config, caller.session_id)})
+        store.create(db, {**values, "instance_name": name,
+                          "chat_title": _chat_title(db, admission, config, topic or caller.session_id)})
 
 
 def _require_offer_account(admission, caller, instance_kind):
@@ -1375,7 +1385,9 @@ def _offer_frame(connection, request_id, *, generation):
             return None
         frame = {"type": "handover.offer", "request_id": request_id, "target": request["target"],
                  "expires_at": request["expires_at"], "instance_name": request["instance_name"]}
-        if request["chat_title"] is not None and _chat_title(db, connection.admission, config, request["session_id"]) is not None:
+        if request["chat_title"] is not None and _chat_title(
+            db, connection.admission, config, request["topic_id"] or request["session_id"],
+        ) is not None:
             frame["chat_title"] = request["chat_title"]
         return frame
 

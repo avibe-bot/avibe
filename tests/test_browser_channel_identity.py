@@ -1148,7 +1148,7 @@ def account_socket(link_assertion, monkeypatch):
     state = SimpleNamespace(
         outcome=None, calls=[], authorization_reads=0, refresh_gate=None, refresh_started=threading.Event(),
         device_request=remote_access._device_json_request, refresh_request=None, live_turns=set(),
-        instance_role="member", ticket_envelopes=[],
+        instance_role="member", access_source=None, ticket_envelopes=[],
     )
 
     def authority(config, method, suffix, body, *, timeout):
@@ -1174,7 +1174,7 @@ def account_socket(link_assertion, monkeypatch):
         return {
             **body, "instance_kind": cloud.instance_kind, "vibe_instance_id": cloud.instance_id,
             "email": "linked@example.test", "vibe_instance_role": state.instance_role,
-            "vibe_instance_access_source": "organization_group" if organization else "email",
+            "vibe_instance_access_source": state.access_source or ("organization_group" if organization else "email"),
             "vibe_authorization_revision": 4, **organization,
         }
 
@@ -3446,7 +3446,7 @@ def test_concurrent_writers_grant_a_device_to_only_one_request(account_socket):
     ready = threading.Barrier(2)
 
     def accept(request_id):
-        request = {"id": request_id, "session_id": "fixture-chat", "run_chain_id": request_id}
+        request = {"id": request_id, "session_id": "fixture-chat", "run_chain_id": request_id, "topic_id": None}
         click = browser_channel.Click(request_id, "fixture-target", "accept", _RECOVERY_NONCE)
         ready.wait(timeout=3)
         with settings_writer() as db:
@@ -3548,6 +3548,85 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
         assert _recover(peer, hold_id=hold_id) == {
             "type": "hold.recovery", "code": "ended", "hold_id": hold_id, "reason": "round_finished",
         }
+
+
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_a_handover_is_shown_in_the_topic_its_partner_named(account_socket, monkeypatch, role):
+    from core.bots import BotService
+    from core.vibe_agents import VibeAgentStore
+    from storage import topic_list_setting
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, metadata_with_resource_user_context
+    from vibe.authorization import AuthorizationContext
+
+    state = account_socket
+    agents = VibeAgentStore()
+    agents.ensure_builtin_default_agents([])
+    with BotService(agents) as bots:
+        bots.ensure_main_bot()
+        other = bots.create_bot(display_name="Research", handle="research")
+        with settings_writer() as db:
+            topic_list_setting.update_settings(db, {"enabled": True})
+            topic, foreign = (workbench_sessions_service.create_partner_topic(
+                db, agent_id=bot.agent.id, title="Private matter", project_id=None, opened_from=None,
+            ) for bot in (next(bot for bot in bots.list_bots() if bot.handle == "main"), other))
+    agents.close()
+    who = AuthorizationContext(
+        instance_role=role, subject=state.claims["sub"], instance_id=state.claims["instance_id"], is_remote=True,
+        instance_access_source="owner" if role == "owner" else "email",
+    )
+    snapshot = metadata_with_resource_user_context({}, who)[RESOURCE_USER_CONTEXT_METADATA_KEY]
+    caller = replace(_account_caller(state, session_id="ses_main"), resource_user_context=snapshot)
+
+    def authenticated():
+        ui_server.g.remote_session_identity = {"_device_binding": remote_access.device_binding(V2Config.load())}
+        return who
+
+    monkeypatch.setattr(ui_server, "_request_authorization_context", authenticated)
+    state.instance_role, state.access_source = who.instance_role, who.instance_access_source
+    accept_instance_account(state.claims["instance_id"], who.subject, role,
+                            kind=V2Config.load().remote_access.vibe_cloud.instance_kind)
+
+    def ask(named=None):
+        async def offer():
+            device_id, = state.service._by_device
+            return await state.service.create(caller, device_id, named)
+
+        return state.client.portal.call(offer)
+
+    def shown(room):
+        answer = state.client.get(f"/api/sessions/{room}/browser-handovers")
+        return [row["hold_id"] for row in answer.json()["handovers"]] if answer.status_code == 200 else answer.status_code
+
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        credential = _encoded(bytes(range(32)))
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        # A topic that is not there, one of another partner, and for who may not see it also this one: one answer.
+        for named in ("top0000000000", foreign, *([topic] if role == "member" else [])):
+            with pytest.raises(MobileError, match="room_not_found"):
+                ask(named)
+        ask(topic if role == "owner" else None)
+        offer = client.receive()
+        assert (offer.get("chat_title") == "Private matter") == (role == "owner")
+        hold_id = _click_offer(client, offer)["hold_id"]
+    _production_decision_for_ipc(monkeypatch, state)
+    if role == "owner":
+        assert (shown(topic), shown("ses_main"), shown(foreign)) == ([hold_id], [], [])
+        # Put away, the topic leaves the card to the main chat. Whose tab it is never changed.
+        with settings_writer() as db:
+            db.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(status="archived"))
+        assert (shown(topic), shown("ses_main")) == ([], [hold_id])
+    else:
+        assert (shown("ses_main"), shown(topic)) == ([hold_id], 404)
+        # Also a tab lent while he was the Owner stays where he finds it.
+        with settings_writer() as db:
+            db.execute(browser_channel.grants.grants.update().values(topic_id=topic))
+        assert shown("ses_main") == [hold_id]
+    headers = {"X-Vibe-CSRF-Token": state.client.get("/api/csrf-token").json()["csrf_token"], "Origin": "https://127.0.0.1"}
+    taken = state.client.post(f"/api/sessions/ses_main/browser-handovers/{hold_id}/take-back", headers=headers)
+    assert taken.status_code == 200 and shown("ses_main") == []
 
 
 def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_socket, monkeypatch):

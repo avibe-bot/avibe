@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
-from storage.models import message_deliveries
+from storage.models import agent_sessions, message_deliveries
 
 TOPIC_INPUT = "topic:"
 
@@ -48,6 +48,29 @@ def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None
     if not row or not row[1]:
         return None
     return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+
+
+def open_topic(conn: Connection, person: str | None, topic: object) -> str | None:
+    """A topic of this partner that stands in the list: its own, neither it nor its Project put away, topics on."""
+    from storage import project_access_service, topic_list_setting
+
+    if not is_partner_topic(topic) or not topic_list_setting.enabled(conn) or person_of(conn, topic) != person:
+        return None
+    project = project_access_service.get_session_project_id(conn, topic)
+    if project and not project_access_service.is_active_project(conn, project):
+        return None
+    return conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == topic, agent_sessions.c.status == "active"))
+
+
+def card_topic(conn: Connection, reader, person: str | None, topic: object) -> str | None:
+    """Where a card stands when its partner named a topic, for ``reader``: who asks for it, or who looks at it.
+
+    None is one answer for a topic that is not there and one he may not see. For showing only: what the card
+    asks for, grants or wakes stays with the person's Session.
+    """
+    from storage import project_access_service
+
+    return open_topic(conn, person, topic) if topic and project_access_service.can_read_partner_topic(conn, reader) else None
 
 
 def queue_of(conn: Connection, room: str) -> str | None:

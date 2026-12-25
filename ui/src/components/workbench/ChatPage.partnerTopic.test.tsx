@@ -45,6 +45,7 @@ const mocks = vi.hoisted(() => ({
   insertTarget: undefined as unknown,
   canManageBots: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
+  vaultRequests: {} as Record<string, unknown[]>,
   askInNew: null as null | ((text: string) => void),
   capabilities: {
     can_chat: true,
@@ -133,7 +134,7 @@ vi.mock('../../lib/useFileDrop', () => ({
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
-  usePendingVaultRequests: () => ({ requests: [], refresh: vi.fn() }),
+  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: vi.fn() }),
 }));
 
 // The session actions menu lists what the page says is writable.
@@ -309,6 +310,8 @@ afterEach(async () => {
   mocks.bot = null;
   mocks.canManageBots = true;
   mocks.partnerStatus = {};
+  mocks.vaultRequests = {};
+  mocks.capabilities.can_use_vault_secrets = false;
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
 });
@@ -341,10 +344,14 @@ describe('a topic with a partner', () => {
     cleanup();
 
     mocks.canManageBots = false;
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    await screen.findByText('I looked.');
-    openMenu();
-    expect(screen.queryByText('chat.stopNow')).toBeNull();
+    for (const listed of [cso, null]) {  // Also while the list of partners is still being read.
+      mocks.bot = listed;
+      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+      await screen.findByText('I looked.');
+      openMenu();
+      expect(screen.queryByText('chat.stopNow')).toBeNull();
+      cleanup();
+    }
   });
 
   it('names the partner and offers its model to who manages it, also while it works', async () => {
@@ -356,8 +363,6 @@ describe('a topic with a partner', () => {
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.getByTestId('route-picker')).toBeTruthy();
     expect(screen.queryByTestId('show-page-launch')).toBeNull();
-    // Nothing asks this chat for the browser it does not drive.
-    expect(mocks.apiFetch.mock.calls.filter(([url]) => String(url).includes('browser-handovers'))).toEqual([]);
   });
 
   it('shows what he sends in the transcript at once while the partner works, never in a queue', async () => {
@@ -432,6 +437,22 @@ describe('a topic with a partner', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.resetConfirmAction' })); });
     expect(mocks.apiFetch.mock.calls.some(([url]) => url === `/api/sessions/${TOPIC}/reset`)).toBe(true);
     await waitFor(() => expect(document.querySelector('[data-conversation-reset]')).toBeTruthy());
+  });
+
+  it('shows what the partner asked for here: an approval, and a browser tab it holds', async () => {
+    mocks.capabilities.can_use_vault_secrets = true;
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    mocks.vaultRequests = { [TOPIC]: [{
+      id: 'vreq_1', request_type: 'access', secret_name: 'GITHUB_TOKEN', status: 'pending', requester: { session_id: 'ses_cso' },
+      card: { request_type: 'access', secret_names: ['GITHUB_TOKEN'] }, session: { id: TOPIC },
+    }] };
+    mocks.apiFetch.mockImplementation((url: string) => (url === `/api/sessions/${TOPIC}/browser-handovers`
+      ? Promise.resolve(new Response(JSON.stringify({ handovers: [{ hold_id: 'h1', online: true, waiting_for_user: false }] }), { status: 200 }))
+      : new Promise(() => {})));
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(await screen.findByText('chat.browserHandover.online')).toBeTruthy();
+    await waitFor(() => expect(document.querySelector('[data-request-id="vreq_1"]')).toBeTruthy());
   });
 
   it('says in one quiet line that the partner went back and forgot what follows a restore point', async () => {
