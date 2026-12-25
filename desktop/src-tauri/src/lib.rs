@@ -131,6 +131,7 @@ const ACTIVITY_BOOTSTRAP: u8 = 1;
 const ACTIVITY_MONITOR: u8 = 2;
 const ACTIVITY_STOP: u8 = 4;
 const ACTIVITY_ROLLBACK_WAIT: u8 = 5;
+const ACTIVITY_ROLLBACK_RESTART: u8 = 6;
 
 const TRAY_ID: &str = "avibe-runtime";
 const OPEN_MENU_ID: &str = "open-avibe";
@@ -457,8 +458,6 @@ struct Shell {
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
     exit_cleanup_started: AtomicBool,
-    restart_started: AtomicBool,
-    restart_in_progress: AtomicBool,
     bootstrap_url: Arc<Mutex<Option<Url>>>,
 }
 
@@ -475,8 +474,6 @@ impl Shell {
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
             exit_cleanup_started: AtomicBool::new(false),
-            restart_started: AtomicBool::new(false),
-            restart_in_progress: AtomicBool::new(false),
             bootstrap_url: Arc::new(Mutex::new(None)),
         }
     }
@@ -1134,15 +1131,11 @@ fn exit_shell(app: &AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             shutdown_computer_use(&app).await;
-            if !should_suppress_exit_for_restart(&app.state::<Shell>().restart_started) {
-                app.exit(0);
-            }
+            app.exit(0);
         });
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64"))))]
-    if !should_suppress_exit_for_restart(&app.state::<Shell>().restart_started) {
-        app.exit(0);
-    }
+    app.exit(0);
 }
 
 fn exit_shell_with_code(app: &AppHandle, code: i32) {
@@ -1161,30 +1154,13 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
     !started.swap(true, Ordering::SeqCst)
 }
 
-fn should_suppress_exit_for_restart(restart_started: &AtomicBool) -> bool {
-    restart_started.load(Ordering::SeqCst)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn claim_macos_restart_flags(
-    restart_started: &AtomicBool,
-    restart_in_progress: &AtomicBool,
-    exit_cleanup_started: &AtomicBool,
-) -> bool {
-    if restart_started.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    restart_in_progress.store(true, Ordering::SeqCst);
-    let _ = exit_cleanup_started.swap(true, Ordering::SeqCst);
-    true
+fn should_exit_immediately_on_quit(activity: u8, quit: bool) -> bool {
+    quit && activity == ACTIVITY_ROLLBACK_RESTART
 }
 
 pub(crate) fn is_exiting(app: &AppHandle) -> bool {
-    app.try_state::<Shell>().is_some_and(|s| {
-        s.exit_authorized.load(Ordering::SeqCst)
-            || s.exit_cleanup_started.load(Ordering::SeqCst)
-            || s.restart_started.load(Ordering::SeqCst)
-    })
+    app.try_state::<Shell>()
+        .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
 }
 
 /// Everything the shell does before it ends, however the end is carried out.
@@ -1202,146 +1178,233 @@ pub(crate) async fn shutdown_computer_use(app: &AppHandle) {
     }
 }
 
-/// Upper bound for waiting on Computer Use teardown before relaunching after a
-/// macOS self-update or rollback swap.
-#[cfg(any(target_os = "macos", test))]
-const MACOS_RESTART_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
-
 #[cfg(target_os = "macos")]
-const MACOS_RESTART_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
-
-#[cfg(any(target_os = "macos", test))]
-async fn run_macos_restart_steps<ShutdownFut, RelaunchFut>(
-    shutdown_limit: Duration,
-    shutdown: impl FnOnce() -> ShutdownFut,
-    on_shutdown_timeout: impl FnOnce(),
-    release_single_instance: impl FnOnce(),
-    relaunch: impl FnOnce() -> RelaunchFut,
-    on_relaunch_failed: impl FnOnce(&str, Box<dyn FnOnce() + Send>),
-    finish_exit: impl FnOnce() + Send + 'static,
-) where
-    ShutdownFut: std::future::Future<Output = ()>,
-    RelaunchFut: std::future::Future<Output = Result<(), &'static str>>,
-{
-    if tokio::time::timeout(shutdown_limit, shutdown()).await.is_err() {
-        on_shutdown_timeout();
+pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
+    if !claim_exit_cleanup(&app) {
+        return;
     }
-    release_single_instance();
-    match relaunch().await {
-        Ok(()) => finish_exit(),
-        Err(reason) => on_relaunch_failed(reason, Box::new(finish_exit)),
-    }
+    authorize_exit(&app);
+    tauri::async_runtime::spawn(async move {
+        shutdown_computer_use(&app).await;
+        app.restart();
+    });
 }
 
-/// Releases single-instance ownership before spawning a replacement app.
-///
-/// Unregistering `"single-instance"` BEFORE removing the socket guarantees
-/// that this process's later `RunEvent::Exit` cannot delete a successor's
-/// (or gap interloper's) live socket.
+/// Upper bound for waiting on Computer Use teardown before relaunching after a
+/// macOS rollback swap.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ROLLBACK_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const MACOS_ROLLBACK_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+
+/// Matches `tauri-plugin-single-instance` 2.5.3 on macOS (`/tmp/<id>_si.sock`).
+#[cfg(any(target_os = "macos", test))]
+fn single_instance_socket_path(identifier: &str) -> std::path::PathBuf {
+    let sanitized = identifier.replace(['.', '-'], "_");
+    std::path::PathBuf::from(format!("/tmp/{sanitized}_si.sock"))
+}
+
+/// Live connect check (not path existence): a crashed process leaves a stale
+/// socket file on disk, whereas a live successor accepts the connection.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn successor_holds_single_instance(socket_path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+}
+
+/// Releases single-instance ownership before spawning the restored app after
+/// rollback. Unregistering `"single-instance"` BEFORE removing the socket
+/// guarantees our own later `RunEvent::Exit` cannot delete the successor's socket.
 #[cfg(target_os = "macos")]
 fn release_single_instance_for_restart<R: Runtime>(app: &AppHandle<R>) {
     app.remove_plugin("single-instance");
     tauri_plugin_single_instance::destroy(app);
 }
 
-#[cfg(target_os = "macos")]
-fn finish_macos_restart_exit(app: &AppHandle) {
-    if let Some(shell) = app.try_state::<Shell>() {
-        shell.restart_in_progress.store(false, Ordering::SeqCst);
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackRestartOutcome {
+    Opened {
+        elapsed_ms: u64,
+    },
+    SuccessorDetected {
+        open_outcome: update_install::MacosOpenOutcome,
+        elapsed_ms: u64,
+    },
+    Failed {
+        reason: &'static str,
+        elapsed_ms: u64,
+    },
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn run_rollback_restart_steps<ShutdownFut, OpenFut>(
+    shutdown_limit: Duration,
+    shutdown: impl FnOnce() -> ShutdownFut,
+    release_single_instance: impl FnOnce(),
+    open_bundle: impl FnOnce() -> OpenFut,
+    successor_taken: impl FnOnce() -> bool,
+) -> (bool, RollbackRestartOutcome)
+where
+    ShutdownFut: std::future::Future<Output = ()>,
+    OpenFut: std::future::Future<Output = update_install::OpenAttempt>,
+{
+    let shutdown_timed_out = tokio::time::timeout(shutdown_limit, shutdown()).await.is_err();
+    release_single_instance();
+    let attempt = open_bundle().await;
+    let outcome = match attempt.outcome {
+        update_install::MacosOpenOutcome::Succeeded => RollbackRestartOutcome::Opened {
+            elapsed_ms: attempt.elapsed_ms,
+        },
+        other if successor_taken() => RollbackRestartOutcome::SuccessorDetected {
+            open_outcome: other,
+            elapsed_ms: attempt.elapsed_ms,
+        },
+        update_install::MacosOpenOutcome::TimedOut => RollbackRestartOutcome::Failed {
+            reason: "open_timed_out",
+            elapsed_ms: attempt.elapsed_ms,
+        },
+        update_install::MacosOpenOutcome::Failed => RollbackRestartOutcome::Failed {
+            reason: "open_failed",
+            elapsed_ms: attempt.elapsed_ms,
+        },
+    };
+    (shutdown_timed_out, outcome)
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn wait_for_late_successor(
+    poll_interval: Duration,
+    mut successor_taken: impl FnMut() -> bool,
+    on_detected: impl FnOnce(),
+) {
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        if successor_taken() {
+            on_detected();
+            return;
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn finish_rollback_restart_exit(app: &AppHandle) {
     app.exit(0);
-    // Safety net: if tao's event loop does not unwind promptly after
-    // single-instance and computer-use cleanup already finished, exit cleanly
-    // instead of leaving an unresponsive zombie behind.
     std::thread::spawn(|| {
-        std::thread::sleep(MACOS_RESTART_EXIT_WATCHDOG);
+        std::thread::sleep(MACOS_ROLLBACK_EXIT_WATCHDOG);
         std::process::exit(0);
     });
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
-    let bundle = update_install::take_swapped_macos_bundle().or_else(|| update_install::current_macos_bundle().ok());
-    restart_after_computer_use_shutdown_for_bundle(app, bundle);
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn restart_after_computer_use_shutdown_for_bundle(app: AppHandle, bundle: Option<std::path::PathBuf>) {
-    {
-        let shell = app.state::<Shell>();
-        if !claim_macos_restart_flags(
-            &shell.restart_started,
-            &shell.restart_in_progress,
-            &shell.exit_cleanup_started,
-        ) {
-            return;
-        }
+pub(crate) fn restart_after_rollback(app: AppHandle, bundle: std::path::PathBuf) {
+    if !claim_exit_cleanup(&app) {
+        return;
     }
+    app.state::<Shell>()
+        .activity
+        .store(ACTIVITY_ROLLBACK_RESTART, Ordering::SeqCst);
     authorize_exit(&app);
     tauri::async_runtime::spawn(async move {
         let shutdown_app = app.clone();
-        let timeout_app = app.clone();
         let release_app = app.clone();
-        let failed_app = app.clone();
-        let exit_app = app.clone();
-        run_macos_restart_steps(
-            MACOS_RESTART_SHUTDOWN_LIMIT,
+        let sock = single_instance_socket_path(&app.config().identifier);
+        let sock_check = sock.clone();
+        let (shutdown_timed_out, outcome) = run_rollback_restart_steps(
+            MACOS_ROLLBACK_SHUTDOWN_LIMIT,
             move || async move {
                 shutdown_computer_use(&shutdown_app).await;
             },
-            || {
-                if let Some(shell) = timeout_app.try_state::<Shell>() {
+            || release_single_instance_for_restart(&release_app),
+            || async move {
+                tokio::task::spawn_blocking(move || update_install::open_macos_bundle_for_rollback(&bundle))
+                    .await
+                    .unwrap_or(update_install::OpenAttempt {
+                        outcome: update_install::MacosOpenOutcome::Failed,
+                        elapsed_ms: 0,
+                    })
+            },
+            move || successor_holds_single_instance(&sock_check),
+        )
+        .await;
+        if shutdown_timed_out {
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.diagnostics.record(
+                    "update.restart_shutdown_timeout",
+                    &[("limit_s", MACOS_ROLLBACK_SHUTDOWN_LIMIT.as_secs().to_string())],
+                );
+            }
+        }
+        match outcome {
+            RollbackRestartOutcome::Opened { elapsed_ms } => {
+                if let Some(shell) = app.try_state::<Shell>() {
                     shell.diagnostics.record(
-                        "update.restart_shutdown_timeout",
-                        &[("limit_s", MACOS_RESTART_SHUTDOWN_LIMIT.as_secs().to_string())],
+                        "update.restart",
+                        &[("outcome", "opened".to_owned()), ("open_ms", elapsed_ms.to_string())],
                     );
                 }
-            },
-            || {
-                release_single_instance_for_restart(&release_app);
-            },
-            || async move {
-                let Some(bundle) = bundle else {
-                    return Err(update_install::MacosRelaunchError::MissingBundle.code());
-                };
-                match tokio::task::spawn_blocking(move || update_install::relaunch_macos_bundle(&bundle)).await {
-                    Ok(Ok(outcome)) => {
-                        if let Some(shell) = app.try_state::<Shell>() {
-                            shell
-                                .diagnostics
-                                .record("update.restart", &[("outcome", outcome.code().to_owned())]);
-                        }
-                        Ok(())
-                    }
-                    Ok(Err(error)) => {
-                        eprintln!("desktop restart failed: {error:?}");
-                        Err(error.code())
-                    }
-                    Err(_) => Err("relaunch_task_failed"),
+                finish_rollback_restart_exit(&app);
+            }
+            RollbackRestartOutcome::SuccessorDetected {
+                open_outcome,
+                elapsed_ms,
+            } => {
+                if let Some(shell) = app.try_state::<Shell>() {
+                    shell.diagnostics.record(
+                        "update.restart",
+                        &[
+                            ("outcome", "successor_detected".to_owned()),
+                            ("open_outcome", open_outcome.code().to_owned()),
+                            ("open_ms", elapsed_ms.to_string()),
+                        ],
+                    );
                 }
-            },
-            |reason, on_dismiss| {
-                if let Some(shell) = failed_app.try_state::<Shell>() {
-                    shell
-                        .diagnostics
-                        .record("update.restart_failed", &[("reason", reason.to_owned())]);
+                finish_rollback_restart_exit(&app);
+            }
+            RollbackRestartOutcome::Failed { reason, elapsed_ms } => {
+                if let Some(shell) = app.try_state::<Shell>() {
+                    shell.diagnostics.record(
+                        "update.restart_failed",
+                        &[("reason", reason.to_owned()), ("open_ms", elapsed_ms.to_string())],
+                    );
                 }
                 let catalog = native_catalog_for_locales(sys_locale::get_locales()).updater;
-                let on_dismiss = Mutex::new(Some(on_dismiss));
-                failed_app
-                    .dialog()
+                let exit_app = app.clone();
+                let finish: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        finish_rollback_restart_exit(&exit_app)
+                    }))));
+                let dialog_finish = finish.clone();
+                app.dialog()
                     .message(catalog.restart_failed)
                     .title(catalog.title)
                     .kind(MessageDialogKind::Error)
                     .show(move |_| {
-                        if let Some(done) = on_dismiss.lock().ok().and_then(|mut slot| slot.take()) {
+                        if let Some(done) = dialog_finish.lock().ok().and_then(|mut slot| slot.take()) {
                             done();
                         }
                     });
-            },
-            move || finish_macos_restart_exit(&exit_app),
-        )
-        .await;
+                let watch_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    wait_for_late_successor(
+                        Duration::from_millis(500),
+                        move || successor_holds_single_instance(&sock),
+                        move || {
+                            if let Some(shell) = watch_app.try_state::<Shell>() {
+                                shell.diagnostics.record(
+                                    "update.restart",
+                                    &[("outcome", "successor_detected_during_notice".to_owned())],
+                                );
+                            }
+                            if let Some(done) = finish.lock().ok().and_then(|mut slot| slot.take()) {
+                                done();
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+        }
     });
 }
 
@@ -1439,6 +1502,13 @@ fn carry_out_quit(app: &AppHandle, choice: QuitChoice) {
 
 fn request_runtime_lifecycle(app: AppHandle, quit: bool) {
     let shell = app.state::<Shell>();
+    if should_exit_immediately_on_quit(shell.activity.load(Ordering::SeqCst), quit) {
+        #[cfg(target_os = "macos")]
+        finish_rollback_restart_exit(&app);
+        #[cfg(not(target_os = "macos"))]
+        app.exit(0);
+        return;
+    }
     if !lifecycle_allows(shell.activity.load(Ordering::SeqCst), quit) {
         show_lifecycle_busy(&app);
         return;
@@ -3891,9 +3961,7 @@ pub fn run() {
                         if instance_client::replacing_window_exit(app, *code) {
                             api.prevent_exit();
                         } else if let Some(shell) = app.try_state::<Shell>() {
-                            if shell.restart_in_progress.load(Ordering::SeqCst) {
-                                api.prevent_exit();
-                            } else if !shell.exit_authorized.load(Ordering::SeqCst) {
+                            if !shell.exit_authorized.load(Ordering::SeqCst) {
                                 api.prevent_exit();
                                 request_runtime_lifecycle(app.clone(), true);
                             }
@@ -4378,62 +4446,32 @@ mod tests {
         assert!(!claim_exit_cleanup_flag(&started));
     }
 
-    #[test]
-    fn restart_proceeds_when_exit_cleanup_was_already_claimed_and_suppresses_racing_exit() {
-        let restart_started = AtomicBool::new(false);
-        let restart_in_progress = AtomicBool::new(false);
-        let exit_cleanup_started = AtomicBool::new(true);
-
-        assert!(!should_suppress_exit_for_restart(&restart_started));
-        assert!(
-            claim_macos_restart_flags(&restart_started, &restart_in_progress, &exit_cleanup_started),
-            "post-swap restart must proceed even if exit cleanup was already claimed"
-        );
-        assert!(restart_in_progress.load(Ordering::SeqCst));
-        assert!(should_suppress_exit_for_restart(&restart_started));
-        assert!(
-            !claim_macos_restart_flags(&restart_started, &restart_in_progress, &exit_cleanup_started),
-            "a second restart call must be deduplicated"
-        );
-    }
-
     #[tokio::test]
-    async fn bounded_restart_proceeds_when_computer_use_shutdown_hangs() {
-        assert!(MACOS_RESTART_SHUTDOWN_LIMIT >= Duration::from_secs(3));
-        let timed_out = Arc::new(AtomicBool::new(false));
+    async fn bounded_rollback_restart_proceeds_when_computer_use_shutdown_hangs() {
+        assert!(MACOS_ROLLBACK_SHUTDOWN_LIMIT >= Duration::from_secs(3));
         let released = Arc::new(AtomicBool::new(false));
-        let relaunched = Arc::new(AtomicBool::new(false));
-        let notified = Arc::new(AtomicBool::new(false));
-        let exited = Arc::new(AtomicBool::new(false));
-
-        let timed_out_c = timed_out.clone();
         let released_c = released.clone();
-        let relaunched_c = relaunched.clone();
-        let notified_c = notified.clone();
-        let exited_c = exited.clone();
-        run_macos_restart_steps(
+        let (timed_out, outcome) = run_rollback_restart_steps(
             Duration::from_millis(25),
             std::future::pending::<()>,
-            move || timed_out_c.store(true, Ordering::SeqCst),
             move || released_c.store(true, Ordering::SeqCst),
-            move || async move {
-                relaunched_c.store(true, Ordering::SeqCst);
-                Ok(())
+            || async {
+                update_install::OpenAttempt {
+                    outcome: update_install::MacosOpenOutcome::Succeeded,
+                    elapsed_ms: 42,
+                }
             },
-            move |_, _| notified_c.store(true, Ordering::SeqCst),
-            move || exited_c.store(true, Ordering::SeqCst),
+            || false,
         )
         .await;
 
-        assert!(timed_out.load(Ordering::SeqCst));
+        assert!(timed_out);
         assert!(released.load(Ordering::SeqCst));
-        assert!(relaunched.load(Ordering::SeqCst));
-        assert!(!notified.load(Ordering::SeqCst));
-        assert!(exited.load(Ordering::SeqCst));
+        assert_eq!(outcome, RollbackRestartOutcome::Opened { elapsed_ms: 42 });
     }
 
     #[tokio::test]
-    async fn restart_failure_notifies_user_before_exiting_and_has_localized_copy() {
+    async fn rollback_restart_ends_quietly_when_successor_took_single_instance_and_notifies_otherwise() {
         for locale in ["en-US", "zh-CN"] {
             let catalog = native_catalog_for_locales([locale.to_owned()]).updater;
             assert!(
@@ -4441,40 +4479,146 @@ mod tests {
                 "restart_failed copy missing for {locale}"
             );
         }
+        assert_eq!(
+            single_instance_socket_path("bot.avibe-desktop"),
+            std::path::PathBuf::from("/tmp/bot_avibe_desktop_si.sock")
+        );
 
-        let failed_reason = Arc::new(Mutex::new(None::<String>));
-        let pending_dismiss = Arc::new(Mutex::new(None::<Box<dyn FnOnce() + Send>>));
-        let exited = Arc::new(AtomicBool::new(false));
+        // When `open` times out (or errors) but a live successor already bound the socket,
+        // end quietly instead of showing a false reopen notice.
+        for open_outcome in [
+            update_install::MacosOpenOutcome::TimedOut,
+            update_install::MacosOpenOutcome::Failed,
+        ] {
+            let (timed_out, outcome) = run_rollback_restart_steps(
+                Duration::from_secs(1),
+                || async {},
+                || {},
+                || async move {
+                    update_install::OpenAttempt {
+                        outcome: open_outcome,
+                        elapsed_ms: 60_000,
+                    }
+                },
+                || true,
+            )
+            .await;
+            assert!(!timed_out);
+            assert_eq!(
+                outcome,
+                RollbackRestartOutcome::SuccessorDetected {
+                    open_outcome,
+                    elapsed_ms: 60_000,
+                }
+            );
+        }
 
-        let reason_c = failed_reason.clone();
-        let dismiss_c = pending_dismiss.clone();
-        let exited_c = exited.clone();
-        run_macos_restart_steps(
+        // When no successor holds the socket, surface the failure reason to show the notice.
+        let (_, failed_timeout) = run_rollback_restart_steps(
             Duration::from_secs(1),
             || async {},
             || {},
-            || {},
-            || async { Err("open_timed_out") },
-            move |reason, on_dismiss| {
-                *reason_c.lock().unwrap() = Some(reason.to_owned());
-                *dismiss_c.lock().unwrap() = Some(on_dismiss);
+            || async {
+                update_install::OpenAttempt {
+                    outcome: update_install::MacosOpenOutcome::TimedOut,
+                    elapsed_ms: 60_010,
+                }
             },
-            move || exited_c.store(true, Ordering::SeqCst),
+            || false,
         )
         .await;
-
-        assert_eq!(failed_reason.lock().unwrap().as_deref(), Some("open_timed_out"));
-        assert!(
-            !exited.load(Ordering::SeqCst),
-            "process must keep the reopen notice visible until dismissed"
+        assert_eq!(
+            failed_timeout,
+            RollbackRestartOutcome::Failed {
+                reason: "open_timed_out",
+                elapsed_ms: 60_010,
+            }
         );
-        let dismiss = pending_dismiss
-            .lock()
-            .unwrap()
-            .take()
-            .expect("failure notice must hold exit callback");
-        dismiss();
-        assert!(exited.load(Ordering::SeqCst));
+
+        let (_, failed_err) = run_rollback_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            || {},
+            || async {
+                update_install::OpenAttempt {
+                    outcome: update_install::MacosOpenOutcome::Failed,
+                    elapsed_ms: 15,
+                }
+            },
+            || false,
+        )
+        .await;
+        assert_eq!(
+            failed_err,
+            RollbackRestartOutcome::Failed {
+                reason: "open_failed",
+                elapsed_ms: 15,
+            }
+        );
+
+        // Late successor arriving while the notice stands triggers quiet exit.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let detected = Arc::new(AtomicBool::new(false));
+        let polls_c = polls.clone();
+        let detected_c = detected.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_late_successor(
+                Duration::from_millis(10),
+                move || polls_c.fetch_add(1, Ordering::SeqCst) >= 2,
+                move || detected_c.store(true, Ordering::SeqCst),
+            ),
+        )
+        .await
+        .expect("late successor watcher should fire");
+        assert!(detected.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successor_check_requires_live_listener_not_stale_socket_file() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("si.sock");
+        assert!(!successor_holds_single_instance(&sock));
+
+        let listener = UnixListener::bind(&sock).expect("bind live listener");
+        assert!(
+            successor_holds_single_instance(&sock),
+            "live listener must be detected via connect"
+        );
+        drop(listener);
+        assert!(sock.exists(), "dropped listener leaves stale socket file on disk");
+        assert!(
+            !successor_holds_single_instance(&sock),
+            "stale socket file from a crashed process must not count as a live successor"
+        );
+    }
+
+    #[test]
+    fn menu_quit_and_session_end_never_hang_while_rollback_notice_stands() {
+        // Menu/tray Quit exits immediately during ACTIVITY_ROLLBACK_RESTART, while
+        // ordinary update (ACTIVITY_MONITOR) and Stop Runtime (quit=false) stay untouched.
+        assert!(should_exit_immediately_on_quit(ACTIVITY_ROLLBACK_RESTART, true));
+        assert!(!should_exit_immediately_on_quit(ACTIVITY_ROLLBACK_RESTART, false));
+        for other in [
+            ACTIVITY_IDLE,
+            ACTIVITY_BOOTSTRAP,
+            ACTIVITY_MONITOR,
+            ACTIVITY_STOP,
+            ACTIVITY_ROLLBACK_WAIT,
+        ] {
+            assert!(!should_exit_immediately_on_quit(other, true));
+            assert!(!should_exit_immediately_on_quit(other, false));
+        }
+        assert!(!stop_is_available(true, ACTIVITY_ROLLBACK_RESTART));
+        assert!(!settings_is_available(ACTIVITY_ROLLBACK_RESTART, true));
+        assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(
+            ACTIVITY_ROLLBACK_RESTART
+        )));
+        #[cfg(feature = "bundled-runtime")]
+        assert!(!claim_runtime_removal(&AtomicU8::new(ACTIVITY_ROLLBACK_RESTART)));
     }
 
     #[cfg(target_os = "macos")]
@@ -4490,11 +4634,9 @@ mod tests {
             }
         }
 
-        // Unique test identifier so this test binds its own isolated socket under
-        // /tmp/bot_avibe_test_si_<pid>_<hex>_si.sock and never touches the shipped app's socket.
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let identifier = format!("bot.avibe.test.si.{}.{suffix}", std::process::id());
-        let sock = std::path::PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")));
+        let sock = single_instance_socket_path(&identifier);
         let _cleanup = SocketCleanup(sock.clone());
         let _ = std::fs::remove_file(&sock);
 
@@ -4504,8 +4646,6 @@ mod tests {
         )>();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
         let id_thread = identifier.clone();
-        // Build and run the real MockRuntime + real tauri-plugin-single-instance on one thread
-        // so closing the window delivers real RunEvent::Exit to every registered plugin.
         let app_thread = std::thread::spawn(move || {
             let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
             ctx.config_mut().identifier = id_thread;
@@ -4539,9 +4679,8 @@ mod tests {
             .expect("app_a should reach RunEvent::Ready")
             .expect("ready channel");
 
-        // Wait until real tauri-plugin-single-instance's listener binds the Unix socket.
         let bind_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !sock.exists() {
+        while !successor_holds_single_instance(&sock) {
             assert!(
                 std::time::Instant::now() < bind_deadline,
                 "real single-instance plugin did not bind {}",
@@ -4557,20 +4696,19 @@ mod tests {
         let handle_release = handle_a.clone();
         let sock_release = sock.clone();
         let sock_relaunch = sock.clone();
+        let sock_check = sock.clone();
         let interloper_slot = interloper_handle.clone();
         let c_forwarded_c = c_forwarded.clone();
-        let activity_exit = runtime_activity.clone();
 
-        run_macos_restart_steps(
+        let (shutdown_timed_out, outcome) = run_rollback_restart_steps(
             Duration::from_secs(1),
             || async {},
-            || panic!("shutdown should not time out"),
             move || {
                 // Exercise the REAL production single-instance release boundary.
                 release_single_instance_for_restart(&handle_release);
                 assert!(!sock_release.exists(), "production release must unlink old A's socket");
 
-                // Right in the gap before A spawns C, interloper B (second click or Start at Login)
+                // Right in the gap before A opens C, interloper B (second click or Start at Login)
                 // binds the same single-instance socket path.
                 let listener_b = UnixListener::bind(&sock_release).expect("interloper B binds socket in release gap");
                 *interloper_slot.lock().unwrap() = Some(std::thread::spawn(move || {
@@ -4590,17 +4728,18 @@ mod tests {
                 stream.write_all(b"c-from-restart").expect("write C launch payload");
                 drop(stream);
                 c_forwarded_c.store(true, Ordering::SeqCst);
-                Ok(())
+                update_install::OpenAttempt {
+                    outcome: update_install::MacosOpenOutcome::Succeeded,
+                    elapsed_ms: 10,
+                }
             },
-            |reason, _| panic!("restart unexpectedly failed: {reason}"),
-            move || {
-                // Trigger real RunEvent::Exit on A by closing its only window; the Runtime
-                // service stays untouched (never transitioned to ACTIVITY_STOP).
-                window_a.close().expect("close dummy window to trigger RunEvent::Exit");
-                assert_eq!(activity_exit.load(Ordering::SeqCst), ACTIVITY_MONITOR);
-            },
+            move || successor_holds_single_instance(&sock_check),
         )
         .await;
+
+        assert!(!shutdown_timed_out);
+        assert_eq!(outcome, RollbackRestartOutcome::Opened { elapsed_ms: 10 });
+        window_a.close().expect("close dummy window to trigger RunEvent::Exit");
 
         tokio::time::timeout(Duration::from_secs(5), exit_rx)
             .await
