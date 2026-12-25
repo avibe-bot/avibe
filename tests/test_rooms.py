@@ -57,6 +57,9 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
     assert shown(owner, here) == [('user', 'Zebrafink question'), ('result', 'Zebrafink answer')]
     assert end(engine, tid, text='Zebrafink closing remark')
     assert page(owner, here, 'bootstrap')['unread_count'] == 1
+    assert page(owner, here, 'messages/find?q=Zebrafink')['total'] == 2
+    assert owner('POST', f'/api/sessions/{here}/mark-read', payload={}).status_code == 200
+    assert page(owner, here, 'bootstrap')['unread_count'] == 0
     for sid in {PERSON, other} - {here}:
         assert shown(owner, sid) == []
     found = owner('GET', '/api/search/messages?q=Zebrafink').get_json()['sessions']
