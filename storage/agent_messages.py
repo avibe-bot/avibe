@@ -68,7 +68,7 @@ def reserve_number(conn: Connection) -> int:
     return number
 
 
-def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
+def enqueue_message_run(conn: Connection, values: dict[str, Any], *, admitted_at: str | None = None) -> int | None:
     """Replace the ordinary upsert inside enqueue_run's run_update_event_transaction.
 
     The caller has checked live authority and the pinned Agent. Only direct
@@ -92,7 +92,7 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     row = conn.execute(_INSERT, {
         "run_id": values["id"], "sender": sender, "receiver": values["session_id"],
         "wished": "next" if metadata.get("delivery_intent") == "queue" else "now",
-        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": values["created_at"],
+        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": admitted_at or values["created_at"],
     })
     if row.rowcount != 1:
         if answers is not None:
