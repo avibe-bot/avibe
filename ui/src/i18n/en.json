@@ -9009,7 +9009,7 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
+      "memberDoes": "Can start chats, manage this Avibe, and have Agents run commands on this computer. Any file you can open here, they can have an Agent open.",
       "reads": {
         "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
         "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
