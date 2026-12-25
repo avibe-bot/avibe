@@ -7296,6 +7296,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
+    "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"

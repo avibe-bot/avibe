@@ -1,7 +1,7 @@
 // How a piece of work ended without the answer he waits for: one quiet centred line with its time, where it
 // ended, the same for each. He pressed Stop; it ended without an answer (in a topic, where two of his
-// messages stayed open, one line says so for both); an error ended it after its last words. Every sentence
-// is made up.
+// messages stayed open, one line says so for both); an error ended it after its last words. An error in
+// the middle keeps what was written, and its notice, with Retry, opens with 「中断了」. Every sentence is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
@@ -56,6 +56,15 @@ const PHONE = { width: 390, height: 844, status: 'proposed' as const };
 const designFrames = frames([
   mainPhone('stopped-phone', '已停止', [mainRows[0], mainRows[1], asked, ending('turn_stopped')]),
   mainPhone('unanswered-phone', '结束了，没有回答', mainRows),
+  mainPhone('broken-phone', '连接断了，写了一半', [
+    mainRows[0], mainRows[1], asked,
+    botMessage('ses_main', 'm_half', 'agent', pick('清单有三项：版本说明、安全审查、', 'Three items: the release notes, the security review, '), 2),
+    {
+      ...botMessage('ses_main', 'm_broken', 'agent', pick('和模型的连接断了。', 'Connection to the model lost.'), 2),
+      type: 'notify',
+      metadata: { event: 'backend_failure', backend: 'vibey', failure_id: 'turn:demo_broken', turn_id: 'demo_broken' },
+    },
+  ]),
   mainPhone('failed-at-rest-phone', '说完这句就出错中断了', [
     mainRows[0], mainRows[1], asked,
     botMessage('ses_main', 'm_look', 'agent', pick('我先看一眼。', 'Let me look first.'), 3),

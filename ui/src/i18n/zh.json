@@ -7296,6 +7296,7 @@
       "attempting": "正在重试…"
     },
     "notifyLabel": "通知",
+    "brokeOffLabel": "中断了",
     "retryRequested": "已重试",
     "workspaceNotice": {
       "openSession": "打开会话"
