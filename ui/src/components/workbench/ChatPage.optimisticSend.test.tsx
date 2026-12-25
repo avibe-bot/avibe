@@ -796,6 +796,29 @@ describe('ChatPage optimistic send', () => {
     expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION);
   });
 
+  it('keeps a message the server holds until it can hand it over in the chat, says so when it lasts, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    // Shown once, and as a row of the chat: the queue strip draws none of its own.
+    const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
+    expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
+    expect(rows()).toHaveLength(1);
+    // Nothing works on it yet.
+    expect(mocks.composer!.busy).toBe(false);
+    await waitFor(() => expect(document.querySelector('[data-undelivered]')).toBeTruthy(), { timeout: 7_000 });
+    expect(rows()).toHaveLength(1);
+
+    // Handed over: the row it becomes takes its place, and the mark goes, also before the queue is read again.
+    act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
+    expect(document.querySelector('[data-undelivered]')).toBeNull();
+  }, 12_000);
+
   describe('the same words sent again after an answer', () => {
     const sentWith = async (answer: Response | Error, again = 'did it arrive?') => {
       await openChat();
