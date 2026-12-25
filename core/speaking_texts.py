@@ -16,10 +16,11 @@ T02_IM_REPLY_RULE = (
     "(visible to everyone in that room)."
 )
 
-#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` (v5 ``PURE-PLAIN``).
+#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, to the address in the first line of an input:\n"
+    "You speak only with `vibe send`, in any room, whenever you have something to say. "
+    "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
     "your words\n"
     "MSG_END\n"
