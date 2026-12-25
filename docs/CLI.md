@@ -176,6 +176,13 @@ entries separated by semicolons.
 says about itself. Like the other Bot commands, `vibe who` is available to the
 instance Owner.
 
+For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
+lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
+shows another Bot's writing address when open, and `vibe who --all` adds the
+friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
+friend on another Avibe to your user (at most 100 characters in one line), and
+`vibe who remove ADDRESS` takes back a friend request you proposed.
+
 ### Changes run in the service
 
 `vibe send`, `vibe inbox`, `vibe outbox`, `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
@@ -1195,7 +1202,9 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
-  spelling.
+  spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
+  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
   up to 30 days until the receiver reads its inbox without waking it (requires
@@ -1248,7 +1257,10 @@ vibe inbox read product/50414
   second `[No reply needed.]` line when sent with `--no-reply`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
-  its Session id (`ses_read`).
+  its Session id (`ses_read`). For a Bot with letters, incoming letters appear
+  in the same lists (including `blocked` for unread letters from a blocked
+  friend, and `*@harbor` filters) and are printed marked and every line quoted
+  in `vibe inbox read`.
 
 ### `vibe outbox`
 
@@ -1275,7 +1287,9 @@ vibe outbox withdraw product/50415
   back a message the receiver has not received yet and erases its stored text.
   Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
   whether the receiver already has it, it is being handed over now, or its
-  delivery is not certain.
+  delivery is not certain. For a Bot with letters, outgoing letters share the
+  same list (with an indented reason line under `not delivered` and
+  `not certain`), and can be withdrawn only until they leave this Avibe.
 
 ### `vibe agent run`
 
