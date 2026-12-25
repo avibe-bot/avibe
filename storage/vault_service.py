@@ -2149,6 +2149,14 @@ def _request_session_summary(conn: Connection, session_id: str | None) -> dict[s
     }
 
 
+def request_stands_in(conn: Connection, request_id: str, *, user_context: Any = None) -> str | None:
+    """Where the card of a partner's request stands, in the words of an address."""
+    row = _load_request_row(conn, request_id)
+    requester, _ = _request_json_payloads(row)
+    topic = requester.get("topic") if isinstance(requester, dict) else None
+    return rooms.card_stands_in(conn, resolve_resource_access_context(user_context), _request_session_id(row), topic)
+
+
 def _request_room(conn: Connection, session_id: str | None, topic: Any, user_context: Any) -> str | None:
     """Where a request's card stands: the topic its partner named, for who reads that topic, else its Session.
 

@@ -612,7 +612,11 @@ def _avault_cli_error(exc: Exception, message: str, *, code: str = "avault_faile
 
 
 def _print_task_error(exc: Exception, *, help_command: str | None = None) -> None:
-    print(_json_text(_task_error_payload(exc, help_command=help_command), stream=sys.stderr), file=sys.stderr)
+    payload = _task_error_payload(exc, help_command=help_command)
+    if payload["code"] == "approval_required" and "hint" not in payload and (asked := (payload.get("details") or {}).get("request_id")):
+        if stands := _card_stands(asked):
+            payload["hint"] = stands
+    print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
 
 
 def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> dict:
@@ -6387,29 +6391,62 @@ def _add_show_page_owner_arg(parser) -> None:
 
 
 def _add_vault_topic_arg(parser) -> None:
-    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...) instead of your main chat")
+    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...), not where the user spoke to you last")
 
 
-def _own_topic(conn, session_id: str | None, topic: str) -> str:
-    """Where the partner wants a card seen. A wrong topic is refused before anybody is asked."""
+def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]) -> dict[str, str]:
+    """The topic a partner's card stands in: the one it named, else the one its Owner spoke in last in this Turn.
+
+    ``caller`` is who runs the command. Another Session, or a person in a terminal, knows nothing of that Turn.
+    """
     from storage import rooms
     from storage.resource_access_service import resolve_resource_access_context
 
-    if rooms.card_topic(conn, resolve_resource_access_context(), session_id, topic) is None:
-        raise TaskCliError(f"{topic} is not an open topic of this Session", code="room_not_found")
-    return topic
+    reader = resolve_resource_access_context()
+    if not named:
+        own = session_id and caller.get("session_id") == session_id
+        topic = rooms.card_topic_unnamed(conn, reader, session_id, caller.get("message_id")) if own else None
+    elif (topic := rooms.card_topic(conn, reader, session_id, named)) is None:  # Before anybody is asked.
+        raise TaskCliError(f"{named} is not an open topic of this Session", code="room_not_found")
+    return {"topic": topic} if topic else {}
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
-    topic = (getattr(args, "topic", None) or "").strip()
-    if not topic:
+    from storage.agent_session_rows import is_bot_session_id
+
+    named = (getattr(args, "topic", None) or "").strip()
+    if not named and not is_bot_session_id(session_id):
         return {}
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
-            return {"topic": _own_topic(conn, session_id, topic)}
+            return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
+
+
+def _card_stands(request_id: str) -> str:
+    """Where the user finds the card, told to a partner. Empty where there is nothing to tell."""
+    from storage import vault_service
+
+    try:
+        engine = _open_vault_engine(read_only=True)
+        try:
+            with engine.connect() as conn:
+                return _stands_in(vault_service.request_stands_in(conn, request_id))
+        finally:
+            engine.dispose()
+    except Exception:  # The request stands. What goes wrong here never says otherwise.
+        logger.debug("could not look up where a vault card stands", exc_info=True)
+        return ""
+
+
+def _stands_in(room: object) -> str:
+    return f"The card stands in {room}." if room and isinstance(room, str) else ""
+
+
+def _and_where(request_id: str, message: str) -> str:
+    return f"{_card_stands(request_id)} {message}".strip()
 
 
 def _vault_cli_requester(args) -> dict:
@@ -7056,7 +7093,7 @@ def cmd_vault_remove(args):
         )
         _print_cli_payload(
             "vault_delete_request", request_id=request["id"], request=request,
-            message=f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}",
+            message=_and_where(request["id"], f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}"),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -7303,7 +7340,8 @@ def cmd_vault_access(args):
             "vault_access_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies it"),
+            message=_and_where(request["id"], _vault_request_followup_message(
+                args, request["id"], resolved_verb="approves or denies it")),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -9109,10 +9147,10 @@ def _approval_wait_timeout_hint(args, request_id: str, *, caller_env=None) -> st
     return f"Check the request later with: vibe vault await {request_id}"
 
 
-def _print_vault_approval_wait_notice(request_id: str, *, timeout: float, operation: str) -> None:
+def _print_vault_approval_wait_notice(request_id: str, *, timeout: float, operation: str, stands: str = "") -> None:
     print(
         f"Waiting for Vault approval in the browser for {operation} "
-        f"(request {request_id}, timeout {timeout:g}s)...",
+        f"(request {request_id}, timeout {timeout:g}s)... {stands}".rstrip(),
         file=sys.stderr,
         flush=True,
     )
@@ -9191,7 +9229,7 @@ def _wait_for_vault_delivery_approval(args, exc: TaskCliError, *, timeout: float
         except vault_service.ContinuationClaimedError:
             raise _vault_approval_handed_off_error(args, request_id, help_command=help_command)
         terminal = False
-        _print_vault_approval_wait_notice(request_id, timeout=timeout, operation=operation)
+        _print_vault_approval_wait_notice(request_id, timeout=timeout, operation=operation, stands=_card_stands(request_id))
         waited = _wait_for_vault_request(request_id, timeout=timeout, require_delivery_ready=True)
         if waited is None:
             try:
@@ -9307,6 +9345,8 @@ def cmd_vault_request(args):
             return 0
         wait_seconds = getattr(args, "wait", None)
         if wait_seconds:
+            if stands := _card_stands(req["id"]):
+                print(stands, file=sys.stderr, flush=True)
             waited = _wait_for_provision(req["id"], timeout=float(wait_seconds))
             if waited:
                 # The wait delivered a terminal outcome synchronously, so suppress the
@@ -9376,12 +9416,12 @@ def cmd_vault_request(args):
             secret_name=name,
             status="pending",
             request=req,
-            message=_vault_request_pending_message(
+            message=_and_where(req["id"], _vault_request_pending_message(
                 name,
                 req,
                 has_spec=bool(spec),
                 callback_enabled=not _vault_callback_disabled(args) and bool(_vault_cli_session_id(args)),
-            ),
+            )),
         )
         return 0
     except TaskCliError as exc:
@@ -9497,7 +9537,8 @@ def cmd_vault_sign(args):
             "vault_sign_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies the signature"),
+            message=_and_where(request["id"], _vault_request_followup_message(
+                args, request["id"], resolved_verb="approves or denies the signature")),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -9942,7 +9983,8 @@ def _vault_control_request(operation: str, arguments: dict, *, timeout: float) -
 def _wait_for_vault_fetch_approval(args, approval: dict) -> dict:
     from core.control_requests import ADMISSION_SECONDS
 
-    _print_vault_approval_wait_notice(approval["request_id"], timeout=approval["timeout"], operation="vault fetch")
+    _print_vault_approval_wait_notice(approval["request_id"], timeout=approval["timeout"], operation="vault fetch",
+                                      stands=_stands_in(approval.get("stands_in")))
     return _vault_control_request(
         "vault.fetch.await",
         {"request_id": approval["request_id"], "timeout": approval["timeout"],
@@ -9964,6 +10006,7 @@ def _fetch_replacement_approval(response: dict, *, prior_approval: dict) -> dict
         "auth": prior_approval["auth"],
         "request_id": request_id,
         "timeout": prior_approval["timeout"],
+        "stands_in": details.get("stands_in"),
     }
     if "provision_request_id" in prior_approval:
         replacement["provision_request_id"] = prior_approval["provision_request_id"]
@@ -10011,7 +10054,9 @@ def cmd_vault_fetch(args):
         and response["execution"] == "not_executed"
         and response["payload"].get("code") == "approval_required"
     ):
-        waited_replacement = bool((response["payload"].get("details") or {}).get("replacement"))
+        details = response["payload"].get("details") or {}
+        waited_replacement = bool(details.get("replacement"))
+        approval["stands_in"] = details.get("stands_in")
         while approval is not None:
             response = _wait_for_vault_fetch_approval(args, approval)
             if not (

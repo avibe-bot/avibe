@@ -883,6 +883,8 @@ vibe topic restore topk7m2x9qf4c
 - `archive` 把话题移出列表并保留消息；`restore` 把它放回来。伙伴往已归档的话题里写消息，或在消息里链接到它时，
   命令会说明是谁在什么时候归档的。
 - 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
+- 伙伴请求密钥、审批或浏览器标签页时，卡片出现在用户在当前 Turn 里最后对它说话的地方；用户没有说话时在主聊天。
+  在 `vibe vault` 命令或 `vibe device tab request` 上加 `--topic ADDRESS` 可指定它的另一个话题。命令的回答会说明卡片在哪里。
 
 ### `vibe inbox`
 

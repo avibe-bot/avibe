@@ -28,7 +28,7 @@ from storage import browser_handover_grants as grants, browser_handover_receipts
 from storage.models import browser_account_links, message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
 from storage.resource_access_service import resolve_resource_access_context
-from storage.rooms import card_topic
+from storage.rooms import card_stands_in, card_topic, card_topic_unnamed
 from vibe.authorization import AuthorizationContext, instance_owner_context
 from vibe.remote_access import accepted_link_account_context
 
@@ -491,7 +491,8 @@ class BrowserChannel:
                           account_id=connection.admission.link.account_id, session_id=caller.session_id,
                           run_chain_id=chain, target=secrets.token_hex(16), expires_at=int(time.time()) + REQUEST_TTL,
                           topic_id=topic)
-            await self._write_operation(_store_offer, connection.admission, caller, values, admission=connection.admission)
+            stands_in = await self._write_operation(
+                _store_offer, connection.admission, caller, values, admission=connection.admission)
             self.holds.register_handover(request_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             self._pending.setdefault((caller.session_id, chain), set()).add(request_id)
             if connection.admission.account is not None:
@@ -501,7 +502,7 @@ class BrowserChannel:
                 await self._project_ended(connection)
             # Keep the queue free of titles. Check access again at frame delivery.
             self._send(connection, {"type": "handover.offer", "request_id": request_id})
-            return {"request_id": request_id, "expires_at": values["expires_at"]}
+            return {"request_id": request_id, "expires_at": values["expires_at"], **({"stands_in": stands_in} if stands_in else {})}
 
     async def offer_frame(self, connection: Connection, request_id: str) -> dict | None:
         if connection.authority_paused or connection.closed.is_set():
@@ -1355,11 +1356,14 @@ def _store_offer(admission, caller, values, *, decision, scope):
         topic = values["topic_id"]
         # On whose behalf the partner asks: a topic he may not see is answered like one that is not there.
         reader = resolve_resource_access_context(caller.resource_user_context or {}) if caller.is_remote else instance_owner_context()
-        if topic is not None and card_topic(db, reader, caller.session_id, topic) is None:
+        if topic is None:
+            topic = card_topic_unnamed(db, reader, caller.session_id, caller.message_id)
+        elif card_topic(db, reader, caller.session_id, topic) is None:
             raise MobileError("room_not_found", 404)
         name = admission.owner.instance_name or admission.owner.instance
-        store.create(db, {**values, "instance_name": name,
+        store.create(db, {**values, "topic_id": topic, "instance_name": name,
                           "chat_title": _chat_title(db, admission, config, topic or caller.session_id)})
+        return card_stands_in(db, reader, caller.session_id, topic)
 
 
 def _require_offer_account(admission, caller, instance_kind):

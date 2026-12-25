@@ -13,12 +13,13 @@ the only one a page ever sees.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
-from storage.models import agent_sessions, message_deliveries
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
 
@@ -63,7 +64,7 @@ def open_topic(conn: Connection, person: str | None, topic: object) -> str | Non
 
 
 def card_topic(conn: Connection, reader, person: str | None, topic: object) -> str | None:
-    """Where a card stands when its partner named a topic, for ``reader``: who asks for it, or who looks at it.
+    """The topic a card stands in, for ``reader``: who asks for it, or who looks at it.
 
     None is one answer for a topic that is not there and one he may not see. For showing only: what the card
     asks for, grants or wakes stays with the person's Session.
@@ -71,6 +72,53 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
     from storage import project_access_service
 
     return open_topic(conn, person, topic) if topic and project_access_service.can_read_partner_topic(conn, reader) else None
+
+
+def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str | None = None) -> str | None:
+    """The topic for a card whose partner named none: where its Owner spoke last in this Turn, so where he waits.
+
+    ``begun`` is the message the Turn of the command began with: a command in the background may outlive that Turn, and
+    another one may be running, which then has nothing to do with it. None is the main chat, also when the Owner did not
+    speak in the Turn at all, or it began in a chat app, whose message ids are not ours. A mark on a Show Page is
+    speaking too; what somebody else says in the main chat meanwhile does not move his card.
+    """
+    from core.show_session_events import SHOW_TRIGGER_KIND
+    from storage import project_access_service
+    from storage.message_deliveries import active_turn
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
+
+    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
+        return None
+    d, m = message_deliveries.c, messages.c
+    if begun:
+        turn = conn.scalar(select(d.turn_id).where(d.message_id == begun, d.session_id == person).limit(1))
+    else:  # Some backends do not say it.
+        turn = (active_turn(conn, person) or {}).get("id")
+    if not turn:
+        return None
+    said = conn.execute(
+        select(d.id, d.room_id, d.dedupe_key, m.metadata_json).join(messages, m.id == d.message_id)
+        .where(d.turn_id == turn, d.state == "accepted",
+               (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
+        .order_by(d.turn_position.desc())
+    ).mappings().all()
+    for row in said:
+        said_by = json.loads(row["metadata_json"] or "{}")
+        # Without a snapshot it was said at this machine. One that no longer holds is somebody unknown.
+        if (RESOURCE_USER_CONTEXT_METADATA_KEY not in said_by
+                or project_access_service.partner_topic_owner(resource_user_context_from_metadata(said_by))):
+            return open_topic(conn, person, topic_of(row))
+    return None
+
+
+def card_stands_in(conn: Connection, reader, person: str | None, topic: object) -> str | None:
+    """What a partner is told: the topic its card stands in, or its handle. None where the reader has no topics to tell of."""
+    from core.bots import bot_handle_for_session_id
+    from storage import project_access_service
+
+    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
+        return None
+    return card_topic(conn, reader, person, topic) or bot_handle_for_session_id(person)
 
 
 def queue_of(conn: Connection, room: str) -> str | None:

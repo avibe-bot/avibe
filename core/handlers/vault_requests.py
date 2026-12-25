@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import logging
 import math
 import threading
 import time
@@ -199,8 +200,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
         with engine.connect() as conn, conn.begin_nested():
-            if topic := getattr(args, "topic", None):
-                requester["topic"] = cli._own_topic(conn, args.session_id, topic)
+            requester.update(cli._card_topic(
+                conn, args.session_id, (getattr(args, "topic", None) or "").strip(), getattr(args, "caller", None) or {}))
             if provision_request_id is not None:
                 vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode="fetch")
             record_meta = vault_service.get_secret_record_meta(
@@ -362,13 +363,14 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                 details={**error.details, "replacement": True},
             )
         payload = cli._task_error_payload(error, help_command=HELP)
+        asks = (execution == "not_executed" and isinstance(error, cli.TaskCliError)
+                and error.code == "approval_required" and (error.details or {}).get("request_id"))
+        if asks and (stands_in := _stands_in(engine, asks)):
+            payload["details"] = {**payload["details"], "stands_in": stands_in}
+            payload.setdefault("hint", cli._stands_in(stands_in))
         response = result(payload, execution=execution)
         # Only an explicit pre-handoff approval result (nothing executed) permits continuation.
-        if (
-            execution == "not_executed" and isinstance(error, cli.TaskCliError)
-            and error.code == "approval_required" and (error.details or {}).get("request_id")
-            and approval_wait > 0
-        ):
+        if asks and approval_wait > 0:
             response["approval"] = {
                 "auth": name,
                 "request_id": error.details["request_id"],
@@ -381,6 +383,18 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             payload["execution"] = execution
             payload.setdefault("hint", "The request may have executed. Do not retry blindly.")
         return response
+
+
+def _stands_in(engine, request_id: str) -> str | None:
+    """Where the card stands, looked up here: the waiting client runs without the authority of its caller."""
+    from storage import vault_service
+
+    try:
+        with engine.connect() as conn:
+            return vault_service.request_stands_in(conn, request_id)
+    except Exception:
+        logging.getLogger(__name__).warning("Could not look up where a Vault card stands", exc_info=True)
+        return None
 
 
 async def _wait_for_approval(args: Namespace, engine, step, *, request: ControlRequest, cancelled) -> dict[str, Any]:
@@ -521,6 +535,7 @@ async def handle_vault_control_request(
             cli._require_command_path_admission(("vault", "fetch"))
         context = caller_context_from_env(request.caller_env)
         args.session_id = (args.session_id or "").strip() or cli._default_session_id_from_caller(context)
+        args.caller = context.to_metadata() if context else {}
         if request.expired:
             return failure("deadline_expired", "Control request expired before execution")
         return None
