@@ -386,7 +386,7 @@ def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | N
 
 def retryable_composer_rejection(event: dict[str, Any]) -> bool:
     reason = event.get('reason') or ''
-    return event.get('kind') == 'retire' and (
+    return event.get('kind') == 'retire' and not event.get('web_unsent') and (
         reason == 'internal_dispatch_unavailable' or reason.startswith('internal_dispatch_rejected_')
     )
 
@@ -780,6 +780,8 @@ def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
         return None
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
+    if isinstance(last, dict) and last.get("web_unsent") is True and is_web_composer_input(row):
+        return {**delivery_payload(row), "unconfirmed": True, "unsent": True}
     if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
         ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
     ):
@@ -812,18 +814,26 @@ def count_queued(conn: Connection, session_id: str) -> int:
     return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
 
 
+def is_web_composer_input(row: Mapping[str, Any]) -> bool:
+    """Only the stored admission policy can identify a person's Web reservation."""
+    return any(admitted_by_policy_reason(row, reason) for reason in (
+        "source:web_composer", "bot_conversation", STEER_SESSION_MESSAGES_REASON,
+    ))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
-    """Operational reads stay queued-only. Web also shows live steers, then unconfirmed inputs."""
+    """Operational reads stay queued-only. Web includes waiting sends, steers and unconfirmed inputs."""
     c = message_deliveries.c
     query = select(message_deliveries).where(c.session_id == session_id)
     if include_steering:
         # Use the Session/state index and prefilter history before decoding snapshots.
         query = query.where(
-            c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
+            c.state.in_(("reserved", "queued", "pending_steer", "steering", "reconciling_steer", "retired")),
             or_(c.state != "retired", and_(
-                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED)),
+                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED),
+                    c.delivery_history_json.contains('"web_unsent":true')),
                 func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
             )),
         ).order_by(c.state == "retired")
@@ -836,6 +846,8 @@ def list_queued(
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
         if is_quota_row(row):
             continue  # A wait has its own Stop, not a queue item to edit or send.
+        if row["state"] == "reserved" and not is_web_composer_input(row):
+            continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
@@ -1399,6 +1411,18 @@ def cas_delivery(
             and current["priority"] == "p1" and _person_to_bot(conn, current)):
         next_values["priority"] = "p1"
     if history_event is not None:
+        if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
+            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # The original POST handles its own refusal unless another request
+            # already acknowledged this same reservation while the wake ran.
+            refused = history_event.get("reason") in {
+                "empty_or_invalid_reserved_submission", "invalid_input_before_fifo_claim", "invalid_input",
+                "remote_chat_access_forbidden", "remote_project_access_forbidden",
+                "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
+            } or history_event.get("outcome") in ("invalid_input", "refused")
+            replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
+            if (refused or replayed) and is_web_composer_input(current):
+                history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
             history_event,
@@ -4366,7 +4390,8 @@ def topic_only(conn, turn_id, *, read=False):
         ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
     # Callers have established a topic start. Before acceptance, including
     # start failure and recovery, no shared input has opened this Turn.
-    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
+    # Read to the end: a short-circuited result can pin a WAL snapshot even after pool check-in.
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids).all())
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

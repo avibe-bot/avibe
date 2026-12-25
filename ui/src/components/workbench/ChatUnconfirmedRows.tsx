@@ -13,6 +13,7 @@ import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachment
 // delivery Avibe has no receipt for. While that Turn may still take it the row reads as sending, with
 // nothing to do. Once the Turn has ended and the delivery is still unconfirmed, the row stays until the
 // person acts: Send again sends it as a new message, Remove drops it. Avibe never sends it itself.
+// A message the server held and then refused for certain stands here too, and says that it was not sent.
 // Neither is part of the queue proper, so they are drawn apart from the queue strip, on the same
 // surface, with no header.
 
@@ -26,6 +27,10 @@ const SteerRow: React.FC<{
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const textRef = useRef<HTMLParagraphElement>(null);
   const ended = isUnconfirmedRow(item);
+  const reason = item.error?.message?.trim();
+  const status = !item.unsent
+    ? t('chat.queue.unconfirmed.status')
+    : reason ? t('chat.queue.unconfirmed.unsentReason', { reason }) : t('chat.queue.unconfirmed.unsent');
   const attachments = readMessageAttachments(item.content);
   // A message of files alone: the first file names it, as in the queue strip.
   const words = item.text?.trim()
@@ -81,7 +86,7 @@ const SteerRow: React.FC<{
       {ended ? (
         <span role="status" className={clsx('flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:col-start-1 md:text-[11.5px]', attachments.length > 0 ? 'md:row-start-3' : 'md:row-start-2')}>
           <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
-          <span className="min-w-0">{t('chat.queue.unconfirmed.status')}</span>
+          <span className="min-w-0 break-words">{status}</span>
         </span>
       ) : (
         <span role="status" className={clsx('flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted md:col-start-1 md:text-[11.5px]', attachments.length > 0 ? 'md:row-start-3' : 'md:row-start-2')}>

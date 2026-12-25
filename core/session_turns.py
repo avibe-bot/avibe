@@ -417,6 +417,9 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
     spec = provenance.get("platform_specific") or {}
     if not isinstance(spec, dict) or spec.get("outage_action_notice") is True:
         return None  # One summary opens its own Turn, never a merged prompt.
+    if str(row.get('id') or '').startswith(delivery_store.TOPIC_INPUT):
+        # A private input queued before upgrade must not join a public batch.
+        return None
     trigger_kind = str(spec.get("task_trigger_kind") or "").strip()
     definition_id = str(spec.get("task_definition_id") or "").strip()
     if trigger_kind == "agent_run" and not definition_id:
@@ -463,7 +466,6 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
-        str(spec.get('wake_topic_id') or ''),
     )
 
 
@@ -1400,8 +1402,9 @@ class SessionTurnManager:
         if str(turn.get("initial_delivery_id") or "").startswith(delivery_store.TOPIC_INPUT):
             with self._sqlite_engine().connect() as conn:
                 if delivery_store.topic_only(conn, turn_id):
-                    # As in the dispatcher: the answer stands in the topic, not in the Runs everybody may list.
+                    # As in the dispatcher, private output does not belong to a shared Run.
                     evidence["result_text"] = ""
+                    evidence.pop("terminal_error", None)
         try:
             accepts_retire_job = False
             if not retire_job:
@@ -3983,9 +3986,6 @@ class SessionTurnManager:
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
-        from core.partner_topics import wake_topic
-
-        wake = delivery_store.delivery_admission_context(deliveries[0]) if wake_topic(deliveries) else None
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -4087,7 +4087,7 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec, wake=wake) for spec in harness_sources],
+                "harness_sources": [harness_source(spec) for spec in harness_sources],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
@@ -13241,6 +13241,8 @@ class SessionTurnManager:
                 else:
                     reservation = latest
             if retired:
+                if delivery_store.is_web_composer_input(reservation):
+                    self._publish_queue_update(target_session)
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13272,6 +13274,8 @@ class SessionTurnManager:
                     admission=result.admission,
                 )
                 if result.state != "reserved":
+                    if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
+                        self._publish_queue_update(target_session)
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(

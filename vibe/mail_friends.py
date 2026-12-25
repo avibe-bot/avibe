@@ -9,7 +9,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config, config_file_lock
-from core import mail, mail_friend_settings as settings, mail_names
+from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends
 from core.mail_peer import PeerMailStore
@@ -101,12 +101,13 @@ def propose(store: MailStore, session_id: str, args) -> dict:
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count")
+    reading = action in ("list", "count", "quiet", "letter")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        with owner_access(engine, context, write=write, history=action == "list") as (conn, config):
+        history = action in ("list", "quiet", "letter")
+        with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
             cloud = config.remote_access.vibe_cloud
             scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
@@ -116,6 +117,10 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def run():
         with admitted() as (conn, book, scope):
+            if action in ("quiet", "letter"):
+                if action == "letter":
+                    settings.validate(action, data)
+                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"))
             if reading:
                 return settings.read(conn, book, count=action == "count")
             settings.validate(action, data)
@@ -149,7 +154,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         return retry_sqlite_write(apply)
 
     def refused(code, status=409, **details):
-        if reading:
+        if reading and code not in ("changed", "invalid_request"):
             return {"available": False, "reason": code}, 200
         return {"error": code, **details}, status
 

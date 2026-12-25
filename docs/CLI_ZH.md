@@ -143,7 +143,7 @@ Session。事项来自伙伴 `AGENTS.md` 里的未结事项索引；一条列表
 
 ### 由服务执行的变更
 
-`vibe agent run`、`vibe task add|update|pause|resume|run|remove`、
+`vibe send`、`vibe agent run`、`vibe task add|update|pause|resume|run|remove`、
 `vibe watch add|update|pause|resume|remove`、`vibe session update|send-now`、
 `vibe session queue remove` 和 `vibe runs cancel` 会把解析后的命令交给正在运行的
 Avibe 服务，由服务检查调用方并执行。读取命令（`list`、`show`、`get`、`queue list`）
@@ -152,7 +152,7 @@ Avibe 服务，由服务检查调用方并执行。读取命令（`list`、`show
 - 这些命令需要正在运行且支持它们的 Avibe 服务，不会离线写入，也不会自动启动服务。
   `execution: not_executed` 表示没有任何变更：没有服务应答时是 `service_unavailable`，
   正在运行的服务版本过旧、不认识该命令时是 `unsupported_operation`。请明确启动或更新
-  服务后再试。
+  服务后再试。`vibe send` 只打印一句话。
 - `execution_unknown` 表示变更可能已经生效，只是响应丢失。先检查结果（`vibe runs list`、
   `vibe task show`、`vibe watch show`、`vibe session get`），不要盲目重试。
 - `--message-file` 由 CLI 自身读取，包括 stdin（`-`）和 shell 进程替换文件描述符，而且在服务
@@ -777,6 +777,39 @@ Session：
 `vibe task add` 时所在的目录。对 message 任务，`--cwd` 仍然用于放置它创建的
 Session，且在目标 Session 已存在时仍然会被拒绝。
 
+### `vibe send`
+
+向本机 Avibe 中已存在的伙伴（Bot）或 Session 发送一条带编号的消息。正文从标准输入读取
+（建议使用带单引号的 heredoc `<<'MSG_END'`），或通过 `--text-file FILE` 读取（`-` 表示标准输入）。
+地址后面不能再跟任何参数。
+
+此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。新建或 fork Session、
+或者需要 `--sync` 同步等待时，请使用 `vibe agent run`。
+
+```bash
+vibe send product <<'MSG_END'
+The build is done.
+MSG_END
+vibe send product/50414 --when next <<'MSG_END'
+Merged and verified.
+MSG_END
+vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+```
+
+- `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
+  `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
+  Session id 优先于同名伙伴 handle。
+- `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
+  Turn 之后。
+- `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
+- 成功时标准输出打印一行（`Sent to product as 50415.` 或
+  `Sent to product as 50415, answering 50414.`）。拒绝（`Not sent: ...`）与结果不明确
+  （`Not certain: ...`，退出码 1；消息可能已经发出，重发前先确认）在标准错误打印一行。
+- 接收方看到的抬头为 `[Harness: message from product/50414]`、
+  `[Harness: message from sesr3l8q5w2n7/50414]`、
+  `[Harness: message from product/50414, answers your 50412]` 或
+  `[Harness: message 50414 from the CLI]`；同一 Turn 合并多条消息时，各抬头以 `; ` 分隔。
+
 ### `vibe agent run`
 
 直接运行一个 Agent。Run 默认异步，并且不会创建持久化任务定义。只有终端需要等待完成时才使用
@@ -836,7 +869,7 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 会被拒绝；claude 和 codex 的未知值只给出警告，因为它们内置的目录可能落后于新版本。
 `vibe agent models <agent>` 会列出可用的值。
 
-命令输出一个 `run` 对象：它的 `id`、`status`、`run_type`、`agent_name`，以及解析出的
+命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
 `session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。`--sync` 会用结束后的
 Run 记录替换它；旧记录中的 callback 字段仍可读取。
 

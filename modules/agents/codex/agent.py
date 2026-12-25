@@ -172,6 +172,8 @@ class _CodexRuntime:
     activation: RuntimeActivationIdentity | None = None
     # base_session_id -> the Codex thread loaded in this process for it
     threads: dict[str, str] = field(default_factory=dict)
+    # base_session_id -> its unfinished Turn when this process was found dead
+    lost_turns: dict[str, Any] = field(default_factory=dict)
     # thread id -> set when this process reports ``thread/closed``
     released_threads: dict[str, asyncio.Event] = field(default_factory=dict)
     last_activity: float = field(default_factory=time.monotonic)
@@ -380,7 +382,7 @@ class CodexAgent(BaseAgent):
         self,
         context: Any,
     ) -> Callable[[], tuple[str, str] | None] | None:
-        """Bind resource diagnosis to the app-server generation owning this turn."""
+        """Bind resource and unexpected-exit diagnoses to the accepting app-server."""
 
         payload = getattr(context, "platform_specific", None) or {}
         base_session_id = str(payload.get("turn_base_session_id") or "").strip()
@@ -388,6 +390,8 @@ class CodexAgent(BaseAgent):
         if transport is None:
             return None
 
+        generation = self._session_generations.get(base_session_id)
+        accepted_process = getattr(transport, "_process", None)
         cached_diagnosis: tuple[str, str] | None = None
         exit_checked = False
 
@@ -400,15 +404,37 @@ class CodexAgent(BaseAgent):
                 # A liveness failure may precede a definitive process exit.
                 return None
             failure = self._resource_failure_for_transport(transport)
-            if failure is None:
-                # Shared cgroup observations belong to this exit boundary only.
-                # A later retry must not attach a newer event to an older death.
-                exit_checked = True
-                return None
             language = str(
                 getattr(getattr(self.controller, "config", None), "language", "en")
                 or "en"
             )
+            if failure is None:
+                # Only an unexpected exit of this exact process, with its Turn
+                # still awaiting a terminal event. EOF and teardown are not proof.
+                exit_checked = True
+                if (
+                    process is not accepted_process or generation is None
+                    or self._shutting_down or getattr(self.controller, "shutdown_requested", False)
+                    or getattr(transport, "_stop_requested", False)
+                ):
+                    return None
+                # Another chat's next message, or the sweep, may already have
+                # retired the dead process and forgotten its Sessions.
+                state = generation.runtime.lost_turns.get(base_session_id)
+                if state is None and self._session_generations.get(base_session_id) is generation:
+                    registry = getattr(self, "_turn_registry", None)
+                    turn_id = registry.get_active_turn(base_session_id) if registry else None
+                    state = registry.get_turn(turn_id) if turn_id else None
+                if (state is None or state.request.context is not context or state.terminal_error_notified
+                        or not state.visible_to_user or state.turn_id in self._user_stopped_turn_ids):
+                    return None
+                retry = (getattr(context, "platform", None) == "avibe" and payload.get("turn_token")
+                         and not payload.get("task_execution_id"))
+                key = "error.backendProcessTerminatedRetryable" if retry else "error.backendProcessTerminated"
+                cached_diagnosis = (
+                    "backend_runtime_exited_before_terminal", f"❌ {i18n_t(key, language, backend='Codex')}",
+                )
+                return cached_diagnosis
             if failure.kind == "pids":
                 visible = i18n_t(
                     "error.agentPidsLimit",
@@ -2423,6 +2449,13 @@ class CodexAgent(BaseAgent):
         )
         if not stopped:
             return False
+        # Keep the still-active owners only at the actual detach boundary.
+        # A declined drain must not snapshot a Turn that can still complete.
+        if not kill and not getattr(runtime.transport, "_stop_requested", False):
+            for base_session_id in runtime.threads:
+                turn_id = self._turn_registry.get_active_turn(base_session_id)
+                if turn_id and (turn := self._turn_registry.get_turn(turn_id)) is not None:
+                    runtime.lost_turns[base_session_id] = turn
         self._forget_runtime_sessions(runtime)
         logger.info(
             "Stopped Codex app-server generation %s for cwd=%s%s",
