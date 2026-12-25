@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search, Square } from 'lucide-react';
+import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search, Square, type LucideProps } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
@@ -254,6 +254,11 @@ export const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agent
   );
 };
 
+// Filled, the stop of every player: an empty square before a menu row reads as a box to tick.
+const StopSign = forwardRef<SVGSVGElement, LucideProps>(function StopSign(props, ref) {
+  return <Square ref={ref} {...props} fill="currentColor" />;
+});
+
 export interface ChatHeaderBarProps {
   session: WorkbenchSession;
   agents: VibeAgentBrief[];
@@ -296,6 +301,8 @@ export interface ChatHeaderBarProps {
   onOpenContextRewrite?: () => void;
   /** Stop what the Session is doing now, in whatever room. Given only while it works. */
   onStop?: () => void;
+  /** He has pressed it, and the work has not ended yet. */
+  stopping?: boolean;
   /** Open the reset-conversation confirmation for a Bot's permanent Session. */
   onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
@@ -306,7 +313,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, stopping = false, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -405,7 +412,16 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
     : [];
   // The one place a chat is stopped from: last, so nothing above it moves as work begins and ends.
   const stopActions: SessionActionDescriptor[] = onStop
-    ? [{ id: 'stop', group: 'stop', icon: Square, label: t('chat.stopNow'), danger: true, onSelect: onStop }]
+    ? [{
+        id: 'stop',
+        group: 'stop',
+        icon: StopSign,
+        label: t(stopping ? 'chat.stopping' : 'chat.stopNow'),
+        danger: true,
+        disabled: stopping,
+        pending: stopping,
+        onSelect: onStop,
+      }]
     : [];
   const baseWritableActions = [...botActions, ...(sessionActions ?? [])];
   const writableHeaderActions = writable
@@ -465,7 +481,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             key={session.id}
             ref={titleFieldRef}
             title={session.title}
-            caption={topicPartner?.atWork ? t('bots.conversation.busy', { name: topicPartner.name }) : topicPartner?.name}
+            caption={topicPartner?.atWork ? (stopping ? t('chat.stopping') : t('bots.conversation.busy', { name: topicPartner.name })) : topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
             readOnly={readOnly || botConversation}
           />

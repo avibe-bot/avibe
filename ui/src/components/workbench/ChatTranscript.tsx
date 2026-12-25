@@ -196,6 +196,8 @@ interface TranscriptProps {
   /** The Agents a reply's recorded author is resolved against (``messageAuthorAgent``). */
   agents?: VibeAgentBrief[];
   working: boolean;
+  /** He has told it to stop, and it has not ended yet. */
+  stopping?: boolean;
   modelRecovery?: SessionRuntimeState['model_recovery'];
   hasOlder: boolean;
   loadingOlder: boolean;
@@ -328,6 +330,7 @@ export const Transcript = memo(function Transcript({
   agentBackend = null,
   agents = NO_AGENTS,
   working,
+  stopping = false,
   modelRecovery,
   hasOlder,
   loadingOlder,
@@ -377,6 +380,7 @@ export const Transcript = memo(function Transcript({
   const { instanceKind } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
+  const workLabel = stopping ? t('chat.stopping') : recovery.label;
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   const conversationBot = botForSession(session.id);
@@ -1976,7 +1980,7 @@ export const Transcript = memo(function Transcript({
       readOnly,
       pendingIds,
       recovery.active,
-      recovery.label,
+      workLabel,
       sentRowFollow,
       needsLatestReload,
       isForkedSession,
@@ -2345,7 +2349,7 @@ export const Transcript = memo(function Transcript({
               showToolCalls={activity.showToolCalls}
               onToggleTools={activity.onToggleTools}
               onDisableActivity={activity.onDisable}
-              statusLabel={recovery.label}
+              statusLabel={workLabel}
             />
           ) : showThinking ? (
             <ThinkingBubble
@@ -2353,7 +2357,7 @@ export const Transcript = memo(function Transcript({
               agentDisplayName={agentDisplayName}
               agentBackend={agentBackend}
               onShowActivity={!activity?.enabled ? activity?.onEnable : undefined}
-              statusLabel={recovery.label}
+              statusLabel={workLabel}
               onDepart={motion.depart}
             />
           ) : null}

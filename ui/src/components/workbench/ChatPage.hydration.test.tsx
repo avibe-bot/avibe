@@ -2326,7 +2326,8 @@ describe('ChatPage transcript hydration', () => {
       await act(async () => {});
       expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('session-new');
       expect(mocks.composer?.busy).toBe(true);
-      expect(screen.getByText('chat.modelRecovery.waitingSeconds')).toBeTruthy();
+      // His press is answered in the same place, until the work has ended.
+      expect(screen.getByText('chat.stopping')).toBeTruthy();
     });
 
     it('restores a mature snapshot immediately, follows invalidations, and clears without ending work', async () => {

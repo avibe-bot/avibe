@@ -58,6 +58,7 @@ const mocks = vi.hoisted(() => ({
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
     onQueueUpdated: (data: { session_id: string }) => void;
+    onTurnEnd: (data: { session_id: string }) => void;
     onSessionStatus: (data: { session_id: string; agent_status: string }) => void;
   },
   composer: null as ComposerProps | null,
@@ -315,6 +316,35 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText('chat.stopNow')).toBeNull();
   });
 
+  it('answers the press at once, until the work has ended', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mocks.api.cancelSession.mockResolvedValue({ ok: true });
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    const head = () => document.querySelector('[data-chat-header]')!.textContent;
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(head()).toContain('chat.stopping');
+    expect(head()).not.toContain('bots.conversation.busy');
+    openMenu();
+    fireEvent.click(screen.getByRole('button', { name: 'chat.stopping' }));
+    expect(mocks.api.cancelSession).toHaveBeenCalledTimes(1);
+    // What waited goes on at once: that is new work, and it says so.
+    act(() => mocks.events!.onTurnEnd({ session_id: 'ses_cso' }));
+    expect(head()).toContain('bots.conversation.busy');
+  });
+
+  it('takes "stopping" back when the press did not reach it', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mocks.api.cancelSession.mockRejectedValue(new Error('offline'));
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(document.querySelector('[data-chat-header]')!.textContent).toContain('bots.conversation.busy');
+    expect(screen.getByText('offline')).toBeTruthy();
+  });
+
   it('asks for the partner anew when nothing was running after all', async () => {
     mocks.partnerStatus = { ses_cso: 'running' };
     mocks.api.cancelSession.mockResolvedValue({ ok: false, code: 'not_in_flight' });
@@ -490,12 +520,15 @@ describe('a topic with a partner', () => {
   });
 
   it('leaves an ordinary chat as it is', async () => {
+    mocks.api.cancelSession.mockResolvedValue({ ok: true });
     mount({ id: 'sesplain00000', visibility: 'foreground', agent_name: 'vibey', agent_backend: 'vibey' }, [
-      message('m1', 'sesplain00000', { text: 'Done.' }),
+      message('m1', 'sesplain00000', { type: 'user', author: 'user', text: 'Go.' }),
     ], 'running');
-    await screen.findByText('Done.');
+    await screen.findByText('Go.');
     openMenu();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    // At its head there is no line: the sign of work says it.
+    expect(document.querySelector('[data-working]')?.textContent ?? document.body.textContent).toContain('chat.stopping');
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });

@@ -1,6 +1,7 @@
 // Stopping what a Session is doing: last in the ⋯ of every chat, below its own line, and only while the
 // Session works. In a partner's own chat; in a further topic with it, whose menu stands behind the title;
-// with an Agent of one task. The send button stays where it is meanwhile. Every sentence is made up.
+// with an Agent of one task. The send button stays where it is meanwhile. The press is answered at once,
+// where the work is told, until the work has ended (then chat/endings/stopped-phone). Every sentence is made up.
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { frames } from '../../frame';
 import { botConversationApi, demoBots, demoProjects, message as botMessage } from '../../shell/fixtures';
@@ -16,6 +17,7 @@ const partner = demoBots[2];
 const TOPIC_ID = 'topk7m2x9qf4c';
 
 const openMenu = { click: ['[data-chat-header] >> role=button[name="{t:workbench.sessionActions}"]'] };
+const pressed = { click: [...openMenu.click, 'role=button[name="{t:chat.stopNow}"]'] };
 const PHONE = { width: 390, height: 844, status: 'proposed' as const, ...openMenu };
 const DESKTOP = { width: 1280, height: 800, status: 'proposed' as const, ...openMenu };
 
@@ -24,7 +26,11 @@ const rows = [
   agentSays(pick('查到了：语音消息的时长也丢了，不只是文件。', 'Found it: the duration is lost too, not only the file.'), 8, { metadata: { author_backend: 'vibey' } }),
   userSays(pick('先修时长，别的往后放。', 'Fix the duration first; the rest can wait.'), 1),
 ];
-const api = { ...agentsApi, '/api/config': { ...settingsConfig, language: undefined } };
+const api = {
+  ...agentsApi,
+  '/api/config': { ...settingsConfig, language: undefined },
+  [`POST /api/sessions/${partner.session_id}/cancel`]: { ok: true },
+};
 const topic: WorkbenchFixtures = chatFixtures({
   session: {
     id: TOPIC_ID,
@@ -68,6 +74,7 @@ const designFrames = frames([
     render: () => <PhoneConversation />,
   },
   { ...PHONE, name: 'topic-phone', title: '手机 · 和伙伴的话题：标题后面的 ⋯', route: chatRoute(TOPIC_ID), fixtures: topic, render: chatPhone },
+  { ...PHONE, ...pressed, name: 'topic-stopping-phone', title: '手机 · 同一个话题：点了急停，它还没停下来', route: chatRoute(TOPIC_ID), fixtures: topic, render: chatPhone },
   { ...DESKTOP, name: 'topic-desktop', title: '桌面 · 和伙伴的话题', route: chatRoute(TOPIC_ID), fixtures: topic, render: chatDesktop },
   { ...PHONE, name: 'agent-phone', title: '手机 · 和临时 Agent', route: chatRoute(), fixtures: oneTask, render: chatPhone },
   { ...DESKTOP, name: 'agent-desktop', title: '桌面 · 和临时 Agent', route: chatRoute(), fixtures: oneTask, render: chatDesktop },

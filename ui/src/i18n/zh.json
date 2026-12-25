@@ -7382,6 +7382,7 @@
     },
     "turnInProgress": "当前回合还在进行中，请等待回复后再发送。",
     "stopNow": "急停",
+    "stopping": "正在停止…",
     "stopFailed": "没能联系到 Agent 来停止，它可能还在运行。",
     "source": {
       "scheduled": "定时任务",

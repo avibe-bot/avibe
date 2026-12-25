@@ -2965,6 +2965,7 @@ export const ChatPage: React.FC = () => {
         // while-working reconcile poll).
       },
       onTurnStart: (data) => {
+        setStoppingSessionId((current) => (current === data.session_id ? null : current));
         // markWorking (not setWorking): bump the epoch so a syncTurnState idle
         // reading already in flight can't clear this freshly-started turn.
         if (data.session_id === sessionIdRef.current) {
@@ -2978,6 +2979,7 @@ export const ChatPage: React.FC = () => {
         }
       },
       onTurnEnd: (data) => {
+        setStoppingSessionId((current) => (current === data.session_id ? null : current));
         // The controller confirms the turn settled (terminal result, agent error,
         // or user cancel) — the authoritative end of the working state. There is
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
@@ -3893,11 +3895,16 @@ export const ChatPage: React.FC = () => {
   // topic that is the partner's own Session.
   const topicPartnerSessionId = topicPartner ? botForHandle(topicPartner)?.session_id ?? null : null;
   const refreshPartners = botsState.refresh;
+  // The Session he has just told to stop, until its Turn has ended: a stop may take a moment.
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const stopMessage = useCallback(async () => {
     const target = partnerTopic ? topicPartnerSessionId : sessionId;
     if (!sessionId || !target) return;
+    const over = () => setStoppingSessionId((current) => (current === target ? null : current));
+    setStoppingSessionId(target);
     try {
       const res = await api.cancelSession(target);
+      if (res?.ok !== true || res.status === 'stale_released') over();
       // Drop a stale response after a chat switch — it must not clear B's
       // working or stamp A's error on B (Codex P2).
       if (sessionId !== sessionIdRef.current) return;
@@ -3926,6 +3933,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     } catch (err) {
+      over();
       // The cancel request itself threw (network) — surface it; keep Stop.
       if (sessionId === sessionIdRef.current) setError(errorMessage(err) ?? String(err));
     }
@@ -4982,6 +4990,8 @@ export const ChatPage: React.FC = () => {
   const partnerAtWork = partnerTopic && topicPartnerSessionId !== null && !readOnly && offlineSessionId !== sessionId
     && botsState.statusBySession?.[topicPartnerSessionId] === 'running';
   const atWork = partnerTopic ? partnerAtWork : working;
+  const stopping = atWork && stoppingSessionId !== null && stoppingSessionId === (partnerTopic ? topicPartnerSessionId : sessionId);
+  if (stoppingSessionId !== null && !stopping) setStoppingSessionId(null);
   // A partner is stopped by who manages it.
   const canStop = writable && atWork && !((partnerTopic || isBotTarget) && !canManageBots);
   const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
@@ -5245,6 +5255,7 @@ export const ChatPage: React.FC = () => {
           showPageAccess={showPageAccess}
           canOpenShowPage={canOpenShowPage && !partnerTopic}
           topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: topicBot?.avatar ?? null, atWork: partnerAtWork } : null}
+          stopping={stopping}
           canManageShowPage={canManageShowPage}
           canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
@@ -5336,6 +5347,7 @@ export const ChatPage: React.FC = () => {
           // In a topic the partner's head says that it works: no bubble here, which would promise its next
           // words to this room.
           working={working && !partnerTopic}
+          stopping={stopping}
           modelRecovery={runtimeState.model_recovery}
           hasOlder={!!olderCursor}
           historyGap={historyGap}
