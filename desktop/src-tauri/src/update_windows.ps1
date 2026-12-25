@@ -50,8 +50,9 @@ function Remove-AvibePathNoFollow([string]$Path) {
     }
 }
 
-function Clear-AvibeDirectoryContentsNoFollow([string]$Directory) {
-    if (-not (Test-AvibeRealDirectory $Directory)) {
+function Clear-AvibeDirectoryContentsNoFollow([string]$Directory, [switch]$AllowTopLevelJunction) {
+    $ok = if ($AllowTopLevelJunction) { [IO.Directory]::Exists($Directory) } else { Test-AvibeRealDirectory $Directory }
+    if (-not $ok) {
         throw "Refusing to clear non-real directory: $Directory"
     }
     foreach ($entry in [IO.Directory]::GetFileSystemEntries($Directory)) {
@@ -59,14 +60,23 @@ function Clear-AvibeDirectoryContentsNoFollow([string]$Directory) {
     }
 }
 
-function Copy-AvibeDirectoryContentsNoFollow([string]$Source, [string]$Destination) {
-    if (-not (Test-AvibeRealDirectory $Source)) {
+function Copy-AvibeDirectoryContentsNoFollow(
+    [string]$Source,
+    [string]$Destination,
+    [switch]$AllowTopLevelSourceJunction,
+    [switch]$AllowTopLevelDestinationJunction
+) {
+    $srcOk = if ($AllowTopLevelSourceJunction) { [IO.Directory]::Exists($Source) } else { Test-AvibeRealDirectory $Source }
+    if (-not $srcOk) {
         throw "Copy source is not a real directory: $Source"
     }
     if (-not [IO.Directory]::Exists($Destination)) {
         [IO.Directory]::CreateDirectory($Destination) | Out-Null
-    } elseif (-not (Test-AvibeRealDirectory $Destination)) {
-        throw "Copy destination is not a real directory: $Destination"
+    } else {
+        $dstOk = if ($AllowTopLevelDestinationJunction) { [IO.Directory]::Exists($Destination) } else { Test-AvibeRealDirectory $Destination }
+        if (-not $dstOk) {
+            throw "Copy destination is not a real directory: $Destination"
+        }
     }
     foreach ($entry in [IO.Directory]::GetFileSystemEntries($Source)) {
         $attrs = [IO.File]::GetAttributes($entry)
@@ -237,7 +247,7 @@ function Invoke-AvibeReplacement($requestData) {
         } else {
             Remove-AvibePathNoFollow $backup
             try {
-                Copy-AvibeDirectoryContentsNoFollow $requestData.directory $backup
+                Copy-AvibeDirectoryContentsNoFollow $requestData.directory $backup -AllowTopLevelSourceJunction
             } catch {
                 try { Remove-AvibePathNoFollow $backup } catch { }
                 throw
@@ -265,13 +275,14 @@ function Invoke-AvibeReplacement($requestData) {
                     $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
                     Invoke-AvibeSwapDirectory $requestData.directory $backup $displacedDir
                 } else {
-                    # B3: parent may not be writable; empty $INSTDIR in place without deleting $INSTDIR itself.
+                    # B3/B4: parent may not be writable or $INSTDIR may be a top-level junction;
+                    # empty $INSTDIR in place without deleting $INSTDIR itself.
                     if ([IO.Directory]::Exists($requestData.directory)) {
-                        Clear-AvibeDirectoryContentsNoFollow $requestData.directory
+                        Clear-AvibeDirectoryContentsNoFollow $requestData.directory -AllowTopLevelJunction
                     } else {
                         [IO.Directory]::CreateDirectory($requestData.directory) | Out-Null
                     }
-                    Copy-AvibeDirectoryContentsNoFollow $backup $requestData.directory
+                    Copy-AvibeDirectoryContentsNoFollow $backup $requestData.directory -AllowTopLevelDestinationJunction
                 }
                 Start-Process -FilePath $requestData.executable
             } catch {

@@ -90,17 +90,6 @@ function Test-PathNormalization {
 try {
     Test-PathNormalization
 
-    # --- Item 3 hosted runner proof: observe whether built-in PS 5.1 Remove-Item -Recurse deletes behind a nested junction ---
-    $probeExt = Join-Path $root 'ps51-probe-external'
-    $probeOuter = Join-Path $root 'ps51-probe-outer'
-    [IO.Directory]::CreateDirectory($probeExt) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $probeOuter 'sub')) | Out-Null
-    [IO.File]::WriteAllText((Join-Path $probeExt 'probe.txt'), 'probe')
-    New-TestJunction (Join-Path $probeOuter 'sub\nested-junc') $probeExt
-    try { Remove-Item -LiteralPath $probeOuter -Recurse -Force -ErrorAction SilentlyContinue } catch { }
-    $ps51DeletedTarget = -not (Test-Path -LiteralPath (Join-Path $probeExt 'probe.txt'))
-    Write-Output "PS51_NESTED_JUNCTION_PROBE: ps_version=$($PSVersionTable.PSVersion) deleted_target=$ps51DeletedTarget"
-
     # Build real executables; real Authenticode host-store signing runs ONLY on disposable GitHub-hosted CI runners.
     function Build-App($path, $version, $marker, $class) {
         $source = @"
@@ -239,6 +228,69 @@ public class Installer {
             Start-Sleep -Milliseconds 100
         }
     }
+
+    # --- B4 / staging-only forward update on a top-level NTFS junction $INSTDIR (keeps junction intact, still refuses nested junctions) ---
+    foreach ($jMode in @('success', 'partial')) {
+        $jExpectFail = ($jMode -eq 'partial')
+        $jTarget = Join-Path $root ("junc-inst-target-" + $jMode)
+        $jLink = Join-Path $root ("junc-inst-link-" + $jMode)
+        $jStage = Join-Path $root ("stage-junc-inst-" + $jMode)
+        foreach ($d in @($jTarget, $jStage)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+        Copy-Item -LiteralPath $old -Destination (Join-Path $jTarget 'app.exe')
+        [IO.File]::WriteAllText((Join-Path $jTarget 'resources.txt'), 'previous resources')
+        New-TestJunction $jLink $jTarget
+        [IO.File]::WriteAllText((Join-Path $root 'mode'), $jMode)
+        $jThrew = $false
+        try {
+            Invoke-AvibeReplacement ([pscustomobject]@{
+                action='install'; directory=$jLink; staging=$jStage; executable=(Join-Path $jLink 'app.exe');
+                installer=$installer; version='3.1.2'; pid=2147483647
+            })
+        } catch { $jThrew = $true }
+        if ($jThrew -ne $jExpectFail) { throw "Junction staging-only update mode '$jMode' unexpected outcome: $jThrew / $jExpectFail" }
+        if (([IO.File]::GetAttributes($jLink) -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            throw "Junction staging-only update mode '$jMode' destroyed the top-level junction"
+        }
+        $jExpectedExe = if ($jExpectFail) { $old } else { $next }
+        if ((Get-FileHash (Join-Path $jTarget 'app.exe')).Hash -ne (Get-FileHash $jExpectedExe).Hash) {
+            throw "Junction staging-only update mode '$jMode' produced unexpected executable bytes"
+        }
+        if ([IO.File]::ReadAllText((Join-Path $jTarget 'resources.txt')) -ne 'previous resources') {
+            throw "Junction staging-only update mode '$jMode' did not preserve resources"
+        }
+        if (Test-Path -LiteralPath (Join-Path $jTarget 'new-only.dll')) {
+            throw "Junction staging-only update mode '$jMode' leaked partial installer files"
+        }
+        $jMarker = Join-Path $jTarget $(if ($jExpectFail) { 'ran-old' } else { 'ran-new' })
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath $jMarker)) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw "Junction staging-only update mode '$jMode' did not relaunch app" }
+            Start-Sleep -Milliseconds 100
+        }
+        Remove-AvibePathNoFollow $jLink
+    }
+    # Nested junction INSIDE a top-level junction $INSTDIR must still be refused during staging-only copy.
+    $jNestTarget = Join-Path $root 'junc-nest-target'
+    $jNestLink = Join-Path $root 'junc-nest-link'
+    $jNestExt = Join-Path $root 'junc-nest-external'
+    $jNestStage = Join-Path $root 'stage-junc-nest'
+    foreach ($d in @($jNestTarget, $jNestExt, $jNestStage)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+    Copy-Item -LiteralPath $old -Destination (Join-Path $jNestTarget 'app.exe')
+    [IO.File]::WriteAllText((Join-Path $jNestExt 'secret.txt'), 'never-copy')
+    New-TestJunction (Join-Path $jNestTarget 'nested') $jNestExt
+    New-TestJunction $jNestLink $jNestTarget
+    $jNestThrew = $false
+    try {
+        Invoke-AvibeReplacement ([pscustomobject]@{
+            action='install'; directory=$jNestLink; staging=$jNestStage; executable=(Join-Path $jNestLink 'app.exe');
+            installer=$installer; version='3.1.2'; pid=2147483647
+        })
+    } catch { $jNestThrew = $true }
+    if (-not $jNestThrew -or (Test-Path -LiteralPath (Join-Path $jNestStage 'ready'))) {
+        throw 'Nested junction inside top-level junction $INSTDIR was not refused'
+    }
+    Remove-AvibePathNoFollow $jNestLink
+    Remove-AvibePathNoFollow (Join-Path $jNestTarget 'nested')
 
     # --- Item 6 / B2: F4 failure WITH kept sibling backup restores by DIRECT RENAME (no copy, no .avibe-rollback-stage) ---
     $realSwapBlock = (Get-Item Function:\Invoke-AvibeSwapDirectory).ScriptBlock
