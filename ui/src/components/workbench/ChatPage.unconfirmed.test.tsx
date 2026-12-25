@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
@@ -560,5 +560,82 @@ describe('an unconfirmed typed message', () => {
 
     expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'dlv_stop_1');
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+  });
+
+  it('deduplicates two live pages pressing Send again into one message and one bubble per page, while hand-typed words afterwards get a fresh id', async () => {
+    const rowOne = unconfirmed({
+      id: 'dlv_stop_1',
+      unsent: true,
+      text: '「quote」 check this',
+      metadata: { client_message_id: 'orig-c1' },
+      content: { attachments: files },
+    });
+    const byClientId = new Map<string, WorkbenchMessage>();
+    let createdMessages = 0;
+    const listeners: Array<NonNullable<typeof mocks.events>> = [];
+    mocks.api.connectWorkbenchEvents.mockImplementation((events) => {
+      listeners.push(events);
+      return () => {};
+    });
+    mocks.apiFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const cid = String(body.metadata?.client_message_id ?? '');
+      const existing = byClientId.get(cid);
+      if (existing) {
+        return { ok: true, status: 200, json: async () => ({ ...existing, duplicate: true }) };
+      }
+      createdMessages += 1;
+      const created = row(`msg_created_${createdMessages}`, {
+        type: 'user',
+        state: undefined,
+        text: body.text,
+        content: body.content ?? {},
+        metadata: body.metadata,
+      });
+      byClientId.set(cid, created);
+      return { ok: true, status: 200, json: async () => created };
+    });
+
+    const pageA = mount([rowOne]);
+    const pageB = mount([rowOne]);
+    await within(pageA.container).findByText('「quote」 check this');
+    await within(pageB.container).findByText('「quote」 check this');
+
+    // Page A presses Send again first; Page B also observes the broadcast message before pressing.
+    await act(async () => {
+      within(pageA.container).getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ }).click();
+    });
+    const sentRow = byClientId.get('resend:dlv_stop_1');
+    expect(sentRow).toBeTruthy();
+    await act(async () => {
+      for (const listener of listeners) listener.onMessageNew(sentRow!);
+    });
+
+    // Page B presses Send again on its still-open copy of dlv_stop_1.
+    await act(async () => {
+      within(pageB.container).getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ }).click();
+    });
+
+    expect(createdMessages).toBe(1);
+    const postedA = JSON.parse(String((mocks.apiFetch.mock.calls[0] as [string, RequestInit])[1].body));
+    const postedB = JSON.parse(String((mocks.apiFetch.mock.calls[1] as [string, RequestInit])[1].body));
+    expect(postedA.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(postedB.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(postedA.metadata.client_message_id).not.toBe(rowOne.id);
+    expect(postedA.metadata.client_message_id).not.toBe('orig-c1');
+    expect(pageA.container.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(pageB.container.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(within(pageA.container).getAllByText('「quote」 check this')).toHaveLength(1);
+    expect(within(pageB.container).getAllByText('「quote」 check this')).toHaveLength(1);
+
+    // Typing the exact same words by hand afterwards still gets a fresh client_message_id of its own.
+    await act(async () => {
+      await mocks.composer?.onSend('「quote」 check this', [], [], undefined);
+    });
+    const postedManual = JSON.parse(String((mocks.apiFetch.mock.calls[2] as [string, RequestInit])[1].body));
+    expect(postedManual.metadata.client_message_id).toBeTruthy();
+    expect(postedManual.metadata.client_message_id).not.toBe('resend:dlv_stop_1');
+    expect(postedManual.metadata.client_message_id).not.toBe('orig-c1');
+    expect(createdMessages).toBe(2);
   });
 });
