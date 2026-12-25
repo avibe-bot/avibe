@@ -209,6 +209,12 @@ def test_manager_stop_dispatches_surviving_reports_once(managers, ending, cancel
                 manager.controller.command_handler.handle_stop = dead_adapter
                 stopped = await manager.cancel('ses_fsm', person_stop=True)
                 assert stopped['ok'] and stopped['status'] == 'stale_released'
+                # The receipt starts the successor now. Bind the captured launch
+                # before the extra resume below: fake_run installs no projection.
+                from tests.test_quota_retry_completion import _accept
+                assert len(starts) == 2
+                with engine.begin() as conn:
+                    _accept(conn, starts[1][0])
             elif ending == 'terminal_result':
                 with engine.begin() as conn:
                     _end(conn, turn_id)
