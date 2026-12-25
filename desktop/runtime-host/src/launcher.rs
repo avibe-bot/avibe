@@ -3157,7 +3157,7 @@ mod tests {
                     "--no-open-browser",
                     "--desktop-receipt",
                     "--desktop-receipt-version",
-                    "3",
+                    "4",
                     "--desktop-ready-timeout",
                     "37",
                     "shell=1",
@@ -3171,7 +3171,7 @@ mod tests {
                     "--no-open-browser",
                     "--desktop-receipt",
                     "--desktop-receipt-version",
-                    "3",
+                    "4",
                     "--desktop-ready-timeout",
                     "37",
                     "--hand-over",
@@ -4011,8 +4011,8 @@ mod tests {
         assert!(
             bundled_args
                 .windows(2)
-                .any(|pair| pair == ["--desktop-receipt-version", "3"]),
-            "bundled start arguments must negotiate receipt version 3: {bundled_args:?}"
+                .any(|pair| pair == ["--desktop-receipt-version", "4"]),
+            "bundled start arguments must negotiate receipt version 4: {bundled_args:?}"
         );
         assert!(
             !START_ARGS.iter().any(|arg| arg.starts_with("--desktop-receipt")),

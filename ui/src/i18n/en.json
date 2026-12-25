@@ -117,6 +117,7 @@
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
       "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
+      "interrupted_first_start": "The first start was cut off. The database is still empty, so nothing is lost. Move this file somewhere else, then start Avibe again:",
       "partial_cut_waiting_for_recovery": {
         "do": "Restart this computer, then open Avibe again.",
         "why": "The last update didn't finish, and an older Avibe may still be running."
