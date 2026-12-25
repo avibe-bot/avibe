@@ -14,7 +14,6 @@ from core.agent_core.messages import text
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
-from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from modules.im.base import RoomNotBound, SendRejected
 
@@ -74,14 +73,7 @@ class ReplyTool:
             return receipt_result(previous)
         sent = []
         try:
-            receipt, body = await self._send(arguments, ctx, sent)
-            if receipt["room"].startswith("avibe::channel::"):
-                failure = await asyncio.to_thread(
-                    claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_text=body,
-                )
-                if failure:
-                    return receipt_result(failure)
-                return receipt_result(receipt)
+            receipt = await self._send(arguments, ctx, sent)
         except Refused as exc:
             receipt = {"ok": False, "code": str(exc)}
             if str(exc) in {"unknown_thread", "unknown_reply_to"}:
@@ -93,7 +85,7 @@ class ReplyTool:
         await asyncio.to_thread(claim, self.engine, call, receipt)
         return receipt_result(receipt)
 
-    async def _send(self, arguments: Mapping[str, Any], ctx: ToolContext, sent: list[str]) -> tuple[dict, str]:
+    async def _send(self, arguments: Mapping[str, Any], ctx: ToolContext, sent: list[str]) -> dict:
         room = parse_room(arguments.get("room", ""))
         body = arguments["text"].strip() if isinstance(arguments.get("text"), str) else ""
         reply_to = arguments.get("reply_to")
@@ -108,13 +100,6 @@ class ReplyTool:
         if not body:
             raise Refused("unsupported")
         platform = room.platform
-        if platform == "avibe":
-            if len(body) > DEFAULT_RESULT_MAX_CHARS:
-                raise Refused("failed")
-            if ctx.cancel.cancelled or not self.live():
-                raise Refused("bot_unavailable")
-            receipt = {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to and body)}
-            return receipt, body
         body = _without_broadcast(platform, body)
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
         # Validate the requested message above, but send and report the same native
@@ -154,4 +139,4 @@ class ReplyTool:
                 receipt["threaded"] = True
         if platform == "wechat" and sent[0].startswith("wc-"):
             receipt["message_id_native"] = False
-        return receipt, body
+        return receipt

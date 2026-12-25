@@ -15,7 +15,7 @@ from storage.background_turn_runs import run_update_event_transaction
 from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
-from tests.two_rooms import begin, hear, heard_id, step
+from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
 from vibe import internal_client
 
 PERSON = 'ses_main'
@@ -247,7 +247,6 @@ async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switc
 
 def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(talk):  # noqa: F811
     """They came in a chat app's envelope that named another tool to answer with."""
-    from core import topics
     from core.session_turns import SessionTurnManager
     from core.workbench_media import resolve_delivery_attachments
     from tests.test_vibey_agent import _context
@@ -257,7 +256,7 @@ def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(
     sid = create(owner, 'main')
     card = upload(owner, sid)
     with engine.begin() as conn:
-        old = topics.admit_owner_input(conn, PERSON, sid, f'avibe::channel::{sid}', 'Files', topics.room_message_id(), 'See this')
+        old = said_before_the_one_road(conn, PERSON, sid, 'See this')
         assert old['id'].startswith('topic:') and not old.get('room_id')
         spec, = resolve_delivery_attachments(conn, old, [card])
         assert spec['token'] == card['token'] and spec['topic_id'] == sid
@@ -282,13 +281,12 @@ def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(
 
 
 def test_the_partner_may_answer_words_from_before_topics_took_this_road(talk):  # noqa: F811
-    from core import topics
     from storage import rooms
 
     engine, owner, _ = talk
     sid = create(owner, 'main')
     with engine.begin() as conn:
-        old = topics.admit_owner_input(conn, PERSON, sid, f'avibe::channel::{sid}', 'Files', topics.room_message_id(), 'See this')
+        old = said_before_the_one_road(conn, PERSON, sid, 'See this')
         topic_list_setting.update_settings(conn, {'enabled': False})
     start(engine, [old], 'turn_old')
     with engine.connect() as conn:
@@ -570,6 +568,9 @@ def test_a_removed_partner_leaves_the_topic_to_read(talk, partner):  # noqa: F81
     for method, path in (('POST', 'messages'), ('POST', 'cancel'), ('POST', 'reset')):
         refused = owner(method, f'/api/sessions/{sid}/{path}', payload={'text': 'no'} if path == 'messages' else {})
         assert (refused.status_code, refused.get_json()['code']) == (409, 'bot_unavailable')
+    for handle, code in ((bot.handle, 'bot_unavailable'), ('nobody', 'unknown_bot'), (None, 'unknown_bot')):
+        refused = owner('POST', '/api/sessions', payload={'partner': handle})
+        assert (refused.status_code, refused.get_json()) == (409, {'code': code})
     assert page(owner, sid, 'turn-state')['foreground'] == 'idle'
     assert len(wakes) == 2
     bots.set_bot(bot.agent.name, display_name='Again')

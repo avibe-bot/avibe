@@ -381,9 +381,9 @@ def test_hosted_image_line_changes_only_when_marked():
     assert "in your reply" not in on_text
 
 
-def test_the_reply_tool_is_offered_for_chat_apps_and_the_older_topics_only(tmp_path, monkeypatch):
+def test_the_reply_tool_is_offered_for_chat_apps_only(tmp_path, monkeypatch):
     from core.bots import BotService
-    from storage import rooms_setting, topic_list_setting
+    from storage import topic_list_setting
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     now = "2026-12-25T00:00:00Z"
@@ -395,13 +395,7 @@ def test_the_reply_tool_is_offered_for_chat_apps_and_the_older_topics_only(tmp_p
                 (topic_list_setting.KEY, json.dumps({"enabled": True}), now),
             )
         # A topic in the list is spoken into with `vibe send`, never with `reply`.
-        assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=True) is False
-        with bots.engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {"enabled": False})
-            rooms_setting.set_topics_enabled(conn, True)
-        assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=True) is True
-        assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=False) is False
-
+        assert im_reply.has_bound_room(bots.engine, bot.session_id) is False
         with bots.engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
             conn.exec_driver_sql(
@@ -409,7 +403,7 @@ def test_the_reply_tool_is_offered_for_chat_apps_and_the_older_topics_only(tmp_p
                 "VALUES ('slack::channel::C1', 1, 1, '{\"routing\": {\"bot_handle\": \"product\"}}', ?, ?)",
                 (now, now),
             )
-        assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=False) is True
+        assert im_reply.has_bound_room(bots.engine, bot.session_id) is True
 
 
 def test_sync_agent_run_outcome_with_real_task_execution_store(tmp_path, monkeypatch):

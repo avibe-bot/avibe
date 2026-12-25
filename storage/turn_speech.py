@@ -27,33 +27,14 @@ def _ready() -> bool:
     return all(callable(f) for f in (_say, speak, spoken, send_room, speech_stamp, quiet_end, owner_command))
 
 
-def in_use(conn: Connection) -> bool:
-    """The last marked Turn can outlive its partner's switch."""
-    from storage import topic_list_setting
-    from storage.message_deliveries import live_turn_predicate
-
-    if topic_list_setting.enabled(conn):
-        return True
-    switches = select(state_meta.c.value_json).where(state_meta.c.key.op('GLOB')(_SWITCH + '*'))
-    with conn.execute(switches) as rows:
-        if any(_enabled(raw) for raw in rows.scalars()):
-            return True
-    t = session_turns.c
-    live = select(t.id).where(live_turn_predicate(), func.json_type(t.terminal_evidence_json, '$.speaks_by_send') == 'true')
-    return conn.scalar(live.limit(1)) is not None
-
-
 def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
     """Internal switch. An idempotent enable must not re-arm the first input."""
     from storage.agent_session_rows import reserve_write_lock
     from storage.message_deliveries import turn_now_iso
-    from storage.rooms_setting import TOPICS_KEY
 
     reserve_write_lock(conn)
     if type(enabled) is not bool or not is_bot_session(conn, session_id) or (enabled and not _ready()):
         raise ValueError('invalid speech setting')
-    if enabled and enabled_switches(conn, {TOPICS_KEY}):
-        raise ValueError('Turn off experimental.topics before enabling partner speech by send.')
     key = _SWITCH + session_id
     if bool(enabled_switches(conn, {key})) == enabled:
         return

@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 
 InputSource = Literal[
     "web_composer",
-    "owner_topic",
     "im",
     "harness",
     "show_annotation",
@@ -185,9 +184,6 @@ class DefaultAdmissionPolicy:
         source = envelope.provenance.source
         if source == "harness":
             return self._decide_harness(envelope)
-        if source == "owner_topic":
-            # Same priority as Web to a Bot, despite the room's Harness presentation.
-            return self._decision("steer", message_deliveries.OWNER_TOPIC_REASON)
         if source == "im":
             if envelope.backend == "opencode" and envelope.subagent:
                 # OpenCode subagents share the main Session anchor. They need a
