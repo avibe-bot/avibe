@@ -592,7 +592,11 @@ class _EarlyStop:
         return cut == self.turn_id or (row["id"] == self.wait_id and cut == self.wait_cut)
 
     def matches(self, owner: dict[str, Any] | None) -> bool:
-        return bool(owner and owner["id"] == self.turn_id and owner["start_attempt_id"] == self.start_attempt)
+        # Before dispatch a re-attempt is still the same work. A receipt,
+        # however, may only settle the attempt that received the interrupt.
+        return bool(owner and owner["id"] == self.turn_id and (
+            not self.signaled or owner["start_attempt_id"] == self.start_attempt
+        ))
 
 
 @dataclass
@@ -15526,7 +15530,7 @@ class SessionTurnManager:
     ) -> dict:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
-        if pinned and (not owner or owner["id"] != pinned.turn_id or (pinned.signaled and not pinned.matches(owner))):
+        if pinned and not pinned.matches(owner):
             if canceled_wait:
                 quota.try_wake(self.controller)
             result = {"ok": True, "session_id": session_id, "status": "stale_released"}

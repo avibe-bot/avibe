@@ -939,6 +939,23 @@ async def test_idle_after_probe_repairs_running_projection_without_an_adapter_re
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+async def test_stop_follows_a_new_attempt_of_the_same_turn(managers, monkeypatch):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+
+    async def reattempt():
+        with engine.begin() as conn:
+            owner = store.active_turn(conn, SID)
+            assert store.cas_turn(conn, tid, expected_version=owner['version'], expected_states=('active',),
+                                  values={'start_attempt_id': store.new_attempt_id()})
+
+    monkeypatch.setattr(manager, '_probe_stop_writer', reattempt)
+    assert (await manager.cancel(SID, person_stop=True))['status'] == 'cancel_requested'
+    signal = manager.controller.command_handler.handle_stop
+    signal.assert_awaited_once()
+    assert signal.await_args.args[0].platform_specific['turn_token'] == tid
+
+
 async def test_changed_owner_during_probe_does_not_wait_or_signal(managers, monkeypatch):
     manager, _, _, _, _ = managers
     tid, _ = await _activate(manager)
