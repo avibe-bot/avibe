@@ -798,9 +798,11 @@ def strip_silent_blocks(text: str) -> str:
     return _strip_silent_blocks_with_mask(text)[0]
 
 
-#: A ``<silent>`` or ``<envelope/>`` control the text broke off inside, down to two characters of its name.
+#: A ``<silent>`` or ``<envelope/>`` control the text broke off inside, down to two letters of its name. Only a
+#: ``>`` or ``/>`` outside quotes closes one, so a line break or a quoted ``/>`` never leaves private words behind.
 _CUT_CONTROL_RE = re.compile(
-    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?|silent[^>\r\n]*|envelope(?![^\r\n]*/>)[^\r\n]*)\Z",
+    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?"
+    r'|(?:silent|envelope)\b(?:"[^"]*"|/(?!>)|[^"/<>])*(?:"[^"]*)?)\Z',
     re.IGNORECASE,
 )
 

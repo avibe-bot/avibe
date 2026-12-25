@@ -1,13 +1,14 @@
 """An answer that broke off stands in the chat once, however short, and only if its Turn ended on it."""
 
 import asyncio
+import time
 from dataclasses import replace
 
 import pytest
 
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import text
-from core.reply_enhancer import strip_cut_controls
+from core.reply_enhancer import _CUT_CONTROL_RE, strip_cut_controls
 from storage import agent_activity_service
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -61,6 +62,9 @@ async def test_only_the_half_the_turn_ended_on(
     ("Hi.\n<silent>secret", "Hi."), ("<silent>a</silent>Hi.", "Hi."), ("Hi.\n<silent", "Hi."), ("Hi. <si", "Hi."),
     ("Hi.<silent>a</sil", "Hi."), ("Hi.\n</Silent", "Hi."), ('Hi.\n<envelope subject="a > b', "Hi."),
     ('Hi.\n<envelope subject="a" /', "Hi."), ("Hi.\n<enve", "Hi."), ('<envelope subject="a"', ""),
+    ('Hi.\n<silent\nreason="secret', "Hi."), ('Hi.\n<envelope\nsubject="secret', "Hi."),
+    ('Hi.\n<envelope subject="one\nsecret', "Hi."), ('Hi.\n<envelope subject="fix /> secret', "Hi."),
+    ('Hi.\n<envelope subject="/>" when="secret', "Hi."), ('Hi.\n<ENVELOPE subject="secret', "Hi."),
     # Not ours, not cut, or code: the text stays as written.
     ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("if a <s", "if a <s"),
     ("x <e", "x <e"), ("Use <details", "Use <details"),
@@ -69,6 +73,17 @@ async def test_only_the_half_the_turn_ended_on(
 ])
 def test_a_control_cut_in_the_middle_is_not_shown(cut, shown):
     assert strip_cut_controls(cut) == shown
+
+
+def test_no_cut_shows_a_word_from_inside_a_control():
+    for control in ('<silent>secret</silent>', '<silent\nreason="secret">secret</silent>',
+                    '<envelope subject="fix /> secret" when="secret"/>', '<envelope\nsubject="secret"/>'):
+        whole = f"Hi.\n{control}"
+        for end in range(len("Hi.\n<") + 2, len(whole)):
+            assert strip_cut_controls(whole[:end]) == "Hi.", whole[:end]
+    # Many beginnings cost no more than their length.
+    started = time.monotonic()
+    assert _CUT_CONTROL_RE.search("<envelope " * 50_000 + ">") is None and time.monotonic() - started < 2
 
 
 async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
