@@ -350,8 +350,13 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             wire = wire_request(request, transformed_messages, gateway=self._gateway, loaded_images=loaded_images)
             async def translate(events: AsyncIterator[Any]) -> AsyncIterator[Any]:
                 nonlocal status, incomplete_reason, refusal
-                shape = assembler.served_responses_reasoning if self._gateway else request.endpoint.responses_reasoning
                 async for event in events:
+                    # Native delivery binds its verified origin as it yields the first event, not when
+                    # translate starts. A custom relay can return either shape, even on one route.
+                    # Mark typed thoughts separately from summaries; a relay has no replay declaration.
+                    shape = assembler.served_responses_reasoning if self._gateway else request.endpoint.responses_reasoning
+                    if assembler.origin.provider == "custom":
+                        shape = "relay"
                     if cancel.cancelled:
                         terminal = assembler.terminal(assembler.aborted(cancel.reason))
                         if terminal is not None:
@@ -392,7 +397,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                     if event_type is None:
                         continue
                     shape_error = validate_wire_shape(
-                        _normalized_reasoning_part(chunk) if shape == "part" else chunk,
+                        _normalized_reasoning_part(chunk) if shape in ("part", "relay") else chunk,
                         event_type,
                         _RESPONSES_WIRE_SHAPES,
                     )
@@ -875,7 +880,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 plain = _plain_reasoning_text(item) if shape else None
                                 if plain is not None:
                                     assembler.record_plain_reasoning(output_index, plain)
-                                summary_text = plain or _reasoning_summary_text(item)
+                                summary_text = plain or _reasoning_summary_text(item, relay=shape == "relay")
                                 if summary_text is not None:
                                     emitted = assembler.replace_thinking(output_index, summary_text)
                                     if emitted is not None:
@@ -1841,7 +1846,7 @@ def _plain_reasoning_text(item: Mapping[str, Any]) -> str | None:
     return "".join(_string(part.get("text")) for part in parts) or None
 
 
-def _reasoning_summary_text(item: Mapping[str, Any]) -> str | None:
+def _reasoning_summary_text(item: Mapping[str, Any], *, relay: bool = False) -> str | None:
     summary = item.get("summary")
     if summary is None:
         summary = item.get("content")
@@ -1850,6 +1855,9 @@ def _reasoning_summary_text(item: Mapping[str, Any]) -> str | None:
     parts: list[str] = []
     for part in summary:
         if isinstance(part, Mapping):
+            # A mixed content array is not a pure thought item. Its private parts still aren't summaries.
+            if relay and part.get("type") == "reasoning_text":
+                continue
             text = _string(part.get("text"))
             if text:
                 parts.append(text)

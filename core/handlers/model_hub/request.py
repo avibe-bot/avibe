@@ -150,6 +150,7 @@ def _plain_history(value: Any, *, vibey_input: bool = False) -> Any:
             for field in ("summary", "content")
             for part in (value.get(field) if isinstance(value.get(field), list) else [])
             if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]
+            and not (vibey_input and part.get("type") == "reasoning_text")
         ]
         return {"role": "assistant", "content": texts} if texts else None
     plain = {key: item for key, item in value.items() if key not in _OPAQUE_FIELDS}

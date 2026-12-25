@@ -395,6 +395,23 @@ class StreamAssembler:
 
         for key in tuple(self._thinking_details):
             self._materialize_thinking_details(key)
+        # A relay can stream a thought and then supply a separate public summary for the same slot.
+        # Keep the actual summary, not the combined display buffer, when no ciphertext arrived.
+        if self.origin.provider == "custom" and self._plain_reasoning:
+            for key, item in self._reasoning_items.items():
+                index = self._slots.get(("thinking", key))
+                if index not in self._plain_reasoning or item.get("encrypted_content"):
+                    continue
+                parts = item.get("summary") or item.get("content")
+                if not isinstance(parts, list):
+                    continue
+                summary = "\n\n".join(
+                    part["text"] for part in parts if isinstance(part, Mapping) and part.get("type") == "summary_text"
+                    and isinstance(part.get("text"), str) and part["text"]
+                )
+                if summary:
+                    del self._plain_reasoning[index]
+                    self._thinking_buffers[index] = _string_buffer(summary)
         for index, block in enumerate(self.content):
             if isinstance(block, TextBlock):
                 text = self._text_value(index)
@@ -2605,7 +2622,8 @@ def assistant_message(
         sanitized: list[AssistantContent] = []
         for block in content:
             if isinstance(block, ThinkingBlock):
-                if block.redacted:
+                if block.redacted or block.signature == "responses.reasoning_text":
+                    # Losing the typed marker would make a private thought ordinary assistant text.
                     continue
                 sanitized.append(replace(block, signature=None))
             elif isinstance(block, ToolCallBlock):

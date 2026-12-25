@@ -54,6 +54,10 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    For an official Responses endpoint with a declared reasoning shape, the gateway separately sends
    `x-avibe-responses-reasoning: part` or `parts`. The decoder follows this verified serving hop, not the
    launch hop; the launch declaration controls only the outgoing request. Absence means no plaintext replay.
+   A custom Responses relay may return `reasoning_text` in one object or an array. On HTTP and native
+   continuation, keep those thoughts distinct from the assistant's answer and omit them from subsequent
+   inputs, including full retries. Summaries and encrypted items retain their own handling. A relay that
+   requires exact thought replay can still refuse a tool continuation; this does not change protocol selection.
 5. **Conversion stays a fallback.** The agent speaks the primary hop's protocol. When failover reaches a hop with
    another protocol, the gateway converts (degraded, not broken) and the served-hop report says so.
 6. **No opaque payload crosses origins at failover.** The agent builds the request for the primary hop's origin, so it
