@@ -1783,6 +1783,105 @@ def test_mirror_rejects_unverified_or_forged_android_release_and_preserves_lates
     assert "withheld Android release android-v9.9.9-99" in capsys.readouterr().err
 
 
+def test_android_verifier_timeout_withholds_android_without_blocking_unrelated_releases(
+    mirror_cycle, capsys, monkeypatch, tmp_path,
+):
+    import subprocess as sp
+
+    run, items, writes, blobs, _ = mirror_cycle
+    legit, legit_files = _android_github_release("android-v0.1.0-1", published_at="2026-12-20T00:00:00Z")
+    hung, hung_files = _android_github_release("android-v9.9.9-99", published_at="2026-12-25T00:00:00Z")
+    all_files = {**legit_files, **hung_files}
+    monkeypatch.setattr(
+        mirror,
+        "download_to_path",
+        lambda req, dest, **kwargs: dest.write_bytes(
+            all_files.get(req.full_url.rsplit("/", 1)[1], req.full_url.rsplit("/", 1)[1].encode())
+        ),
+    )
+
+    tools = tmp_path / "build-tools"
+    _write_fake_android_tools(tools, version_name="0.1.0", version_code="1")
+    monkeypatch.setenv("ANDROID_BUILD_TOOLS_DIR", str(tools))
+    items.extend([github_release("v1.0.0", published_at="2026-01-01T00:00:00Z"), legit])
+    assert run() == 0
+
+    # Prime admission module and inject a TimeoutExpired during apksigner execution.
+    policy = mirror._android_admission_policy()
+    verify_ns = policy.__globals__["_verify"]
+    real_run = sp.run
+
+    def timed_out_run(command, *args, **kwargs):
+        if command and str(command[0]).endswith("apksigner"):
+            raise sp.TimeoutExpired(command, 120)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(verify_ns["subprocess"], "run", timed_out_run)
+    _write_fake_android_tools(tools, version_name="9.9.9", version_code="99")
+
+    new_core = github_release(
+        "v1.1.0", published_at="2026-12-25T01:00:00Z", assets=("avibe_os-1.1.0-py3-none-any.whl",),
+    )
+    items.extend([new_core, hung])
+    assert run() == 1
+    # Unrelated Desktop/CLI release still uploaded and published in index/releases.json.
+    assert "releases/v1.1.0/avibe_os-1.1.0-py3-none-any.whl" in blobs
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == ["v1.1.0", "v1.0.0"]
+    # Timed-out Android release is withheld without altering latest/.
+    assert "releases/android-v9.9.9-99/Avibe_9.9.9-99_android.apk" not in blobs
+    assert blobs["latest/Avibe_android.apk"] == legit_files["Avibe_0.1.0-1_android.apk"]
+    err = capsys.readouterr().err
+    assert "timed out after 120s" in err
+    assert "withheld Android release android-v9.9.9-99" in err
+
+
+@pytest.mark.parametrize("mode", ["unset-home", "missing-sdkmanager", "failing-sdkmanager", "preinstalled"])
+def test_release_mirror_android_tools_setup_degrades_gracefully_without_blocking_other_mirrors(tmp_path, mode):
+    import os
+    import subprocess as sp
+
+    wf = workflow("release-mirror.yml")
+    step = next(
+        s for s in wf["jobs"]["mirror"]["steps"] if s.get("name") == "Ensure Android APK verification tools"
+    )
+    github_env = tmp_path / "github.env"
+    github_path = tmp_path / "github.path"
+    github_env.write_text("", encoding="utf-8")
+    github_path.write_text("", encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_ENV": str(github_env),
+        "GITHUB_PATH": str(github_path),
+    }
+    if mode != "unset-home":
+        sdk = tmp_path / "android-sdk"
+        sdk.mkdir()
+        env["ANDROID_HOME"] = str(sdk)
+        if mode == "failing-sdkmanager":
+            sdkmanager = sdk / "cmdline-tools/latest/bin/sdkmanager"
+            sdkmanager.parent.mkdir(parents=True)
+            sdkmanager.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            sdkmanager.chmod(0o755)
+        elif mode == "preinstalled":
+            _write_fake_android_tools(sdk / "build-tools/35.0.0")
+
+    result = sp.run(
+        ["bash", "--noprofile", "--norc", "-c", step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    exported = github_env.read_text(encoding="utf-8")
+    if mode == "preinstalled":
+        assert f"ANDROID_BUILD_TOOLS_DIR={tmp_path / 'android-sdk' / 'build-tools' / '35.0.0'}" in exported
+        assert "::warning::" not in result.stdout
+    else:
+        assert "ANDROID_BUILD_TOOLS_DIR=" not in exported
+        assert "::warning::" in result.stdout
+
+
 def test_release_mirror_workflow_triggers_only_for_successful_android_dispatches():
     from tests.test_release_verification import _workflow_value
 

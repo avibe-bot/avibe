@@ -238,10 +238,16 @@ holding any signing secrets (`scripts/release_mirror_android.py`):
   committed public production release certificate pin
   (`scripts/android_apk_verify.py`).
 
-Unverified, forged, or incomplete Android releases are withheld without
-uploading, pinning, or changing `latest/Avibe_android.apk`, and the run exits
-nonzero after normal writes for other releases. Extra unpinned filenames on
-`android-v*` tags are withheld with a warning.
+Unverified, forged, or incomplete new, unpinned Android release candidates are
+withheld before pinning or promotion, leaving `latest/Avibe_android.apk` and
+`latest/Avibe_android.apk.sha256` unchanged while normal writes for other
+releases proceed and the run exits nonzero. If an already-pinned Android
+release later loses a required asset or leaves GitHub, the highest-complete
+selector rolls `latest/Avibe_android.apk` and `.sha256` back to the next
+highest complete Android release (or removes stale Android `latest/` aliases
+when none remain), consistent with desktop `latest/` semantics, while retired
+asset digests remain pinned. Extra unpinned filenames on `android-v*` tags are
+withheld with a warning.
 
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.

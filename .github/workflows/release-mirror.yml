@@ -62,11 +62,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tools_dir="${ANDROID_HOME:-}/build-tools/35.0.0"
-          if [[ ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/aapt" || ! -x "$tools_dir/zipalign" ]]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          android_home="${ANDROID_HOME:-}"
+          tools_dir="${android_home:+${android_home}/build-tools/35.0.0}"
+          if [[ -z "$tools_dir" || ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/aapt" || ! -x "$tools_dir/zipalign" ]]; then
+            sdkmanager="${android_home:+${android_home}/cmdline-tools/latest/bin/sdkmanager}"
+            if [[ -n "$sdkmanager" && -x "$sdkmanager" ]]; then
+              if ! "$sdkmanager" --install "build-tools;35.0.0"; then
+                echo "::warning::Failed to install Android build-tools 35.0.0; new unpinned Android APKs will fail closed while other mirrors continue."
+              fi
+            else
+              echo "::warning::Android SDK/sdkmanager unavailable; new unpinned Android APKs will fail closed while other mirrors continue."
+            fi
           fi
-          echo "ANDROID_BUILD_TOOLS_DIR=$tools_dir" >> "$GITHUB_ENV"
+          if [[ -n "$tools_dir" && -x "$tools_dir/apksigner" && -x "$tools_dir/aapt" && -x "$tools_dir/zipalign" ]]; then
+            echo "ANDROID_BUILD_TOOLS_DIR=$tools_dir" >> "$GITHUB_ENV"
+          fi
           if [[ -n "${JAVA_HOME_17_X64:-}" ]]; then
             echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
             echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"

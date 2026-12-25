@@ -188,6 +188,8 @@ def find_android_build_tools(build_tools: Path | None = None) -> Path:
 def _run_tool(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"{Path(command[0]).name} timed out after {exc.timeout}s.") from exc
     except OSError as exc:
         raise ValueError(f"Failed to execute {Path(command[0]).name}.") from exc
     if check and result.returncode != 0:
