@@ -18,3 +18,23 @@ thing (avibe-backend, `docs/mail-relay.md`).
   Every row has an end after 30 days, and both boxes a size. Blocking a stranger moves its letters into 垃圾箱, unblocking brings
   them back; handing one over wakes the partner; a friendship with the same pair makes its letters a friend's.
 - A partner gets a number at the start of its Turn, never a name: a stranger chooses his name himself.
+
+# Ordinary mail
+
+Off unless `letters.outside` stands beside the two rows above. avibe.bot takes in the mail and hands it over sealed, as a letter
+of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary mail coming in"). Nothing can be sent yet.
+
+- TAKEN ONLY from a row the relay marks `outside`, signed by one of the gateway's two keys (`GATEWAY_KEYS` in
+  `core/mail_outside.py`; none is made yet), and never with a sender at `avibe.email`. Kind 1 on such a row, or kind 2 on
+  another, is dropped. The relay's answer says whether mail comes in at all: `open`, `closed`, or `taken` when it belongs
+  to somebody who had the name before; it is kept in the state row `letters.outside_word`.
+- PEOPLE (`core/mail_people.py`) are entries in his Contacts, one address each, put there by him alone. A block means the
+  person: the address without what stands behind a plus.
+- WHO WAKES A PARTNER: a known address whose domain sent it; also one whose domain offers no proof, three times a day in all.
+  A known address that failed the proof, or could not be checked, lies among the strangers and says so.
+- 垃圾箱: a virus, what the mail service took for spam, a name nobody has, a blocked sender, and what the second look lowers.
+- THE SECOND LOOK (`core/mail_junk.py`): one question to the model of the partner a stranger wrote to, once a letter, at most a
+  hundred a day, after the letter is stored and outside every lane. `advertising` or `scam` moves a letter that is still unread
+  into 垃圾箱. No answer, or another word, changes nothing. It can never raise a letter.
+- FILES lie in `state/mail/files/<letter>`, readable by this user alone, under a name made harmless. A directory without a letter
+  goes with the hourly sweep. The owner's pages name them and never show a path or a link.

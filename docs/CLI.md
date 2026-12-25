@@ -1316,6 +1316,7 @@ vibe inbox product --q 'build'
 vibe inbox read
 vibe inbox read 50414
 vibe inbox read product/50414
+vibe inbox wait '*@atlas.example'
 ```
 
 - Default `vibe inbox [ADDRESS]` prints unread counts by sender (`from whom, how
@@ -1345,6 +1346,16 @@ vibe inbox read product/50414
   their letters stand in the same lists as `a stranger`, wake nobody, come after
   everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
+  `vibe inbox read` says first what is proven about its sender, then the name it
+  gives itself, its subject and its text, and last its files with the path of
+  each; nobody has checked them. A long text is shown to 16 KB, with the path of
+  the whole. `junk` in `--all` is a letter nobody was told about; reading it by
+  number says why. None can be written to such an address yet.
+- `vibe inbox wait [ADDRESS]` waits up to 50 seconds for a letter that is unread
+  and at most an hour old, such as a code. Exit 0 and one line for each when
+  there is one, a stranger's or one in Junk included, never one of a blocked
+  sender; exit 75 while there is none, so it can stand in a Watch as it is.
 
 ### `vibe outbox`
 
