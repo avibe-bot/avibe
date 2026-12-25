@@ -54,7 +54,8 @@ def _lines(book, bot):
 def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
     for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
-        for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local"):
+        for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local",
+                     "/api/mail/strangers", "/api/mail/strangers/stranger?id=local"):
             assert call("GET", path).status_code == 403
         assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
@@ -80,6 +81,8 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
     assert client.get("/api/mail/quiet").get_json() == {"count": 0, "senders": []}
     assert client.get("/api/mail/quiet/letter?id=a&id=b").status_code == 403
     assert client.get("/api/mail/quiet/letter?id=missing").status_code == 409
+    assert client.get("/api/mail/strangers").get_json() == {"available": False, "reason": "not_offered"}
+    assert client.get("/api/mail/strangers/stranger?id=a&id=b").status_code == 403
     assert client.request("POST", "/api/mail/quiet/hand_over", headers=headers, json={"id": "missing"}).status_code == 409
     assert client.get(ROOT).get_json() == dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     for data, error in [({"address": "x"}, "invalid_address"), ({"address": "bob@two", "note": "n\nx"}, "invalid_request"),

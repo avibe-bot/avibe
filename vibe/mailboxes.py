@@ -99,7 +99,8 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     raise mail_names.Refused("not_paired")
                 bots = mail_names.list_mailboxes(conn, *credentials[:2])
                 label = instance_label(config)
-                return dict(available=True, avibe=label, bots=bots,
+                strangers = dict(strangers=True) if mail_names.strangers_released(conn) else {}
+                return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
             return mail_names.edit(conn, action, data, label=instance_label(config))
 

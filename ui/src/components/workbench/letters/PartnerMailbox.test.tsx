@@ -332,6 +332,21 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
 
+  it('says who can write to it, also where strangers may', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, bots: [], suggestions: { main: 'helper' } });
+    apiFetchMock.mockImplementation((path, init) => server.handleRequest(path, init).then((r) => r!));
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。')).toBeTruthy();
+    expect(within(dialog).queryByText(/成了好友才能/)).toBeNull();
+    const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe('helper'));
+    fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
+    expect(await screen.findByText('别的 Avibe 都能给它写信。好友和它写过信的，来信才叫醒它。')).toBeTruthy();
+    expect(screen.queryByText('只有好友能给它写信。')).toBeNull();
+  });
+
   it('never lets a late suggest response overwrite what the owner already typed', async () => {
     const server = createFakePartnerMailboxServer({ avibe: 'studio', bots: [] });
     let resolveSuggest!: (value: Response) => void;

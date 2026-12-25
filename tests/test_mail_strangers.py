@@ -499,3 +499,20 @@ def test_the_migration_only_adds_and_nobody_queries_the_new_table(tmp_path):
             assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
     with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
         run_read_only_query("SELECT * FROM mail_known", db_path=path, page_request=None)
+
+
+def test_the_owners_pages_know_whether_strangers_may_write(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+    from vibe.authorization import instance_owner_context
+    from vibe.mailboxes import request_mailbox
+
+    def boxes():
+        engine = homes.use("Two").engine
+        return request_mailbox(lambda: engine, instance_owner_context(), "list", {})[0]
+
+    for name in homes.services:
+        homes.tick(name)
+    assert boxes()["available"] and "strangers" not in boxes()
+    assert _api(homes, "Two", "strangers") == {"available": False, "reason": "not_offered"}
+    _open(homes)
+    assert boxes()["strangers"] is True and _api(homes, "Two", "strangers") == {"count": 0, "senders": []}

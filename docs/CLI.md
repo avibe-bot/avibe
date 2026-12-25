@@ -1280,7 +1280,10 @@ vibe inbox read product/50414
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
   in the same lists (including `blocked` for unread letters from a blocked
   friend, and `*@harbor` filters) and are printed marked and every line quoted
-  in `vibe inbox read`.
+  in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
+  their letters stand in the same lists as `a stranger`, wake nobody, come after
+  everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
+  line at the start of a Turn names only how many there are (`strangers 1`).
 
 ### `vibe outbox`
 
@@ -1309,7 +1312,9 @@ vibe outbox withdraw product/50415
   whether the receiver already has it, it is being handed over now, or its
   delivery is not certain. For a Bot with letters, outgoing letters share the
   same list (with an indented reason line under `not delivered` and
-  `not certain`), and can be withdrawn only until they leave this Avibe.
+  `not certain`), and can be withdrawn only until they leave this Avibe. A letter
+  to an Avibe that is no friend ends as `left` (at avibe.bot): whether it was
+  taken is never told, and only an answer shows it (`answered`).
 
 ### `vibe agent run`
 

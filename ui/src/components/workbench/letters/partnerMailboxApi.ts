@@ -67,6 +67,8 @@ export interface PartnerMailboxesSnapshot {
   available: boolean;
   reason?: MailboxUnavailableReason;
   avibe: string | null;
+  /** This Avibe takes letters of others that are no friends. */
+  strangers?: boolean;
   registering?: boolean;
   bots: PartnerMailboxBot[];
 }
@@ -144,6 +146,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     available,
     ...(reason !== undefined ? { reason } : {}),
     avibe: nonEmptyStr(raw.avibe),
+    ...(raw.strangers === true ? { strangers: true } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };

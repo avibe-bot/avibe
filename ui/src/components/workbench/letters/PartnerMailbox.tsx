@@ -347,7 +347,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       </div>
 
       {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}
-      <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">{t('letters.mailbox.card.friendsOnlyNote')}</p>
+      <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">{t(mailbox.snapshot?.strangers ? 'letters.mailbox.card.anyoneNote' : 'letters.mailbox.card.friendsOnlyNote')}</p>
       <p role="status" aria-live="polite" className={copyFeedback.selectFallback ? 'px-1 text-xs text-muted' : 'sr-only'}>
         {liveText}
       </p>
