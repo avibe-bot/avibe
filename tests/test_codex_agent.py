@@ -71,6 +71,7 @@ setattr(_base_module, "AgentRequest", object)
 
 class _BaseAgent:
     render_input = RealBaseAgent.render_input
+    record_run_route = staticmethod(RealBaseAgent.record_run_route)
 
     def __init__(self, controller):
         self.controller = controller
@@ -5754,6 +5755,7 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         params = transport.send_request.await_args.args[1]
         self.assertEqual(params["model"], "gpt-5.4")
         self.assertEqual(params["effort"], "xhigh")
+        self.assertEqual(request.context.platform_specific["run_route"], {"model": "gpt-5.4", "reasoning_effort": "xhigh"})
         self.assertNotIn("collaborationMode", params)
 
     async def test_start_turn_injects_updated_instructions_when_prompt_changes(self):
