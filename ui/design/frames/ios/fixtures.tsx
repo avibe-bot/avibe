@@ -5,9 +5,12 @@ import { IslandCompact, IslandExpanded, IslandMinimal, LiveActivityCard, type Tu
 /** The states in the frame's language (kit copy is draft copy, written inline in both). */
 function useActivities() {
   const t = useDraft();
-  const agent = t('首席安全官', 'Security Lead');
+  // A temporary Agent's conversation: its title, and the Agent's own name under it.
+  const agent = 'vibey';
   const title = t('本周新增依赖的高危漏洞审计', 'Audit new dependencies for high-severity CVEs');
   const base = { agent, title };
+  // A partner's conversation, its main chat or one of its topics: the partner alone.
+  const partner = { agent: t('产品经理', 'Product Manager'), elapsed: '', partner: true };
   return {
     working: { ...base, phase: 'working', elapsed: '42:10' },
     needsYou: { ...base, phase: 'needsYou', elapsed: '43:02' },
@@ -15,7 +18,11 @@ function useActivities() {
     failed: { ...base, phase: 'failed', elapsed: '', took: t('10 分钟', '10 min') },
     stopped: { ...base, phase: 'stopped', elapsed: '', took: t('12 分钟', '12 min') },
     stale: { ...base, phase: 'working', elapsed: '42:10', staleSince: '9:31' },
-    botSession: { phase: 'working', agent, elapsed: '42:10' },
+    partnerWorking: { ...partner, phase: 'working' },
+    partnerNeedsYou: { ...partner, phase: 'needsYou' },
+    partnerInterrupted: { ...partner, phase: 'failed' },
+    partnerStopped: { ...partner, phase: 'stopped' },
+    partnerStale: { ...partner, phase: 'working', staleSince: '17:20' },
   } satisfies Record<string, TurnActivity>;
 }
 export type StateName = keyof ReturnType<typeof useActivities>;
