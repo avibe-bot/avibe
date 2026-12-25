@@ -315,6 +315,10 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.checkRefusal('list', makeError);
       return toFriendsSnapshot(state);
     },
+    // Ordinary addresses are not part of this fake; a test that adds one answers the path itself.
+    addPerson: async () => {
+      throw makeError(422, { error: 'invalid_address' });
+    },
     findFriend: async ({ address }): Promise<FriendFindResult> => {
       rt.checkRefusal('find', makeError);
       const parsed = splitAddress(address);

@@ -145,6 +145,15 @@ export function useFriends() {
       ),
     [actWithTimeout],
   );
+  const addPerson = useCallback(
+    (input: { address: string; name?: string }) =>
+      actWithTimeout(
+        { dedupeKey: `person:${JSON.stringify({ address: input.address, name: input.name ?? '' })}`, mark: ADD_MARK },
+        () => defaultFriendsClient.addPerson(input),
+        (prev, entry) => ({ ...prev, available: true, friends: upsertById(prev.friends, entry) }),
+      ),
+    [actWithTimeout],
+  );
   const editFriend = useCallback(
     (input: { id: string; name?: string; remark?: string }) =>
       actWithTimeout(
@@ -321,6 +330,8 @@ export function useFriends() {
     refresh: resource.refresh,
     findFriend,
     addFriend,
+    /** Only where ordinary addresses can be added at all. */
+    addPerson: live?.ordinary ? addPerson : undefined,
     editFriend,
     answerRequest,
     answerProposal,

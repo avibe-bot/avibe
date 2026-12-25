@@ -9,12 +9,14 @@ import {
   nonEmptyStr,
   nullableStr,
   parseItems,
+  parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
   postLettersJson,
   strOrEmpty,
   wholeNonNegInt,
   type CommonLettersRefusalCode,
+  type LetterAttachments,
   type LettersUnavailableReason,
   type SimpleRefusal,
 } from './lettersWire';
@@ -66,14 +68,21 @@ export interface ExchangedLetter {
   state: ExchangedLetterState | null;
   older: string | null;
   more: number;
+  /** Ordinary mail: what is proven, and its files. */
+  outside?: { proof: OutsideProof } & LetterAttachments;
 }
 
 export type ExchangedLetterState =
   | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
 
+/** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
+export type OutsideProof = 'domain' | 'no_rule' | null;
+
 export interface LetterFriend {
   id: string;
+  /** A person with an ordinary mail address. Has no key, no state of its own, and nobody had to agree. */
+  outside?: { proof: OutsideProof };
   avibe: string;
   address: string;
   name: string | null;
@@ -152,10 +161,14 @@ export interface LetterBlockedEntry {
 export type FriendFindResult =
   | { result: 'found'; avibe: string; same_owner: boolean | null; former?: boolean }
   | { result: 'known'; kind: FriendKnownKind; id: string; name: string | null }
-  | { result: 'self' };
+  | { result: 'self' }
+  /** An ordinary address. `name` is what its newest letter calls its writer. */
+  | { result: 'outside'; address: string; name: string | null };
 
 export interface FriendsSnapshot {
   available: boolean;
+  /** Ordinary addresses can be added here: whether avibe.bot takes in their mail (`open`), or why not. */
+  ordinary?: 'open' | 'closed' | 'taken';
   reason?: LettersUnavailableReason;
   cannot_check: boolean;
   friends: LetterFriend[];
@@ -264,6 +277,8 @@ export function parseFriendDealing(raw: unknown): FriendDealing | null {
   };
 }
 
+const parseOutsideProof = (raw: unknown): OutsideProof => (raw === 'domain' || raw === 'no_rule' ? raw : null);
+
 export function parseLetterFriend(raw: unknown): LetterFriend | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyStr(raw.id);
@@ -279,6 +294,7 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
   const sameOwner = typeof raw.same_owner === 'boolean' ? raw.same_owner : null;
   return {
     id,
+    ...(isRecord(raw.outside) ? { outside: { proof: parseOutsideProof(raw.outside.proof) } } : {}),
     avibe,
     address,
     name: nullableStr(raw.name),
@@ -392,6 +408,10 @@ export function parseLetterBlockedEntry(raw: unknown): LetterBlockedEntry | null
 export function parseFriendFindResult(raw: unknown): FriendFindResult | null {
   if (!isRecord(raw) || typeof raw.result !== 'string') return null;
   if (raw.result === 'self') return { result: 'self' };
+  if (raw.result === 'outside') {
+    const address = nonEmptyStr(raw.address);
+    return address ? { result: 'outside', address, name: nullableStr(raw.name) } : null;
+  }
   if (raw.result === 'found') {
     const avibe = nonEmptyStr(raw.avibe);
     if (!avibe) return null;
@@ -441,6 +461,7 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   }
   return {
     available: true,
+    ...(raw.ordinary === 'open' || raw.ordinary === 'closed' || raw.ordinary === 'taken' ? { ordinary: raw.ordinary } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
     requests: parseItems(raw.requests, parseLetterIncomingRequest),
@@ -557,6 +578,7 @@ export function parseExchangedLetter(raw: unknown): ExchangedLetter | null {
     state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
     older: nullableStr(raw.older),
     more,
+    ...(raw.proof === undefined ? {} : { outside: { proof: parseOutsideProof(raw.proof), ...parseLetterAttachments(raw) } }),
   };
 }
 
@@ -599,6 +621,12 @@ export function createFriendsClient() {
         },
         parseLetterSentRequest,
       ),
+    /** An ordinary address: no request goes out, and it is there at once. */
+    addPerson: ({ address, name }: { address: string; name?: string }) =>
+      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}) }, (raw) => {
+        const entry = parseLetterFriend(raw);
+        return entry?.outside ? entry : null;
+      }),
     editFriend: ({ id, name, remark }: { id: string; name?: string; remark?: string }) =>
       postParsed(
         '/api/mail/friends/edit',

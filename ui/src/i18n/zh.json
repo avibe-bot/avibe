@@ -10965,7 +10965,14 @@
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",
-        "blockConfirmPrompt": "拉黑 {{target}}？它的信以后都不提醒，对方不会知道。"
+        "blockConfirmPrompt": "拉黑 {{target}}？它的信以后都不提醒，对方不会知道。",
+        "kindOutside": "外面的邮箱",
+        "proofLabel": "验证",
+        "proofDomain": "认得出是 {{domain}} 发的，认不出是谁写的",
+        "proofNoRule": "这个域名不提供证明，认不出是不是 {{domain}} 发的",
+        "proofNone": "它还没有来过信",
+        "sinceOutsideLabel": "加入",
+        "removeOutside": "移出通讯录"
       },
       "edit": {
         "title": "改名字和备注",
@@ -11053,7 +11060,10 @@
         "confirmSubmit": "仍然发送",
         "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
         "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",
-        "retryFind": "再试一次"
+        "retryFind": "再试一次",
+        "titleOutside": "加进通讯录",
+        "submitOutside": "加进通讯录",
+        "findOutside": "这是一个普通邮箱。加进来以后，它来信就叫醒伙伴。对方不用同意，也不会知道。现在只能收，还不能写给它。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",
@@ -11093,7 +11103,9 @@
         "notSent": "没寄出。",
         "unknown": "不知道有没有寄到。",
         "more_one": "更早的还有 {{count}} 封。",
-        "more_other": "更早的还有 {{count}} 封。"
+        "more_other": "更早的还有 {{count}} 封。",
+        "fromOutside": "确实是 {{domain}} 发出的；是谁写的，没有人担保。",
+        "fromOutsideNoRule": "在通讯录里，但这个域名不提供证明：认不出是不是 {{domain}} 发出的。"
       },
       "quiet": {
         "rowLabel": "垃圾箱",
@@ -11135,10 +11147,22 @@
           "notHandedOverYet": "还没有交给{{partner}}。",
           "goneFromQuiet": "这封信已经不在垃圾箱里了。",
           "factsNoName": "没有 {{name}} 这个地址，所以没有告诉任何伙伴，可能写错了。",
-          "factsBlockedStranger": "你拉黑的 · 地址经过验证。"
+          "factsBlockedStranger": "你拉黑的 · 地址经过验证。",
+          "factsVirus": "信里查出了病毒，附件已经去掉。没有告诉{{partner}}。",
+          "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
+          "factsAdvertising": "看着像广告，没有告诉{{partner}}。是模型判断的，可能会错。",
+          "factsScam": "看着像骗子，没有告诉{{partner}}。是模型判断的，可能会错。",
+          "factsBlockedOutside": "你拉黑的。",
+          "notJunkHandOver": "不是垃圾，交给{{partner}}"
         },
         "nobody": " {{address}}",
-        "reasonNoName": "没有 {{name}} 这个地址，可能写错了"
+        "reasonNoName": "没有 {{name}} 这个地址，可能写错了",
+        "notJunk": "不是垃圾",
+        "notJunkDoing": "正在交…",
+        "reasonVirus": "信里有病毒，附件已经去掉",
+        "reasonSpam": "看着像垃圾邮件",
+        "reasonAdvertising": "看着像广告",
+        "reasonScam": "看着像骗子"
       },
       "strangers": {
         "title": "陌生人的来信",
@@ -11156,7 +11180,36 @@
         "add": "加为好友",
         "block": "拉黑",
         "addHint": "加为好友：对方也同意以后，它来信就叫醒{{partner}}。",
-        "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。"
+        "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
+        "addOutside": "加进通讯录",
+        "addingOutside": "正在加…",
+        "addOutsideHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不用同意，也不会知道。",
+        "askElsewhere": "要确认是不是他，用别的办法问一声。",
+        "outside": {
+          "reason": {
+            "proven": "地址经过验证",
+            "unproven": "证明不了是 {{domain}} 发的",
+            "posing": "用了{{name}}的地址，但没通过验证",
+            "unchecked": "用了{{name}}的地址，但这次没法验证",
+            "waits": "在通讯录里，但它的域名不提供证明"
+          },
+          "facts": {
+            "proven": "不在通讯录里，没有叫醒{{partner}}。确实是 {{domain}} 发出的；是谁写的，没有人担保。",
+            "unproven": "不在通讯录里，没有叫醒{{partner}}。证明不了是 {{domain}} 发出的，可能是别人冒充。",
+            "posing": "用的是{{name}}的地址，但证明不了是 {{domain}} 发出的，可能是别人冒充。所以按陌生人的信放在这里，没有叫醒{{partner}}。",
+            "unchecked": "用的是{{name}}的地址，但这次没法验证是不是 {{domain}} 发出的。所以按陌生人的信放在这里，没有叫醒{{partner}}。",
+            "waits": "在通讯录里，但这个域名不提供证明。今天这样的信已经叫醒过{{partner}} 3 次，这一封就先放在这里。",
+            "nobody": "信里没有能用的寄信地址，没有叫醒{{partner}}。"
+          }
+        }
+      },
+      "paper": {
+        "missing": "没有带过来：{{files}}。一封信连附件最多带 1 MB 左右。",
+        "missingMore": "{{files}}，还有 {{count}} 个",
+        "missingJoin": "{{first}}、{{second}}",
+        "file": "{{name}}（{{size}}）",
+        "cut": "这封信太长，后面的没有带过来。",
+        "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。"
       }
     }
   }

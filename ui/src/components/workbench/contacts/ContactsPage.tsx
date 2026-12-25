@@ -1011,6 +1011,8 @@ export function ContactsPage({
         onSelectLetter={(sender) => handleOpenQuietLetter(sender, box)}
         onUnblockSender={(senderId) => friendsState.unblockFriend(senderId)}
         onAddFriend={openAddDialog}
+        onAddPerson={friendsState.addPerson && ((address) => friendsState.addPerson!({ address }))}
+        onNotJunk={box === 'quiet' ? quietState.handOverAll : undefined}
         onClearFilter={() =>
           navigate(`/contacts?view=${box}`, {
             replace: true,
@@ -1036,6 +1038,7 @@ export function ContactsPage({
         onLoadLetter={box === 'quiet' ? quietState.getLetter : strangersState.getLetter}
         onHandOver={box === 'quiet' ? quietState.handOver : undefined}
         onAddFriend={openAddDialog}
+        onAddPerson={friendsState.addPerson && ((address) => friendsState.addPerson!({ address }))}
         onBlockStranger={friendsState.blockFriend}
         onOpenOlderLetter={(olderId) => {
           // Replace in-place keeping the same list depth so `< 垃圾箱` and phone Back
@@ -1235,6 +1238,8 @@ export function ContactsPage({
           submitting={friendsState.adding}
           onFindFriend={friendsState.findFriend}
           onAddFriend={friendsState.addFriend}
+          onAddPerson={friendsState.addPerson}
+          onAddedPerson={(entry) => openFriendsDetail({ kind: 'friend', id: entry.id })}
           onAdded={(entry) => {
             setRecentlyCreatedSent((prev) => ({ ...prev, [entry.id]: entry }));
             openFriendsDetail({ kind: 'sent', id: entry.id });

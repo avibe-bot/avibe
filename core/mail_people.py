@@ -32,10 +32,12 @@ def _sound(scope, address: str):
 
 
 def entry(row, dealings=(), proof=None) -> dict:
+    """In the shape of a friend, so that his list and his card are one. `outside` tells them apart."""
     data = json.loads(row.payload_json)
-    return dict(id=row.id, address=data["address"], name=data.get("nickname") or data.get("name"), named=bool(data.get("nickname")),
-                remark=data.get("remark"), since=row.created_at, proof=proof, last=dealings[0]["last"] if dealings else None,
-                **{"with": list(dealings)})
+    return dict(id=row.id, avibe=data["address"].rpartition("@")[2], address=data["address"], name=data.get("nickname") or data.get("name"),
+                named=bool(data.get("nickname")), remark=data.get("remark"), since=row.created_at, state="friend",
+                added_by=dict(kind="owner", bot=None), key_changed=None, same_owner=None, key_since=None,
+                outside=dict(proof=proof), last=dealings[0]["last"] if dealings else None, **{"with": list(dealings)})
 
 
 def find(conn, scope, uid: str):
@@ -47,7 +49,7 @@ def known(conn, scope, address: str) -> dict | None:
     if mail_friends._entry(conn, scope, "blocked", person(address)):
         row, kind = mail_friends._entry(conn, scope, "blocked", person(address)), "blocked"
     else:
-        row, kind = mail_friends._entry(conn, scope, KIND, address.lower()), KIND
+        row, kind = mail_friends._entry(conn, scope, KIND, address.lower()), "friend"
     if not row:
         return None
     data = json.loads(row.payload_json)

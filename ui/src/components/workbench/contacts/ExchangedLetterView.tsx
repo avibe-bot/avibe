@@ -136,9 +136,21 @@ export function ExchangedLetterView({
         onOpenAddress={letter.mine ? onOpenPartner : onOpenFriend}
         time={formatRelativeTimestamp(letter.at, t, now)}
         to={letter.mine ? friend : partner}
-        facts={letter.state ? t(STATE_KEYS[letter.state]) : t('contacts.mailFriends.exchanged.fromFriend')}
+        facts={
+          letter.state
+            ? t(STATE_KEYS[letter.state])
+            : letter.outside
+              ? t(
+                  letter.outside.proof === 'domain'
+                    ? 'contacts.mailFriends.exchanged.fromOutside'
+                    : 'contacts.mailFriends.exchanged.fromOutsideNoRule',
+                  { domain: letter.address.split('@').pop() ?? '' },
+                )
+              : t('contacts.mailFriends.exchanged.fromFriend')
+        }
         subject={letter.subject}
         text={letter.text}
+        attachments={letter.outside}
         more={letter.more}
         moreLabel={t('contacts.mailFriends.exchanged.more', { count: letter.more })}
         onOpenMore={older && onOpenOlder ? () => onOpenOlder(older) : undefined}

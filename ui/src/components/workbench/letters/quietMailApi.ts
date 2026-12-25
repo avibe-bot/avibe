@@ -9,21 +9,37 @@ import {
   nonEmptyStr,
   nullableStr,
   parseItems,
+  parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
   postLettersJson,
   strOrEmpty,
   wholeNonNegInt,
   type CommonLettersRefusalCode,
+  type LetterAttachments,
   type LettersUnavailableReason,
   type SimpleRefusal,
 } from './lettersWire';
 
 export type QuietBoxKind = 'quiet' | 'strangers';
 
-/** Junk: `blocked`, `no_name`. Strangers: `avibe` (no friend), `new_key` (a partner wrote there, under another key). */
-const QUIET_REASONS = { quiet: ['blocked', 'no_name'], strangers: ['avibe', 'new_key'] } as const;
+/**
+ * Junk: `blocked`, `no_name`; of ordinary mail also `virus` and `spam` (judged on arrival), `advertising` and `scam` (a model).
+ * Strangers: `avibe` (no friend), `new_key` (a partner wrote there, under another key); of ordinary mail `outside` (nobody he
+ * knows), `outside_posing` and `outside_unchecked` (a known address, not proven or not checked), `outside_waits` (known, but
+ * its domain offers no proof and has woken the partner often enough today).
+ */
+const QUIET_REASONS = {
+  quiet: ['blocked', 'no_name', 'virus', 'spam', 'advertising', 'scam'],
+  strangers: ['avibe', 'new_key', 'outside', 'outside_posing', 'outside_unchecked', 'outside_waits'],
+} as const;
 export type QuietSenderReason = (typeof QUIET_REASONS)[QuietBoxKind][number];
+
+/** Of ordinary mail: whether it is proven that its domain sent it, and whether he knows the address. */
+export interface OutsideFacts {
+  proven: boolean;
+  known: boolean;
+}
 
 export interface QuietPartnerRef {
   /** Empty for a name nobody here has; `name` is then the address as it was written. */
@@ -42,6 +58,7 @@ export interface QuietSender {
   last: string;
   reason: QuietSenderReason;
   newest: string;
+  outside?: OutsideFacts;
 }
 
 export interface QuietSnapshot {
@@ -70,6 +87,7 @@ export interface QuietLetter {
   /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
   gone_at: string | null;
   gone_on: string;
+  outside?: OutsideFacts & LetterAttachments;
 }
 
 const QUIET_SIMPLE_REFUSAL_CODES = [
@@ -116,6 +134,10 @@ function parseReason(raw: unknown): QuietSenderReason | null {
   return [...QUIET_REASONS.quiet, ...QUIET_REASONS.strangers].find((reason) => reason === raw) ?? null;
 }
 
+function parseOutside(raw: unknown): OutsideFacts | null {
+  return isRecord(raw) ? { proven: raw.proof === 'domain', known: raw.known === true } : null;
+}
+
 export function parseQuietSender(raw: unknown): QuietSender | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyStr(raw.id);
@@ -130,7 +152,9 @@ export function parseQuietSender(raw: unknown): QuietSender | null {
   }
   const to = parseItems(raw.to, parseQuietPartnerRef);
   if (to.length === 0) return null;
+  const outside = parseOutside(raw.outside);
   return {
+    ...(outside ? { outside } : {}),
     id,
     avibe,
     address,
@@ -173,7 +197,9 @@ export function parseQuietLetter(raw: unknown): QuietLetter | null {
   const goneOn = nonEmptyStr(raw.gone_on);
   const reason = parseReason(raw.reason);
   if (!id || !address || !to || more === null || !goneOn || !reason) return null;
+  const outside = parseOutside(raw.outside);
   return {
+    ...(outside ? { outside: { ...outside, ...parseLetterAttachments(raw) } } : {}),
     id,
     address,
     name: nullableStr(raw.name),
@@ -225,8 +251,9 @@ export function createQuietMailClient() {
         parseQuietLetter,
         signal,
       ),
-    handOver: async (id: string) => {
-      await postParsed('/api/mail/quiet/hand_over', { id }, (raw) => (isRecord(raw) ? true : null));
+    /** `all`: every letter of the same sender that lies there for the same reason. */
+    handOver: async (id: string, all = false) => {
+      await postParsed('/api/mail/quiet/hand_over', { id, ...(all ? { all } : {}) }, (raw) => (isRecord(raw) ? true : null));
     },
   };
 }

@@ -7,6 +7,10 @@ from tests.test_mail_outside import _last, post  # noqa: F401
 from tests.test_mail_strangers import _rows, _send, _wakes, shell  # noqa: F401
 
 
+def _people(homes):  # noqa: F811
+    return [f for f in _two(homes)["friends"] if f.get("outside")]
+
+
 def _two(homes, action="list", status=200, **data):  # noqa: F811
     return _api(homes, "Two", action, status, **data)
 
@@ -25,12 +29,12 @@ def test_he_adds_whoever_wrote_and_the_next_letter_wakes(homes, post):  # noqa: 
     assert (entry["address"], entry["name"], entry["named"]) == ("li@acme.example", "Lee", False)
     # What was proven is his now, and wakes. What was not stays where it was.
     assert [r.stranger for r in _rows(homes, "Two")] == [None, "outside"] and _wakes(homes, "Two") == ["bob"]
-    person, = _two(homes)["outside"]
-    assert (person["proof"], person["with"][0]["bot"], person["with"][0]["letters"]) == ("domain", "bob", 1)
-    assert _two(homes, "find", address="li@acme.example") == dict(result="known", kind="outside", id=entry["id"], name="Lee")
+    person, = _people(homes)
+    assert (person["outside"]["proof"], person["with"][0]["bot"], person["with"][0]["letters"]) == ("domain", "bob", 1)
+    assert _two(homes, "find", address="li@acme.example") == dict(result="known", kind="friend", id=entry["id"], name="Lee")
     assert _two(homes, "add", 409, address="LI@acme.example")["error"] == "already_friend"
     post()
-    assert _last(homes).stranger is None and _two(homes)["outside"][0]["with"][0]["letters"] == 2
+    assert _last(homes).stranger is None and _people(homes)[0]["with"][0]["letters"] == 2
     read = _two(homes, "read", id=entry["id"], bot="bob")
     assert (read["mine"], read["friend"]["name"], read["text"][:9], read["more"], read["proof"]) == (False, "Lee", "Hello Bob", 1, "domain")
     assert _two(homes, "read", id=entry["id"], bot="bob", at=read["older"])["more"] == 0
@@ -44,7 +48,7 @@ def test_a_known_address_that_is_not_proven_lies_under_his_name(homes, post):  #
     edited = _two(homes, "edit", id=entry["id"], name="", remark="builds things")
     assert (edited["name"], edited["named"], edited["remark"]) == (None, False, "builds things")
     _two(homes, "remove", id=entry["id"])
-    assert _two(homes)["outside"] == [] and _two(homes, "remove", 409, id=entry["id"])["error"] == "changed"
+    assert _people(homes) == [] and _two(homes, "remove", 409, id=entry["id"])["error"] == "changed"
     post()
     assert _last(homes).stranger == "outside"
 
@@ -53,16 +57,15 @@ def test_a_block_means_the_person_and_keeps_the_entry(homes, post):  # noqa: F81
     entry = _two(homes, "add", address="li@acme.example", name="Lee")
     post()
     _two(homes, "block", id=entry["id"])
-    listed = _two(homes)
-    blocked, = listed["blocked"]
-    assert listed["outside"] == [] and (blocked["address"], blocked["name"], blocked["quiet"]) == ("li@acme.example", "Lee", 0)
+    blocked, = _two(homes)["blocked"]
+    assert _people(homes) == [] and (blocked["address"], blocked["name"], blocked["quiet"]) == ("li@acme.example", "Lee", 0)
     assert _two(homes, "find", address="li+x@acme.example")["kind"] == "blocked"
     post(**{"from": "li+news@acme.example"})
     post()
     assert [r.quiet for r in _rows(homes, "Two")] == [None, "blocked", "blocked"]
     _two(homes, "unblock", id=blocked["id"])
     # The contact is there again. What came from beside his address is a stranger's.
-    assert len(_two(homes)["outside"]) == 1
+    assert len(_people(homes)) == 1
     assert [(r.quiet, r.stranger) for r in _rows(homes, "Two")] == [(None, None), (None, "outside"), (None, None)]
 
 
@@ -103,7 +106,7 @@ def test_strangers_from_avibes_and_from_outside_lie_in_one_box(homes, post):  # 
 
 def test_without_our_switch_an_ordinary_address_is_none(homes):  # noqa: F811
     homes.start()
-    assert "outside" not in _two(homes)
+    assert "ordinary" not in _two(homes)
     assert _two(homes, "find", 422, address="li@acme.example")["error"] == "invalid_address"
 
 

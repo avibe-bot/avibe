@@ -238,8 +238,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         group = "sent" if row.state in ("asked", "no_answer") else "friends"
         result[group].append(_entry(row, names, dates, history))
     if mail_names.outside_released(conn):
-        result["outside"] = mail_people.listed(conn, book.scope, names)
-        result["ordinary"] = mail_names.outside_word(conn)
+        result["friends"].extend(mail_people.listed(conn, book.scope, names))
+        result["ordinary"] = mail_names.outside_word(conn) or "closed"
     result["friends"].sort(key=lambda r: (r["last"] or "", r["since"] or ""), reverse=True)
     for row in pending:
         if row.due_at and row.due_at <= now:
