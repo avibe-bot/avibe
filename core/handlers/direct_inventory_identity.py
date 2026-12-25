@@ -15,6 +15,11 @@ def _key(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+# The scope of a Hub ``native_cli`` Source. It names the Source, not an account: the Source holds no credential and
+# its turns run on whatever sign-in its CLI has, so the same CLI's answer is that account's.
+SOURCE_SIGN_IN = "source-sign-in"
+
+
 @dataclass(frozen=True)
 class NativeScope:
     identity: str  # Stable across a token refresh of a named account.
@@ -113,8 +118,19 @@ def _claude_scope(settings):
     return None  # An email or org name cannot prove a stable organization ID.
 
 
+def claude_subscription(account: dict) -> tuple[str, str] | None:
+    """The email and organization of the CLI's own subscription sign-in, or None when a key, token or provider answers."""
+    email, org, plan = (account.get(k) for k in ("email", "organization", "subscriptionType"))
+    if (account.get("apiProvider") == "firstParty" and all(isinstance(v, str) and v.strip() for v in (email, org, plan))
+            and plan.strip() != "Claude API" and "tokenSource" not in account and "apiKeySource" not in account):
+        return email, org
+    return None
+
+
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
+    if scope.mode == SOURCE_SIGN_IN:
+        return claude_subscription(account) is not None
     if account.get("apiProvider") != "firstParty" or scope.mode != "api":
         # The SDK does not attest an OAuth organization's stable identity.
         return False

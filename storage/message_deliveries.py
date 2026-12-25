@@ -615,8 +615,7 @@ def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     )
 
 
-#: The admission of ``experimental.topics`` (``core.topics``), and of a partner's topic before it took the main
-#: chat's road: the owner's words in a Harness envelope.
+#: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.
 OWNER_TOPIC_REASON = "owner_topic"
 _FIFO_INDEX = "ix_message_deliveries_session_order"
 

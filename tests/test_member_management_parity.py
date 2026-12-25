@@ -225,13 +225,6 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/mail/strangers"),
     ("GET", "/api/mail/strangers/stranger"),
     ("POST", "/api/mail/quiet/hand_over"),
-    ("GET", "/api/topics/capability"),
-    ("GET", "/api/topics"),
-    ("POST", "/api/topics"),
-    ("GET", "/api/topics/{topic_id}/messages"),
-    ("POST", "/api/topics/{topic_id}/messages"),
-    ("PATCH", "/api/topics/{topic_id}"),
-    ("POST", "/api/topics/{topic_id}/read"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -541,7 +534,7 @@ def test_complete_registered_api_management_inventory():
     # + 10 direct Owner friendship methods.
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
-    assert len(endpoints) == 533
+    assert len(endpoints) == 526
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints

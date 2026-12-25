@@ -43,6 +43,7 @@ def resolve_reasoning_tiers(
     protocol: str,
     model_id: str,
     supported_parameters: tuple[str, ...] | None = None,
+    declared_efforts: Sequence[str] | None = None,
     existing_efforts: Sequence[str] = (),
     existing_source: ReasoningEffortsSource = None,
     catalog_efforts_by_model: Mapping[str, tuple[str, ...]] | None = None,
@@ -54,7 +55,8 @@ def resolve_reasoning_tiers(
     defaults an upstream signal stands for. A catalog row is a client's menu: its ``client_presets`` (Codex ``ultra``)
     are names the client maps before sending, so a Source's wire tiers never
     include them (#2539). ``catalog_efforts_by_model`` is therefore the wire
-    index, ``bundled_catalog_wire_efforts_by_model()``.
+    index, ``bundled_catalog_wire_efforts_by_model()``. ``declared_efforts``, the
+    exact levels a native CLI states, describe a model the catalog does not know.
     """
 
     catalog_efforts = catalog_row_value(
@@ -76,6 +78,9 @@ def resolve_reasoning_tiers(
 
     if catalog_efforts is not None:
         return ReasoningTierResolution(catalog_efforts, "catalog")
+
+    if declared_efforts:
+        return ReasoningTierResolution(tuple(dict.fromkeys(filter(None, declared_efforts))), "upstream")
 
     if existing_source == "user" and existing_efforts:
         return ReasoningTierResolution(tuple(existing_efforts), "user")

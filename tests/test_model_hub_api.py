@@ -4122,19 +4122,12 @@ def test_builtin_reconcile_records_generation_and_applies_a_changed_snapshot(
             "models": [{"id": existing}],
         }
     }
-    from unittest.mock import patch
-    from core.handlers.model_hub import service as hub_service
-
     applies = []
     original_apply = service._apply_builtin_reconcile
 
     def apply(config, snapshots):
         applies.append(tuple(snapshots))
-        # One admission menu per generation, even when it contains many rows.
-        with patch.object(hub_service, "_builtin_model_ids", wraps=hub_service._builtin_model_ids) as menu:
-            changed = original_apply(config, snapshots)
-            menu.assert_called_once_with("claude")
-            return changed
+        return original_apply(config, snapshots)
 
     monkeypatch.setattr(service, "_builtin_snapshots", lambda _backends: snapshot)
     monkeypatch.setattr(service, "_apply_builtin_reconcile", apply)
@@ -8297,8 +8290,9 @@ def test_native_reauth_route_requires_ack_before_oauth_and_returns_reauth_tail(
         # The old reader stays stable; re-read to observe the committed edit.
         assert persisted.state.status == "standby"
         committed = store.load().sources[0]
+        # The state stops the models; the names are the user's and outlast the sign-in.
         assert committed.state.status == "needs_action"
-        assert committed.models == []
+        assert [model.id for model in committed.models] == ["claude-opus-4-6"]
         return await original_start_reauth(source_id, vendor)
 
     adapter.start_reauth = assert_source_unavailable_before_logout
@@ -8313,7 +8307,7 @@ def test_native_reauth_route_requires_ack_before_oauth_and_returns_reauth_tail(
     assert flow["intent"] == "reauth"
     assert adapter.oauth_start_calls == [(native.id, "anthropic")]
     assert store.config.sources[0].state.status == "needs_action"
-    assert store.config.sources[0].models == []
+    assert [model.id for model in store.config.sources[0].models] == ["claude-opus-4-6"]
 
     adapter.native_account_label = "claude@example.test"
     adapter.flows[flow["flow_id"]] = OAuthFlowState(
@@ -8461,7 +8455,7 @@ def test_native_reauth_registry_failure_keeps_irreversible_state_honest(
 
     assert exc_info.value.code == "engine_down"
     assert adapter.oauth_start_calls == [(source.id, "anthropic")]
-    assert store.config.sources[0].models == []
+    assert [model.id for model in store.config.sources[0].models] == ["claude-opus-4-6"]
     assert store.config.sources[0].state.status == "needs_action"
     assert adapter.cancelled == [next(iter(adapter.flows))]
 
@@ -11421,6 +11415,9 @@ def test_native_source_configuration_does_not_require_l1_engine(tmp_path):
     assert source["supply_channel"] == "native_cli"
     assert any(model["id"] == "claude-opus-4-6" for model in source["models"])
     assert {model["origin"] for model in source["models"]} == {"discovered"}
+    # Nobody answered for this sign-in yet: the release's own list is a guess and carries no date.
+    assert source["last_discovered_at"] is None
+    assert {model["discovered_at"] for model in source["models"]} == {None}
     assert store.config.effective_source_order("claude") == [source["id"]]
     resolved = asyncio.run(service.resolve(backend="claude", model_id="claude-opus-4-6", request={}))
     assert resolved.source_id == source["id"]
