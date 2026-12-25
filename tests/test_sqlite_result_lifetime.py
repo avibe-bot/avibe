@@ -32,3 +32,24 @@ def probe(db, stmt):
         rows.close()
 ''', encoding='utf-8')
     assert main([str(sample)]) == 0
+
+
+def test_scalar_short_reads_and_membership(tmp_path, capsys):
+    sample = tmp_path / 'scalars.py'
+    sample.write_text('''\
+def probe(db, stmt):
+    all(mid.startswith('topic') for mid in db.scalars(stmt))
+    any(db.scalars(stmt))
+    rows = db.scalars(stmt)
+    next(iter(rows), None)
+    'x' not in rows
+    'x' in (mid for mid in db.scalars(stmt))
+    'x' in db.scalars(stmt).all()
+    with db.scalars(stmt) as managed:
+        next(managed)
+''', encoding='utf-8')
+    assert main([str(sample)]) == 1
+    assert [line.rsplit(':', 2)[1] for line in capsys.readouterr().out.splitlines()] == ['2', '3', '5', '6', '7']
+    sample.write_text('x in db.execute(stmt).mappings()\nx not in db.execute(stmt).all()\n', encoding='utf-8')
+    assert main([str(sample)]) == 1
+    assert [line.rsplit(':', 2)[1] for line in capsys.readouterr().out.splitlines()] == ['1']

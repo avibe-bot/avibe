@@ -47,7 +47,7 @@ export function isMessageRowOffloadEligible(
 ): boolean {
   if (options.hasVaultRequests) return false;
   const row = chatRowKind(message);
-  if (row.kind === 'annotation' || row.kind === 'notify' || row.kind === 'harness') {
+  if (row.kind === 'annotation' || row.kind === 'notify' || row.kind === 'harness' || row.kind === 'goesOn') {
     return false;
   }
   const agentAuthored = isAgentAuthored(message);

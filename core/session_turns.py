@@ -417,6 +417,9 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
     spec = provenance.get("platform_specific") or {}
     if not isinstance(spec, dict) or spec.get("outage_action_notice") is True:
         return None  # One summary opens its own Turn, never a merged prompt.
+    if str(row.get('id') or '').startswith(delivery_store.TOPIC_INPUT):
+        # A private input queued before upgrade must not join a public batch.
+        return None
     trigger_kind = str(spec.get("task_trigger_kind") or "").strip()
     definition_id = str(spec.get("task_definition_id") or "").strip()
     if trigger_kind == "agent_run" and not definition_id:
@@ -463,7 +466,6 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
-        str(spec.get('wake_topic_id') or ''),
     )
 
 
@@ -1400,8 +1402,9 @@ class SessionTurnManager:
         if str(turn.get("initial_delivery_id") or "").startswith(delivery_store.TOPIC_INPUT):
             with self._sqlite_engine().connect() as conn:
                 if delivery_store.topic_only(conn, turn_id):
-                    # As in the dispatcher: the answer stands in the topic, not in the Runs everybody may list.
+                    # As in the dispatcher, private output does not belong to a shared Run.
                     evidence["result_text"] = ""
+                    evidence.pop("terminal_error", None)
         try:
             accepts_retire_job = False
             if not retire_job:
@@ -3223,6 +3226,11 @@ class SessionTurnManager:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
         from core.backend_failure_retry import admission_denial
 
+        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+            if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
+                deliveries[:] = continuation
+                dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
         stale_retries = [
             (delivery, reason)
             for delivery in deliveries
@@ -3982,10 +3990,9 @@ class SessionTurnManager:
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
-        harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
-        from core.partner_topics import wake_topic
-
-        wake = delivery_store.delivery_admission_context(deliveries[0]) if wake_topic(deliveries) else None
+        harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
+            first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
+        )
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -4087,7 +4094,7 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec, wake=wake) for spec in harness_sources],
+                "harness_sources": [harness_source(spec) for spec in harness_sources],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
@@ -5349,7 +5356,7 @@ class SessionTurnManager:
             try:
                 def _read_observed_head() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
                     with self._sqlite_engine().connect() as conn:
-                        head = delivery_store.ordering_head(conn, session_id, send_now=True)
+                        head = delivery_store.ordering_head(conn, session_id)
                         segment_payloads = _collect_delivery_segment(
                             delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
@@ -5435,7 +5442,7 @@ class SessionTurnManager:
                                 False,
                                 _NO_START_COMPENSATION,
                             )
-                        current_head = delivery_store.ordering_head(conn, session_id, send_now=True)
+                        current_head = delivery_store.ordering_head(conn, session_id)
                         if (
                             current_head is None
                             or str(current_head["id"]) != observed_owner_id
@@ -9129,15 +9136,6 @@ class SessionTurnManager:
                                 settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
                                 and delivery_store.person_input(conn, initial)
                             )
-                            if stopped_person and (
-                                delivery_store.person_stop_origin(turn) if turn.get("control_mode")
-                                else receipt.get("origin") == "person_stop"
-                            ):
-                                # Only the conversation composer has the queue controls.
-                                # Room posts and owner topics retain their existing P1 retry.
-                                payload = delivery_store.delivery_payload(initial)
-                                if payload["platform"] == "avibe" and payload["source"] == "user":
-                                    receipt.update(requires_explicit_retry=True, reason=delivery_store.STOPPED_BEFORE_START)
                             retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
                                 settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
                             )
@@ -9372,6 +9370,8 @@ class SessionTurnManager:
                         and resume_successors
                         and replayed_unknown_start
                         and session_status == "active"
+                        # The ordinary claim below proves the context again, or sends letter by letter.
+                        and not delivery_store.continues_context(initial_batch[0])
                     ):
                         retry_rows = [
                             delivery_store.get_delivery(conn, str(initial["id"]))
@@ -11058,8 +11058,8 @@ class SessionTurnManager:
         existing = pending_map.get(logical_turn_id)
         if existing is not None and not existing.task.done():
             return existing.task
-        execution_raw = payload.get("vibey_execution")
-        execution = dict(execution_raw) if backend == "vibey" and isinstance(execution_raw, dict) else None
+        execution_raw = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = dict(execution_raw) if isinstance(execution_raw, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)
@@ -11158,8 +11158,8 @@ class SessionTurnManager:
         session_id = self.controller._session_id_from_context(context) if self.controller else None
         if not logical_turn_id or not session_id:
             return None
-        execution = payload.get("vibey_execution")
-        execution = execution if backend == "vibey" and isinstance(execution, dict) else None
+        execution = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = execution if isinstance(execution, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)
@@ -11359,7 +11359,13 @@ class SessionTurnManager:
         if not self._durable_schema_available():
             return False
         with self._sqlite_engine().connect() as conn:
-            if delivery_store.automatic_queue_head(conn, session_id) is not None:
+            queued = conn.execute(
+                select(delivery_rows.c.id)
+                .where(delivery_rows.c.session_id == session_id)
+                .where(delivery_rows.c.state == "queued")
+                .limit(1)
+            ).first()
+            if queued is not None:
                 return True
             successor = conn.execute(
                 delivery_store.open_turn_keys(
@@ -11443,11 +11449,6 @@ class SessionTurnManager:
             )
             open_rows = [dict(row) for row in conn.execute(open_query).mappings()]
             for row in open_rows:
-                if delivery_store.awaits_send_now(row):
-                    successor = delivery_store.stopped_head_successor(conn, row["session_id"])
-                    if successor is not None:
-                        row.update(delivery_id=successor["id"], delivery_version=successor["version"],
-                                   delivery_history_json=successor["delivery_history_json"])
                 row["outage_route"] = delivery_store.outage_route(conn, row)
                 if (
                     row["outage_route"] is not None and row["delivery_id"] in deferred_outage_ids
@@ -13249,6 +13250,8 @@ class SessionTurnManager:
                 else:
                     reservation = latest
             if retired:
+                if delivery_store.is_web_composer_input(reservation):
+                    self._publish_queue_update(target_session)
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13280,6 +13283,8 @@ class SessionTurnManager:
                     admission=result.admission,
                 )
                 if result.state != "reserved":
+                    if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
+                        self._publish_queue_update(target_session)
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(
@@ -15895,7 +15900,7 @@ class SessionTurnManager:
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
         with self._sqlite_engine().connect() as conn:
-            head = delivery_store.ordering_head(conn, session_id, send_now=True)
+            head = delivery_store.ordering_head(conn, session_id)
         if head is None:
             return {"ok": True, "session_id": session_id, "status": "empty"}
         result = await self.deliver(

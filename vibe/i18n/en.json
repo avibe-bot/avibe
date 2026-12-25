@@ -409,9 +409,11 @@
         "queueHoldExpired": "[Avibe Harness] This run stayed queued behind its session's turn queue for too long and was never started. Check whether that session has a stuck turn, then trigger this run again."
       },
       "privateCallback": {
-        "ended": "The run ended. The Turn that took your message replied to the user; nothing was written back to you.",
-        "failed": "The run failed. The Turn that took your message replied to the user; nothing was written back to you.",
-        "canceled": "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+        "ended": "The run ended.",
+        "failed": "The run failed.",
+        "canceled": "The run was canceled.",
+        "personInput": "The Turn also held a message from the user, so its text is not shown here.",
+        "unknown": "The Turn may also hold a message from the user, so its text is not shown here."
       },
       "fallbackResult": {
         "canceled": "The run was canceled before producing a result.",
@@ -838,6 +840,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
     "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
     "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
+    "backendProcessTerminatedRetryable": "{backend} quit unexpectedly. You can retry.",
+    "backendProcessTerminated": "{backend} quit unexpectedly.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
@@ -2402,6 +2406,10 @@
     "compactRestartFailed": "Offline compaction restart failed.",
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
+  },
+  "partnerTopic": {
+    "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
+    "personStopped": "This run was stopped before it answered you. Send your message again if you still need it."
   },
   "topicList": {
     "error": {

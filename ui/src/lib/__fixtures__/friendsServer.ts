@@ -1,16 +1,22 @@
 // Contract-faithful fake server and scene fixtures for `/api/mail/friends*`
 // built on the shared `createLettersFakeRuntime`. Supports every state/refusal,
+// second-reading endpoints (`find`, `edit`, request `block`/`unblock`),
 // multi-window concurrency, slow/held stale reads, broken 200s, and design-frame fixtures.
 import {
+  FRIEND_NAME_MAX_LENGTH,
   FRIEND_NOTE_MAX_LENGTH,
+  FRIEND_REMARK_MAX_LENGTH,
   FriendsApiError,
+  type FriendFindResult,
   type FriendProposalAnswer,
   type FriendRequestAnswer,
   type FriendsAnswerOutcome,
   type FriendsClient,
   type FriendsCountSnapshot,
+  type FriendsEditOutcome,
   type FriendsRefusal,
   type FriendsSnapshot,
+  type LetterBlockedEntry,
   type LetterFriend,
   type LetterFriendProposal,
   type LetterIncomingRequest,
@@ -20,7 +26,17 @@ import type { LettersUnavailableReason } from '@/components/workbench/letters/le
 
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
-export type FakeFriendsAction = 'list' | 'count' | 'add' | 'answer' | 'withdraw' | 'again' | 'remove';
+export type FakeFriendsAction =
+  | 'list'
+  | 'count'
+  | 'find'
+  | 'add'
+  | 'edit'
+  | 'answer'
+  | 'withdraw'
+  | 'again'
+  | 'remove'
+  | 'unblock';
 
 export interface FakeFriendsServerState {
   available: boolean;
@@ -30,6 +46,7 @@ export interface FakeFriendsServerState {
   requests: LetterIncomingRequest[];
   proposals: LetterFriendProposal[];
   sent: LetterSentRequest[];
+  blocked: LetterBlockedEntry[];
 }
 
 export interface FakeFriendsServerOptions {
@@ -37,6 +54,7 @@ export interface FakeFriendsServerOptions {
   selfAvibe?: string;
   hasOwnMailbox?: boolean;
   unknownAvibes?: readonly string[];
+  sameOwnerByAvibe?: Record<string, boolean | null>;
   keyChangedByTarget?: Record<string, string>;
   now?: () => number;
   onMutated?: () => void;
@@ -44,31 +62,55 @@ export interface FakeFriendsServerOptions {
 
 const NAME_PART_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const AVIBE_PART_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const AVIBE_MAIL_SUFFIX = '.avibe.email';
 
 function splitAddress(raw: string): { name: string; avibe: string } | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().toLowerCase();
   const at = trimmed.indexOf('@');
   if (at <= 0 || at !== trimmed.lastIndexOf('@')) return null;
   const name = trimmed.slice(0, at);
-  const avibe = trimmed.slice(at + 1);
+  const rawAvibe = trimmed.slice(at + 1);
+  const avibe = rawAvibe.endsWith(AVIBE_MAIL_SUFFIX)
+    ? rawAvibe.slice(0, -AVIBE_MAIL_SUFFIX.length)
+    : rawAvibe;
   return NAME_PART_RE.test(name) && AVIBE_PART_RE.test(avibe) ? { name, avibe } : null;
 }
+
+const cloneFriend = (f: LetterFriend): LetterFriend => ({
+  ...f,
+  added_by: { ...f.added_by },
+  key_changed: f.key_changed ? { ...f.key_changed } : null,
+  with: f.with ? f.with.map((d) => ({ ...d })) : [],
+});
 
 const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   available: s.available,
   ...(s.reason !== undefined ? { reason: s.reason } : {}),
   cannot_check: s.cannot_check,
-  friends: s.friends.map((f) => ({ ...f, added_by: { ...f.added_by }, key_changed: f.key_changed ? { ...f.key_changed } : null })),
+  friends: s.friends.map(cloneFriend),
   requests: s.requests.map((r) => ({ ...r, warning: r.warning ? { ...r.warning } : null })),
-  proposals: s.proposals.map((p) => ({ ...p })),
+  proposals: s.proposals.map((p) => ({
+    ...p,
+    ...(p.bot_name ? { name: p.bot_name } : {}),
+  })),
   sent: s.sent.map((e) => ({ ...e, by: { ...e.by } })),
+  blocked: s.blocked.map((b) => ({ ...b })),
 });
 
 const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
   const copy = cloneState(s);
   return copy.available
     ? copy
-    : { available: false, ...(copy.reason !== undefined ? { reason: copy.reason } : {}), cannot_check: false, friends: [], requests: [], proposals: [], sent: [] };
+    : {
+        available: false,
+        ...(copy.reason !== undefined ? { reason: copy.reason } : {}),
+        cannot_check: false,
+        friends: [],
+        requests: [],
+        proposals: [],
+        sent: [],
+        blocked: [],
+      };
 };
 
 const toCountSnapshot = (s: FakeFriendsServerState): FriendsCountSnapshot =>
@@ -101,7 +143,10 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
   let seq = 1;
 
   const unknownAvibes = new Set<string>(options.unknownAvibes ?? []);
+  const sameOwnerByAvibe = new Map<string, boolean | null>(Object.entries(options.sameOwnerByAvibe ?? {}));
   const keyChangedByTarget = new Map<string, string>(Object.entries(options.keyChangedByTarget ?? {}));
+  const rememberedEdits = new Map<string, { name: string | null; remark: string | null }>();
+  const selfNameByFriendId = new Map<string, string | null>();
 
   let state: FakeFriendsServerState = cloneState({
     available: options.initial?.available ?? (options.initial?.reason === undefined),
@@ -111,7 +156,12 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     requests: options.initial?.requests ?? [],
     proposals: options.initial?.proposals ?? [],
     sent: options.initial?.sent ?? [],
+    blocked: options.initial?.blocked ?? [],
   });
+
+  for (const f of state.friends) {
+    if (!f.named && f.name) selfNameByFriendId.set(f.id, f.name);
+  }
 
   const checkSendPreconditions = (
     address: string,
@@ -148,20 +198,116 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.checkRefusal('list', makeError);
       return toFriendsSnapshot(state);
     },
-    addFriend: async ({ address, note, confirmed = false }) => {
+    findFriend: async ({ address }): Promise<FriendFindResult> => {
+      rt.checkRefusal('find', makeError);
+      const parsed = splitAddress(address);
+      if (!parsed) throw makeError(422, { error: 'invalid_address' });
+      const normalized = `${parsed.name}@${parsed.avibe}`;
+      if (parsed.avibe === selfAvibe) return { result: 'self' };
+      if (!hasOwnMailbox) throw makeError(409, { error: 'no_own_mailbox' });
+      const existingFriend = state.friends.find((f) => f.address === normalized || f.avibe === parsed.avibe);
+      if (existingFriend) {
+        return { result: 'known', kind: 'friend', id: existingFriend.id, name: existingFriend.name };
+      }
+      const existingSent = state.sent.find((s) => s.address === normalized || s.avibe === parsed.avibe);
+      if (existingSent) {
+        return { result: 'known', kind: 'sent', id: existingSent.id, name: existingSent.name ?? null };
+      }
+      const existingRequest = state.requests.find((r) => r.address === normalized || r.avibe === parsed.avibe);
+      if (existingRequest) {
+        return { result: 'known', kind: 'request', id: existingRequest.id, name: existingRequest.name };
+      }
+      const existingBlocked = state.blocked.find((b) => b.address === normalized || b.avibe === parsed.avibe);
+      if (existingBlocked) {
+        return { result: 'known', kind: 'blocked', id: existingBlocked.id, name: existingBlocked.name };
+      }
+      if (!state.available) {
+        const reason = state.reason ?? 'later';
+        throw makeError(statusForRefusal({ error: reason }), { error: reason });
+      }
+      if (unknownAvibes.has(parsed.avibe)) throw makeError(409, { error: 'unknown_avibe' });
+      const sameOwner = sameOwnerByAvibe.has(parsed.avibe) ? (sameOwnerByAvibe.get(parsed.avibe) ?? null) : false;
+      return { result: 'found', avibe: parsed.avibe, same_owner: sameOwner };
+    },
+    addFriend: async ({ address, name, note, confirmed = false }) => {
       rt.checkRefusal('add', makeError);
+      if (name !== undefined && (Array.from(name).length > FRIEND_NAME_MAX_LENGTH || hasControlChar(name))) {
+        throw makeError(422, { error: 'invalid_request' });
+      }
       if (note !== undefined && (Array.from(note).length > FRIEND_NOTE_MAX_LENGTH || hasControlChar(note))) {
         throw makeError(422, { error: 'invalid_request' });
       }
       const { avibe, normalizedAddress } = checkSendPreconditions(address, confirmed);
+      // Adding somebody who is blocked takes the block away.
+      state.blocked = state.blocked.filter((b) => b.avibe !== avibe && b.address !== normalizedAddress);
+      const remembered = rememberedEdits.get(avibe);
+      const cleanName = name?.trim() ? name.trim() : (remembered?.name ?? null);
       const entry: LetterSentRequest = {
-        id: `sent_${seq++}`, avibe, address: normalizedAddress, note: note ?? '',
-        at: new Date(nowFn()).toISOString(), by: { kind: 'owner', bot: null },
+        id: `sent_${seq++}`,
+        avibe,
+        address: normalizedAddress,
+        name: cleanName,
+        named: cleanName !== null,
+        note: note ?? '',
+        at: new Date(nowFn()).toISOString(),
+        by: { kind: 'owner', bot: null },
         state: state.cannot_check ? 'held_back' : 'waiting',
       };
       state.sent = [entry, ...state.sent];
       rt.emitMutated();
       return { ...entry, by: { ...entry.by } };
+    },
+    editFriend: async ({ id, name, remark }): Promise<FriendsEditOutcome> => {
+      rt.checkRefusal('edit', makeError);
+      if (name !== undefined && (Array.from(name).length > FRIEND_NAME_MAX_LENGTH || hasControlChar(name))) {
+        throw makeError(422, { error: 'invalid_request' });
+      }
+      if (remark !== undefined && (Array.from(remark).length > FRIEND_REMARK_MAX_LENGTH || hasControlChar(remark))) {
+        throw makeError(422, { error: 'invalid_request' });
+      }
+      const friendIndex = state.friends.findIndex((f) => f.id === id);
+      if (friendIndex !== -1) {
+        const cur = state.friends[friendIndex];
+        let nextName = cur.name;
+        let nextNamed = cur.named === true;
+        if (name !== undefined) {
+          const trimmed = name.trim();
+          if (trimmed.length > 0) {
+            nextName = trimmed;
+            nextNamed = true;
+          } else {
+            nextName = selfNameByFriendId.get(id) ?? null;
+            nextNamed = false;
+          }
+        }
+        let nextRemark = cur.remark ?? null;
+        if (remark !== undefined) {
+          const trimmed = remark.trim();
+          nextRemark = trimmed.length > 0 ? trimmed : null;
+        }
+        const updated: LetterFriend = {
+          ...cur,
+          name: nextName,
+          named: nextNamed,
+          remark: nextRemark,
+        };
+        state.friends = state.friends.map((f, i) => (i === friendIndex ? updated : f));
+        rt.emitMutated();
+        return { kind: 'friend', entry: cloneFriend(updated) };
+      }
+      const sentIndex = state.sent.findIndex((s) => s.id === id);
+      if (sentIndex !== -1) {
+        const cur = state.sent[sentIndex];
+        const trimmed = name !== undefined ? name.trim() : undefined;
+        const updated: LetterSentRequest = {
+          ...cur,
+          ...(trimmed !== undefined ? { name: trimmed.length > 0 ? trimmed : null, named: trimmed.length > 0 } : {}),
+        };
+        state.sent = state.sent.map((s, i) => (i === sentIndex ? updated : s));
+        rt.emitMutated();
+        return { kind: 'sent', entry: { ...updated, by: { ...updated.by } } };
+      }
+      throw makeError(409, { error: 'changed' });
     },
     answerRequest: async ({ id, answer }) => {
       rt.checkRefusal('answer', makeError);
@@ -172,20 +318,51 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         rt.emitMutated();
         return { kind: 'empty' };
       }
+      if (answer === 'block') {
+        state.requests = state.requests.filter((r) => r.id !== id);
+        const blocked: LetterBlockedEntry = {
+          id: `blk_${seq++}`,
+          avibe: req.avibe,
+          address: req.address,
+          name: req.name,
+          at: new Date(nowFn()).toISOString(),
+        };
+        state.blocked = [blocked, ...state.blocked];
+        rt.emitMutated();
+        return { kind: 'blocked', entry: { ...blocked } };
+      }
       if (!hasOwnMailbox) throw makeError(409, { error: 'no_own_mailbox' });
       if (!state.available) {
         const reason = state.reason ?? 'later';
         throw makeError(statusForRefusal({ error: reason }), { error: reason });
       }
       state.requests = state.requests.filter((r) => r.id !== id);
+      const nowIso = new Date(nowFn()).toISOString();
+      const remembered = rememberedEdits.get(req.avibe);
+      const friendId = `fr_${seq++}`;
+      if (req.name) selfNameByFriendId.set(friendId, req.name);
       const friend: LetterFriend = {
-        id: `fr_${seq++}`, avibe: req.avibe, address: req.address, name: null,
-        since: new Date(nowFn()).toISOString(), added_by: { kind: 'owner', bot: null },
-        state: 'friend', key_changed: null, same_owner_claim: req.same_owner_claim,
+        id: friendId,
+        avibe: req.avibe,
+        address: req.address,
+        name: remembered?.name ?? req.name,
+        named: Boolean(remembered?.name),
+        remark: remembered?.remark ?? null,
+        since: nowIso,
+        key_since: nowIso,
+        added_by: { kind: 'them', bot: null },
+        state: 'friend',
+        key_changed: null,
+        same_owner: sameOwnerByAvibe.has(req.avibe)
+          ? (sameOwnerByAvibe.get(req.avibe) ?? null)
+          : (req.same_owner_claim ? true : false),
+        same_owner_claim: req.same_owner_claim,
+        with: [],
+        last: null,
       };
       state.friends = [friend, ...state.friends];
       rt.emitMutated();
-      return { kind: 'friend', entry: { ...friend, added_by: { ...friend.added_by } } };
+      return { kind: 'friend', entry: cloneFriend(friend) };
     },
     answerProposal: async ({ id, answer, confirmed = false }) => {
       rt.checkRefusal('answer', makeError);
@@ -199,8 +376,14 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       const { avibe, normalizedAddress } = checkSendPreconditions(prop.address, confirmed);
       state.proposals = state.proposals.filter((p) => p.id !== id);
       const entry: LetterSentRequest = {
-        id: `sent_${seq++}`, avibe, address: normalizedAddress, note: prop.reason,
-        at: new Date(nowFn()).toISOString(), by: { kind: 'bot', bot: prop.bot },
+        id: `sent_${seq++}`,
+        avibe,
+        address: normalizedAddress,
+        name: null,
+        named: false,
+        note: prop.reason,
+        at: new Date(nowFn()).toISOString(),
+        by: { kind: 'bot', bot: prop.bot, ...(prop.bot_name ? { name: prop.bot_name } : {}) },
         state: state.cannot_check ? 'held_back' : 'waiting',
       };
       state.sent = [entry, ...state.sent];
@@ -219,7 +402,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       if (!existing) throw makeError(409, { error: 'changed' });
       checkSendPreconditions(existing.address, confirmed, id);
       const updated: LetterSentRequest = {
-        ...existing, by: { ...existing.by }, at: new Date(nowFn()).toISOString(),
+        ...existing,
+        by: { ...existing.by },
+        at: new Date(nowFn()).toISOString(),
         state: state.cannot_check ? 'held_back' : 'waiting',
       };
       state.sent = state.sent.map((s) => (s.id === id ? updated : s));
@@ -228,8 +413,21 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     },
     removeFriend: async (id) => {
       rt.checkRefusal('remove', makeError);
-      if (!state.friends.some((f) => f.id === id)) throw makeError(409, { error: 'changed' });
+      const existing = state.friends.find((f) => f.id === id);
+      if (!existing) throw makeError(409, { error: 'changed' });
+      if (existing.named || existing.remark) {
+        rememberedEdits.set(existing.avibe, {
+          name: existing.named ? existing.name : null,
+          remark: existing.remark ?? null,
+        });
+      }
       state.friends = state.friends.filter((f) => f.id !== id);
+      rt.emitMutated();
+    },
+    unblockFriend: async (id) => {
+      rt.checkRefusal('unblock', makeError);
+      if (!state.blocked.some((b) => b.id === id)) throw makeError(409, { error: 'changed' });
+      state.blocked = state.blocked.filter((b) => b.id !== id);
       rt.emitMutated();
     },
   };
@@ -248,12 +446,26 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     if (method === 'POST' && url.pathname.startsWith('/api/mail/friends/')) {
       const action = url.pathname.slice('/api/mail/friends/'.length);
       const body = parseRequestJsonBody(init);
+      if (action === 'find') {
+        return rt.execute('find', () => client.findFriend({ address: String(body.address ?? '') }));
+      }
       if (action === 'add') {
         return rt.execute('add', () => client.addFriend({
           address: String(body.address ?? ''),
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
           ...(typeof body.note === 'string' ? { note: body.note } : {}),
           ...(body.confirmed === true ? { confirmed: true } : {}),
         }));
+      }
+      if (action === 'edit') {
+        return rt.execute('edit', async () => {
+          const outcome = await client.editFriend({
+            id: String(body.id ?? ''),
+            ...(typeof body.name === 'string' ? { name: body.name } : {}),
+            ...(typeof body.remark === 'string' ? { remark: body.remark } : {}),
+          });
+          return outcome.kind === 'empty' ? {} : outcome.entry;
+        });
       }
       if (action === 'answer') {
         const id = String(body.id ?? '');
@@ -269,6 +481,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       if (action === 'withdraw') return rt.execute('withdraw', async () => { await client.withdrawSent(String(body.id ?? '')); return {}; });
       if (action === 'again') return rt.execute('again', () => client.againSent({ id: String(body.id ?? ''), ...(body.confirmed === true ? { confirmed: true } : {}) }));
       if (action === 'remove') return rt.execute('remove', async () => { await client.removeFriend(String(body.id ?? '')); return {}; });
+      if (action === 'unblock') return rt.execute('unblock', async () => { await client.unblockFriend(String(body.id ?? '')); return {}; });
     }
     return null;
   };
@@ -291,6 +504,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     },
     setOwnMailboxOpen: (open: boolean) => { hasOwnMailbox = open; },
     setSelfAvibe: (avibe: string) => { selfAvibe = avibe; },
+    setSameOwner: (avibe: string, sameOwner: boolean | null) => {
+      sameOwnerByAvibe.set(avibe, sameOwner);
+    },
     setKeyChangedOn: (target: string, date: string | null) => {
       if (date === null) keyChangedByTarget.delete(target);
       else keyChangedByTarget.set(target, date);
@@ -313,18 +529,19 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
 }
 
 export const FRIENDS_SCENE_FIXTURES = {
-  empty: { available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [] } satisfies FriendsSnapshot,
-  unpaired: { available: false, reason: 'not_paired', cannot_check: false, friends: [], requests: [], proposals: [], sent: [] } satisfies FriendsSnapshot,
-  pairAgain: { available: false, reason: 'pair_again', cannot_check: false, friends: [], requests: [], proposals: [], sent: [] } satisfies FriendsSnapshot,
-  notOffered: { available: false, reason: 'not_offered', cannot_check: false, friends: [], requests: [], proposals: [], sent: [] } satisfies FriendsSnapshot,
-  later: { available: false, reason: 'later', cannot_check: false, friends: [], requests: [], proposals: [], sent: [] } satisfies FriendsSnapshot,
+  empty: { available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [] } satisfies FriendsSnapshot,
+  unpaired: { available: false, reason: 'not_paired', cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [] } satisfies FriendsSnapshot,
+  pairAgain: { available: false, reason: 'pair_again', cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [] } satisfies FriendsSnapshot,
+  notOffered: { available: false, reason: 'not_offered', cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [] } satisfies FriendsSnapshot,
+  later: { available: false, reason: 'later', cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [] } satisfies FriendsSnapshot,
   waitingRequestsAndProposal: {
     available: true,
     cannot_check: false,
     friends: [{
       id: 'fr_existing_1', avibe: 'harbor', address: 'ops@harbor', name: null,
-      since: '2026-12-10T09:00:00Z', added_by: { kind: 'owner', bot: null },
-      state: 'friend', key_changed: null, same_owner_claim: false,
+      named: false, remark: null, since: '2026-12-10T09:00:00Z', key_since: '2026-12-10T09:00:00Z',
+      added_by: { kind: 'owner', bot: null }, state: 'friend', key_changed: null,
+      same_owner: false, same_owner_claim: false, with: [], last: null,
     }],
     requests: [
       {
@@ -343,6 +560,7 @@ export const FRIENDS_SCENE_FIXTURES = {
       reason: 'Atlas support handles our after-sales tickets directly.', at: '2026-12-24T14:15:00Z', session: 'ses_product',
     }],
     sent: [],
+    blocked: [],
   } satisfies FriendsSnapshot,
   sentStates: {
     available: true,
@@ -351,37 +569,41 @@ export const FRIENDS_SCENE_FIXTURES = {
     requests: [],
     proposals: [],
     sent: [
-      { id: 'sent_waiting', avibe: 'atlas', address: 'desk@atlas', note: 'Following up on after-sales tickets.', at: '2026-12-24T14:20:00Z', by: { kind: 'bot', bot: 'product' }, state: 'waiting' },
-      { id: 'sent_no_answer', avibe: 'meadow', address: 'hello@meadow', note: 'Checking in for Q1 planning.', at: '2026-11-20T10:00:00Z', by: { kind: 'owner', bot: null }, state: 'no_answer' },
-      { id: 'sent_held_back', avibe: 'cedar', address: 'team@cedar', note: '', at: '2026-12-24T14:40:00Z', by: { kind: 'owner', bot: null }, state: 'held_back' },
+      { id: 'sent_waiting', avibe: 'atlas', address: 'desk@atlas', name: null, named: false, note: 'Following up on after-sales tickets.', at: '2026-12-24T14:20:00Z', by: { kind: 'bot', bot: 'product' }, state: 'waiting' },
+      { id: 'sent_no_answer', avibe: 'meadow', address: 'hello@meadow', name: null, named: false, note: 'Checking in for Q1 planning.', at: '2026-11-20T10:00:00Z', by: { kind: 'owner', bot: null }, state: 'no_answer' },
+      { id: 'sent_held_back', avibe: 'cedar', address: 'team@cedar', name: null, named: false, note: '', at: '2026-12-24T14:40:00Z', by: { kind: 'owner', bot: null }, state: 'held_back' },
     ],
+    blocked: [],
   } satisfies FriendsSnapshot,
   friendStates: {
     available: true,
     cannot_check: false,
     friends: [
-      { id: 'fr_active', avibe: 'nimbus', address: 'books@nimbus', name: null, since: '2026-12-12T08:00:00Z', added_by: { kind: 'owner', bot: null }, state: 'friend', key_changed: null, same_owner_claim: false },
-      { id: 'fr_paused', avibe: 'atlas', address: 'desk@atlas', name: null, since: '2026-12-01T08:00:00Z', added_by: { kind: 'bot', bot: 'product' }, state: 'paused', key_changed: { on: '2026-12-24T09:00:00Z', ask_at: '2026-12-25T09:00:00Z' }, same_owner_claim: false },
-      { id: 'fr_stopped', avibe: 'oldlab', address: 'helper@oldlab', name: null, since: '2026-11-15T08:00:00Z', added_by: { kind: 'owner', bot: null }, state: 'stopped', key_changed: null, same_owner_claim: true },
+      { id: 'fr_active', avibe: 'nimbus', address: 'books@nimbus', name: null, named: false, remark: null, since: '2026-12-12T08:00:00Z', key_since: '2026-12-12T08:00:00Z', added_by: { kind: 'owner', bot: null }, state: 'friend', key_changed: null, same_owner: false, same_owner_claim: false, with: [], last: null },
+      { id: 'fr_paused', avibe: 'atlas', address: 'desk@atlas', name: null, named: false, remark: null, since: '2026-12-01T08:00:00Z', key_since: '2026-12-01T08:00:00Z', added_by: { kind: 'bot', bot: 'product' }, state: 'paused', key_changed: { on: '2026-12-24T09:00:00Z', ask_at: '2026-12-25T09:00:00Z' }, same_owner: false, same_owner_claim: false, with: [], last: null },
+      { id: 'fr_stopped', avibe: 'oldlab', address: 'helper@oldlab', name: null, named: false, remark: null, since: '2026-11-15T08:00:00Z', key_since: '2026-11-15T08:00:00Z', added_by: { kind: 'owner', bot: null }, state: 'stopped', key_changed: null, same_owner: true, same_owner_claim: true, with: [], last: null },
     ],
     requests: [],
     proposals: [],
     sent: [],
+    blocked: [],
   } satisfies FriendsSnapshot,
   cannotCheck: {
     available: true,
     cannot_check: true,
     friends: [{
       id: 'fr_existing_1', avibe: 'harbor', address: 'ops@harbor', name: null,
-      since: '2026-12-10T09:00:00Z', added_by: { kind: 'owner', bot: null },
-      state: 'friend', key_changed: null, same_owner_claim: false,
+      named: false, remark: null, since: '2026-12-10T09:00:00Z', key_since: '2026-12-10T09:00:00Z',
+      added_by: { kind: 'owner', bot: null }, state: 'friend', key_changed: null,
+      same_owner: false, same_owner_claim: false, with: [], last: null,
     }],
     requests: [],
     proposals: [],
     sent: [{
-      id: 'sent_held_1', avibe: 'cedar', address: 'team@cedar',
-      note: 'Queued until key verification recovers.', at: '2026-12-24T14:50:00Z',
+      id: 'sent_held_1', avibe: 'cedar', address: 'team@cedar', name: null, named: false,
+      note: 'Waiting for key check.', at: '2026-12-24T14:40:00Z',
       by: { kind: 'owner', bot: null }, state: 'held_back',
     }],
+    blocked: [],
   } satisfies FriendsSnapshot,
 } as const;

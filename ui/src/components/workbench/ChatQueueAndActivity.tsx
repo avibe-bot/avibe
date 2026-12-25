@@ -1,7 +1,7 @@
 import { memo, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Square, Terminal, Undo2, X } from 'lucide-react';
+import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -41,11 +41,7 @@ export const QueueRow: React.FC<{
   /** A message the reader just sent that the server has not queued yet
    *  (usePendingSends): drawn as sending, with nothing to recall or remove. */
   pending?: boolean;
-  /** Quiet per-row remark when this message was stopped before start and other
-   *  messages are waiting in the same strip (never shown when the whole strip
-   *  already carries the stopped-before-start title). */
-  stoppedRemark?: boolean;
-}> = ({ item, onRemove, onRecall, inBotConversation = false, pending = false, stoppedRemark = false }) => {
+}> = ({ item, onRemove, onRecall, inBotConversation = false, pending = false }) => {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   // Sent from here: it rises into the queue as a sent message rises into the
@@ -193,11 +189,6 @@ export const QueueRow: React.FC<{
         onFocusEscape={() => textRef.current?.focus()}
       />
       {attachmentsOpen && <QueuedAttachmentSheet attachments={attachments} />}
-      {stoppedRemark && (
-        <span data-queue-stopped-tag="true" className="shrink-0 text-[11px] leading-6 text-muted">
-          {t('chat.queue.stoppedRowTag')}
-        </span>
-      )}
       {canRecall && (
         <Button
           type="button"
@@ -495,12 +486,8 @@ export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: W
 
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
-/** Hold reason for a message the person stopped before its Turn started (storage/message_deliveries.py). */
-const STOPPED_BEFORE_START_REASON = 'stopped_before_start';
 
 const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
-const isStoppedBeforeStart = (item: WorkbenchMessage) =>
-  isHeld(item) && item.retry_reason === STOPPED_BEFORE_START_REASON;
 
 export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, rows = queue }: {
   queue: WorkbenchMessage[];
@@ -524,31 +511,22 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const { t } = useTranslation();
   if (queue.length === 0) return null;
   // The holds that explain what is drawn: the drawn rows' own, or that of a hidden head they all
-  // wait behind. Look past stopped-before-start rows (which hold up nothing behind them) so a
-  // hidden hold behind a stopped row still explains why ordinary messages wait.
-  const head = queue.find((item) => !isStoppedBeforeStart(item)) ?? queue[0];
+  // wait behind. A hidden hold further back explains nothing drawn. With no row drawn, every hold counts.
+  const head = queue[0];
   const behindHiddenHold = isHeld(head) && !rows.includes(head);
-  const explained = rows.length === 0 ? queue : behindHiddenHold ? [head] : rows;
-  const held = explained.filter(isHeld);
-  // Messages stopped before start carry their own title, filled square sign, and hint only
-  // when nothing else stands in the box (ui/design: chat/early-stop/phone); mixed with
-  // ordinary waiting rows or other holds, the box keeps today's title and clock while each
-  // stopped-before-start row carries a quiet remark instead.
-  const onlyStoppedBeforeStart = explained.length > 0 && explained.every(isStoppedBeforeStart);
-  const hasStoppedBeforeStart = rows.some(isStoppedBeforeStart);
-  const otherHeld = held.filter((item) => !isStoppedBeforeStart(item));
-  const retryRequired = otherHeld.length > 0;
-  if (rows.length === 0 && !retryRequired && !onlyStoppedBeforeStart) return null;
+  const held = (rows.length === 0 ? queue : behindHiddenHold ? [head] : rows).filter(isHeld);
+  const retryRequired = held.length > 0;
+  if (rows.length === 0 && !retryRequired) return null;
   // An input held because its Agent cannot run, whose notice offers Continue on Vibey
   // (``agent_unavailable``), is continued there rather than by fixing a startup error.
   // Any other hold keeps the general guidance, so the special copy needs every hold to
   // share the reason.
-  const agentUnavailable = retryRequired && otherHeld.every((item) => item.retry_reason === 'agent_unavailable');
+  const agentUnavailable = retryRequired && held.every((item) => item.retry_reason === 'agent_unavailable');
   // An input held because there is no model to run it on (``model_supply_refusal``, or the
   // operator switched the Model Hub off) did not crash: it waits for a model. Where Models is
   // the fix, the strip offers it beside Send now to a reader who can open it.
-  const noModel = retryRequired && otherHeld.every((item) => NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
-  const offerModels = noModel && otherHeld.every((item) => item.retry_reason === 'model_supply_refusal');
+  const noModel = retryRequired && held.every((item) => NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
+  const offerModels = noModel && held.every((item) => item.retry_reason === 'model_supply_refusal');
   const headFenced = isQueueDeliveryFenced(queue[0]);
   const busy = sendingNow || headFenced;
   // Rows still being sent are not the server's yet: with nothing else there,
@@ -556,21 +534,17 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const nothingQueued = queue.every((item) => pendingIds.has(item.id));
   const buttonBusy = sendingNow || headFenced;
   const waiting = rows.some((item) => !isQueueDeliveryFenced(item));
-  const title = onlyStoppedBeforeStart
-    ? t('chat.queue.stoppedBeforeStart', { count: rows.length || held.length })
-    : retryRequired
-      ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || otherHeld.length })
-      : botName
-        ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { count: rows.length })
-        : t('chat.queue.title', { count: rows.length });
+  const title = retryRequired
+    ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
+    : botName
+      ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { count: rows.length })
+      : t('chat.queue.title', { count: rows.length });
   return (
     <div className="motion-appear shrink-0 px-4 md:px-8">
       <div className="mx-auto w-full max-w-[1080px] rounded-xl border border-cyan/25 bg-cyan/[0.04] p-2">
         <div className="flex items-center justify-between px-1 pb-1.5">
           <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-[0.1em] text-cyan-ink">
-            {onlyStoppedBeforeStart
-              ? <Square className="size-2.5 fill-current" aria-hidden="true" />
-              : <Clock className="size-3" aria-hidden="true" />}
+            <Clock className="size-3" />
             {title}
           </span>
           <span className="inline-flex items-center gap-1">
@@ -595,11 +569,6 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
           </Button>
           </span>
         </div>
-        {onlyStoppedBeforeStart && (
-          <p className="px-1 pb-1.5 text-[11px] text-muted">
-            {t('chat.queue.stoppedBeforeStartHint')}
-          </p>
-        )}
         {retryRequired && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">
             {t(agentUnavailable
@@ -607,11 +576,9 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
               : noModel ? 'chat.queue.retryHintNoModel' : 'chat.queue.retryHint')}
           </p>
         )}
-        {/* Why the user's own message is still here: the Bot's Turn refused it. A line
-            under the title stands only when true of every row, so leave this friendly
-            sentence out whenever any stopped-before-start row stands in the box (failure
-            and model hold explanations above still stand when retryRequired is true). */}
-        {botName && !retryRequired && !onlyStoppedBeforeStart && !hasStoppedBeforeStart && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
+        {/* Why the user's own message is still here: the Bot's Turn refused it. A
+            message from another Bot or Agent waits behind the user's by design. */}
+        {botName && !retryRequired && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">{t('bots.conversation.notDeliveredHint', { name: botName })}</p>
         )}
         {rows.length > 0 && (
@@ -629,7 +596,6 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
                 onRecall={onRecall}
                 inBotConversation={botName !== null}
                 pending={pendingIds.has(item.id)}
-                stoppedRemark={!onlyStoppedBeforeStart && isStoppedBeforeStart(item)}
               />
             ))}
           </div>

@@ -75,12 +75,16 @@ export function ContactsGroup({
   );
 }
 
-/** A partner row in the Contacts list (`Row` in kit/abilities.tsx). */
+/** A row in the Contacts list (`Row` in kit/abilities.tsx): supports partners (link) and friends/sent/blocked (button). */
 export function ContactsRow({
   lead,
   title,
+  aside,
   line,
-  tone,
+  tone = 'default',
+  mono = false,
+  dim = false,
+  hideChevron = false,
   selected = false,
   href,
   onSelect,
@@ -89,14 +93,82 @@ export function ContactsRow({
 }: {
   lead?: ReactNode;
   title: string;
+  aside?: string;
   line?: string | null;
-  tone?: 'default' | 'failed';
+  tone?: 'default' | 'warning' | 'failed';
+  mono?: boolean;
+  dim?: boolean;
+  hideChevron?: boolean;
   selected?: boolean;
-  href: string;
+  href?: string;
   onSelect?: () => void;
   onNavigate?: (href: string) => void;
   dataHandle?: string;
 }) {
+  const interactive = Boolean(href || onSelect);
+  const rowClassName = clsx(
+    'relative flex w-full items-center gap-3 px-3.5 py-3 text-left transition-colors',
+    selected
+      ? 'session-row-selected'
+      : interactive
+        ? 'hover:bg-surface-wash active:bg-surface-wash'
+        : '',
+  );
+  const content = (
+    <span className="contents" data-contact-handle={dataHandle}>
+      {lead}
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={clsx(
+              'min-w-0 shrink truncate font-semibold',
+              mono ? 'font-mono text-sm' : 'text-base',
+              dim ? 'text-muted' : 'text-foreground',
+            )}
+          >
+            {title}
+          </span>
+          {aside ? (
+            <span className="ml-0.5 max-w-[45%] shrink truncate text-xs text-muted">{aside}</span>
+          ) : null}
+        </span>
+        {line ? (
+          <span
+            className={clsx(
+              'truncate text-xs',
+              tone === 'failed'
+                ? 'text-destructive-ink'
+                : tone === 'warning'
+                  ? 'text-gold-ink'
+                  : 'text-muted',
+            )}
+          >
+            {line}
+          </span>
+        ) : null}
+      </span>
+      {hideChevron ? null : (
+        <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
+      )}
+    </span>
+  );
+
+  if (!href) {
+    if (!onSelect) {
+      return <div className={rowClassName}>{content}</div>;
+    }
+    return (
+      <button
+        type="button"
+        aria-current={selected ? 'true' : undefined}
+        onClick={onSelect}
+        className={rowClassName}
+      >
+        {content}
+      </button>
+    );
+  }
+
   return (
     <ContactsActionLink
       href={href}
@@ -116,30 +188,9 @@ export function ContactsRow({
         onSelect();
       }}
       onNavigate={onSelect ? undefined : onNavigate}
-      className={clsx(
-        'relative flex w-full items-center gap-3 px-3.5 py-3 text-left transition-colors',
-        selected ? 'session-row-selected' : 'hover:bg-surface-wash active:bg-surface-wash',
-      )}
+      className={rowClassName}
     >
-      <span className="contents" data-contact-handle={dataHandle}>
-        {lead}
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-base font-semibold text-foreground">{title}</span>
-          </span>
-          {line ? (
-            <span
-              className={clsx(
-                'truncate text-xs',
-                tone === 'failed' ? 'text-destructive-ink' : 'text-muted',
-              )}
-            >
-              {line}
-            </span>
-          ) : null}
-        </span>
-        <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
-      </span>
+      {content}
     </ContactsActionLink>
   );
 }
@@ -150,22 +201,26 @@ export function ContactsValueRow({
   value,
   alert,
   loading = false,
+  selected = false,
   href,
+  onClick,
   onNavigate,
 }: {
   label: string;
   value?: string;
   alert?: string;
   loading?: boolean;
-  href: string;
+  selected?: boolean;
+  href?: string;
+  onClick?: () => void;
   onNavigate?: (href: string) => void;
 }) {
-  return (
-    <ContactsActionLink
-      href={href}
-      onNavigate={onNavigate}
-      className="flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash"
-    >
+  const rowClassName = clsx(
+    'flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors',
+    selected ? 'session-row-selected' : 'hover:bg-surface-wash active:bg-surface-wash',
+  );
+  const inner = (
+    <>
       <span className="min-w-0 flex-1 text-sm text-foreground">{label}</span>
       {loading ? (
         <Skeleton className="h-3.5 w-8 shrink-0 rounded" />
@@ -176,6 +231,25 @@ export function ContactsValueRow({
         </>
       )}
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
+    </>
+  );
+
+  if (!href) {
+    return (
+      <button
+        type="button"
+        aria-current={selected ? 'true' : undefined}
+        onClick={onClick}
+        className={rowClassName}
+      >
+        {inner}
+      </button>
+    );
+  }
+
+  return (
+    <ContactsActionLink href={href} onNavigate={onNavigate} className={rowClassName}>
+      {inner}
     </ContactsActionLink>
   );
 }

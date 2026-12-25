@@ -430,6 +430,7 @@ scenarios:
     # iframe keeps the daily rule.
     supporting_tests:
       - tests/test_remote_access_vibe_cloud.py::test_a_page_load_renews_an_hour_old_session_while_a_fetch_waits_a_day
+      - tests/test_quiet_device_proofs.py::test_only_page_issues_for_prior_session_and_no_extra_fetch_queries
   - id: AUTH-SETUP-148
     name: Bundled iOS onboarding completes email OTP, account discovery, and authorized instance selection
     status: covered

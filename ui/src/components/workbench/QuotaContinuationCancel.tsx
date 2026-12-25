@@ -61,12 +61,12 @@ export function QuotaContinuationCancel({
             `/api/sessions/${encodeURIComponent(sessionId)}/quota-continuations/${encodeURIComponent(continuationId)}/cancel`,
             { method: 'POST' },
           );
+          const body: unknown = response.ok ? null : await response.json().catch(() => null);
           // 409: already consumed or canceled; 404: the feature is off. Nothing is left to cancel.
-          settled = response.ok || response.status === 409 || response.status === 404;
-          if (!settled) {
-            const body: unknown = await response.json().catch(() => null);
-            failed(parseServerLocalizedRejection(body)?.message);
-          }
+          // But a topic whose server does not take the cancel at all still waits: that is a failure.
+          const notTaken = (body as { code?: unknown } | null)?.code === 'topic_not_runnable';
+          settled = response.ok || (response.status === 409 && !notTaken) || response.status === 404;
+          if (!settled) failed(parseServerLocalizedRejection(body)?.message);
         } catch {
           failed();
         } finally {

@@ -134,6 +134,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
             FROM message_deliveries d JOIN message_revision_splits s ON s.delivery_id=d.id
             WHERE d.message_id=? AND d.id=?''', (user[0], did)).one() == (mid, 2, 3)
         assert successor[1:3] == ('agent', 'output') and successor[4] and successor[6] is None
+        assert messages_service.get_message(conn, successor[0])['number'] > messages_service.get_message(conn, user[0])['number']
         assert conn.exec_driver_sql('SELECT successor_id,state FROM message_revision_splits WHERE delivery_id=?',
                                     (did,)).one() == (successor[0], 'materialized')
     recovered, lines = await _input(engine, queue)
@@ -517,7 +518,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         if profile_change:
             with BotService() as service:
                 service.update_bot('main', caller_session_id=SID, display_name='Renamed')
-        raise internal_client.InternalServerUnavailable('not connected')
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
@@ -577,7 +578,7 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
             patch.setattr(internal_client, 'dispatch_async', enqueue)
             second = await asyncio.to_thread(_post, mid, key='second', held=4, tap=not plain)
             assert second.status_code == 202
-        raise internal_client.InternalServerUnavailable('not connected')
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
@@ -601,7 +602,7 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
                 raise internal_client.InternalServerTimeout('lost ack')
             with monkeypatch.context() as patch:
                 patch.setattr(internal_client, 'dispatch_async', lost_ack)
-                assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 504
+                assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 200
         else:
             assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 202
     elif intervene == 'speech_before_reclaim':

@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
-from core import mail_names
+from core import mail_lines, mail_names
 from core.bots import BotError, BotService, bot_directory
 from storage import migrations, models
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
@@ -56,10 +56,35 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         assert db.execute("SELECT sealed, sealed_at, sealed_for FROM mail_outbox").fetchone() == (None, None, None)
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
+        later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner",
+                                        "nickname", "display_name", "remark", "asked_us", "proposal_bot", "blocked_at"}}
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):
-            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later.get(table, set())
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
                 run_read_only_query(f"SELECT * FROM {table.name}", db_path=path, page_request=None)
+
+
+def test_pending_friend_work_survives_migration_retry_and_is_private(tmp_path):
+    path = tmp_path / "friends.db"
+    parent, revision = "20261225_0141", "20261225_0142"
+    source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_friend_work.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision=parent)
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO mail_friends VALUES ('origin','one','two','peer','seal','sign','pair','request','friend')")
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT request, since, key_changed FROM mail_friends").fetchall() == [("request", None, None)]
+        assert not db.execute("SELECT 1 FROM mail_friend_work").fetchall()
+        db.execute("INSERT INTO mail_friend_work VALUES ('id','origin','one','yes','two','now','now','{}')")
+    command.downgrade(migrations.alembic_config(path), parent)
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT kind, slot FROM mail_friend_work").fetchall() == [("yes", "two")]
+        for table in (models.mail_friends, models.mail_friend_work):
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - {"blocked_at"}
+    with pytest.raises(ReadOnlyQueryError):
+        run_read_only_query("SELECT * FROM mail_friend_work", page_request=None, db_path=path)
 
 
 def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(management_http, monkeypatch):
@@ -104,7 +129,10 @@ def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_htt
         gone = bots.create_bot(display_name="Gone")
         with bots.engine.begin() as conn:
             mail_names.edit(conn, "open", {"bot": gone.handle, "name": "desk", "note": "old"})
+            mail_lines.enqueue(conn, gone.handle, mail_lines.FRIEND.format(to="desk@site"))
         bots.remove_bot(gone.handle)
+        with bots.engine.connect() as conn:
+            assert not conn.scalar(mail_lines.pending(gone.handle))
         assert bots.store.remove(gone.agent.name)
         with bots.engine.begin() as conn:
             conn.execute(models.agent_sessions.delete().filter_by(id=gone.session_id))
@@ -133,6 +161,11 @@ def test_reset_probe_reads_open_names_even_when_paused_without_creating_or_waiti
         db.execute("INSERT INTO mail_names VALUES ('closed')")
         db.commit()
         assert not mail_names.has_open_mailbox()
+        db.execute("CREATE TABLE mail_friends (instance_id TEXT)")
+        db.execute("INSERT INTO mail_friends VALUES ('two')")
+        db.commit()
+        assert mail_names.has_open_mailbox()
+        db.execute("DELETE FROM mail_friends")
         db.execute("INSERT INTO mail_names VALUES (NULL)")
         db.commit()
         assert mail_names.has_open_mailbox()
@@ -227,7 +260,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     post("open", name="desk", note="first")
     (topic, data), = events
     assert topic == "mail.mailboxes.updated" and set(data) == {"_event_id"}
-    assert _EVENT_LANES[topic] == (RuntimeWorkLane.MAIL_EXCHANGE,)
+    assert _EVENT_LANES[topic] == (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES)
     assert post("close", 409, name="desk")["error"] == "last_name"
     post("add", name="second")
     post("change", 409, name="second", new_name="desk", writes_from=True)
@@ -243,7 +276,19 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     again = post("add", name="desk")
     assert [n["name"] for n in again["names"] if n["writes_from"]] == ["second-2"]
     assert next(n for n in again["names"] if n["name"] == "desk")["note"] == "first"
+    for entry in again["names"]:
+        entry["used"] = 0
     assert call("GET", ROOT).get_json()["bots"] == [{**again, "sent_open": 0}]
+    from core import mail
+    import json
+
+    label = mail.instance_label(config)
+    with get_cached_sqlite_engine().connect() as conn:
+        work = mail_lines.work
+        lines = [json.loads(raw) for raw in conn.scalars(select(work.c.payload_json).filter_by(
+            backend_origin="", local_instance_id="main", kind="notice").order_by(work.c.due_at))]
+    assert lines == [f"You have a mailbox now: second-2@{label}.",
+                     f'You have another address now: desk@{label} (note: "first").']
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
@@ -312,3 +357,53 @@ def test_settings_require_a_readable_config(management_http, monkeypatch, failur
     assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "list", {}) == (
         {"available": False, "reason": code, "avibe": None, "bots": []}, 200)
     assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "open", {}) == ({"error": code}, status)
+
+
+def test_newer_address_facts_replace_only_superseded_mailbox_lines(management_http):
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        with bots.engine.begin() as conn:
+            def edit(verb, **options):
+                mail_names.edit(conn, verb, {"bot": "main", **options}, label="home")
+
+            edit("open", name="desk")
+            edit("add", name="other")
+            edit("add", name="notes", note="old")
+            edit("change", name="notes", note='a"b\u202e')
+            edit("close", name="notes")
+            edit("add", name="notes")
+            assert mail_lines.take(conn, "main") == "You have a mailbox now: desk@home."
+            assert mail_lines.take(conn, "main") == "You have another address now: other@home."
+            assert mail_lines.take(conn, "main") == r'You have another address now: notes@home (note: "a\"b\u202e").'
+            assert not mail_lines.take(conn, "main")
+            edit("close", name="other")
+            mail_lines.enqueue(conn, "main", "fact")
+            edit("close")
+            assert mail_lines.take(conn, "main") == "fact"
+            assert mail_lines.take(conn, "main") == mail_lines.CLOSED
+            assert not mail_lines.take(conn, "main")
+
+
+def test_quiet_columns_are_additive_do_not_scan_history_and_preserve_deadlines(tmp_path):
+    path = tmp_path / "quiet.db"
+    parent, revision = "20261225_0143", "20261225_0144"
+    source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_quiet.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision=parent)
+    with sqlite3.connect(path) as db:
+        indexes = db.execute("PRAGMA index_list(mail_letters)").fetchall()
+        db.execute("INSERT INTO mail_friends (backend_origin,local_instance_id,instance_id,label,seal_key,sign_key,"
+                   "key_id,request,state) VALUES ('origin','one','two','peer','seal','sign','pair','request','friend')")
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT blocked_at FROM mail_friends").fetchall() == [(None,)]
+        db.execute("UPDATE mail_friends SET blocked_at='then'")
+        db.execute("INSERT INTO mail_friend_work VALUES ('id','','','quiet','id','now','later','{}')")
+    command.downgrade(migrations.alembic_config(path), parent)
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        for table in (models.mail_friends, models.mail_letters):
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+        assert db.execute("PRAGMA index_list(mail_letters)").fetchall() == indexes
+        assert db.execute("SELECT blocked_at FROM mail_friends").fetchall() == [("then",)]
+        assert db.execute("SELECT due_at FROM mail_friend_work").fetchall() == [("later",)]

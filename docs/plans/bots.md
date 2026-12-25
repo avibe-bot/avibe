@@ -163,7 +163,9 @@ own. A Session has none of these; a Bot has all three.
   Watches, and scripts never break when an Agent becomes a Bot; a Session
   created through the Web API with an explicit Bot's Agent is accepted the same
   way, though no picker offers one.
-- An input from a Bot is labelled `[Harness: agent run <run> from @<bot:main>]`.
+- A numbered input from a Bot is labelled `[Harness: message from main/<number>]`
+  (or `[Harness: message from main/<number>, answers your <answered>]` when
+  answering; unnumbered pre-upgrade runs keep `[Harness: agent run <run> from @<bot:main>]`).
 - A Bot's conversation handles one Turn at a time. The user's own messages are
   always P1 (owner decision, 2026-11-02): the Web composer, on the Web, the
   phone, and the desktop pet alike, delivers them on the released P1 path, so an
@@ -174,10 +176,7 @@ own. A Session has none of these; a Bot has all three.
   input) use the same delivery policy as ordinary Session dispatches: steer by
   default, queue only when requested. A person's unwritten Bot input keeps
   P1 and its original id across a refusal, target change, or prewrite Stop.
-  After refusal or target change it precedes queued Harness work. If the person
-  stops a conversation Turn before native write, each of their unwritten
-  composer inputs waits for Send Now instead, just as in an ordinary Session.
-  This hold survives restart and does not delay other work. A missing receipt on
+  It starts the next Turn before queued Harness work. A missing receipt on
   a live owner is unknown, never a rejection; a possibly written input is
   not blindly replayed. A Bot may receive several
   senders' messages inside a Turn started for other work; Harness labels and
@@ -708,7 +707,7 @@ Other Bots and Agents also message you there. Their inputs begin with a `[Harnes
 ## Your memory
 Your working directory is your home and long-term memory; curating it is part of your job. Treat it as a living, **evergreen knowledge base** with **progressive disclosure** and a **single source of truth**:
 
-- **Hot path (`AGENTS.md`)**: Only this file loads into your system prompt (edits take effect after a pause or compaction; until then they are already in the conversation). Keep it lean: current state you need every Turn and an index to deeper notes—no changelogs, no finished clutter.
+- **Hot path (`AGENTS.md`)**: Only this file loads into your system prompt (this copy is renewed after a pause or compaction; until then, the file on disk counts). Keep it lean: current state you need every Turn and an index to deeper notes—no changelogs, no finished clutter.
 - **Structure fits the domain**: Organize everything else however best fits your role and ongoing work (by topic, Project, or dedicated subfolder—note that a subfolder's `AGENTS.md` auto-loads for any Session dispatched into it).
 - **Synthesis, not transcripts**: Past conversations are already queryable via `vibe data query`, so do not copy them. Capture what raw logs cannot give back: decisions and their rationale, current state, and what you have learned about the user, the work, and yourself. Update notes in place and prune what is done.
 - **Agreements with rationale**: Record working agreements with why they exist. When an agreement or habit starts costing the user more than it saves, say so with evidence and propose a change.

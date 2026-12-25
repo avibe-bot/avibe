@@ -143,7 +143,7 @@ async def test_generation_end_preserves_terminal_recovery_owner_and_gate(ending)
 
 
 @pytest.mark.asyncio
-async def test_envelope_only_activity_result_executes_without_delivery_retry():
+async def test_envelope_only_activity_is_content_free():
     agent, service = _build_agent()
     key = "envelope-only:/tmp/work"
     context = context_for(key)
@@ -163,7 +163,7 @@ async def test_envelope_only_activity_result_executes_without_delivery_retry():
         context, activity, '<envelope closes="Old"/>', detached=True, completes_turn=False,
     )
 
-    agent.emit_result_message.assert_awaited_once()
+    agent.emit_result_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio

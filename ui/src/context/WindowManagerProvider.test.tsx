@@ -39,6 +39,29 @@ describe('WindowManagerProvider focus ownership', () => {
     view.unmount();
   });
 
+  it('opens every window whole on a small screen, however many are open', () => {
+    let manager: WindowManagerValue | null = null;
+    function Probe() {
+      const value = useWindowManager();
+      useEffect(() => { manager = value; }, [value]);
+      return null;
+    }
+    vi.stubGlobal('innerWidth', 1280);
+    vi.stubGlobal('innerHeight', 800);
+    try {
+      const view = render(<WindowManagerProvider standalone><Probe /></WindowManagerProvider>);
+      for (let i = 0; i < 6; i += 1) act(() => { manager!.openApp('showpage', { params: { sessionId: `ses${i}` } }); });
+      expect(manager!.windows).toHaveLength(6);
+      for (const { bounds } of manager!.windows) {
+        expect(bounds.x + bounds.width).toBeLessThanOrEqual(1280);
+        expect(bounds.y + bounds.height).toBeLessThanOrEqual(800);
+      }
+      view.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('returns focus to the canvas without hiding the active window', () => {
     let manager: WindowManagerValue | null = null;
     const Probe = () => {

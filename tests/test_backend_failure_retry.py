@@ -1083,12 +1083,14 @@ def test_failure_retry_dispatch_loss(isolated_state, tmp_path, exception_name):
     url = f"/api/sessions/{session_id}/messages"
     with patch("vibe.internal_client.dispatch_async", side_effect=getattr(internal_client, exception_name)("offline")):
         failed = client.post(url, headers=headers, json={"retry_for": notice["id"]})
-    assert failed.status_code in {502, 504}
+    assert failed.status_code == 200
+    assert failed.get_json()["dispatch_pending"] is True
+    assert failed.get_json()["retry_notice"]["content"]["failure_retry"]["state"] == "reserved"
     first_id = failed.get_json()["id"]
     with patch("vibe.internal_client.dispatch_async", _accepted_dispatch(session_id)):
         recovered = client.post(url, headers=headers, json={"retry_for": notice["id"]})
     assert recovered.status_code == 201
-    assert (recovered.get_json()["id"] == first_id) is (exception_name == "InternalServerTimeout")
+    assert recovered.get_json()["id"] == first_id
     with create_sqlite_engine().connect() as conn:
         visible = messages_service.list_session_messages(conn, session_id=session_id)["messages"]
     assert sum(row["text"] == "continue" for row in visible) == 1
