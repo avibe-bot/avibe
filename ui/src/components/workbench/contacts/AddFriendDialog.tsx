@@ -32,7 +32,7 @@ import {
   sanitizeStrangerName,
 } from './friendsModel';
 
-export const FIND_DEBOUNCE_MS = 500;
+const FIND_DEBOUNCE_MS = 500;
 
 type FindLookupState =
   | { status: 'idle' }

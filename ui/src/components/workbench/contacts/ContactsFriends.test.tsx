@@ -36,10 +36,9 @@ vi.mock('@/lib/useIsDesktop', () => ({
 }));
 
 let capturedEventHandlers: WorkbenchEventHandlers[] = [];
-let navigateToTrigger: ((path: string) => void) | null = null;
 
 import { LETTERS_POST_DEADLINE_MS } from '../letters/lettersWire';
-import { AddFriendDialog, FIND_DEBOUNCE_MS } from './AddFriendDialog';
+import { AddFriendDialog } from './AddFriendDialog';
 import { ContactsPage } from './ContactsPage';
 
 const BOTS: Bot[] = [
@@ -72,7 +71,6 @@ const BOTS: Bot[] = [
 function LocationSpy() {
   const location = useLocation();
   const navigate = useNavigate();
-  navigateToTrigger = (path: string) => navigate(path);
   const origin = settingsOverlayOriginFromState(location.state);
   return (
     <div
@@ -80,7 +78,9 @@ function LocationSpy() {
       data-path={`${location.pathname}${location.search}`}
       data-return-to={origin?.location.pathname ?? ''}
       data-key={location.key}
-    />
+    >
+      <button type="button" data-testid="go-chat" onClick={() => navigate('/chat/ses_main')} />
+    </div>
   );
 }
 
@@ -160,7 +160,6 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh');
   apiFetchMock.mockReset();
   capturedEventHandlers = [];
-  navigateToTrigger = null;
 });
 
 afterEach(() => {
@@ -251,10 +250,15 @@ describe('ContactsPage Friends slice', () => {
     const dlg = screen.getByRole('dialog');
     const input = within(dlg).getByLabelText('对方给你的地址');
 
-    // Start lookup #1 for qa@harbor (stays pending, ignores AbortSignal).
+    // Start lookup #1 for qa@harbor (verify independent 500 ms debounce contract: quiet at 499 ms, fires at 500 ms).
     fireEvent.change(input, { target: { value: 'qa@harbor' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(499);
+      await Promise.resolve();
+    });
+    expect(findCall).toBe(0);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
       await Promise.resolve();
     });
     expect(findCall).toBe(1);
@@ -263,7 +267,7 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.change(input, { target: { value: 'qa@studio2' } });
     fireEvent.change(input, { target: { value: 'qa@harbor' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -283,7 +287,7 @@ describe('ContactsPage Friends slice', () => {
     // while `qa@harbor.avibe.email` goes through to lookup as an Avibe address!
     fireEvent.change(input, { target: { value: 'wang@harbor.dev' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
     });
     expect(within(dlg).getByText('今天只能加 Avibe 上的伙伴。')).toBeTruthy();
@@ -291,14 +295,14 @@ describe('ContactsPage Friends slice', () => {
 
     fireEvent.change(input, { target: { value: 'qa@sub.harbor.avibe.email' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
     });
     expect(within(dlg).getByText('今天只能加 Avibe 上的伙伴。')).toBeTruthy();
 
     fireEvent.change(input, { target: { value: 'qa@harbor.avibe.email' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -319,7 +323,7 @@ describe('ContactsPage Friends slice', () => {
     const addrInput = within(dialog).getByLabelText('对方给你的地址');
     fireEvent.change(addrInput, { target: { value: 'qa@harbor' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -335,7 +339,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: 'books@nimbus' },
     });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -392,7 +396,7 @@ describe('ContactsPage Friends slice', () => {
 
     fireEvent.change(addr, { target: { value: 'a@alpha' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
     });
     fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
@@ -401,7 +405,7 @@ describe('ContactsPage Friends slice', () => {
     // User changes address to b@beta while a@alpha is still in flight.
     fireEvent.change(addr, { target: { value: 'b@beta' } });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
     });
 
@@ -476,7 +480,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: 'books@nimbus' },
     });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -579,7 +583,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: 'main@studio3' },
     });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -781,7 +785,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: 'books@nimbus' },
     });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -1011,10 +1015,7 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove2.entered;
 
-    await act(async () => {
-      navigateToTrigger?.('/chat/ses_main');
-      await Promise.resolve();
-    });
+    fireEvent.click(screen.getByTestId('go-chat'));
     expect(screen.getByTestId('chat-route')).toBeTruthy();
 
     await act(async () => {
@@ -1176,7 +1177,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: 'books@nimbus' },
     });
     await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      vi.advanceTimersByTime(500);
       await Promise.resolve();
       await Promise.resolve();
     });
