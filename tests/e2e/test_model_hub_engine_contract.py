@@ -24,6 +24,7 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import psutil
 import pytest
@@ -822,3 +823,163 @@ async def test_gemini_subscription_keeps_agent_tools_and_effort_on_the_native_wi
         finally:
             await provider.aclose()
             await gateway.close()
+
+
+_CLAUDE_THREAD_MODELS = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5")
+_CLAUDE_THREAD_SIGNATURE = (
+    "CAISqwIKiAEIEBgCKkBHRlRBsNiptQUWfPoOhuQKwi5LnncZVO9bB5jqOs76D7uBtgktML0zqJtNmLHXHHcgD6lk4MQu4QBXzFd1lbC3Mg5jbGF1ZGUtZmFibGUtNTgBQgh0aGlua2luZ1okZDk3NDM5NzUtNGJiMC00OTM2LTllMjgtZDViMGQyMWJkYzQ4EgxCGh+XVFFFeySAjtAaDL/A1LltGu6MMJ+eXSIwsN0oBpDrqLv22UBfkMnTotnIbkvkOyb9xZHgigG6OZVHaI3gThm+maLKmgO5PrFLKlDFYp+YZksy/wKwszJlnLTPzAK+NUlfzagOE1ymtZTXhAYK260XyFYmg/te/C231+Fr/hoX+EJoUBnrn0gD7hqMISOT+TaFEuOXYsN517GfaxgB"
+)
+
+
+def test_claude_thread_create_and_two_continues_carry_one_thinking_policy(tmp_path, monkeypatch) -> None:
+    """Every packaged engine keeps Claude thread thinking identical from create through two continues.
+
+    This replaces the old engine-SHA mirror test: it drives the real packaged engine (or the
+    candidate named by ``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH``) through a loopback Anthropic
+    upstream that refuses a continuation whose ``thinking`` differs from its create.
+    """
+    seen: list[dict[str, Any]] = []
+    state: dict[str, dict[str, Any]] = {}
+    lock = threading.Lock()
+    counter = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server API
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = json.loads(raw)
+            thread = body.get("thread") if isinstance(body.get("thread"), dict) else {}
+            thinking = body.get("thinking")
+            with lock:
+                counter["n"] += 1
+                message_id = f"msg_thread_{counter['n']}"
+                kind = str(thread.get("type") or "")
+                previous = str(thread.get("previous_message_id") or "")
+                create_thinking = state.get(previous) if kind == "continue" and previous else None
+                refused = kind == "continue" and create_thinking != thinking
+                if kind == "create" or (kind == "continue" and not refused):
+                    state[message_id] = thinking
+                seen.append({
+                    "path": self.path,
+                    "kind": kind,
+                    "thinking": thinking,
+                    "refused": refused,
+                    "status": 400 if refused else 200,
+                })
+            if refused:
+                payload = {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            "thread: these fields differ from the request that created the thread: thinking. "
+                            "Keep them the same or start a new thread."
+                        ),
+                    },
+                }
+                encoded = json.dumps(payload).encode()
+                self.send_response(400)
+            else:
+                payload = {
+                    "id": message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body.get("model", "claude-opus-5-6"),
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+                encoded = json.dumps(payload).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        upstream = f"http://127.0.0.1:{server.server_address[1]}"
+        with _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+            store = adapter.state_store
+            credential_ref = store.store_api_key(
+                "sk-synthetic-thread-contract", vendor="custom", protocol="anthropic", base_url=upstream,
+            )
+            source = SourceRecord(
+                source_id="src_thread0001",
+                vendor="custom",
+                protocol="anthropic",
+                base_url=upstream,
+                credential_ref=credential_ref,
+                allowed_origins=(),
+                model_ids=_CLAUDE_THREAD_MODELS,
+                prefix="avibe-thread",
+                model_reasoning_efforts=(),
+                route_model_ids=(),
+                text_only_model_ids=(),
+            )
+            store.replace_sources([source])
+            client = EngineClient(adapter.supervisor.ensure_running())
+            signed_history = [
+                {"role": "user", "content": [{"type": "text", "text": "start"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "earlier", "signature": _CLAUDE_THREAD_SIGNATURE},
+                    {"type": "text", "text": "answer"},
+                ]},
+                {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            ]
+            statuses: dict[str, list[int]] = {}
+            for model in _CLAUDE_THREAD_MODELS:
+                routed = f"{source.prefix}/{model}"
+                previous_id = ""
+                outcomes: list[int] = []
+                for index, text in enumerate(("create", "one", "two")):
+                    body: dict[str, Any] = {
+                        "model": routed,
+                        "max_tokens": 64,
+                        "stream": False,
+                        "thinking": {"type": "adaptive"},
+                    }
+                    if index == 0:
+                        body["messages"] = signed_history
+                        body["thread"] = {"type": "create"}
+                    else:
+                        body["messages"] = [{"role": "user", "content": [{"type": "text", "text": text}]}]
+                        body["thread"] = {"type": "continue", "previous_message_id": previous_id}
+                    http_request = urllib.request.Request(
+                        client.connection.base_url + "/v1/messages",
+                        data=json.dumps(body).encode(),
+                        headers={
+                            "Authorization": f"Bearer {client.connection.gateway_token}",
+                            "Content-Type": "application/json",
+                            "anthropic-version": "2023-06-01",
+                            "anthropic-beta": "message-threads-2026-08-12",
+                        },
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(http_request, timeout=20) as response:
+                            status = response.status
+                            payload = json.loads(response.read().decode())
+                    except urllib.error.HTTPError as exc:
+                        status = exc.code
+                        payload = json.loads(exc.read().decode(errors="replace") or "{}")
+                    outcomes.append(status)
+                    previous_id = str(payload.get("id") or "")
+                    assert previous_id, (model, index, status, payload)
+                statuses[model] = outcomes
+            _write_evidence(tmp_path, {"statuses": statuses, "requests": seen})
+            for model, outcomes in statuses.items():
+                assert outcomes == [200, 200, 200], (model, outcomes, seen)
+            expected_thinking = {
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
+            assert [item["thinking"] for item in seen] == [expected_thinking] * (len(_CLAUDE_THREAD_MODELS) * 3)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

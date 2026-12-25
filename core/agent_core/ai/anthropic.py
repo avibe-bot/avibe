@@ -55,7 +55,7 @@ from core.agent_core.ai._common import (
     usage_counter_error,
     validate_wire_shape,
 )
-from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED, thread_error_fields
+from core.anthropic_thread_errors import THREAD_FIELDS_DIFFER, THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED, thread_error_fields
 from core.agent_core.ai.provider import (
     Done,
     ModelEndpoint,
@@ -331,6 +331,12 @@ class AnthropicAdapter(ProviderAdapter):
             def stream_error(body: str) -> ProviderError:
                 nonlocal explicit_thread_refusal
                 fields = thread_error_fields(400, body)
+                if speculative and fields.get("error_code") == THREAD_FIELDS_DIFFER and threads.note_thread_refusal(route, attempt.fixed):
+                    logger.warning(
+                        "The endpoint for %s model %s refused a thread continuation because fields differ; "
+                        "this route and settings use full requests until the process restarts.",
+                        sending.endpoint.provider, sending.endpoint.model_id,
+                    )
                 if speculative and fields.get("error_code") == THREAD_UNSUPPORTED:
                     explicit_thread_refusal = True
                     if not (message_started or visible or assembler.streamed):
@@ -1034,6 +1040,12 @@ class AnthropicAdapter(ProviderAdapter):
                     http_error_status = status
                     threads.record_http_error(attempt.record, status, body, hub=self._gateway)
                     explicit_thread_refusal = attempt.record.get("error_code") == THREAD_UNSUPPORTED
+                    if speculative and attempt.record.get("error_code") == THREAD_FIELDS_DIFFER and threads.note_thread_refusal(route, attempt.fixed):
+                        logger.warning(
+                            "The endpoint for %s model %s refused a thread continuation because fields differ; "
+                            "this route and settings use full requests until the process restarts.",
+                            sending.endpoint.provider, sending.endpoint.model_id,
+                        )
 
                 driver = drive_sse_stream(
                     self._client,
@@ -1253,7 +1265,6 @@ class AnthropicAdapter(ProviderAdapter):
                                         if speculative and u is not None else None,
                                         time.monotonic() + threads.PARENT_SECONDS,
                                         terminal_mark,
-                                        attempt.pinned_drop_block,
                                         observation.carry_projection,
                                     ),
                                 )
