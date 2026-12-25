@@ -11735,10 +11735,13 @@ def remote_access_logout():
     from vibe import remote_access
 
     config = _load_remote_access_config()
+    # Desktop can retire an obsolete path without the user signing out.
+    # This only spares the proof; the session still ends by the usual route.
+    keep = request.headers.get("X-Avibe-Device-Proof") == "keep"
     session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     proof_cookie = request.cookies.get(device_proofs.COOKIE)
     custody_unavailable = bool(config is not None and resolve_remote_access(config)[1].error)
-    proof = None if custody_unavailable else device_proofs.logout_target(config, proof_cookie)
+    proof = None if (keep or custody_unavailable) else device_proofs.logout_target(config, proof_cookie)
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
@@ -11751,14 +11754,14 @@ def remote_access_logout():
         if config is not None and not custody_unavailable
         else None
     )
-    revocation_recorded = not (custody_unavailable and (session_cookie or proof_cookie))
+    revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
-            identity, logout=True, proof=proof,
+            identity, logout=not keep, proof=proof,
         )
     elif proof:
         device_proofs.forget_cookie(proof)
@@ -11786,17 +11789,17 @@ def remote_access_logout():
     else:
         response = jsonify({"ok": False, "error": "remote_logout_unavailable"})
         response.status_code = 503
-    _clear_remote_browser_cookie(response)
+    _clear_remote_browser_cookie(response, keep_proof=keep)
     return response
 
 
-def _clear_remote_browser_cookie(response):
+def _clear_remote_browser_cookie(response, *, keep_proof=False):
     from vibe import remote_access
 
     g.remote_session_renew = None
     g.remote_session_logout = True
     from storage import device_proofs
-    if device_proofs.COOKIE in request.cookies:
+    if not keep_proof and device_proofs.COOKIE in request.cookies:
         response.delete_cookie(device_proofs.COOKIE, path="/", secure=True, httponly=True, samesite="Lax")
     response.delete_cookie(
         remote_access.SESSION_COOKIE_NAME,
@@ -20652,8 +20655,7 @@ async def _show_identity_callback_fields() -> dict[str, str]:
 def _show_guest_lease(
     config: V2Config | None,
     share_id: str,
-    *,
-    cookie_value: str | None = None,
+    cookies: Any = None,
     request_host: str | None = None,
 ):
     from core.show_pages import ShowPageError
@@ -20661,14 +20663,13 @@ def _show_guest_lease(
 
     if config is None:
         return None
-    if cookie_value is None:
-        cookie_value = request.cookies.get(show_identity.show_guest_cookie_name(share_id))
+    cookie_jar = request.cookies if cookies is None else cookies
     if request_host is None:
         request_host = _effective_request_host()
     try:
         return show_identity.read_show_guest_lease(
             config,
-            cookie_value,
+            cookie_jar.get(show_identity.show_guest_cookie_name(share_id)),
             request_host=request_host,
             expected_share_id=share_id,
         )
@@ -20948,8 +20949,8 @@ async def serve_public_show_page(share_id, asset_path):
         _show_guest_lease,
         config,
         share_id,
-        cookie_value=request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
-        request_host=_effective_request_host(),
+        dict(request.cookies),
+        _effective_request_host(),
     )
     request._request.state.public_show_representation_varies_cookie = lease is not None
     editor_admitted = False

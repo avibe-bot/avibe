@@ -912,3 +912,29 @@ def test_remote_access_logout_reports_503_and_clears_cookies_when_custody_locked
         empty_resp = empty_client.post('/auth/logout', base_url=base_url, json={}, headers=empty_headers)
     assert empty_resp.status_code == 200
     assert empty_resp.get_json() == {'ok': True}
+
+    # With X-Avibe-Device-Proof: keep (#6412), a presented session cookie still reports 503
+    # while preserving the proof cookie; a proof cookie alone has nothing to revoke -> 200.
+    keep_headers = {**csrf_headers(client, base_url), 'X-Avibe-Device-Proof': 'keep'}
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, 'opaque-session-token', domain=host)
+    client.set_cookie(device_proofs.COOKIE, 'a' * 43, domain=host)
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        keep_resp = client.post('/auth/logout', base_url=base_url, json={}, headers=keep_headers)
+    assert keep_resp.status_code == 503
+    keep_set_cookies = '\n'.join(keep_resp.headers.getlist('Set-Cookie'))
+    assert f'{remote_access.SESSION_COOKIE_NAME}=' in keep_set_cookies
+    assert f'{device_proofs.COOKIE}=' not in keep_set_cookies
+
+    proof_only_client = ui_server.app.test_client()
+    proof_only_headers = {**csrf_headers(proof_only_client, base_url), 'X-Avibe-Device-Proof': 'keep'}
+    proof_only_client.set_cookie(device_proofs.COOKIE, 'a' * 43, domain=host)
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        proof_only_resp = proof_only_client.post('/auth/logout', base_url=base_url, json={}, headers=proof_only_headers)
+    assert proof_only_resp.status_code == 200
+    assert f'{device_proofs.COOKIE}=' not in '\n'.join(proof_only_resp.headers.getlist('Set-Cookie'))
