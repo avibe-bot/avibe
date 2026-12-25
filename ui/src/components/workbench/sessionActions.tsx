@@ -18,10 +18,12 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 export type SessionActionId =
   | 'find' | 'move' | 'pin' | 'reference' | 'fork' | 'restorePoints' | 'contextRewrite' | 'pet' | 'rename' | 'visibility' | 'archive'
   // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" switch, and reset.
-  | 'profile' | 'details' | 'reset';
+  | 'profile' | 'details' | 'reset'
+  // Ends what the Session is doing now; there only while it works.
+  | 'stop';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
-export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle';
+export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle' | 'stop';
 
 export interface SessionActionDescriptor {
   id: SessionActionId;
@@ -88,7 +90,7 @@ export const SessionActionsTrigger = React.forwardRef<HTMLButtonElement, Session
 );
 SessionActionsTrigger.displayName = 'SessionActionsTrigger';
 
-const GROUP_ORDER: SessionActionGroup[] = ['find', 'organize', 'continue', 'lifecycle'];
+const GROUP_ORDER: SessionActionGroup[] = ['find', 'organize', 'continue', 'lifecycle', 'stop'];
 
 // The menu body. Shared by all trigger sites so the rows, the divider between
 // groups and the danger styling can't drift again.

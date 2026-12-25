@@ -7377,6 +7377,7 @@
       "earlier_other": "更早的 {{count}} 条通知"
     },
     "turnInProgress": "当前回合还在进行中，请等待回复后再发送。",
+    "stopNow": "急停",
     "stopFailed": "没能联系到 Agent 来停止，它可能还在运行。",
     "source": {
       "scheduled": "定时任务",
@@ -7483,7 +7484,6 @@
       "send": "发送",
       "queueSend": "排队发送",
       "sending": "发送中…",
-      "stop": "停止",
       "attach": "添加附件",
       "voice": "语音输入",
       "voiceShortcutHint": "按下{{shortcut}}进行语音输入，再按一下完成，按 ESC 取消",
