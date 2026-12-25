@@ -4012,6 +4012,7 @@ class ClaudeAgent(BaseAgent):
             and not getattr(message, "isApiErrorMessage", False)
             and not (getattr(request, "_claude_rejected_window", None) is not None
                      and not getattr(request, "_claude_answered_since_rejection", False))
+            and not diagnostic.lower().startswith("api error:")
             and not classify_auth_error("claude", diagnostic)
             and not ClaudeAgent._is_malformed_tool_call_retry_failure_result(message, diagnostic)
         )
