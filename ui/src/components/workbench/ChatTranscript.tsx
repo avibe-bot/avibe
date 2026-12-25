@@ -196,6 +196,8 @@ interface TranscriptProps {
   /** The Agents a reply's recorded author is resolved against (``messageAuthorAgent``). */
   agents?: VibeAgentBrief[];
   working: boolean;
+  /** The partner has spoken and has begun nothing since: the sign of work rests until it does. */
+  resting?: boolean;
   modelRecovery?: SessionRuntimeState['model_recovery'];
   hasOlder: boolean;
   loadingOlder: boolean;
@@ -328,6 +330,7 @@ export const Transcript = memo(function Transcript({
   agentBackend = null,
   agents = NO_AGENTS,
   working,
+  resting = false,
   modelRecovery,
   hasOlder,
   loadingOlder,
@@ -711,8 +714,9 @@ export const Transcript = memo(function Transcript({
   // (round-4 clause). Gating on ``working`` makes a stale buffer — e.g. one left by
   // a dropped turn.end that the idle poll recovered — invisible by construction.
   const liveActive = !!activity?.enabled && activity.liveRows.length > 0;
-  const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
-  const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
+  const atRest = resting && !recovery.active;
+  const showActivityCard = !atRest && shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
+  const showThinking = working && !atRest && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
   // to its message a chip is a transcript item of its own, keyed by its group for

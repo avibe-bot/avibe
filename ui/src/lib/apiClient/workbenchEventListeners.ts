@@ -198,6 +198,7 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     const envelope = parseEnvelope<{
       session_id: string;
       agent_status: 'idle' | 'running' | 'failed';
+      spoken?: boolean;
     }>(e.data);
     if (!envelope) return;
     transport.clearSessionReadCache(envelope.data.session_id, 'session-and-projects');

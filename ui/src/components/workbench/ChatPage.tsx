@@ -993,7 +993,10 @@ export const ChatPage: React.FC = () => {
   const markWorking = useCallback(() => {
     clearGraceResync();
     if (!workingRef.current) {
-      setRuntimeState((current) => ({ ...current, model_recovery: [] }));
+      setRuntimeState((current) => ({ ...current, model_recovery: [], spoken: false }));
+    } else {
+      // What starts work, his own message too, ends the partner's rest.
+      setRuntimeState((current) => (current.spoken ? { ...current, spoken: false } : current));
     }
     // Authoritative running can arrive after an early idle read on navigation.
     // Resume before hydrating, so the next live row cannot discard that history.
@@ -2785,7 +2788,12 @@ export const ChatPage: React.FC = () => {
       onSessionStatus: (data) => {
         // A topic with a partner has no Turn of its own to start or end: its status says who works on it.
         const cb = workbenchEventsCallbacksRef.current;
-        if (cb.partnerTopic && data.session_id === sessionIdRef.current) void cb.syncTurnState({ quiet: true });
+        if (data.session_id !== sessionIdRef.current) return;
+        if (typeof data.spoken === 'boolean') {
+          const { spoken } = data;
+          setRuntimeState((current) => (Boolean(current.spoken) === spoken ? current : { ...current, spoken }));
+        }
+        if (cb.partnerTopic) void cb.syncTurnState({ quiet: true });
       },
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
@@ -2884,7 +2892,7 @@ export const ChatPage: React.FC = () => {
         // reading already in flight can't clear this freshly-started turn.
         if (data.session_id === sessionIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
-          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [], spoken: false }));
           // Agent Activity: a new turn begins → bump the generation (fresh empty
           // buffer). Any stale rows from the previous turn become invisible by
           // construction and can never merge with the new turn's rows.
@@ -2901,7 +2909,7 @@ export const ChatPage: React.FC = () => {
           cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
-          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [], spoken: false }));
           workingSeededRef.current = false;
           turnKnownRef.current = true;
           workingRef.current = false;
@@ -5075,6 +5083,7 @@ export const ChatPage: React.FC = () => {
           agentBackend={agentBackend}
           agents={agents}
           working={working}
+          resting={runtimeState.spoken === true}
           modelRecovery={runtimeState.model_recovery}
           hasOlder={!!olderCursor}
           historyGap={historyGap}
@@ -5154,6 +5163,7 @@ export const ChatPage: React.FC = () => {
           onSend={handleComposerSend}
           onStop={partnerTopic || (isBotTarget && !canManageBots) ? undefined : stopMessage}
           busy={working}
+          resting={runtimeState.spoken === true}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}

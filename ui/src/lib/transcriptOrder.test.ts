@@ -158,6 +158,14 @@ describe('mergeAnchorWindow', () => {
 });
 
 describe('mergeById', () => {
+  it('takes from a read whether his message is without an answer, either way', () => {
+    const plain = mk('p', t(1));
+    const without = { ...plain, unanswered: true };
+    expect(mergeById([plain], [without])[0].unanswered).toBe(true);
+    expect(mergeById([without], [plain])[0].unanswered).toBeUndefined();
+    expect(mergeById([without], [{ ...without }])[0]).toBe(without);
+  });
+
   it('takes from a read that a partner has received a message, and never that it waits again', () => {
     const waiting = { ...mk('p', t(1)), delivery_pending: true };
     expect(mergeById([waiting], [mk('p', t(1))])[0].delivery_pending).toBeUndefined();

@@ -160,12 +160,16 @@ function mergeReconcileMetadata(
 }
 
 /** Fill late-arriving read-side provenance fields onto an existing row without altering other fields,
- *  but for one: a message a partner has received meanwhile waits no longer. */
+ *  but for two: a message a partner has received meanwhile waits no longer, and whether it is
+ *  without an answer is what the read says. */
 export function patchReadProvenance(
   held: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
-  const existing = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
+  const received = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
+  const existing = Boolean(received.unanswered) === Boolean(incoming.unanswered)
+    ? received
+    : { ...received, unanswered: incoming.unanswered ? true : undefined };
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||

@@ -873,6 +873,7 @@ const MessageRowInner = memo(function MessageRowInner({
           </div>
         ) : senderHead ? null : time}
         {message.delivery_pending ? <UndeliveredMark /> : null}
+        {message.unanswered ? <span data-unanswered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.unanswered')}</span> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;
