@@ -102,22 +102,33 @@ impl UpdateRollbackStore {
         remove_path_no_follow(&self.0)
     }
 
-    /// If a completed rollback back to `current_version` has not been shown to
-    /// the user yet, stamps `notified_at` atomically and returns the version
-    /// that did not start (`to_version`). Calling it again returns `None`.
-    pub fn take_unnotified_rollback(&self, current_version: &str) -> Option<String> {
+    /// Returns the failed version (`to_version`) when a completed rollback back
+    /// to `current_version` has not yet been acknowledged by the user. Read-only:
+    /// `notified_at` is stamped only when the user actually dismisses the notice.
+    pub fn read_unnotified_rollback(&self, current_version: &str) -> Option<String> {
         let rec = self.read().ok().flatten()?;
+        (rec.state == UpdateRollbackState::RolledBack
+            && rec.from_version == current_version
+            && rec.notified_at.is_none())
+        .then_some(rec.to_version)
+    }
+
+    /// Stamps `notified_at` atomically once the user dismisses the post-rollback
+    /// notice on `current_version`. Returns `Ok(true)` if the record changed.
+    pub fn mark_notified(&self, current_version: &str) -> io::Result<bool> {
+        let Some(rec) = self.read()? else {
+            return Ok(false);
+        };
         if rec.state != UpdateRollbackState::RolledBack
             || rec.from_version != current_version
             || rec.notified_at.is_some()
         {
-            return None;
+            return Ok(false);
         }
-        let failed = rec.to_version.clone();
         let mut updated = rec.transition(UpdateRollbackState::RolledBack);
         updated.notified_at = Some(updated.updated_at.clone());
-        self.write(&updated).ok()?;
-        Some(failed)
+        self.write(&updated)?;
+        Ok(true)
     }
 }
 
@@ -1056,10 +1067,10 @@ mod tests {
     }
 
     #[test]
-    fn take_unnotified_rollback_returns_failed_version_once_and_loads_pre_notified_records() {
+    fn rollback_notice_reads_without_stamping_and_marks_notified_once_on_dismiss() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(UPDATE_ROLLBACK_FILE);
-        // Released #6161 shape without `notified_at` must deserialize and notify once.
+        // Released #6161 shape without `notified_at` must deserialize and remain unread until dismissed.
         fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
@@ -1075,16 +1086,26 @@ mod tests {
         .unwrap();
         let store = UpdateRollbackStore::new(path);
 
-        // Wrong running version is never notified and does not stamp `notified_at`.
-        assert_eq!(store.take_unnotified_rollback("3.2.15-rc.18"), None);
+        // Wrong running version sees nothing and cannot mark the record notified.
+        assert_eq!(store.read_unnotified_rollback("3.2.15-rc.18"), None);
+        assert!(!store.mark_notified("3.2.15-rc.18").unwrap());
         assert_eq!(store.read().unwrap().unwrap().notified_at, None);
 
-        // Restored version receives the failed version once; subsequent launches see None.
+        // Reading at Ready does NOT stamp `notified_at`, so a restart before dismissal still shows it.
         assert_eq!(
-            store.take_unnotified_rollback("3.2.15-rc.17").as_deref(),
+            store.read_unnotified_rollback("3.2.15-rc.17").as_deref(),
             Some("3.2.15-rc.18")
         );
+        assert_eq!(store.read().unwrap().unwrap().notified_at, None);
+        assert_eq!(
+            store.read_unnotified_rollback("3.2.15-rc.17").as_deref(),
+            Some("3.2.15-rc.18")
+        );
+
+        // Dismissing stamps `notified_at` once; later reads and launches see None.
+        assert!(store.mark_notified("3.2.15-rc.17").unwrap());
         assert!(store.read().unwrap().unwrap().notified_at.is_some());
-        assert_eq!(store.take_unnotified_rollback("3.2.15-rc.17"), None);
+        assert!(!store.mark_notified("3.2.15-rc.17").unwrap());
+        assert_eq!(store.read_unnotified_rollback("3.2.15-rc.17"), None);
     }
 }

@@ -163,12 +163,8 @@ struct State {
     control_request: Option<ControlStatus>,
     /// Display-only mirror of the local Runtime's cutover hold; never blocks a later install.
     update_hold: Option<activity::UpdateHold>,
-    /// Version that failed to start and was rolled back from; shown once after Ready.
+    /// Version that failed to start and was rolled back from; kept until the user dismisses it.
     rolled_back_from: Option<String>,
-    /// Whether `rolled_back_from` has been delivered to a mounted Workbench via state read/emit.
-    rolled_back_delivered: bool,
-    /// Whether the Workbench update listener has announced readiness in this process.
-    panel_ready_seen: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -644,35 +640,17 @@ fn is_installing_update(state: &State) -> bool {
     matches!(state.phase, Phase::Downloading | Phase::Installing | Phase::Installed) || state.install.is_some()
 }
 
-fn consume_delivered_rollback_notice(state: &mut State) {
-    if state.rolled_back_delivered || state.panel_ready_seen {
-        state.rolled_back_from = None;
-        state.rolled_back_delivered = false;
-    }
-    state.panel_ready_seen = true;
-}
-
-pub(crate) fn on_panel_ready(app: &AppHandle) {
-    if let Some(updater) = app.try_state::<Updater>() {
-        consume_delivered_rollback_notice(&mut updater.state.lock().expect("updater state"));
-    }
-}
-
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn surface_unnotified_rollback(
     app: &AppHandle,
     store: &avibe_runtime_host::update_rollback::UpdateRollbackStore,
     current: &str,
 ) {
-    let Some(failed_version) = store.take_unnotified_rollback(current) else {
+    let Some(failed_version) = store.read_unnotified_rollback(current) else {
         return;
     };
     if let Some(updater) = app.try_state::<Updater>() {
-        {
-            let mut state = updater.state.lock().expect("updater state");
-            state.rolled_back_from = Some(failed_version);
-            state.rolled_back_delivered = false;
-        }
+        updater.state.lock().expect("updater state").rolled_back_from = Some(failed_version);
         emit_state(app);
     }
 }
@@ -892,8 +870,6 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             control_request,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
         }),
         busy: AtomicBool::new(remote_busy),
         source: AtomicUsize::new(0),
@@ -1154,8 +1130,6 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 control_request: None,
                 update_hold: None,
                 rolled_back_from: None,
-                rolled_back_delivered: false,
-                panel_ready_seen: false,
             }),
             busy: AtomicBool::new(false),
             source: AtomicUsize::new(0),
@@ -1404,14 +1378,18 @@ impl Discovery<'_> {
 }
 
 fn version_blocked_by_rollback(
+    discovery: Discovery<'_>,
     candidate: &str,
     current: &str,
     rollback: Option<&avibe_runtime_host::update_rollback::UpdateRollbackRecord>,
 ) -> bool {
     use avibe_runtime_host::update_rollback::UpdateRollbackState as S;
-    rollback.is_some_and(|rec| {
-        matches!(rec.state, S::RolledBack | S::Swapping) && rec.from_version == current && rec.to_version == candidate
-    })
+    matches!(discovery, Discovery::Automatic)
+        && rollback.is_some_and(|rec| {
+            matches!(rec.state, S::RolledBack | S::Swapping)
+                && rec.from_version == current
+                && rec.to_version == candidate
+        })
 }
 
 /// The newer release in `channel` that this check may see, verified.
@@ -1426,7 +1404,7 @@ async fn find_update(app: &AppHandle, channel: Channel, discovery: Discovery<'_>
     if version <= app.package_info().version {
         return Ok(None);
     }
-    if !matches!(discovery, Discovery::Requested(_)) {
+    if matches!(discovery, Discovery::Automatic) {
         use avibe_runtime_host::update_rollback::{UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
         let rollback = app.path().app_local_data_dir().ok().and_then(|dir| {
             UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE))
@@ -1435,6 +1413,7 @@ async fn find_update(app: &AppHandle, channel: Channel, discovery: Discovery<'_>
                 .flatten()
         });
         if version_blocked_by_rollback(
+            discovery,
             &version.to_string(),
             &app.package_info().version.to_string(),
             rollback.as_ref(),
@@ -1560,10 +1539,6 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
     let channel = {
         let mut state = updater.state.lock().expect("updater state");
         state.availability_interactive = interactive;
-        if interactive {
-            state.rolled_back_from = None;
-            state.rolled_back_delivered = false;
-        }
         state.channel
     };
     set_state(&app, Phase::Checking, None);
@@ -1616,12 +1591,6 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
 #[tauri::command]
 pub fn desktop_update_state(window: Webview, app: AppHandle) -> Result<DesktopUpdateState, String> {
     ensure_workbench(&window)?;
-    if let Some(updater) = app.try_state::<Updater>() {
-        let mut state = updater.state.lock().expect("updater state");
-        if state.rolled_back_from.is_some() {
-            state.rolled_back_delivered = true;
-        }
-    }
     let snapshot = state_snapshot(&app);
     if snapshot.update_hold.is_some() {
         let refresh_app = app.clone();
@@ -1752,6 +1721,33 @@ pub fn desktop_update_skip(window: Webview, app: AppHandle) -> Result<(), String
     };
     skip_version(&app, &version);
     emit_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn desktop_update_rollback_dismiss(window: Webview, app: AppHandle) -> Result<(), String> {
+    ensure_workbench(&window)?;
+    let current = app.package_info().version.to_string();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        use avibe_runtime_host::update_rollback::{UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
+        let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
+        let _ = store.mark_notified(&current);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = current;
+    if let Some(updater) = app.try_state::<Updater>() {
+        let changed = updater
+            .state
+            .lock()
+            .expect("updater state")
+            .rolled_back_from
+            .take()
+            .is_some();
+        if changed {
+            emit_state(&app);
+        }
+    }
     Ok(())
 }
 
@@ -2258,8 +2254,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Available,
             latest: Some("3.1.2".to_owned()),
             channel: Channel::Stable,
@@ -2335,8 +2329,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Available,
             latest: Some(target.to_owned()),
             channel: Channel::Stable,
@@ -2378,8 +2370,6 @@ mod tests {
                     active_request: None,
                     update_hold: None,
                     rolled_back_from: None,
-                    rolled_back_delivered: false,
-                    panel_ready_seen: false,
                     phase: Phase::Checking,
                     latest: None,
                     channel: Channel::Stable,
@@ -2421,8 +2411,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Current,
             latest: None,
             channel: Channel::Stable,
@@ -2668,8 +2656,6 @@ mod tests {
                 active_request: None,
                 update_hold: None,
                 rolled_back_from: None,
-                rolled_back_delivered: false,
-                panel_ready_seen: false,
                 phase,
                 latest: Some("3.2.3".to_owned()),
                 channel: Channel::Test,
@@ -2701,8 +2687,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -2737,8 +2721,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Error,
             latest: Some("3.2.4".to_owned()),
             channel: Channel::Stable,
@@ -2829,8 +2811,6 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
-            rolled_back_delivered: false,
-            panel_ready_seen: false,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -3529,27 +3509,50 @@ mod tests {
     }
 
     #[test]
-    fn rolled_back_version_is_not_offered_again_while_newer_versions_are() {
+    fn rolled_back_version_is_blocked_only_for_automatic_discovery() {
         use avibe_runtime_host::update_rollback::{UpdateRollbackRecord, UpdateRollbackState};
 
         let rolled_back = UpdateRollbackRecord::pending("3.2.15-rc.17", "3.2.15-rc.18", None)
             .transition(UpdateRollbackState::RolledBack);
+        // Automatic discovery suppresses the exact failed version so it is never offered unasked.
         assert!(version_blocked_by_rollback(
+            Discovery::Automatic,
+            "3.2.15-rc.18",
+            "3.2.15-rc.17",
+            Some(&rolled_back)
+        ));
+        // An explicit check by the user (and a named remote request) still offers the failed version.
+        assert!(!version_blocked_by_rollback(
+            Discovery::Explicit,
             "3.2.15-rc.18",
             "3.2.15-rc.17",
             Some(&rolled_back)
         ));
         assert!(!version_blocked_by_rollback(
+            Discovery::Requested("3.2.15-rc.18"),
+            "3.2.15-rc.18",
+            "3.2.15-rc.17",
+            Some(&rolled_back)
+        ));
+        // Newer releases, unrelated running versions, and missing records are never blocked.
+        assert!(!version_blocked_by_rollback(
+            Discovery::Automatic,
             "3.2.15-rc.19",
             "3.2.15-rc.17",
             Some(&rolled_back)
         ));
         assert!(!version_blocked_by_rollback(
+            Discovery::Automatic,
             "3.2.15-rc.18",
             "3.2.15-rc.16",
             Some(&rolled_back)
         ));
-        assert!(!version_blocked_by_rollback("3.2.15-rc.18", "3.2.15-rc.17", None));
+        assert!(!version_blocked_by_rollback(
+            Discovery::Automatic,
+            "3.2.15-rc.18",
+            "3.2.15-rc.17",
+            None
+        ));
 
         // Rolled-back notice serializes only when set so non-rollback payloads stay unchanged.
         let state = DesktopUpdateState {
@@ -3567,24 +3570,5 @@ mod tests {
             rolled_back_from: Some("3.2.15-rc.18".into()),
         };
         assert_eq!(serde_json::to_value(state).unwrap()["rolledBackFrom"], "3.2.15-rc.18");
-
-        // Native dismissal: once delivered to a mounted Workbench, panel_ready consumes rolled_back_from
-        // so remounting or switching instances and returning does not repeat the one-time notice.
-        let mut live = state_with_manifest();
-        live.rolled_back_from = Some("3.2.15-rc.18".into());
-        // Before delivery on initial mount, panel_ready records readiness without discarding an unseen notice.
-        consume_delivered_rollback_notice(&mut live);
-        assert!(live.panel_ready_seen);
-        assert_eq!(live.rolled_back_from.as_deref(), Some("3.2.15-rc.18"));
-        // After delivery via desktop_update_state, panel_ready clears the native notice cleanly.
-        let mut from_read = state_with_manifest();
-        from_read.rolled_back_from = Some("3.2.15-rc.18".into());
-        from_read.rolled_back_delivered = true;
-        consume_delivered_rollback_notice(&mut from_read);
-        assert_eq!(from_read.rolled_back_from, None);
-        assert!(!from_read.rolled_back_delivered);
-        // Late emit_state after mount: listener calls panel_ready (panel_ready_seen already true) -> consumed.
-        consume_delivered_rollback_notice(&mut live);
-        assert_eq!(live.rolled_back_from, None);
     }
 }

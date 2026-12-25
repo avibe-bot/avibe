@@ -2525,28 +2525,22 @@ describe('Windows pip self-update block contract', () => {
     }
   });
 
-  it('opens the update panel once after a rollback, survives background check failure, and stays dismissed across remounts', async () => {
+  it('opens the update panel on rollback, keeps the notice across reload until dismissed, and dismisses via native IPC on close or skip', async () => {
     let nativeRolledBackFrom: string | undefined = '3.2.15-rc.18';
-    let delivered = false;
     let stateListener: ((event: { payload: DesktopUpdateState }) => void) | null = null;
+    const makeState = (phase: DesktopUpdateState['phase'] = 'checking', latest: string | null = null): DesktopUpdateState => ({
+      phase,
+      latest,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
+    });
     desktopInvoke.mockImplementation(async (command: string, args?: unknown) => {
-      if (command === 'desktop_update_state') {
-        if (nativeRolledBackFrom) delivered = true;
-        return {
-          phase: 'error',
-          latest: null,
-          channel: 'test',
-          prereleases: true,
-          skippedVersion: '3.2.15-rc.18',
-          interactive: false,
-          ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
-        };
-      }
-      if (command === 'desktop_update_panel_ready') {
-        if (delivered) {
-          nativeRolledBackFrom = undefined;
-          delivered = false;
-        }
+      if (command === 'desktop_update_state') return makeState('checking');
+      if (command === 'desktop_update_rollback_dismiss') {
+        nativeRolledBackFrom = undefined;
         return undefined;
       }
       if (command === 'plugin:event|listen') return (args as { handler?: number } | undefined)?.handler ?? 1;
@@ -2571,37 +2565,39 @@ describe('Windows pip self-update block contract', () => {
 
     const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
     expect(await screen.findByText(notice)).toBeTruthy();
+    // Background startup check does not stack a second "Checking for updates..." box under the notice.
+    expect(screen.queryByText(i18n.t('update.status.checking'))).toBeNull();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
     expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_check');
-    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_panel_ready'));
-    expect(nativeRolledBackFrom).toBeUndefined();
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
     await vi.waitFor(() => expect(stateListener).not.toBeNull());
 
-    // A background startup check finishing with an event without rolledBackFrom must not wipe the open notice.
+    // Background startup check failing offline keeps the exact same single rollback notice line.
     await act(async () => {
-      stateListener?.({
-        payload: {
-          phase: 'error',
-          latest: null,
-          channel: 'test',
-          prereleases: true,
-          skippedVersion: '3.2.15-rc.18',
-          interactive: false,
-        },
-      });
+      stateListener?.({ payload: makeState('error') });
     });
     expect(screen.getByText(notice)).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull();
 
-    // Dismissing the popover shows the one-time notice no more when reopened.
+    // Reloading BEFORE closing still shows the notice because nobody acknowledged it yet.
+    first.unmount();
+    const second = renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(nativeRolledBackFrom).toBe('3.2.15-rc.18');
+
+    // Closing the popover invokes desktop_update_rollback_dismiss, stamping notified_at natively.
     fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }));
     await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+    expect(nativeRolledBackFrom).toBeUndefined();
 
-    fireEvent.click(await screen.findByTitle('v3.2.15-rc.17'));
-    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
-    expect(screen.queryByText(notice)).toBeNull();
-
-    // Remounting the Workbench (e.g. reload or returning from a remote instance) must not reopen or repeat it.
-    first.unmount();
+    // Remounting AFTER closing never reopens or repeats the notice.
+    second.unmount();
     renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
       current: '3.2.15rc17',
       latest: null,
@@ -2612,5 +2608,40 @@ describe('Windows pip self-update block contract', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it('dismisses the rollback notice natively when closing through Skip this version', async () => {
+    let nativeRolledBackFrom: string | undefined = '3.2.15-rc.18';
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'available',
+          latest: '3.2.15-rc.19',
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: '3.2.15-rc.18',
+          interactive: false,
+          ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
+        };
+      }
+      if (command === 'desktop_update_rollback_dismiss') {
+        nativeRolledBackFrom = undefined;
+      }
+      return undefined;
+    });
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+
+    const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('dashboard.skipUpdate') }));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_skip'));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_rollback_dismiss'));
+    expect(nativeRolledBackFrom).toBeUndefined();
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 });

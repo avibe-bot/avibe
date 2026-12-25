@@ -548,6 +548,32 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offl
     cleanup();
     await i18n.changeLanguage('en');
 
+    // Background startup check (non-interactive checking) shows only the one rollback line with no height jump.
+    const bgChecking = modelFromDesktopState({
+      phase: 'checking',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(bgChecking.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
+    expect(bgChecking.rolledBackFrom).toBeNull();
+
+    // Explicit interactive check keeps the rollback warning while showing the checking spinner.
+    const manualChecking = modelFromDesktopState({
+      phase: 'checking',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: true,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(manualChecking.status).toEqual({ kind: 'checking' });
+    expect(manualChecking.rolledBackFrom).toBe('3.2.15rc18');
+
     // Offline / startup discovery error and disabled updater still show the rollback notice instead of hiding it.
     for (const phase of ['error', 'disabled', 'idle'] as const) {
       const preserved = modelFromDesktopState({

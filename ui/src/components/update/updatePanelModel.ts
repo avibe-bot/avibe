@@ -99,7 +99,10 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
   const status: UpdatePanelStatus = (() => {
     switch (state.phase) {
-      case 'checking': return { kind: 'checking' };
+      case 'checking':
+        return rolledBackFrom && !state.interactive
+          ? { kind: 'rolled-back', version: rolledBackFrom }
+          : { kind: 'checking' };
       case 'available': return hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest };
       case 'downloading':
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
