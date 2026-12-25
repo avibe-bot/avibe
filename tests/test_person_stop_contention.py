@@ -939,6 +939,90 @@ async def test_idle_after_probe_repairs_running_projection_without_an_adapter_re
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize('handoff', ['message', 'message_at_claim', 'quota'])
+async def test_stop_follows_the_unwritten_delivery_when_a_start_fails(managers, monkeypatch, handoff):
+    from core.run_settlement import SETTLED_BY_NO_TERMINAL_RESULT
+
+    manager, _, engine, _, _ = managers
+    quota_trial = handoff == 'quota'
+    if quota_trial:
+        source, _ = await _activate(manager)
+        _cut(manager, source)
+        original = _claim(manager, _observe(manager))
+    else:
+        original = (await manager.deliver(DeliveryRequest(SID, 'p3', 'start'), context=_context())).turn_id
+    with engine.connect() as conn:
+        delivery = store.get_turn(conn, original)['initial_delivery_id']
+
+    async def fail_start():
+        result = manager._settle_durable_prewrite_failure(
+            original, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={'reason': SETTLED_BY_NO_TERMINAL_RESULT},
+        )
+        if result.get('successor_turn_id'):
+            await manager._start_persisted_turn(result['successor_turn_id'])
+        elif not quota_trial:
+            await manager.drain_delivery_queue(SID)
+        with engine.connect() as conn:
+            if quota_trial:
+                assert quota.pending(conn, SID)['state'] == 'queued'
+            else:
+                retry = store.active_turn(conn, SID)
+                assert retry['id'] != original and retry['initial_delivery_id'] == delivery
+
+    manager._active_identity = lambda backend, sid, tid: (tid, 'native')
+    if handoff == 'message_at_claim':
+        admit = manager._admit_p0
+
+        async def retry_before_claim(*args, **kwargs):
+            await fail_start()
+            return await admit(*args, **kwargs)
+
+        monkeypatch.setattr(manager, '_admit_p0', retry_before_claim)
+    else:
+        monkeypatch.setattr(manager, '_probe_stop_writer', fail_start)
+    result = await manager.cancel(SID, person_stop=True)
+    with engine.connect() as conn:
+        if quota_trial:
+            assert store.get_delivery(conn, delivery)['state'] == 'retired'
+            assert result['status'] == 'canceled'
+        else:
+            assert store.active_turn(conn, SID)['control_state'] == 'pending'
+            assert result['status'] == 'cancel_requested'
+
+
+@pytest.mark.parametrize('successor_cut', [False, True])
+async def test_first_wait_read_failure_cannot_hide_or_replace_the_wait(managers, monkeypatch, successor_cut):
+    manager, _, engine, _, _ = managers
+    if not successor_cut:
+        source, _ = await _activate(manager)
+        _cut(manager, source)
+        wait = _observe(manager)
+    original, _ = await _activate(manager, text='other work')
+    pending = quota.pending
+
+    async def handoff():
+        await manager._terminalize_durable_turn_async(original, 'completed', settled_by='result')
+        next_turn, _ = await _activate(manager, text='later')
+        _cut(manager, next_turn)
+
+    def fail_once(*args):
+        monkeypatch.setattr(quota, 'pending', pending)
+        raise RuntimeError('transient read failure')
+
+    monkeypatch.setattr(quota, 'pending', fail_once)
+    if successor_cut:
+        monkeypatch.setattr(manager, '_probe_stop_writer', handoff)
+    result = await manager.cancel(SID, person_stop=True)
+    with engine.connect() as conn:
+        if successor_cut:
+            manager.controller.command_handler.handle_stop.assert_not_awaited()
+            assert quota.pending(conn, SID)['state'] == 'queued'
+        else:
+            manager.controller.command_handler.handle_stop.assert_awaited_once()
+            assert result['ok'] and store.get_delivery(conn, wait.delivery_id)['state'] == 'retired'
+
+
 async def test_stop_follows_a_new_attempt_of_the_same_turn(managers, monkeypatch):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
