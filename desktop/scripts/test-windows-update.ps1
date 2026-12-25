@@ -606,6 +606,19 @@ try {
         }
     }
 
+    # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
+    foreach ($liveScript in @(
+        (Join-Path $PSScriptRoot 'windows-live-update\run.ps1'),
+        (Join-Path $PSScriptRoot 'windows-live-update\user.ps1')
+    )) {
+        $parseTokens = $null
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($liveScript, [ref]$parseTokens, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            throw ("PowerShell syntax error in {0}: {1}" -f $liveScript, ($parseErrors | ForEach-Object { $_.Message } | Out-String))
+        }
+    }
+
     $assertionsPassed = $true
     Write-Output 'Native Windows update path normalization, success, rename-first restore and hardened rollback fixtures passed.'
 } finally {

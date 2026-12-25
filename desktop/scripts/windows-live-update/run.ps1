@@ -7,7 +7,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:GIT
 $evidence = Join-Path $env:RUNNER_TEMP 'windows-live-update-evidence'
 $root = Join-Path $env:RUNNER_TEMP ('windows-live-update-' + [guid]::NewGuid().ToString('N'))
 $work = Join-Path $root 'worker'
-$report = [ordered]@{ mode = $null; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; offer_path = $null; releases = @{}; cleanup = $true }
+$report = [ordered]@{ mode = $null; scenario = 'update'; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; offer_path = $null; releases = @{}; cleanup = $true }
 $user = $null; $worker = $null; $password = $null
 function Save-Report {
     $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $evidence 'controller.json') -Encoding utf8
@@ -91,7 +91,10 @@ try {
     $previousTarget = $targetInput.previous_target
     $previousRuntime = $targetInput.previous_runtime
     $previousMode = $targetInput.previous_mode
+    $scenario = if ($targetInput.ContainsKey('scenario') -and $targetInput['scenario']) { [string]$targetInput['scenario'] } else { 'update' }
+    if ($scenario -cnotin 'update', 'rollback') { throw 'invalid_live_scenario' }
     $report.mode = $targetInput.mode
+    $report.scenario = $scenario
     $report.previous = $previousTarget
     $report.target = $target
     Save-Report
@@ -102,18 +105,25 @@ try {
     if (([Diagnostics.FileVersionInfo]::GetVersionInfo($previous)).ProductVersion -cne $previousTarget) { throw 'previous_installer_version_mismatch' }
     $report.releases.target = Get-ReleaseAsset $env:LIVE_TARGET_URL $targetInput.url $env:LIVE_TARGET_SHA256 $reference
     if (([Diagnostics.FileVersionInfo]::GetVersionInfo($reference)).ProductVersion -ne $target) { throw 'target_installer_version_mismatch' }
-    # Read back just the signed target's shell for a post-update byte oracle.
-    # 7z never executes the reference installer. Remove reference files before
-    # creating the ordinary user, so its only path to the target is the app.
+    # Read back just the signed previous and target shells for post-update and
+    # post-rollback byte oracles. 7z never executes either installer. Remove the
+    # reference files before creating the ordinary user, so its only path to the
+    # target is the installed app's own updater.
     $report.phase = 'read_target_shell'
+    $extractPrev = Join-Path $root 'previous-shell'
     $extract = Join-Path $root 'reference-shell'
     $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
+    & $sevenZip x -tNsis $previous "-o$extractPrev" 'avibe-desktop.exe' -y *> $null
+    $previousShell = Join-Path $extractPrev 'avibe-desktop.exe'
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $previousShell -PathType Leaf)) { throw 'previous_nsis_shell_readback_failed' }
+    $previousShellSha = (Get-FileHash -LiteralPath $previousShell -Algorithm SHA256).Hash.ToLowerInvariant()
+    $report.releases.previous.shell_sha256 = $previousShellSha
     & $sevenZip x -tNsis $reference "-o$extract" 'avibe-desktop.exe' -y *> $null
     $referenceShell = Join-Path $extract 'avibe-desktop.exe'
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $referenceShell -PathType Leaf)) { throw 'target_nsis_shell_readback_failed' }
     $targetShellSha = (Get-FileHash -LiteralPath $referenceShell -Algorithm SHA256).Hash.ToLowerInvariant()
     $report.releases.target.shell_sha256 = $targetShellSha
-    Remove-Item -LiteralPath $reference, $extract -Recurse -Force
+    Remove-Item -LiteralPath $reference, $extract, $extractPrev -Recurse -Force
     $report.phase = 'ordinary_user'
     $password = [Security.SecureString]::new()
     foreach ($c in 'aA1!'.ToCharArray()) { $password.AppendChar($c) }
@@ -126,8 +136,8 @@ try {
     $groups = @(Get-LocalGroup | Where-Object { @(Get-LocalGroupMember -Group $_ | Where-Object { $_.SID -eq $user.SID }).Count -gt 0 })
     if ($groups.Count -ne 1 -or $groups[0].SID.Value -ne 'S-1-5-32-545') { throw 'fixture_account_not_users_only' }
     foreach ($name in 'user.ps1', 'cdp.mjs', 'Native.cs') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root }
-    @{ sid = $user.SID.Value; previous = $previous; previous_target = $previousTarget; previous_runtime = $previousRuntime; previous_mode = $previousMode;
-       target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
+    @{ sid = $user.SID.Value; scenario = $scenario; previous = $previous; previous_target = $previousTarget; previous_runtime = $previousRuntime; previous_mode = $previousMode;
+       previous_shell_sha256 = $previousShellSha; target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
        node = $node; mode = $targetInput.mode; check_action = $targetInput.check_action } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'input.json') -Encoding utf8
     Set-WorkerAccess $root 'ReadAndExecute'
@@ -211,5 +221,5 @@ try {
     Save-Report
 }
 $detail = if ($report.reason) { $report.reason } else { $report.offer_path }
-Write-Output ("{0}: {1} [{2}] {3}" -f $report.mode, $report.verdict, $report.phase, $detail)
+Write-Output ("{0} ({1}): {2} [{3}] {4}" -f $report.mode, $report.scenario, $report.verdict, $report.phase, $detail)
 if ($report.verdict -ne 'PASS') { exit 1 }

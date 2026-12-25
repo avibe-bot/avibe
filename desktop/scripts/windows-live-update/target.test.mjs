@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { liveUpdatePlan, liveUpdateTarget } from './target.mjs';
+import { liveUpdatePlan, liveUpdateTarget, parseLiveScenario } from './target.mjs';
 import {
   STABLE_CHECK_CONTROL,
   buildCheckClickExpression,
@@ -622,4 +625,61 @@ test('CDP workbench readiness validates loopback origin and waits past BootSkele
   const receipt = await runPanelSession(parsed, { evaluate, now: clock.now, sleep: clock.sleep });
   assert.deepEqual(receipt, { ok: true, workbench_ready: true });
   assert.equal(idx, 4);
+});
+
+test('parseLiveScenario admits only update and rollback, defaults empty to update, and CLI binds scenario cleanly', () => {
+  assert.equal(parseLiveScenario(undefined), 'update');
+  assert.equal(parseLiveScenario(''), 'update');
+  assert.equal(parseLiveScenario('update'), 'update');
+  assert.equal(parseLiveScenario('rollback'), 'rollback');
+  for (const invalid of ['ROLLBACK', 'rollback ', 'both', 'update;id']) {
+    assert.throws(() => parseLiveScenario(invalid), { message: 'invalid_live_scenario' });
+  }
+
+  const targetScript = resolve(dirname(fileURLToPath(import.meta.url)), 'target.mjs');
+  const rc23Url = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc23/Avibe_3.2.15-rc.23_x86_64-pc-windows-msvc.exe';
+  const rc24Url = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc24/Avibe_3.2.15-rc.24_x86_64-pc-windows-msvc.exe';
+  const out = JSON.parse(execFileSync(process.execPath, [targetScript], {
+    env: {
+      ...process.env,
+      LIVE_SCENARIO: 'rollback',
+      LIVE_PREVIOUS_TAG: 'gh-v3.2.15rc23',
+      LIVE_PREVIOUS_URL: rc23Url,
+      LIVE_TARGET_TAG: 'gh-v3.2.15rc24',
+      LIVE_TARGET_URL: rc24Url,
+    },
+    encoding: 'utf8',
+  }));
+  assert.equal(out.scenario, 'rollback');
+  assert.equal(out.check_action, 'rc_explicit_check');
+  assert.equal(out.previous_runtime, '3.2.15rc23');
+  assert.equal(out.runtime, '3.2.15rc24');
+
+  assert.throws(
+    () => execFileSync(process.execPath, [targetScript], {
+      env: {
+        ...process.env,
+        LIVE_SCENARIO: 'bogus',
+        LIVE_PREVIOUS_TAG: 'gh-v3.2.15rc23',
+        LIVE_PREVIOUS_URL: rc23Url,
+        LIVE_TARGET_TAG: 'gh-v3.2.15rc24',
+        LIVE_TARGET_URL: rc24Url,
+      },
+      encoding: 'utf8',
+    }),
+    (err) => err.status === 1 && JSON.parse(err.stdout).reason === 'invalid_live_scenario',
+  );
+});
+
+test('CDP panel expression recognizes rolled-back status for post-rollback verification', async () => {
+  const dom = createFakeDom({
+    currentText: '3.2.15rc23',
+    status: 'rolled-back',
+    prereleases: 'true',
+    autoUpdate: 'false',
+  });
+  const panel = await dom.evaluate(buildPanelExpression('updates'));
+  assert.equal(panel.current, '3.2.15rc23');
+  assert.equal(panel.status, 'rolled-back');
+  assert.equal(panel.bridge_error, false);
 });
