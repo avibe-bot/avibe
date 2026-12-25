@@ -210,7 +210,7 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_unavailable(manag
         assert store.active_turn(conn, SID)["id"] == trial
 
 
-@pytest.mark.parametrize("reason", ["claimed_stop", "superseded", "denied"])
+@pytest.mark.parametrize("reason", ["claimed_stop", "stop_after_success", "denied"])
 def test_retirement_without_materialization_clears_the_live_ending(managers, updates, reason):
     gate, recovery, engine, other, _ = managers
     turn, _ = asyncio.run(_activate(gate))
@@ -226,13 +226,14 @@ def test_retirement_without_materialization_clears_the_live_ending(managers, upd
     if reason == "claimed_stop":
         assert _claim(recovery, seen)
         assert asyncio.run(recovery.cancel(SID))["ok"]
+    elif reason == "stop_after_success":
+        later, _ = asyncio.run(_activate(gate, text="other work"))
+        gate._terminalize_durable_turn(later, "completed", settled_by="result", evidence_kind="terminal_result")
+        content = _read(other, original)["content"]
+        assert content["quota_continuation"]["id"] == seen.delivery_id and "retry_done" not in content
+        assert asyncio.run(recovery.cancel(SID, person_stop=True))["ok"]
+        assert not _claim(gate, seen)
     else:
-        if reason == "superseded":
-            later, _ = asyncio.run(_activate(gate, text="other work"))
-            gate._terminalize_durable_turn(later, "completed", settled_by="result", evidence_kind="terminal_result")
-            assert "quota_continuation" not in _read(other, original)["content"]
-            with engine.connect() as conn:
-                assert quota.pending(conn, SID)  # The next scan has not retired the stale marker yet.
         assert not _claim(gate, seen)
     assert len(updates) == 2 and updates[-1] == _read(other, original)
     assert updates[-1]["text"] == "Fixture quota used up." and "quota_continuation" not in updates[-1]["content"]

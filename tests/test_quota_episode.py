@@ -310,6 +310,64 @@ async def test_settlement_before_mirror_joins_the_same_receipt(episode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_after", [None, 0, 1])
+async def test_empty_attempts_keep_the_work_before_a_failed_question(episode, failed_after):
+    from tests.test_quota_episode_recovery import _consume
+
+    engine, _ = episode
+    gate = _manager(engine)
+    sid = "ses_project"
+    context, tid = await _accept(gate, sid, "write the report")
+    await _consume(engine, sid, tid)
+    await _fail(gate, context, 0, wrote=True)
+    questions = ["write the report"]
+    for step in range(3):
+        if step == failed_after:
+            questions.append("what time is it?")
+            _, tid = await _accept(gate, sid, questions[-1])
+            await _consume(engine, sid, tid)
+            gate._terminalize_durable_turn(tid, "failed", settled_by="result", evidence_kind="terminal_result",
+                                           evidence={"output_provenance": {"error_kind": "network"}})
+        gate = _manager(engine)
+        context, tid = await _accept(gate, sid)
+        transcript = await _consume(engine, sid, tid)
+        loaded = await transcript.load_for_run(sid)
+        inputs = [entry.message.content[0].text for entry in loaded.entries if entry.kind == "input"]
+        assert inputs[:-1] == questions
+        note = inputs[-1]
+        position = "earlier" if len(questions) == 2 else "last"
+        assert note.startswith(f"Your {position} Turn was cut at ")
+        assert "the quota of Fixture0 ran out" in note
+        assert "Before the cut it may have begun to write." in note
+        await _fail(gate, context, step + 1)
+
+
+@pytest.mark.asyncio
+async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a_label(episode):
+    engine, pushes = episode
+    sid = "ses_main"
+    gate = _manager(engine)
+    context, _ = await _accept(gate, sid, "work")
+    await _fail(gate, context, 0)
+    _, other = await _accept(gate, sid, "progress?")
+    gate._terminalize_durable_turn(other, "completed", settled_by="result", evidence_kind="terminal_result")
+    with engine.connect() as conn:
+        original = messages_service.get_message(conn, pushes[0]["message_id"])
+        assert "quota_continuation" in original["content"] and "retry_done" not in original["content"]
+    _, trial = await _accept(gate, sid)
+    with engine.connect() as conn:
+        assert store.get_turn(conn, trial)["dispatch_text"].startswith("Your earlier Turn was cut at ")
+    gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
+                                   evidence={"result_text": ""})
+    with engine.connect() as conn:
+        assert not quota.pending(conn, sid)
+        assert "quota_continuation" not in messages_service.get_message(conn, original["id"])["content"]
+        rows = messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
+        assert [row["type"] for row in rows] == ["user", "notify", "user"]
+    assert len(pushes) == 1
+
+
+@pytest.mark.asyncio
 async def test_vibey_reloads_only_newest_continuation_without_rewriting_inputs(episode):
     engine, _ = episode
     sid = "ses_main"
@@ -325,7 +383,7 @@ async def test_vibey_reloads_only_newest_continuation_without_rewriting_inputs(e
         active = [entry.message.content[0].text for entry in loaded.entries if entry.kind == "input"]
         assert active == (["real request", body] if step else ["real request"])
         if step:
-            assert f"Fixture{step - 1}" in body
+            assert f"Fixture{3 if step > 3 else 0}" in body
         await _fail(gate, context, step, wrote=step == 3)
     with engine.connect() as conn:
         assert len(conn.execute(select(messages.c.id).where(messages.c.session_id == sid,

@@ -179,15 +179,7 @@ async def test_held_retry_leaves_the_parked_quota_wait_to_its_owner(managers, ou
             _accept(conn, tid)
             _complete_started(conn, tid)
             assert store.get_delivery(conn, ids[0])['state'] == 'accepted'
-        # A later completed Turn supersedes the old wait only at trial selection.
-        assert _claim(manager, _observe(manager)) is None
-        with engine.connect() as conn:
-            retired = store.get_delivery(conn, wait['id'])
-            assert retired['state'] == 'retired' and 'quota_ending_superseded' in retired['delivery_history_json']
-        assert len(starts) == 1
-        return
-
-    if outcome == 'not_written':
+    elif outcome == 'not_written':
         manager._settle_durable_prewrite_failure(
             tid, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
             failure_evidence={'reason': 'codex_resume_unavailable', 'requires_explicit_retry': True},
@@ -199,7 +191,7 @@ async def test_held_retry_leaves_the_parked_quota_wait_to_its_owner(managers, ou
                                    evidence_kind='terminal_result', evidence=_evidence())
             assert quota_continuations.cuts(quota_continuations.pending(conn, SID))[-1]['cut_turn_id'] == tid
 
-    # A second no-write or another quota cut leaves the original wait in charge.
+    # Even a completed Retry is separate work; only the quota trial consumes this wait.
     trial = _claim(manager, _observe(manager))
     assert trial and trial != tid
     manager._outage_binding_matches = AsyncMock(return_value=True)

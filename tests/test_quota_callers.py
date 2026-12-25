@@ -63,7 +63,8 @@ def accept(h, trial):
 
 
 def finish(h, trial, status="succeeded", reply="successor reply"):
-    _turn_reply(h, trial, reply)
+    if reply:
+        _turn_reply(h, trial, reply)
     ids = []
     with h.engine.begin() as conn:
         ids = store.accepted_agent_run_ids_for_turn(conn, trial)
@@ -100,6 +101,22 @@ def test_only_the_waiting_sender_gets_the_quota_successor(callers):
     receipt, = _notices(h)
     assert receipt["session_id"] == "sesA" and receipt["prompt"].endswith("successor reply")
     assert "other failure" not in receipt["prompt"]
+
+
+def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
+    h = callers
+    run = dispatch(h)
+    cut(h, _accept(h, run, finish=False))
+    other = dispatch(h, "sesC")
+    finish(h, _accept(h, other, finish=False), reply="a different answer")
+    trial = claim(h)
+    accept(h, trial)
+    finish(h, trial, reply="")
+    assert not h.requests.get_run(run.id)["result_text"] and not events(h, "stopped")
+    assert h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"].endswith("]")
+    assert "a different answer" not in receipt["prompt"]
 
 
 def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
@@ -546,7 +563,7 @@ async def test_async_reservation_rollback_settles_before_completion(callers, mon
 
 
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
-@pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "external_stop", "self"])
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "silent", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):
     from core.scheduled_tasks_models import TaskExecutionRequest
     from storage.background import snapshot_task_failure_owner
@@ -581,6 +598,11 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         finish(h, _accept(h, other, finish=False), "failed", "other failure")
     trial = claim(h)
     accept(h, trial)
+    if outcome == "silent":
+        finish(h, trial, reply="")
+        assert not h.requests.get_run(fire.id)["result_text"]
+        assert not h.bg.owed_failure_notice(fire.id) and not events(h, "stopped")
+        return
     finish(h, trial, "failed" if outcome == "self" else outcome)
     if outcome == "succeeded":
         assert h.requests.get_run(other.id)["result_text"] == "other failure"

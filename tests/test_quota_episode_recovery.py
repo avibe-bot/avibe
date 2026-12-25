@@ -131,6 +131,8 @@ async def test_trial_mask_preserves_own_checkpoint_not_a_later_turns(episode, ow
     context, tid = await _accept(gate, sid)
     await _consume(engine, sid, tid)
     if not own:
+        with engine.connect() as conn:
+            first_trial = store.get_turn(conn, tid)["initial_delivery_id"]
         await _fail(gate, context, 1)
         context, tid = await _accept(gate, sid)
         await _consume(engine, sid, tid)
@@ -146,7 +148,8 @@ async def test_trial_mask_preserves_own_checkpoint_not_a_later_turns(episode, ow
     if own:
         await _fail(gate, context, 1)
     else:
-        assert runtime.carry_projection and all("Fixture0" not in str(r.message) for r in before)
+        # Both facts now name the same work. Check the masked input itself, not the source label.
+        assert runtime.carry_projection and all(r.row_id != first_trial for r in before)
     engine.dispose()
     after = (await transcript.load_for_run(sid)).entries
     assert [r.context_seq for r in after] == [r.context_seq for r in before]
