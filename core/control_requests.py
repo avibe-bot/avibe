@@ -21,6 +21,7 @@ ADMISSION_SECONDS = 30.0
 #: semantics it executes. The service checks arguments against that command's
 #: own parser leaf; no other command, path or query is reachable.
 OPERATIONS: dict[str, tuple[str, ...]] = {
+    "bot.speaking": ("bot", "speaking"),
     "agent.run": ("agent", "run"),
     "message.send": ("send",),
     "letter.send": ("mail", "send"),  # Letters retain the owner floor, not send's member floor.
