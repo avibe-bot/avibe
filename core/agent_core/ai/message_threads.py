@@ -340,6 +340,13 @@ def _continuation_budget(full: dict, suffix: list, parent_tokens: int) -> str | 
     return None
 
 
+def contains_search(messages: list) -> bool:
+    return any(
+        block.get("type") in ("server_tool_use", "web_search_tool_result")
+        for msg in messages if isinstance(msg["content"], list) for block in msg["content"]
+    )
+
+
 def _contains_image(messages: list) -> bool:
     def has_image(content) -> bool:
         return isinstance(content, list) and any(
@@ -432,10 +439,7 @@ def prepare(
             matched_append = True
             suffix = msgs[n + 1 :]
             # Paired searches are safe in the verified prefix, never in a delta.
-            if any(
-                block.get("type") in ("server_tool_use", "web_search_tool_result")
-                for msg in suffix if isinstance(msg["content"], list) for block in msg["content"]
-            ):
+            if contains_search(suffix):
                 mode, reason = "full", "native_history"
             # Encoded bytes bound text, not the tokens billed for decoded pixels. Never rely on the
             # usage heuristic for a suffix containing images, including a tool's returned images.

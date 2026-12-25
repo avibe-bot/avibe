@@ -78,17 +78,23 @@ def search_request(session):
 
 @pytest.mark.parametrize("refuse", [False, True])
 async def test_finished_search_uploads_once_and_replays_a_refused_create_in_full(refuse):
+    """Compare the gateway HTTP bodies with the successful search probe, including cache placement."""
     from core.agent_core.ai.provider import TextDelta
     from tests.agent_core.ai import test_hosted_pause_turn as pause
-    from tests.agent_core.ai._wire import build_wire_request
+    from tests.agent_core.ai.test_anthropic_prompt_cache import HOUR, TOOLS
 
     request = search_request(f"search-{refuse}")
-    full = (await build_wire_request(request, gateway=True)).body
-    assert full["messages"][1]["content"][:2] == [pause.USE, pause.RESULT]
+    # The probe used the native declaration alone. Add one client tool to exercise
+    # the actual four-breakpoint layout and the create's older-user mark removal.
+    tool = {"name": "web_search", "type": "web_search_20250305", "max_uses": 1}
+    route = replace(request.endpoint.hosted_tools["web_search"], declaration=tool)
+    request = replace(request, cache="default", tools=(*request.tools, TOOLS[0]), max_tokens=2000,
+                      reasoning_effort="low", endpoint=replace(request.endpoint, hosted_tools={"web_search": route}))
     sent = []
+    beta = "message-threads-2026-08-12"
 
     def gateway(wire):
-        sent.append(wire.content)
+        sent.append(wire)
         if refuse and len(sent) == 1:
             return httpx.Response(400, json={"error": {"type": "invalid_request_error",
                                                      "details": {"error_code": "thread_unsupported_request"}}})
@@ -97,19 +103,33 @@ async def test_finished_search_uploads_once_and_replays_a_refused_create_in_full
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         adapter = AnthropicAdapter(client, gateway=True)
         events = [e async for e in adapter.stream(request, CancelToken())]
-        assert json.loads(sent[0]) == {**full, "thread": {"type": "create"}}
+        create = json.loads(sent[0].content)
+        assert beta in sent[0].headers["anthropic-beta"].split(",")
+        assert create["thread"] == {"type": "create"}
+        assert create["tools"][0] == tool
+        assert create["messages"][1]["content"] == [pause.USE, pause.RESULT, {"type": "text", "text": "found"}]
+        assert _breakpoints(create) == [("tools.1", HOUR), ("system.0", HOUR), ("messages.2.content.0", HOUR)]
         assert [e.delta for e in events if isinstance(e, TextDelta)] == ["ok"]
-        assert [type(e) for e in events if isinstance(e, Done)] == [Done]
+        assert sum(isinstance(e, Done) for e in events) == 1
         if refuse:
-            assert len(sent) == 2 and json.loads(sent[1]) == full
+            assert len(sent) == 2 and beta not in sent[1].headers.get("anthropic-beta", "")
+            full = json.loads(sent[1].content)
+            assert full["messages"][0]["content"][0].pop("cache_control") == HOUR
+            assert {**full, "thread": {"type": "create"}} == create
             return
         follow = replace(request, messages=(*request.messages, events[-1].message, user("next")),
                          thread_observation=ThreadObservation(request.thread_observation.session_id))
         await send(adapter, follow)
-        assert len(sent) == 2 and len(sent[1]) < 1024 < len(sent[0])
-        assert json.loads(sent[1])["thread"] == {"type": "continue", "previous_message_id": "msg_p"}
-        assert json.loads(sent[1])["messages"] == [{"role": "user", "content": "next"}]
-        assert follow.thread_observation.attempts[0]["body_bytes"] == len(sent[1])
+        assert len(sent) == 2 and len(sent[1].content) < 1024 < len(sent[0].content)
+        assert beta in sent[1].headers["anthropic-beta"].split(",")
+        # Like the probe: only the new user block, no system, tools or old search blocks.
+        assert json.loads(sent[1].content) == {
+            "model": pause.MODEL, "max_tokens": 2000, "stream": True,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+            "thread": {"type": "continue", "previous_message_id": "msg_p"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "next", "cache_control": HOUR}]}],
+        }
+        assert follow.thread_observation.attempts[0]["body_bytes"] == len(sent[1].content)
 
 
 @pytest.mark.parametrize("pending", [False, True])
