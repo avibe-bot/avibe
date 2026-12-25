@@ -15723,6 +15723,11 @@ async def sessions_messages_create(session_id: str):
 
         with engine.connect() as conn:
             current = message_deliveries.get_delivery(conn, str(message["id"]))
+            materialized_payload = (
+                message_deliveries.execution_delivery_payload(conn, current)
+                if current is not None and current.get("snapshot_json") is None and current.get("message_id")
+                else None
+            )
             # A workspace-addressed notice retries in the Session its failure names
             # (``core.backend_failure_retry``); its row stays in the workspace Session.
             retry_notice = (
@@ -15735,7 +15740,7 @@ async def sessions_messages_create(session_id: str):
                 retry_notice = None
         if current is None:
             return dict(message)
-        payload = _delivery_response_payload(current)
+        payload = _delivery_response_payload(materialized_payload or current)
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -15827,7 +15832,7 @@ async def sessions_messages_create(session_id: str):
         current = await asyncio.to_thread(_current_delivery_response)
         if retry_for and current.get("state") == "retired":
             return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
-        if delivery_state == "accepted":
+        if delivery_state == "accepted" or current.get("state") == "accepted":
             accepted_message_id = str(
                 body.get("message_id")
                 or current.get("message_id")
@@ -15846,10 +15851,13 @@ async def sessions_messages_create(session_id: str):
                 {
                     **accepted,
                     **body,
+                    "delivery_state": "accepted",
+                    "message_id": accepted_message_id,
+                    "queued": False,
                     **({"answer": answer_receipt} if answer_receipt else {}),
                     "draft": message["draft"],
                     "draft_advanced": message["draft_advanced"],
-                    **({"retry_notice": current["retry_notice"]} if retry_for else {}),
+                    **({"retry_notice": current["retry_notice"]} if retry_for and "retry_notice" in current else {}),
                 }
             ), 201
         return jsonify({**current, **body, **({"answer": answer_receipt} if answer_receipt else {})}), 202
