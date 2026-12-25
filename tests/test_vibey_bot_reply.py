@@ -272,33 +272,27 @@ async def send(bot, engine, tmp_path, published):
     return invoke, client, h.controller
 
 
-async def test_reply_tool_mirrors_valid_envelope_and_strips_it_before_native_send(send, engine, bot):
+async def test_reply_tool_strips_a_declaration_without_mirroring_it(send, engine, bot):
     invoke, client, _ = send
     room = "discord::channel::C"
     bind(engine, room)
     receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
     assert receipt["ok"]
     assert client.send_message.await_args.args[1] == "Please answer."
-    from storage import envelopes, session_digest, messages_service
-    from vibe.authorization import instance_owner_context
-
-    with engine.begin() as conn:
-        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
-        sid = bot[0].session_id
-        session_digest.update_settings(conn, {'enabled': True})
-        # A storage-only assertion misses the board's filter; publishing as output would leak into chat.
-        page = envelopes.open_for_sessions(conn, [sid], context=instance_owner_context())
-        assert [item['message_id'] for item in page[sid]] == [row['message_id']]
-        assert messages_service.get_message(conn, row['message_id'])['type'] not in messages_service.TRANSCRIPT_TYPES
-    assert row["subject"] == "Need a decision" and row["expects"] == "reply" and row["when_"] == "today"
+    with engine.connect() as conn:
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
-async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
+async def test_reply_tool_refuses_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
     invoke, client, _ = send
     harness = invoke.harness
     room = "discord::channel::C"
     bind(engine, room)
-    await invoke(room, "Initial question.\n<envelope subject=\"Need a decision\"/>")
+    with engine.begin() as conn:
+        conn.execute(session_envelopes.insert().values(message_id='old', session_id=bot[0].session_id,
+                                                       subject='Need a decision', subject_key='need a decision',
+                                                       expects='reply', when_='today', created_at='2026-01-01'))
+    await invoke(room, "Initial question.\n<envelope closes=\"Need a decision\"/>")
     sent_before = client.send_message.await_count
 
     async def invoke_new(body, call_id):
@@ -311,17 +305,14 @@ async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_mar
         )
 
     closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
-    assert json.loads(closed.content[0].text)["ok"]
-    unmatched = await invoke_new('<envelope closes="Never opened"/>', 'miss')
-    assert json.loads(unmatched.content[0].text)['ok']
+    assert json.loads(closed.content[0].text)['code'] == 'unsupported'
     assert client.send_message.await_count == sent_before
     malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
     malformed_receipt = json.loads(malformed.content[0].text)
     assert malformed_receipt["ok"]
     assert client.send_message.await_args.args[1] == 'Visible <envelope subject="broken"'
     with engine.connect() as conn:
-        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
-    assert row["closed_at"] and row["closed_by"] == "author"
+        assert conn.execute(select(session_envelopes.c.message_id, session_envelopes.c.closed_at)).one() == ('old', None)
 
 
 async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
