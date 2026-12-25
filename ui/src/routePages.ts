@@ -107,7 +107,7 @@ export const PartnerAgentDetail = lazyPage(() =>
   withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.PartnerAgentDetail),
 );
 export const ContactsPage = lazyPage(() =>
-  import('./components/workbench/contacts/ContactsPage').then((m) => m.ContactsPage),
+  withCopy('harness', () => import('./components/workbench/contacts/ContactsPage')).then((m) => m.ContactsPage),
 );
 export const BalancePage = lazyPage(() => withCopy('settings', () => import('./components/settings/models/BalancePage')).then((m) => m.BalancePage));
 export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
