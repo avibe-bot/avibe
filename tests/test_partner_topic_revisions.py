@@ -153,6 +153,27 @@ def test_topic_reader_gets_text_but_no_revision_coordinates_or_witness(talk):
     assert revision_replies.admission(sid, reader, held) is None
 
 
+def test_project_reader_recognizes_split_answer_without_revision_coordinates(talk, management_http, tmp_path):
+    """A read-only topic page must not mistake the successor for intermediate output."""
+    from storage import projects_service, revision_display
+
+    engine, owner, _ = talk
+    (sid, mid), = _answers(talk, 'main')
+    _start(engine)
+    assert _call(engine, f'{mid}@1', 'newer')['changed']
+    url = f'/api/sessions/{sid}'
+    payload = dict(text='reply', metadata=dict(held_revision=dict(message_id=mid, revision=1)))
+    assert owner('POST', url + '/messages', payload=payload).status_code == 200
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    assert owner('PATCH', url, payload={'project_id': pid, 'confirm_shared': True}).status_code == 200
+    original, _, successor = _messages(management_http('viewer'), sid)[1:]
+    assert original['text'] == 'original' and successor['text'] == 'newer'
+    assert successor['revision_successor'] is True
+    for row in (original, successor):
+        assert set(revision_display.FIELDS).isdisjoint(row.keys() | row['content'].keys())
+
+
 def test_failed_split_read_never_publishes_a_rolled_back_successor(talk, monkeypatch):
     """Fault between the two projections: the owner row alone survives the savepoint."""
     from vibe.sse_broker import broker

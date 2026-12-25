@@ -50,16 +50,16 @@ class Projection:
         values = {key: content.pop(key, None) for key in FIELDS}
         for key in PRIVATE:
             content.pop(key, None)
-        if not (is_bot_session_id(sid) or is_partner_topic(sid)) or not may_answer(self.context, sid):
+        if not (is_bot_session_id(sid) or is_partner_topic(sid)):
             return {}
         if kind == 'output':
             # Row identity survives switch and role changes; only the display
             # coordinates belong in FIELDS, which streams may strip at delivery.
             output = {'revision_successor': True} if successor else {}
-            if withdrawn and self.enabled:
+            if withdrawn and self.enabled and may_answer(self.context, sid):
                 output.update(withdrawn=True, revised_at=values['revised_at'])
             return output
-        if kind != 'result' or type(number) is not int or number < 1 or not self.enabled:
+        if kind != 'result' or type(number) is not int or number < 1 or not self.enabled or not may_answer(self.context, sid):
             return {}
         if values['revision_restored'] is not True:
             values.pop('revision_restored')
