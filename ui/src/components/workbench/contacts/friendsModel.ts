@@ -239,10 +239,12 @@ export function resolvePartnerDisplayName(
   serverName: string | null | undefined,
   resolveBotName: (handle: string) => string,
 ): string {
+  // The roster's name first: it is the one the list shows, also for the main
+  // partner, whose unnamed row the server can only call by its handle.
+  const fromRoster = handle ? resolveBotName(handle) : '';
+  if (fromRoster && fromRoster !== handle) return fromRoster;
   const fromServer = serverName ? sanitizeDisplayText(serverName).trim() : '';
-  if (fromServer) return fromServer;
-  if (!handle) return '';
-  return resolveBotName(handle);
+  return fromServer || fromRoster;
 }
 
 export function resolveActorPartnerName(
@@ -446,16 +448,12 @@ export function buildPartnerDealings(
       ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
       : '';
     const rel = formatRelativeTimestamp(match.last, t, now);
-    const line = rel
-      ? t('contacts.card.dealingLineWithTime', {
-          address: friend.address,
-          count: match.letters,
-          time: rel,
-        })
-      : t('contacts.card.dealingLine', {
-          address: friend.address,
-          count: match.letters,
-        });
+    // A friend without a name already has its address as the title.
+    const keys = trimmedName
+      ? (['contacts.card.dealingLineWithTime', 'contacts.card.dealingLine'] as const)
+      : (['contacts.mailFriends.card.dealingLettersWithTime', 'contacts.mailFriends.card.dealingLetters'] as const);
+    const values = { address: friend.address, count: match.letters };
+    const line = rel ? t(keys[0], { ...values, time: rel }) : t(keys[1], values);
     rows.push({
       friendId: friend.id,
       name: trimmedName || friend.address,

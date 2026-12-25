@@ -12,6 +12,7 @@ import {
   formatFriendsRefusal,
   formatShortLocalDate,
   resolveContactsHeaderStateWithFriends,
+  resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
@@ -137,6 +138,20 @@ describe('friendsModel', () => {
     expect(dealings.map((d) => d.friendId)).toEqual(['fr_newer', 'fr_older']);
     expect(dealings[0].line).toContain('qa@harbor');
     expect(dealings[0].line).toContain('5 封信');
+  });
+
+  it('writes an unnamed friend\'s address once, and calls a partner what the list calls it', () => {
+    const own = { bot: 'main', name: 'main', letters: 3, last: '2026-12-24T14:00:00Z' };
+    const [unnamed] = buildPartnerDealings('main', [makeFriend({ with: [own] })], t, NOW);
+    expect([unnamed.name, unnamed.line]).toEqual(['qa@harbor', '3 封信 · 1 小时前']);
+    const [named] = buildPartnerDealings('main', [makeFriend({ name: 'QA', with: [own] })], t, NOW);
+    expect(named.line).toBe('qa@harbor · 3 封信 · 1 小时前');
+
+    const roster = (handle: string) => (handle === 'main' ? '歪比' : handle);
+    expect(resolvePartnerDisplayName('main', 'main', roster)).toBe('歪比');
+    // A partner that is gone from the list keeps the name the server still knows.
+    expect(resolvePartnerDisplayName('old', '旧伙伴', roster)).toBe('旧伙伴');
+    expect(resolvePartnerDisplayName('old', null, roster)).toBe('old');
   });
 
   it('renders sent rows with optional name and blocked rows strictly under verified address (#7)', () => {

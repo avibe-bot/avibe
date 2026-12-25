@@ -327,7 +327,7 @@ export function ContactsPageView({
         {detail ? (
           <aside
             className={clsx(
-              'min-w-0 flex-1 self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
+              'min-w-0 flex-1 md:self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
               !detailOpen && 'max-md:hidden',
             )}
           >
