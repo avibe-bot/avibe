@@ -509,6 +509,10 @@ vibe data query --sql "select id, status, created_at from agent_runs order by cr
 vibe data query --sql-file query.sql --limit 50
 ```
 
+In a Turn that runs for somebody other than the Owner, a query reads only the Sessions,
+messages, Turns and digests that person may read in the Web, without drafts. A Member
+also has the diagnostics and the steps of ordinary chats. Every other table is closed.
+
 Four history views give every query a stable way into conversation history; the raw
 tables stay queryable. Start from `digests` to recognize a Session, then read
 its details in `transcript` or `turns`. Cache diagnostics add two connection-local
