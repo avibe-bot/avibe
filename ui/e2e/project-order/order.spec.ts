@@ -6,8 +6,10 @@ const header = (page: Page, index: number) => rows(page).nth(index).locator('.pr
 const ids = (page: Page) => rows(page).evaluateAll((elements) => elements.map((el) => el.getAttribute('data-project-id')));
 // A preview or a transform left over from cancellation does not establish the
 // current collision target. The product announces it after updating drag state.
+// It stands at the end of the page, one for each list; only the list being ordered speaks.
+const announcement = (page: Page) => page.locator('body > [role="status"]').filter({ hasText: /\S/ });
 const expectDragPosition = (page: Page, position: number) =>
-  expect(tree(page).getByRole('status')).toHaveText(`Avibe, position ${position} of 8.`);
+  expect(announcement(page)).toHaveText(`Avibe, position ${position} of 8.`);
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/e2e/project-order/fixture.html');
@@ -112,7 +114,7 @@ test('keyboard movement and cancellation use the existing header', async ({ page
   await page.keyboard.press('ArrowDown');
   await expectDragPosition(page, 2);
   await page.keyboard.press('Escape');
-  await expect(tree(page).getByRole('status')).toHaveText('Project move cancelled.');
+  await expect(announcement(page)).toHaveText('Project move cancelled.');
   await expect(page.locator('[data-project-drag-preview]')).toHaveCount(0);
   expect(await ids(page)).toEqual(original);
   await header(page, 0).focus();
