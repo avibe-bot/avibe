@@ -124,7 +124,7 @@ HELPER = (
 def _run_helper(tmp_path, mode):
     connector = tmp_path / "bin" / "cloudflared"
     connector.parent.mkdir()
-    connector.write_text("#!/bin/sh\\nwhile :; do sleep 0.2; done\\n")
+    connector.write_text("#!/bin/sh\\nsleep 600\\n")
     connector.chmod(0o755)
     record = process_reaper.helper_spawn_record(tmp_path)
     helper = subprocess.Popen([sys.executable, "-c", HELPER, mode, str(connector), str(record)])
