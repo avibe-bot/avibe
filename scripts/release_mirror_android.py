@@ -104,7 +104,7 @@ def admitted_android_names(
                 expected_cert_sha256=expected_cert_sha256,
                 expected_apk_sha256=apk_sha,
             )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"warning: withholding Android release: {tag}: {exc}", file=sys.stderr)
         return admitted, True
 

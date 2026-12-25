@@ -246,8 +246,11 @@ release later loses a required asset or leaves GitHub, the highest-complete
 selector rolls `latest/Avibe_android.apk` and `.sha256` back to the next
 highest complete Android release (or removes stale Android `latest/` aliases
 when none remain), consistent with desktop `latest/` semantics, while retired
-asset digests remain pinned. Extra unpinned filenames on `android-v*` tags are
-withheld with a warning.
+asset digests remain pinned. Never replace an asset on an already-mirrored
+Android release (same immutability rule as engine releases: replacing mirrored
+bytes halts the Avibe mirror until the original bytes are restored, blocking
+desktop updates meanwhile); always raise `versionCode` for a new tag instead.
+Extra unpinned filenames on `android-v*` tags are withheld with a warning.
 
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.

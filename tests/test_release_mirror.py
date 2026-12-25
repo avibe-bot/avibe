@@ -1783,8 +1783,9 @@ def test_mirror_rejects_unverified_or_forged_android_release_and_preserves_lates
     assert "withheld Android release android-v9.9.9-99" in capsys.readouterr().err
 
 
-def test_android_verifier_timeout_withholds_android_without_blocking_unrelated_releases(
-    mirror_cycle, capsys, monkeypatch, tmp_path,
+@pytest.mark.parametrize("failure_mode", ["timeout", "oserror"])
+def test_android_verifier_failure_withholds_android_without_blocking_unrelated_releases(
+    mirror_cycle, capsys, monkeypatch, tmp_path, failure_mode,
 ):
     import subprocess as sp
 
@@ -1806,17 +1807,25 @@ def test_android_verifier_timeout_withholds_android_without_blocking_unrelated_r
     items.extend([github_release("v1.0.0", published_at="2026-01-01T00:00:00Z"), legit])
     assert run() == 0
 
-    # Prime admission module and inject a TimeoutExpired during apksigner execution.
+    # Prime admission module and inject either a verifier TimeoutExpired or a file OSError.
     policy = mirror._android_admission_policy()
     verify_ns = policy.__globals__["_verify"]
     real_run = sp.run
 
-    def timed_out_run(command, *args, **kwargs):
-        if command and str(command[0]).endswith("apksigner"):
-            raise sp.TimeoutExpired(command, 120)
-        return real_run(command, *args, **kwargs)
+    if failure_mode == "timeout":
+        def timed_out_run(command, *args, **kwargs):
+            if command and str(command[0]).endswith("apksigner"):
+                raise sp.TimeoutExpired(command, 120)
+            return real_run(command, *args, **kwargs)
 
-    monkeypatch.setattr(verify_ns["subprocess"], "run", timed_out_run)
+        monkeypatch.setattr(verify_ns["subprocess"], "run", timed_out_run)
+        expected_err = "timed out after 120s"
+    else:
+        def failing_hash(_path):
+            raise OSError("disk read error")
+
+        monkeypatch.setitem(verify_ns["verify_signed_apk"].__globals__, "file_hash", failing_hash)
+        expected_err = "disk read error"
     _write_fake_android_tools(tools, version_name="9.9.9", version_code="99")
 
     new_core = github_release(
@@ -1827,11 +1836,11 @@ def test_android_verifier_timeout_withholds_android_without_blocking_unrelated_r
     # Unrelated Desktop/CLI release still uploaded and published in index/releases.json.
     assert "releases/v1.1.0/avibe_os-1.1.0-py3-none-any.whl" in blobs
     assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == ["v1.1.0", "v1.0.0"]
-    # Timed-out Android release is withheld without altering latest/.
+    # Failed Android release is withheld without altering latest/.
     assert "releases/android-v9.9.9-99/Avibe_9.9.9-99_android.apk" not in blobs
     assert blobs["latest/Avibe_android.apk"] == legit_files["Avibe_0.1.0-1_android.apk"]
     err = capsys.readouterr().err
-    assert "timed out after 120s" in err
+    assert expected_err in err
     assert "withheld Android release android-v9.9.9-99" in err
 
 
@@ -1844,6 +1853,8 @@ def test_release_mirror_android_tools_setup_degrades_gracefully_without_blocking
     step = next(
         s for s in wf["jobs"]["mirror"]["steps"] if s.get("name") == "Ensure Android APK verification tools"
     )
+    assert step.get("timeout-minutes") == 5
+    assert step.get("continue-on-error") is True
     github_env = tmp_path / "github.env"
     github_path = tmp_path / "github.path"
     github_env.write_text("", encoding="utf-8")

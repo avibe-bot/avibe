@@ -59,6 +59,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Ensure Android APK verification tools
+        # Bounded and optional: the desktop mirror below carries every installed app's updates.
+        timeout-minutes: 5
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
