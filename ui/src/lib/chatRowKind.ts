@@ -39,13 +39,16 @@ export type ChatRowKind =
   | { kind: 'agent' }
   | { kind: 'system' }
   | { kind: 'harness' }
-  // Where a piece of work ended (a Stop, an error after the last words): a line, nobody's message.
-  | { kind: 'quiet' }
+  // How a piece of work ended or went on, as one quiet line of the page's own words: a Stop, an error
+  // after the last words, or the input with which a Session goes on by itself after a failed run. It is
+  // never folded among the triggers nor hidden with them, and it is nobody's message.
+  | { kind: 'quiet'; line: string }
   | { kind: 'user' };
 
 type ChatRowFields = {
   type: string;
   author: string;
+  author_name?: string | null;
   source?: string | null;
   content?: unknown;
   metadata?: Record<string, unknown> | null;
@@ -69,7 +72,7 @@ export function chatRowKind(message: ChatRowFields): ChatRowKind {
   ) {
     return { kind: 'agent' };
   }
-  if (specFor(message.type).render === 'quiet') return { kind: 'quiet' };
+  if (specFor(message.type).render === 'quiet') return { kind: 'quiet', line: message.type };
   // A phase boundary and an ``interim`` narration share the muted Agent bubble:
   // both are the agent's words that do not end the Turn.
   if (isBoundaryMessage(message) || specFor(message.type).render === 'muted') return { kind: 'boundary' };
@@ -82,6 +85,7 @@ export function chatRowKind(message: ChatRowFields): ChatRowKind {
   // Agent-authored answers.
   if (isNotifyMessageType(message.type)) return { kind: 'notify' };
 
+  if (message.type === 'harness' && message.author_name === 'failure_continuation') return { kind: 'quiet', line: 'failure_continuation' };
   if (message.author === 'agent') return { kind: 'agent' };
   if (message.author === 'system') return { kind: 'system' };
   // A harness-origin row is turn input the human didn't type (scheduled task /

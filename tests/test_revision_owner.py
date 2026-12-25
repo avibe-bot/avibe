@@ -521,7 +521,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         elif profile_change:
             with BotService() as service:
                 service.update_bot('main', caller_session_id=SID, display_name='Renamed')
-        raise internal_client.InternalServerUnavailable('not connected')
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
@@ -582,7 +582,7 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
             patch.setattr(internal_client, 'dispatch_async', enqueue)
             second = await asyncio.to_thread(_post, mid, key='second', held=4, tap=not plain)
             assert second.status_code == 202
-        raise internal_client.InternalServerUnavailable('not connected')
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
@@ -606,7 +606,7 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
                 raise internal_client.InternalServerTimeout('lost ack')
             with monkeypatch.context() as patch:
                 patch.setattr(internal_client, 'dispatch_async', lost_ack)
-                assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 504
+                assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 200
         else:
             assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 202
     elif intervene == 'speech_before_reclaim':

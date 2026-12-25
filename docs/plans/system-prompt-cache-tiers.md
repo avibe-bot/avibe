@@ -193,8 +193,10 @@ instructions: pending ~/.avibe/AGENTS.md@3f9a2c; skills@81be07
   checkpoint state) naming the reader for each changed part (the file itself,
   `vibe skill list`, `vibe mcp --list`, `vibe agent list` and `vibe bot list`,
   `vibe project list`; tools and settings need no reading and update when the
-  snapshot reloads). No static reload rule sits in the system prompt on turns
-  where `instructions` is `current`.
+  snapshot reloads). No static catalog-reload rule sits in the system prompt on
+  turns where `instructions` is `current`; only `<project_context>` states
+  (when instruction files are loaded) that a file changed on disk replaces its
+  copy there.
 
 The same change removes `date` and `timezone` from the environment block:
 the `[Now: ...]` line that every input carries

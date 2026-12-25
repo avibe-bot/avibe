@@ -221,7 +221,7 @@ def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
 
 
 def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, reply_to: str | None = None,
-          room_envelope: tuple[str, dict[str, str]] | None = None, room_text: str = "") -> dict | None:
+          room_text: str = "") -> dict | None:
     """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
 
     Provider ids can repeat across responses. Keep the claim on the committed
@@ -243,8 +243,8 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
         topic_id = None
-        if room_send or room_envelope:
-            # The receipt IS the send (or silent close). Serialize it with route changes.
+        if room_send:
+            # The receipt IS the send. Serialize it with route changes.
             reserve_write_lock(conn)
             room = parse_room(receipt['room'])
             if room.platform == 'avibe' and (room.scope_id.startswith('top_') or is_partner_topic(room.scope_id)):
@@ -256,12 +256,7 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
                     return _public_receipt(saved)
             if not is_partner_topic(topic_id):
                 destination(engine, call.session_id, room, reply_to, transaction=conn)
-            elif room_envelope:
-                raise Refused('unsupported')
-            if not room_envelope or room_envelope[0]:
-                receipt['message_id'] = room_message_id(call.response_seq)
-            if room_envelope:
-                evidence = {**receipt, 'display_text': room_envelope[0]}
+            receipt['message_id'] = room_message_id(call.response_seq)
         value = json.dumps(evidence)
         write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
         if receipt is None:
@@ -275,16 +270,8 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
 
                 topic_message = record_bot_reply(
                     conn, topic_id, receipt, receipt_key=f'{call.response_id}:{path}',
-                    text=room_envelope[0] if room_envelope else room_text, reply_to=reply_to,
+                    text=room_text, reply_to=reply_to,
                 )
-            if room_envelope:
-                from core.message_mirror import persist_room_envelope
-
-                observation = persist_room_envelope(conn, call, *room_envelope, receipt.get('message_id'))
-                if observation is not None:
-                    # One model response can contain several independent reply calls.
-                    value = json.dumps({**evidence, 'silent_envelope': observation})
-                    conn.execute(messages.update().where(*owner).values(metadata_json=func.json_set(meta, path, value)))
         else:
             saved = conn.scalar(select(previous).where(*owner))
             return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}

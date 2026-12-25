@@ -11,6 +11,12 @@ export const isSendingRow = (row: WorkbenchMessage) => (
   row.state === 'reconciling_steer' && (row.source ?? row.author) === 'user'
 );
 
+/** The person's own message that the server holds and has not handed over yet (the part that runs the
+ *  Agents is away). It is sent, and goes on by itself: it stands in the chat, not in the queue. */
+export const isWaitingRow = (row: WorkbenchMessage) => (
+  row.state === 'reserved' && (row.source ?? row.author) === 'user'
+);
+
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 /** What Send again sends: the row's words, files and mentions, as the composer would send them. */

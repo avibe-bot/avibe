@@ -342,7 +342,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   }
 
   if (row.kind === 'quiet') {
-    return <div data-message-id={message.id} className={rowClass('')}><QuietLine ending={message.type} at={message.created_at} /></div>;
+    return <div data-message-id={message.id} className={rowClass('')}><QuietLine line={row.line} at={message.created_at} /></div>;
   }
 
   if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {

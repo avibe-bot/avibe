@@ -433,12 +433,14 @@ def _person_input_query(turn_id: str, *, pinned: bool = True):
         "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
         "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
         "AND (messages.author = 'user' OR (messages.author = 'harness' AND (messages.author_name IN :names "
+        "OR (messages.author_name = 'failure_continuation' AND instr(message_deliveries.delivery_history_json, :private_carry) > 0) "
         "OR (messages.author_name = 'quota_continuation' AND instr(message_deliveries.delivery_history_json, :private_quota) > 0) "
         "OR CASE WHEN instr(message_deliveries.delivery_history_json, :topic) > 0 THEN "
         "CASE WHEN json_valid(message_deliveries.delivery_history_json) THEN "
         "json_extract(message_deliveries.delivery_history_json, '$.events[0].policy.reason') = :topic "
         "ELSE 1 END END))) LIMIT 1"
-    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON, private_quota='"quota_person_input":true').bindparams(
+    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON, private_quota='"quota_person_input":true',
+                 private_carry='"continued_person_input":true').bindparams(
         bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True)
     )
 

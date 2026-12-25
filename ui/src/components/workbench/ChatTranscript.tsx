@@ -1037,7 +1037,7 @@ export const Transcript = memo(function Transcript({
           followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
-        {unansweredEnds.has(message.id) && <div data-unanswered="" className="flex w-full"><QuietLine ending="unanswered" at={message.unanswered_at} /></div>}
+        {unansweredEnds.has(message.id) && <div data-unanswered="" className="flex w-full"><QuietLine line="unanswered" at={message.unanswered_at} /></div>}
       </>
     );
   };

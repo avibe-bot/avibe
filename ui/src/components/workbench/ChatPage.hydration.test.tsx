@@ -387,9 +387,63 @@ describe('ChatPage transcript hydration', () => {
     }
   });
 
+  it('reads what comes by a sign of life and not by standing open, and tells the server that nobody has moved', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      mocks.realInbox = true;
+      document.hasFocus = () => true;
+      const handlers: WorkbenchEventHandlers[] = [];
+      mocks.api.connectWorkbenchEvents.mockImplementation((events: WorkbenchEventHandlers) => { handlers.push(events); return () => {}; });
+      mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      mocks.api.getSessionBootstrap.mockResolvedValue(bootstrapPayload('session-new'));
+      mocks.api.listInbox.mockResolvedValue({ sessions: [], next_cursor: null, unread_by_session: {} });
+      mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {} });
+      render(
+        <WorkbenchInboxProvider>
+          <MemoryRouter initialEntries={['/chat/session-new']}>
+            <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+          </MemoryRouter>
+        </WorkbenchInboxProvider>,
+      );
+      await waitFor(() => expect(mocks.composer).toBeTruthy());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      const arrives = (id: string, unread: number) => act(async () => {
+        const row = { session_id: 'session-new', unread_count: unread, last_activity_at: new Date().toISOString() };
+        for (const events of handlers) {
+          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', created_at: new Date().toISOString() });
+          events.onInboxSessionUpdated?.(row as InboxSession);
+        }
+      });
+      const calls = () => mocks.api.markSessionRead.mock.calls.map(([, , options]) => options?.onScreen ?? 'read');
+
+      // He has just used the window: read at once, as ever.
+      window.dispatchEvent(new Event('keydown'));
+      await arrives('while-there', 1);
+      await waitFor(() => expect(calls()).toEqual(['read']));
+
+      // He has gone. It stands there unread, and the server hears that nobody has moved.
+      vi.setSystemTime(Date.now() + 60_000);
+      await arrives('while-away', 1);
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away']]));
+
+      // An older row that a read fills in is no news.
+      await act(async () => {
+        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', created_at: '2026-08-14T00:00:00Z' });
+      });
+      expect(calls()).toEqual(['read', ['while-away']]);
+
+      // He is back at the mouse.
+      act(() => { window.dispatchEvent(new Event('pointerdown')); });
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('waits for a new count or a read elsewhere before marking a chat read again after the write is refused', async () => {
     // The Inbox clears the count at once and puts it back when the write is
     // refused; the open chat must not read that as a new unread and re-send.
+    window.dispatchEvent(new Event('keydown')); // Somebody is there.
     mocks.realInbox = true;
     document.hasFocus = () => true;
     const handlers: WorkbenchEventHandlers[] = [];
