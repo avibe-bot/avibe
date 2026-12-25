@@ -1446,6 +1446,8 @@ export const ChatPage: React.FC = () => {
     afterQueueRead: number;
     afterTranscriptRead: number | null;
   }>());
+  /** The last send whose answer did not say whether the server holds it (a 5xx, a lost connection). */
+  const uncertainSendRef = useRef<{ same: string; clientId: string } | null>(null);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3110,7 +3112,11 @@ export const ChatPage: React.FC = () => {
       // server's row takes its place when either the answer below or the stream
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
-      const clientId = newClientMessageId();
+      // Unless the last answer left open whether the server holds these very words: then it is the
+      // same message, and the server, which knows its id, does not take it a second time.
+      const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null]);
+      const clientId = uncertainSendRef.current?.same === sameSend ? uncertainSendRef.current.clientId : newClientMessageId();
+      uncertainSendRef.current = null;
       // Held-revision witness: quick-reply taps, hold-to-talk presses, and kept
       // voice sends carry explicit `metadata.held_revision` captured when the
       // user began to answer (voice sends without one — e.g. nothing captured
@@ -3254,6 +3260,9 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!response.ok) {
+          // Taken back for certain, the server would refuse that id for good.
+          const takenBack = body?.state === 'retired' || body?.dispatch_error === 'dispatch_failed' || body?.dispatch_error === 'internal_unavailable';
+          if (response.status >= 500 && !takenBack) uncertainSendRef.current = { same: sameSend, clientId };
           // The server committed this message but could not confirm its dispatch: it holds it, and
           // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
           if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
@@ -3367,6 +3376,7 @@ export const ChatPage: React.FC = () => {
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
         }
       } catch (err) {
+        uncertainSendRef.current = { same: sameSend, clientId };
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
         }

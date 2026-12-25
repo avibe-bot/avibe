@@ -796,6 +796,40 @@ describe('ChatPage optimistic send', () => {
     expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION);
   });
 
+  describe('the same words sent again after an answer', () => {
+    const sentWith = async (answer: Response | Error, again = 'did it arrive?') => {
+      await openChat();
+      const first = send('did it arrive?');
+      await act(async () => (answer instanceof Error ? first.post.reply.reject(answer) : first.post.reply.resolve(answer)));
+      await first.result;
+      const second = send(again);
+      return [first.post.body.metadata.client_message_id, second.post.body.metadata.client_message_id];
+    };
+    const answered = (status: number, body: object = {}) => Response.json(body, { status });
+
+    it.each([
+      ['an error after which the server may hold them', () => answered(500)],
+      ['a message that is held and not yet handed over', () => answered(503, { dispatch_error: 'dispatch_pending' })],
+      ['no answer at all', () => new Error('Failed to fetch')],
+    ])('are the same message after %s', async (_name, answer) => {
+      const [first, second] = await sentWith(answer());
+      expect(second).toBe(first);
+    });
+
+    it.each([
+      ['a message the server has taken back', () => answered(502, { state: 'retired', dispatch_error: 'internal_unavailable' })],
+      ['a refusal', () => answered(409, { code: 'bot_unavailable' })],
+    ])('are a new message after %s', async (_name, answer) => {
+      const [first, second] = await sentWith(answer());
+      expect(second).not.toBe(first);
+    });
+
+    it('are a new message once other words were sent, or when they have changed', async () => {
+      const [first, second] = await sentWith(answered(500), 'did it arrive? hello?');
+      expect(second).not.toBe(first);
+    });
+  });
+
   it('locks a quick reply at once and gives it back when the server already had the answer', async () => {
     await openChat([message('m1', 'Pick one', { content: { quick_replies: ['Yes', 'No'] } })]);
 
