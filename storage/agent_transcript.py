@@ -601,8 +601,11 @@ class SQLiteTranscriptStore:
             # Keep the model's response for recall and crash recovery, never
             # commit a visible (even briefly unread) copy in the shared chat.
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
-            kind = 'assistant' if private else resolved_type
-            if private and superseded and kind != resolved_type:
+            from storage import turn_speech
+
+            hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
+            kind = 'assistant' if private or hidden else resolved_type
+            if private and superseded and not hidden and kind != resolved_type:
                 if earlier_media is not None:
                     row_metadata_for_write['topic_media'] = earlier_media
                 row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
@@ -619,7 +622,7 @@ class SQLiteTranscriptStore:
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
                 read_on_insert=kind == "assistant",
-                text=display_text,
+                text='' if hidden else display_text,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )

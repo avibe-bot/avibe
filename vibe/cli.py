@@ -4507,6 +4507,10 @@ def _watch_projection_payload(watch: Mapping[str, object], *, brief: bool = Fals
     no waiter runtime has ever been observed.
     """
 
+    from storage.job_watch_privacy import project
+
+    # Mutation fallbacks may carry the resident Watch rather than a read-store row.
+    watch = project(watch)
     if not brief:
         return _definition_detail_payload(watch)
     name = watch.get("name")

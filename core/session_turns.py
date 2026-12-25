@@ -3247,7 +3247,7 @@ class SessionTurnManager:
         stale_retries = [
             (delivery, reason)
             for delivery in deliveries
-            if (reason := admission_denial(conn, delivery)) is not None
+            if (reason := admission_denial(conn, delivery, backend=backend)) is not None
         ]
         if stale_retries:
             for delivery, reason in stale_retries:
@@ -14469,7 +14469,11 @@ class SessionTurnManager:
         try:
             with self._sqlite_engine().connect() as conn:
                 if is_partner_topic(session_id):
-                    read.projected_running = self._projected_running(conn, session_id)
+                    from storage.workbench_sessions_service import partner_working
+                    handle = conn.scalar(select(func.json_extract(agent_sessions.c.metadata_json, '$.partner')).where(
+                        agent_sessions.c.id == session_id))
+                    working = partner_working(conn, handle)
+                    read.projected_running = self._projected_running(conn, session_id) if working is None else working
                     return read
                 read.pending_input_count = delivery_store.count_queued(conn, session_id)
                 if self._has_durable_schema(conn):

@@ -154,6 +154,19 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
         agents.c.id.in_(ids))).all())
 
 
+def partner_working(conn, handle):
+    from storage import message_deliveries, turn_speech
+
+    if handle:
+        sid = 'ses_' + handle
+        turn = message_deliveries.active_turn(conn, sid)
+        if turn and _load_metadata(turn['terminal_evidence_json']).get('speaks_by_send'):
+            return True
+        if not turn and turn_speech.snapshot(conn, sid, 'vibey') != '{}':
+            return False
+    return None  # Legacy topic projection.
+
+
 def _session_payloads(conn, rows, *, include_local_details, context):
     from storage import quota_waits
 
@@ -162,8 +175,14 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     topics = [(p, p["metadata"] or _load_metadata(row.get("metadata_json")))
               for p, row in zip(payloads, rows) if p["visibility"] == "topic"]
     handles = partner_handles(conn, {metadata.get("partner_agent_id") for _, metadata in topics})
+    working = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
+        if handle := topic['partner']:
+            if handle not in working:
+                working[handle] = partner_working(conn, handle)
+            if working[handle] is not None:
+                topic['agent_status'] = 'running' if working[handle] else 'idle'
         if not project_access_service.partner_topic_owner(context):
             topic.update(metadata={}, workdir=None)
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)

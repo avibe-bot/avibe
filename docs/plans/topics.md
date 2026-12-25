@@ -7,7 +7,8 @@ A topic (`top_<ulid>`) is an owner-to-Bot room anchored by its own store record,
 - **No creation cap**: creating a topic is never refused for a count limit. Paginated reads use `limit` default `50`, max `200`.
 - **Lifecycle**: topics are archived/reopened, never deleted; message history is append-only (`seq` dense from `1`).
 - **Titles**: `title_source: "auto"` takes the first line of the opening message (trimmed, word-bounded, <= 40 chars; `"New topic"` if the first line is blank). Renaming sets `title_source: "user"` (non-empty single-line text, <= 200 chars).
-- **Switch** (`state_meta`, default off, `storage/rooms_setting.py`): `experimental.topics` -> `{"enabled": true}` (`topics_enabled`). When off, topic reads/writes fail with `topics_disabled` and nothing else changes.
+- **Switch** (`state_meta`, default off, `storage/rooms_setting.py`): use `set_topics_enabled` for `experimental.topics`. When off, topic reads/writes fail with `topics_disabled`.
+- **Limit**: legacy topics and partner speech by send are mutually exclusive. Turn off legacy topics before marking any partner. To go back, clear every partner's mark and let marked Turns finish. Direct SQL bypasses the refusal; if the settings conflict, legacy topics stay unavailable. This restriction does not apply to `experimental.topic-list`.
 
 ## Store Shapes & Transactions (T1a)
 

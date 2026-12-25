@@ -24,18 +24,17 @@ class Spoken:
     destination: str
     message_id: str | None
     number: int
-    context_seq_of_the_call: int
     answers: int | None
     ref: str
 
 
-def _word(sid, mid, number, seq, answers):
+def _word(sid, mid, number, answers):
     address = bot_handle_for_session_id(sid) or sid
-    return Spoken('room' if mid else 'session', sid, mid, number, seq, answers, f'{address}/{number}')
+    return Spoken('room' if mid else 'session', sid, mid, number, answers, f'{address}/{number}')
 
 
 def spoken(conn: Connection, turn_id: str) -> list[Spoken]:
-    rows = conn.exec_driver_sql('''SELECT receiver_session_id, room_message_id, number, call_seq, answers
+    rows = conn.exec_driver_sql('''SELECT receiver_session_id, room_message_id, number, answers
         FROM agent_messages WHERE sender_turn_id=? ORDER BY number''', (turn_id,)).all()
     return [_word(*row) for row in rows]
 
@@ -144,7 +143,7 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
         return None
     if not saved.room_message_id or saved.fingerprint != _fingerprint(caller, address, number, text):
         raise RoomRefused('room_unavailable')
-    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.call_seq, saved.answers)
+    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers)
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
@@ -220,4 +219,4 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if stamped.rowcount != 1:
         raise RoomRefused('room_unavailable')
     partner_topics._defer(conn, change)
-    return _word(sid, row['id'], assigned, seq, answers)
+    return _word(sid, row['id'], assigned, answers)

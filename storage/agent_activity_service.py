@@ -1453,6 +1453,20 @@ def list_turn_groups(conn, *, session_id: str) -> dict[str, Any]:
     return {"groups": groups}
 
 
+def private_steps(conn, session_id, context, turn_ids):
+    """A marked partner's tool text belongs to the room owner, live and on expand."""
+    from storage.agent_session_rows import is_bot_session_id
+    from storage.project_access_service import partner_topic_owner
+
+    if not is_bot_session_id(session_id) or partner_topic_owner(context):
+        return False
+    ids = {tid for tid in turn_ids if isinstance(tid, str) and tid}
+    t = session_turns.c
+    return bool(ids) and conn.scalar(select(t.id).where(
+        t.id.in_(ids), t.session_id == session_id, func.json_type(t.terminal_evidence_json, '$.speaks_by_send') == 'true',
+    ).limit(1)) is not None
+
+
 def get_turn_group(
     conn,
     *,
@@ -1463,16 +1477,14 @@ def get_turn_group(
     """One group's full rows (interim assistant text + tool-call text), for the
     lazy expand. ``group_id`` is the group's first-activity-row id (from the
     summary). Returns ``None`` when no group matches."""
-    groups = _build_groups(
-        _timeline(
-            conn,
-            session_id,
-            include_text=True,
-            authorization_context=authorization_context,
-        ),
-        include_rows=True,
-    )
-    for group in groups:
-        if group["id"] == group_id:
+    items = _timeline(conn, session_id, include_text=True, authorization_context=authorization_context)
+    for group in _build_groups(items, include_rows=True):
+        if group['id'] == group_id:
+            # A retained window may start mid-Turn. Check the actual step origins,
+            # not a currently active Turn or whichever message anchors the group.
+            ids = {row['id'] for row in group['rows']}
+            origins = (item.get('turn_id') for item in items if item['id'] in ids)
+            if private_steps(conn, session_id, authorization_context, origins):
+                group['rows'] = []
             return group
     return None
