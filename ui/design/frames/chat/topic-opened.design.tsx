@@ -35,7 +35,7 @@ const conversation = (...lines: ReturnType<typeof opened>[]) => ({
   },
 });
 
-export default frames([
+const designFrames = frames([
   {
     name: 'desktop',
     title: '开了新话题 · 标题通往话题；读不了那个话题的人看不到标题（桌面）',
@@ -61,3 +61,5 @@ export default frames([
     render: () => <PhoneConversation />,
   },
 ]);
+
+export default designFrames;
