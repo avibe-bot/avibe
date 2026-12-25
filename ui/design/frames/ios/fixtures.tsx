@@ -23,6 +23,9 @@ function useActivities() {
     partnerInterrupted: { ...partner, phase: 'failed' },
     partnerStopped: { ...partner, phase: 'stopped' },
     partnerStale: { ...partner, phase: 'working', staleSince: '17:20' },
+    // The same partner's card as it is today, for the comparison: a clock, and a last card when it ends.
+    partnerTodayWorking: { phase: 'working', agent: partner.agent, elapsed: '42:10' },
+    partnerTodayDone: { phase: 'done', agent: partner.agent, elapsed: '', took: t('47 分钟', '47 min') },
   } satisfies Record<string, TurnActivity>;
 }
 export type StateName = keyof ReturnType<typeof useActivities>;
