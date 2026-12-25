@@ -853,6 +853,7 @@ def test_merge_sources_applies_tombstones_and_fills_missing_metadata():
         "id": "shared-model",
         "label": "Remote label",
         "reasoning_efforts": ["low", "high"],
+        "efforts_stated": True,
         "source": "remote",
     }
 

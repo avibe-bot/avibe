@@ -307,11 +307,13 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
 
     class Login(OAuthAdapter):
         async def start_reauth(self, *args, **kwargs):
-            # Its CLI is gone before the sign-in starts one, and until the sign-in has the credential no other is asked.
+            # Its CLI is gone before the sign-in starts one. One that asks now, whatever it had checked before, waits.
             assert ended == [True]
-            with pytest.raises(ModelHubError):
-                await service._discover(service.store.load().sources[0])
+            late = asyncio.create_task(service._discover(service.store.load().sources[0]))
+            await asyncio.sleep(1)
             assert len(asked) == 1
+            late.cancel()
+            await asyncio.wait({late})
             return await super().start_reauth(*args, **kwargs)
 
     service.native_oauth_adapter = Login()
@@ -411,12 +413,19 @@ def test_an_answer_counts_only_for_the_profile_that_gave_it(direct, elsewhere):
 @pytest.mark.parametrize("direct", ["claude"], indirect=True)
 def test_a_selector_takes_the_efforts_of_the_model_it_stands_for(direct):
     before = direct.menu()
-    direct.cli.answer.write_text(json.dumps({"models": [
-        {"value": "opus", "resolvedModel": "claude-opus-9-9[1m]", "supportedEffortLevels": ["high", "persistent"]}]}))
-    direct.ask()
-    assert direct.menu() == ["claude-opus-9-9", *before]
-    for name in ("opus", "claude-opus-9-9"):
-        assert api.direct_reasoning_efforts("claude", name) == ["high", "persistent"]
+    rows = [
+        {"value": "opus", "resolvedModel": "claude-opus-9-9", "supportedEffortLevels": ["high", "persistent"]},
+        {"value": "opus[1m]", "resolvedModel": "claude-opus-9-9[1m]"},  # Says nothing, which takes nothing back.
+        {"value": "sonnet", "resolvedModel": " "},  # Names no model, which spoils nobody else's answer.
+        {"value": "default"},
+    ]
+    for answer in (rows, rows[::-1]):
+        direct.cli.answer.write_text(json.dumps({"models": answer}))
+        direct.renew()
+        direct.ask()
+        assert direct.menu() == ["claude-opus-9-9", *before]
+        for name in ("opus", "opus[1m]", "claude-opus-9-9"):
+            assert api.direct_reasoning_efforts("claude", name) == ["high", "persistent"]
 
 
 def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch):
@@ -426,6 +435,10 @@ def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch)
     assert "claude-opus-5-99" in [entry["value"] for entry in api.route_menu_options("claude")["models"]]
     assert api.direct_reasoning_efforts("claude", "claude-opus-5-99") is None
     assert "max" in api.direct_reasoning_efforts("claude", "claude-opus-5-5")
+    remote = {"backends": {"claude": {"models": [{"id": "claude-plain-1", "reasoning_efforts": []}, {"id": "claude-new-1"}]}}}
+    monkeypatch.setattr("vibe.backend_model_catalog.load_cached_remote_catalog", lambda **_: remote)
+    assert api.direct_reasoning_efforts("claude", "claude-plain-1") == []
+    assert api.direct_reasoning_efforts("claude", "claude-new-1") is None
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

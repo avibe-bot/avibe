@@ -142,7 +142,6 @@ class NativeCredentialLease:
                     self._marked.append(backend)
                 else:
                     self._listing_mark(backend).unlink(missing_ok=True)
-                    self._claim_mark(backend).unlink(missing_ok=True)
             return self
         except BaseException:
             self.release()
@@ -156,7 +155,7 @@ class NativeCredentialLease:
 
     def _claimed(self, backend: str) -> bool:
         try:
-            # Claimants renew it at every attempt, so one that is gone stops counting by itself.
+            # Claimants renew it while they wait, and nobody removes it: it stops counting by itself.
             return abs(time.time() - self._claim_mark(backend).stat().st_mtime) < 2
         except OSError:
             return False
@@ -178,8 +177,7 @@ class NativeCredentialLease:
                     raise
                 now = time.monotonic()
                 if all(self._listing_mark(backend).exists() for backend in error.backends):
-                    for backend in error.backends:
-                        self._claim_mark(backend).touch(mode=0o600)
+                    self._renew_claim(error.backends)
                     refused_since = None
                     if now - started >= _LISTING_ENDS_WITHIN_SECONDS:
                         raise
@@ -194,6 +192,30 @@ class NativeCredentialLease:
         for _ in self._claims(False):
             time.sleep(0.05)
         return self
+
+    def _renew_claim(self, backends: tuple[str, ...]) -> None:
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for backend in backends:
+            self._claim_mark(backend).touch(mode=0o600)
+
+    @asynccontextmanager
+    async def reserved(self) -> AsyncIterator[None]:
+        """End a listing and let none start, for an owner that takes the lease itself further on."""
+
+        async def renew() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                self._renew_claim(self.backends)
+
+        self._renew_claim(self.backends)
+        renewing = asyncio.create_task(renew())
+        try:
+            deadline = time.monotonic() + _LISTING_ENDS_WITHIN_SECONDS
+            while self.held_by_listing() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            yield
+        finally:
+            renewing.cancel()
 
     async def claim(self, *, recovery: bool = False) -> NativeCredentialLease:
         for _ in self._claims(recovery):
@@ -231,9 +253,15 @@ class NativeCredentialLease:
         use Hub instead. Read without load-time migration writes: this is an
         admission check.
         """
+        self.assert_owned(backend)
+        self.assert_custody(backend, source_id=source_id, new_source=new_source)
+
+    def assert_custody(
+        self, backend: str, *, source_id: str | None = None, new_source: bool = False
+    ) -> None:
+        """The same answer for a reader that finds the lease with a listing."""
         from config.v2_config import AGENT_CREDENTIAL_SECTIONS, V2Config, config_recovery_refusal
 
-        self.assert_owned(backend)
         try:
             config = V2Config.load(persist_migrations=False)
         except FileNotFoundError:

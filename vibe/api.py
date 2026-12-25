@@ -10386,20 +10386,16 @@ def direct_model_menu(
 def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
     """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
     our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
-    from core.handlers.direct_model_menu import concrete_models, read_inventory
+    from core.handlers.direct_model_menu import read_inventory, stated_efforts
 
     if not model:
         return None
-    if scope := _direct_menu_scope(backend):
-        rows = read_inventory(backend, scope.identity).models
-        stated = {**(concrete_models(rows) if backend == "claude" else {}), **{row.id: row for row in rows}}.get(model)
-        if stated is not None and stated.reasoning_efforts is not None:
-            return list(stated.reasoning_efforts)
-    snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
-    if model in (snapshot.get("unstated_efforts") or ()):
-        return None
-    entries = (snapshot.get("reasoning_options") or {}).get(model)
-    return None if entries is None else [entry["value"] for entry in entries if entry.get("value") != "__default__"]
+    scope = _direct_menu_scope(backend)
+    stated = stated_efforts(read_inventory(backend, scope.identity).models) if scope else {}
+    if model not in stated:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
+        stated = snapshot.get("stated_efforts") or {}
+    return list(stated[model]) if model in stated else None
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
@@ -15977,15 +15973,17 @@ def _hub_backend_connection_auth(config: V2Config, backend: str) -> str:
 
 def _assert_direct_claude_custody() -> None:
     """Admit Direct Claude only under the takeover exclusion; read no credential."""
+    lease = NativeCredentialLease(("claude",))
     try:
-        with NativeCredentialLease(("claude",)) as lease:
+        with lease:
             # The caller's config may predate an await or a completed takeover.
             # acquire() checks pending recovery; custody must be reread under lease.
             lease.assert_auth_custody("claude")
     except NativeMigrationBlockedError as error:
-        # A listing asserted the same custody before it began; a read neither ends it nor reports it as a sign-in.
-        if error.reason != "native_auth_in_progress" or not NativeCredentialLease(("claude",)).held_by_listing():
+        if error.reason != "native_auth_in_progress" or not lease.held_by_listing():
             raise
+        # A read neither ends a listing nor reports it as a sign-in. No takeover starts while the listing has the lease.
+        lease.assert_custody("claude")
 
 
 async def get_backend_connection(name: str) -> dict:

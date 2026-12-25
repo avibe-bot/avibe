@@ -1658,8 +1658,8 @@ def backend_model_snapshot(backend: str, *, schedule_refresh: bool = True, catal
         "models": models,
         "model_labels": model_labels,
         "reasoning_options": reasoning_options,
-        # Their options above are what every model of the backend has, a suggestion.
-        "unstated_efforts": [entry["id"] for entry in merged if not entry.get("reasoning_efforts")],
+        # The options above also suggest what every model of the backend takes, for one that nobody describes.
+        "stated_efforts": {entry["id"]: entry["reasoning_efforts"] for entry in merged if entry["efforts_stated"]},
         "sources": [name for name, entries in sources if entries],
         "source": " + ".join(name for name, entries in sources if entries),
         "live": False,
@@ -1826,6 +1826,7 @@ def merge_model_sources(
                     "id": model,
                     "label": entry.get("label") or model,
                     "reasoning_efforts": list(entry.get("reasoning_efforts") or []),
+                    "efforts_stated": "reasoning_efforts" in entry,
                     "source": source_name,
                 }
                 merged[model] = current
@@ -1836,6 +1837,7 @@ def merge_model_sources(
                 current["label"] = entry["label"]
             if not current.get("reasoning_efforts") and entry.get("reasoning_efforts"):
                 current["reasoning_efforts"] = list(entry["reasoning_efforts"])
+                current["efforts_stated"] = True
 
     return [merged[model] for model in order]
 

@@ -395,8 +395,24 @@ async def test_only_a_listing_is_ever_asked_to_leave(tmp_path, monkeypatch):
     with NativeCredentialLease(("claude",)):
         assert await refused("claude") < 1
 
-    # While somebody claims the credential, no listing starts.
-    (lists.directory / "codex.claim").touch()
-    with pytest.raises(NativeMigrationBlockedError):
-        lists.acquire()
+    # While somebody claims the credential, no listing starts, and a status read that slips in changes nothing about it.
+    async with NativeCredentialLease(("codex",)).reserved():
+        with NativeCredentialLease(("codex",)):
+            pass
+        for _ in range(2):
+            with pytest.raises(NativeMigrationBlockedError):
+                lists.acquire()
+            await asyncio.sleep(2.2)  # Longer than a claim counts without being renewed.
     assert not lists.held_by_listing()
+
+
+def test_a_listing_is_no_proof_of_direct_custody(tmp_path, monkeypatch):
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    config = V2Config.default()
+    config.model_hub.agents["claude"].mode = "hub"
+    config.save()
+    with NativeCredentialLease(("claude",), listing=True):
+        with pytest.raises(NativeMigrationBlockedError, match="native_auth_hub_owned"):
+            api._assert_direct_claude_custody()

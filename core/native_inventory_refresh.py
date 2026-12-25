@@ -15,7 +15,7 @@ from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.handlers.direct_inventory_identity import SUBSCRIPTION, NativeScope, inventory_scope
-from core.handlers.direct_model_menu import concrete_models, publish_inventory
+from core.handlers.direct_model_menu import concrete_name, publish_inventory, stated_efforts
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
 
@@ -87,9 +87,10 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
             lease.release()
 
     rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
-    # Codex lists the models themselves.
-    models = concrete_models(rows).values() if backend == "claude" else rows
-    return {row.id: row.reasoning_efforts for row in models}
+    stated = stated_efforts(rows)
+    # Claude Code's "default" is a choice of its own, not a model, when it does not say which one it stands for.
+    names = [name for name in map(concrete_name, rows) if backend != "claude" or name != "default"]
+    return {name: stated.get(name) for name in names}
 
 
 def _source(config, backend, directory):
@@ -165,30 +166,27 @@ class NativeInventoryRefresh:
         if last and last.revision == source.trigger and last.retry_at > now:
             return
         failures = last.failures if last and last.revision == source.trigger else 0
-        try:
-            service = self.controller.agent_service
-            if not service.is_backend_ready(backend):
-                return
+        service = self.controller.agent_service
+
+        async def answer():
             # Cross-process, nonblocking lease. Auth cutover, native takeover
             # and CLI replacement own the same lease. Never start a probe if
-            # they have admission, and never release it before cleanup ends.
+            # they have admission, and never release it before cleanup ends:
+            # it is held in here, for whoever waits for this may stop waiting.
             with NativeCredentialLease((backend,), listing=True) as lease:
                 await asyncio.to_thread(lease.assert_auth_custody, backend)
                 if not service.is_backend_ready(backend):
-                    return
-                rows = await asyncio.wait_for(
-                    lease.run_listing(
+                    raise InventoryNotReady(backend)
+                rows = await lease.run_listing(
+                    backend,
+                    discover(
                         backend,
-                        discover(
-                            backend,
-                            getattr(config.agents, backend),
-                            source.binary,
-                            source.directory,
-                            source.scope,
-                            self.controller,
-                        ),
+                        getattr(config.agents, backend),
+                        source.binary,
+                        source.directory,
+                        source.scope,
+                        self.controller,
                     ),
-                    timeout=_ANSWER_TIMEOUT,
                 )
                 if rows is None:
                     raise InventoryNotReady(backend)
@@ -203,9 +201,14 @@ class NativeInventoryRefresh:
                     publish_inventory(backend, source.scope.identity, rows)
                     return True
 
-                if not await finish_native_operation(asyncio.to_thread(commit_if_current)):
-                    self.attempts.pop(slot, None)
-                    return
+                return await finish_native_operation(asyncio.to_thread(commit_if_current))
+
+        try:
+            if not service.is_backend_ready(backend):
+                return
+            if not await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT):
+                self.attempts.pop(slot, None)
+                return
         except InventoryNotReady:
             # No native read occurred. An ordinary turn may warm this cwd before the next poll.
             self.attempts.pop(slot, None)

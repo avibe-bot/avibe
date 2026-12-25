@@ -47,12 +47,21 @@ class Snapshot:
     observed_at: str | None
 
 
-def concrete_models(rows: Sequence[PickerModel]) -> dict[str, PickerModel]:
-    """The models behind Claude Code's selectors (``opus``); ``[1m]`` is a context choice, not a model."""
-    return {
-        name: PickerModel(name, reasoning_efforts=row.reasoning_efforts)
-        for row in rows if (name := (row.resolved_model or row.id).removesuffix("[1m]")) != "default"
-    }
+def concrete_name(row: PickerModel) -> str:
+    """The model behind a Claude Code selector (``opus``), or the row's own ID. ``[1m]`` is a context choice."""
+    return (row.resolved_model or "").removesuffix("[1m]").strip() or row.id
+
+
+def stated_efforts(rows: Sequence[PickerModel]) -> dict[str, tuple[str, ...]]:
+    """What each selector and each model behind one is stated to take. An omission states nothing."""
+    stated = {row.id: row.reasoning_efforts for row in rows if row.reasoning_efforts is not None}
+    for row in rows:
+        if row.id in stated:
+            stated.setdefault(concrete_name(row), stated[row.id])
+    for row in rows:
+        if concrete_name(row) in stated:
+            stated.setdefault(row.id, stated[concrete_name(row)])
+    return stated
 
 
 def _check_id(value: object) -> None:
@@ -117,12 +126,11 @@ def read_menu(
     inventory = read_inventory(backend, identity, db_path=db_path)
     rows = inventory.models if inventory.observed_at is not None else fallback
     if recommends and inventory.observed_at is not None:
-        listed, known = concrete_models(rows), {row.id for row in fallback}
-        stated = {**listed, **{row.id: row for row in rows}}
+        stated, known = stated_efforts(rows), {row.id for row in fallback}
+        names = dict.fromkeys(map(concrete_name, rows))
         rows = (
-            *(row for name, row in listed.items() if name not in known),
-            *(replace(row, reasoning_efforts=stated[row.id].reasoning_efforts) if row.id in stated else row
-              for row in fallback),
+            *(PickerModel(name, reasoning_efforts=stated.get(name)) for name in names if name not in {"default", *known}),
+            *(replace(row, reasoning_efforts=stated.get(row.id)) for row in fallback),
         )
     hidden = set(get_state_meta(_prefix(backend) + "removed", db_path=db_path) or ())
     return Snapshot(tuple(row for row in rows if (row.id in hidden) == removed), inventory.observed_at)
