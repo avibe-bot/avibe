@@ -152,7 +152,7 @@ class CodexTransport:
         # Ordered notification queue
         self._notify_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self._notify_task: Optional[asyncio.Task[None]] = None
-        from .quota_windows import Windows
+        from modules.agents.codex.quota_windows import Windows
 
         self.quota_windows = Windows()
         self._notify_inflight = 0

@@ -71,7 +71,7 @@ def _codex_scope() -> NativeScope:
     return NativeScope(identity, _key(auth), "api" if api_key else "native")
 
 
-def claude_picker_environment(settings):
+def claude_picker_environment(settings, *, launch_env=None):
     """Read settings once with the inventory file bound, including at launch."""
     from vibe.claude_config import build_claude_subprocess_env, get_claude_settings_path
 
@@ -79,13 +79,13 @@ def claude_picker_environment(settings):
     file_env = file.get("env", {})
     if not isinstance(file_env, dict) or any(not isinstance(v, str) for v in file_env.values()):
         raise ValueError("invalid Claude settings environment")
-    env = {**file_env, **build_claude_subprocess_env(settings, settings_env=file_env)}
-    return file, env
+    if launch_env is None:
+        launch_env = build_claude_subprocess_env(settings, settings_env=file_env)
+    return file, {**file_env, **launch_env}
 
 
-def _claude_scope(settings):
-    file, env = claude_picker_environment(settings)
-    file_env = file.get("env", {})
+def claude_auth_overridden(file, env, *, include_masked=False) -> bool:
+    file_env = file.get("env", {}) if include_masked else {}
     if any(
         env.get(name) or file_env.get(name)
         for name in (
@@ -94,12 +94,17 @@ def _claude_scope(settings):
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
         )
     ):
-        return None
+        return True
     if file.get("apiKeyHelper") or any(
         v for k, v in env.items() if k.startswith("CLAUDE_CODE_USE_") and v not in ("0", "false")
     ):
-        return None
-    if env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_AUTH_TOKEN"):
+        return True
+    return bool(env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_AUTH_TOKEN"))
+
+
+def _claude_scope(settings):
+    file, env = claude_picker_environment(settings)
+    if claude_auth_overridden(file, env, include_masked=True):
         return None  # Cannot verify the subject of an injected bearer.
     key = env.get("ANTHROPIC_API_KEY")
     if key:

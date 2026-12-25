@@ -41,11 +41,11 @@ def test_restart_and_verified_recovery_do_not_spend_the_trial_early(managers, mo
         assert quota.pending(conn, SID)
         assert store.record_outage_route_success(conn, ROUTE, (NOW + timedelta(seconds=1)).isoformat())
     obs = _observe(gate)
-    monkeypatch.setattr(store, "turn_now_iso", (reset - timedelta(microseconds=1)).isoformat)
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(seconds=59, microseconds=999999)).isoformat)
     generation, candidates = restarted._outage_candidates(ROUTE)
     assert not restarted._claim_outage_head(obs, generation)
     assert not candidates
-    monkeypatch.setattr(store, "turn_now_iso", reset.isoformat)
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(minutes=1)).isoformat)
     assert restarted._claim_outage_head(obs, generation)
     assert not gate._claim_outage_head(obs, generation)
 
@@ -62,7 +62,7 @@ async def test_direct_rechecks_selection_and_actual_client_after_restart(manager
         seed_failed_notice(conn, session_id=SID, evidence=_evidence(native_channel="direct", source_id=None,
                            reset_at=reset.isoformat(), native_sign_in=sign_in, model_output_possible=True))
     obs = _observe(gate)
-    monkeypatch.setattr(store, "turn_now_iso", reset.isoformat)
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(minutes=1)).isoformat)
     choice = {"backend": ("claude", ROUTE[1]), "model": ("codex", "other")}.get(change, ROUTE)
     restarted.controller.scheduled_task_service = SimpleNamespace(_failure_notice_route=lambda sid: choice)
     restarted.controller.model_hub_runtime = SimpleNamespace(turn_mode=lambda backend: "hub" if change == "mode" else "direct")
@@ -96,12 +96,43 @@ async def test_native_hub_switch_uses_the_selected_managed_route_only_after_rese
     monkeypatch.setattr(quota, "selected_route", AsyncMock(return_value=other))
     assert not await restarted.recover_outage_head(old)
     assert _observe(gate).outage_route == ROUTE
-    monkeypatch.setattr(store, "turn_now_iso", reset.isoformat)
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(minutes=1)).isoformat)
     assert not await restarted.recover_outage_head(old)
     new = _observe(gate)
     assert new.outage_route == other and new.delivery_id == old.delivery_id
     assert not restarted._claim_outage_head(old, gate._outage_candidates(ROUTE)[0])
     assert gate._claim_outage_head(new, gate._outage_candidates(other)[0])
+
+
+@pytest.mark.parametrize("channel", ["direct", "native_cli"])
+@pytest.mark.parametrize("count", [2, 5])
+def test_same_reset_serializes_starts_not_whole_conversations(managers, monkeypatch, count, channel):
+    gate, other, engine, _, _ = managers
+    monkeypatch.setattr(store, "turn_now_iso", NOW.isoformat)
+    reset = NOW + timedelta(hours=1)
+    for i in range(count):
+        sid = f"waiting-{i}"
+        _seed_session(engine, sid)
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_native(reset.isoformat(), channel))
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(minutes=1)).isoformat)
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    indexed = {o.delivery_id: o for o in observed}
+    generation, candidates = gate._outage_candidates(ROUTE)
+    assert len(candidates) == count
+    for i, row in enumerate(candidates):
+        obs = indexed[row["id"]]
+        trial = gate._claim_outage_head(obs, generation)
+        assert trial and not other._claim_outage_head(obs, generation)
+        if i + 1 < count:
+            assert not other._claim_outage_head(indexed[candidates[i + 1]["id"]], generation)
+        with engine.begin() as conn:
+            assert store.bind_native_start(conn, trial, expected_version=store.get_turn(conn, trial)["version"],
+                                           runtime_key=trial, runtime_turn_id=trial, native_turn_id=trial)
+            assert store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+        assert not other._claim_outage_head(obs, generation)
+    with engine.connect() as conn:
+        assert all(store.active_turn(conn, o.session_id)["state"] == "active" for o in indexed.values())
 
 
 async def test_sleeping_older_session_does_not_block_due_one_or_inherit_managed_spacing(managers, monkeypatch):
@@ -120,7 +151,7 @@ async def test_sleeping_older_session_does_not_block_due_one_or_inherit_managed_
     gate.controller.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True))
     monkeypatch.setattr(gate, "_outage_binding_matches", AsyncMock(return_value=True))
     monkeypatch.setattr(gate, "_start_persisted_turn", AsyncMock(return_value=True))
-    monkeypatch.setattr(store, "turn_now_iso", (NOW + timedelta(seconds=4)).isoformat)
+    monkeypatch.setattr(store, "turn_now_iso", (NOW + timedelta(seconds=64)).isoformat)
     with engine.connect() as conn:
         assert store.quota_trial_deferred(conn, ROUTE)
     assert not await gate.recover_outage_head(indexed[SID])

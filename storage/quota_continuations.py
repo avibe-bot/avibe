@@ -18,6 +18,7 @@ from storage import message_deliveries as store
 from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
+_CLOCK_MARGIN = timedelta(minutes=1)
 Row = dict[str, Any]
 
 
@@ -174,7 +175,10 @@ def deferred(row: Row, spaced: bool) -> bool:
     # A provider's named reset binds this wait, even after verified recovery
     # on another Session or hop. Neither inherit nor clear Hub route pacing.
     if wait := native_wait(row):
-        return store._utc_instant(wait["not_before"]) > store._utc_instant(store.turn_now_iso())
+        try:
+            return store._utc_instant(wait["not_before"]) + _CLOCK_MARGIN > store._utc_instant(store.turn_now_iso())
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            return True  # A damaged marker cannot authorize a launch.
     return spaced and store.is_quota_row(row)
 
 
@@ -359,15 +363,15 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
     if not history:
         return None
     latest = history[-1]
-    turn = store.get_turn(conn, latest["cut_turn_id"])
+    turn = store.get_turn(conn, latest.get("cut_turn_id"))
     if (not turn or turn["session_id"] != owner["session_id"] or turn["state"] != "terminal"
             or turn["terminal_outcome"] != "failed" or turn["start_receipt_outcome"] != "accepted"
             or turn["settled_by"] in {"stopped", "canceled", "replaced"}):
         return None
     cut = store._json_object(turn["terminal_evidence_json"]).get("ending")
     if (not isinstance(cut, dict) or cut.get("cause") != "quota_cut" or cut.get("turn_id") != turn["id"]
-            or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest["at"]
-            or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
+            or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest.get("at")
+            or [cut.get("backend"), cut.get("requested_model")] != latest.get("original_route")
             or (not cut.get("source_id") and cut.get("native_channel") != "direct") or not cut.get("source_label")
             or latest.get("native_channel") != cut.get("native_channel")
             or (cut.get("native_channel") and (cut.get("reset_at") != latest.get("not_before")

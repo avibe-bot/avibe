@@ -1,4 +1,4 @@
-"""Installed CLI wire forms, never a live login, client process, model or credential store."""
+"""Handwritten SDK and schema fixtures, not recorded CLI frames or live sign-ins."""
 
 import asyncio
 from dataclasses import replace
@@ -17,6 +17,7 @@ from modules.agents.codex.transport import CodexTransport
 from modules.agents.model_hub import ModelHubLaunch, bind_launch
 from storage import message_deliveries as store, quota_continuations as quota
 from storage.models import agent_sessions, messages
+from tests.test_codex_runtime_generations import fake_app_servers  # noqa: F401
 from tests.test_quota_episode import _accept, _manager, episode  # noqa: F401
 from tests.test_quota_room import SID, room  # noqa: F401
 
@@ -40,11 +41,19 @@ async def test_unknown_or_non_subscription_claude_is_not_an_account(change):
     assert await native_quota.claude_account(_client({**CLAUDE, **change})) is None
 
 
-@pytest.mark.parametrize("name", ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"])
-async def test_own_claude_account_does_not_override_a_custom_launch(name):
+@pytest.mark.parametrize("name", ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                                  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK"])
+async def test_own_claude_account_does_not_override_a_custom_launch(name, tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr("vibe.claude_config.get_claude_settings_path", lambda: path)
     client = _client(CLAUDE)
     client.options = SimpleNamespace(env={name: "fixture"})
     assert await native_quota.claude_account(client) is None
+    path.write_text(json.dumps({"env": {name: "fixture"}}))
+    client.options.env = {}
+    assert await native_quota.claude_account(client) is None
+    client.options.env = {name: "", "CLAUDE_CODE_USE_VERTEX": "false"}
+    assert await native_quota.claude_account(client) == (CLAUDE["email"], CLAUDE["organization"])
 
 
 def test_codex_admission_uses_launch_account_not_token_or_inherited_key(tmp_path):
@@ -53,16 +62,51 @@ def test_codex_admission_uses_launch_account_not_token_or_inherited_key(tmp_path
         (tmp_path / "auth.json").write_text(json.dumps({**data, **overrides}))
         return native_quota.codex_identity(tmp_path, {}, ())
 
+    # openai/codex rust-v0.169.0, codex-rs/config/src/types.rs:138: File is the default.
     original, eligible = account("first", "fixture-1")
     assert eligible and account("first", "fixture-2") == (original, True)
     assert account("other", "fixture-2")[0] != original
     assert not native_quota.codex_identity(tmp_path, {"OPENAI_API_KEY": "fixture"}, ())[1]
     assert not account("first", "fixture-2", auth_mode="apikey")[1]
     assert not account("", "fixture-2")[1]
+    for mode in ("file", "auto", "ephemeral", "keyring", "other"):
+        (tmp_path / "config.toml").write_text(f'cli_auth_credentials_store = "{mode}"')
+        assert account("first", "fixture-2")[1] is (mode == "file")
     (tmp_path / "config.toml").write_text('model_provider = "relay"')
     assert not account("first", "fixture-2")[1]
     (tmp_path / "config.toml").write_text('chatgpt_base_url = "https://example.invalid"')
     assert not account("first", "fixture-2")[1]
+
+
+@pytest.mark.parametrize("fault", ["admit", "claude", "codex"])
+async def test_optional_sign_in_failure_is_private_and_only_blocks_automatic_work(tmp_path, monkeypatch, caplog, fault):
+    from core.native_dispatch_phase import set_dispatch_phase
+    from tests.test_codex_runtime_generations import _agent
+
+    agent, cwd = _agent(tmp_path)
+    agent._codex_runtime_environment = lambda: {"CODEX_HOME": str(tmp_path)}
+    broken = RuntimeError("fixture-private")
+    for retry in (False, True):
+        context = SimpleNamespace(platform_specific={"turn_token": "work"}, _native_quota_account=("work", "previous"))
+        set_dispatch_phase(context, "prewrite")
+        _bind(context, "claude" if fault == "claude" else "codex", "hub")
+        if retry:
+            context.platform_specific["task_trigger_kind"] = "quota_continuation"
+            context._native_quota_trial = {}
+        caplog.clear()
+        identity = inputs = None
+        if fault == "claude":
+            client = _client(CLAUDE)
+            client.get_server_info.side_effect = broken
+            identity = await native_quota.claude_account(client)
+        elif fault == "codex":
+            monkeypatch.setattr(native_quota, "codex_identity", Mock(side_effect=broken))
+            inputs = agent._launch_inputs(cwd)
+        else:
+            identity = object()  # cannot be serialized
+        assert native_quota.admit(context, identity, codex_inputs=inputs) is not retry
+        assert not context._native_quota_account[1]
+        assert len(caplog.records) == 1 and "fixture-private" not in caplog.text and not caplog.records[0].exc_info
 
 
 def _snapshot(seconds, key="codex", **changes):
@@ -254,7 +298,7 @@ async def test_native_failure_through_real_terminal_and_wake(episode, monkeypatc
             _, other = await _accept(gate, sid, "status?", backend=backend)
             assert gate._terminalize_durable_turn(other, "completed", settled_by="result", evidence_kind="terminal_result")["changed"]
         reset = now + timedelta(hours=n + 1) if n < 2 else None
-        monkeypatch.setattr(store, "turn_now_iso", (now + timedelta(hours=n)).isoformat)
+        monkeypatch.setattr(store, "turn_now_iso", (now + timedelta(hours=n, minutes=1)).isoformat)
         context, tid = await _accept(gate, sid, "go" if not n else None, backend=backend)
         if not n:
             work = tid
@@ -269,6 +313,23 @@ async def test_native_failure_through_real_terminal_and_wake(episode, monkeypatc
                     assert note.split("\n")[0] == original
         _bind(context, backend, channel)
         account = await native_quota.claude_account(_client(CLAUDE)) if backend == "claude" else "synthetic-account"
+        if n:
+            guard = context._native_quota_trial
+            for changed in (None, "another"):
+                assert not native_quota.admit(context, changed)
+            for damaged in ([], {k: [] for k in guard}, {**guard, "native_sign_in": 42},
+                            {**guard, "original_route": [[], {}]}, {k: v for k, v in guard.items() if k != "original_route"}):
+                context._native_quota_trial = damaged
+                assert not native_quota.admit(context, account)
+            person = SimpleNamespace(platform_specific={"turn_token": "person"})
+            _bind(person, backend, channel)
+            assert native_quota.admit(person, None)
+            context._native_quota_trial = guard
+            _bind(context, backend, "hub")
+            assert native_quota.admit(context, None) is (channel == "native_cli")
+            _bind(context, backend, "native_cli" if channel == "direct" else "direct")
+            assert not native_quota.admit(context, account)
+            _bind(context, backend, channel)
         assert native_quota.admit(context, account)
         refuse = _refuse_claude if backend == "claude" else _refuse_codex
         await refuse(gate.controller, context, reset)
@@ -318,7 +379,7 @@ async def test_native_room_recut_uses_the_original_ack_after_an_intervening_answ
     other = room.current.platform_specific["turn_token"]
     assert room.gate._terminalize_durable_turn(other, "completed", settled_by="result", evidence_kind="terminal_result")["changed"]
     for n in (1, 2):
-        monkeypatch.setattr(store, "turn_now_iso", (now + timedelta(hours=n)).isoformat)
+        monkeypatch.setattr(store, "turn_now_iso", (now + timedelta(hours=n, minutes=1)).isoformat)
         await room.trial()
         reset = now + timedelta(hours=n + 1)
         await _refuse_claude(room.controller, room.current, reset)
@@ -331,7 +392,8 @@ async def test_native_room_recut_uses_the_original_ack_after_an_intervening_answ
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
-async def test_changed_direct_client_releases_sink_and_retires_claim_before_write(episode, monkeypatch, backend):
+@pytest.mark.parametrize("channel", ["direct", "native_cli", "unavailable"])
+async def test_rejected_launch_releases_without_writing_and_only_retires_a_changed_binding(episode, monkeypatch, backend, channel):
     from core.native_dispatch_phase import backend_dispatch_attempted, prewrite_failure_evidence, set_dispatch_phase
     from modules.agents.claude_agent import ClaudeAgent
     from modules.agents.codex.agent import CodexAgent
@@ -346,12 +408,17 @@ async def test_changed_direct_client_releases_sink_and_retires_claim_before_writ
     gate.controller.resolve_agent_for_context = lambda context: backend
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(agent_backend=backend))
-    first, _ = await _accept(gate, sid, "go", backend=backend)
-    _bind(first, backend, "direct")
-    assert native_quota.admit(first, "previous")
+    first, original = await _accept(gate, sid, "go", backend=backend)
     reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
-    await (_refuse_claude if backend == "claude" else _refuse_codex)(gate.controller, first, reset)
-    monkeypatch.setattr(store, "turn_now_iso", reset.isoformat)
+    if channel == "unavailable":
+        from tests.test_quota_continuation import _cut
+
+        _cut(gate, original, backend=backend)
+    else:
+        _bind(first, backend, channel)
+        assert native_quota.admit(first, "previous")
+        await (_refuse_claude if backend == "claude" else _refuse_codex)(gate.controller, first, reset)
+    monkeypatch.setattr(store, "turn_now_iso", (reset + timedelta(minutes=1)).isoformat)
     observations, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
     obs = next(row for row in observations if row.session_id == sid)
     tid = _claim(gate, obs)
@@ -361,7 +428,8 @@ async def test_changed_direct_client_releases_sink_and_retires_claim_before_writ
         gate._prepare_turn_dispatch(context, turn, [store.get_delivery(conn, obs.delivery_id)])
     assert gate._fence_outage_trial_native_start(tid, turn["start_attempt_id"])
     set_dispatch_phase(context, "prewrite")
-    _bind(context, backend, "direct")
+    if channel != "unavailable":
+        _bind(context, backend, channel)
     request = SimpleNamespace(context=context, base_session_id=sid, composite_session_id=sid, session_key=sid,
                               subagent_name=None, subagent_model=None, subagent_reasoning_effort=None,
                               ack_message_id=None, ack_reaction_message_id=None, working_path=".")
@@ -375,8 +443,11 @@ async def test_changed_direct_client_releases_sink_and_retires_claim_before_writ
         client.query = AsyncMock()
         agent.session_handler.get_or_create_claude_session = AsyncMock(return_value=client)
         monkeypatch.setattr("modules.agents.claude_agent.emit_backend_failure", failure)
+        active = set()
+        agent.session_handler.mark_session_active = active.add
         await agent.handle_message(request)
         client.query.assert_not_awaited()
+        assert not active
     else:
         agent = SimpleNamespace(controller=controller, name="codex", _shutting_down=False, _session_mgr=Mock(),
                                 ensure_agent_session_id=Mock(), _bind_runtime_agent_session_id=Mock(),
@@ -390,11 +461,76 @@ async def test_changed_direct_client_releases_sink_and_retires_claim_before_writ
     controller.mark_turn_complete.assert_called_once_with(context)
     controller.agent_service.release_runtime_turn.assert_called_once_with(context)
     assert backend_dispatch_attempted(context) is False
+    assert native_quota.sign_in_for_cut(engine, tid, SimpleNamespace()) is None
     await gate._reconcile_durable_runner_release_async(
         tid, cancelled=False, failed=False, prewrite_refused=False, definitive_prewrite_exit=True,
         settled_by=None, terminal_is_error=False, failure_evidence=prewrite_failure_evidence(context),
     )
     with engine.connect() as conn:
         assert store.get_turn(conn, tid)["terminal_outcome"] == "not_written"
-        assert store.get_delivery(conn, obs.delivery_id)["state"] == "retired"
-        assert not quota.pending(conn, sid)
+        owner = store.get_delivery(conn, obs.delivery_id)
+        if channel != "unavailable":
+            assert owner["state"] == "retired" and not quota.pending(conn, sid)
+            return
+        assert owner["state"] == "queued" and quota.current_cut(conn, owner)
+        assert store.consecutive_prewrite_start_failures(owner) == 0
+        assert not store.requires_explicit_start_retry(owner)
+    observations, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    assert _claim(gate, next(row for row in observations if row.session_id == sid))
+
+
+@pytest.mark.parametrize("channel", ["direct", "native_cli"])
+async def test_changed_file_account_never_dispatches_even_with_the_old_generation_alive(
+    tmp_path, episode, monkeypatch, channel, fake_app_servers,
+):
+    from core.native_dispatch_phase import prewrite_failure_evidence, set_dispatch_phase
+    from tests.test_codex_runtime_generations import _agent, _launch, _request, _Router, _server_for
+
+    engine, _ = episode
+    sid = "ses_project"
+    gate = _manager(engine)
+    gate.controller.resolve_agent_for_context = lambda context: "codex"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(agent_backend="codex"))
+    router = _Router()
+    router.launches["fixture-model"] = _launch("fixture-model", channel)
+    agent, cwd = _agent(tmp_path, router=router)
+    agent._codex_runtime_environment = lambda: {"CODEX_HOME": str(tmp_path)}
+
+    def login(name):
+        (tmp_path / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "access_token": "fixture", "account_id": name,
+        }}))
+
+    login("first")
+    request = _request(cwd, sid, "fixture-model")
+    request.context, tid = await _accept(gate, sid, "go", backend="codex")
+    await agent.handle_message(request)
+    old = _server_for(agent, sid)
+    assert old and old.alive and old.active
+    reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+    await _refuse_codex(gate.controller, request.context, reset)
+    await old.complete(agent._session_mgr.get_thread_id(sid))
+    sent = list(old.requests)
+    with engine.connect() as conn:
+        wait = quota.native_wait(quota.pending(conn, sid))
+        assert wait["cut_turn_id"] == tid
+    login("other")
+    retry = _request(cwd, sid, "fixture-model")
+    retry.context._native_quota_trial = wait
+    retry.context.platform_specific.update(task_trigger_kind="quota_continuation", turn_token="retry")
+    set_dispatch_phase(retry.context, "prewrite")
+    await agent.handle_message(retry)
+    assert old.alive and fake_app_servers.started == [old] and old.requests == sent
+    assert prewrite_failure_evidence(retry.context).get("reason") == "native_binding_changed"
+    # Even completely damaged evidence stops only that attempt, not the next person's input.
+    damaged = _request(cwd, sid, "fixture-model")
+    damaged.context._native_quota_trial = dict.fromkeys(wait, [])
+    damaged.context.platform_specific.update(task_trigger_kind="quota_continuation", turn_token="damaged")
+    set_dispatch_phase(damaged.context, "prewrite")
+    await agent.handle_message(damaged)
+    assert prewrite_failure_evidence(damaged.context).get("retire_input") is True
+    assert old.requests == sent and fake_app_servers.started == [old]
+    await agent.handle_message(_request(cwd, sid, "fixture-model"))
+    successor = _server_for(agent, sid)
+    assert successor is not old and successor.active

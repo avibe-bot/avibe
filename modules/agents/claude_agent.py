@@ -695,20 +695,16 @@ class ClaudeAgent(BaseAgent):
                 return
             runtime_base_session_id = getattr(client, "_vibe_runtime_base_session_id", runtime_base_session_id)
             runtime_session_key = getattr(client, "_vibe_runtime_session_key", runtime_session_key)
-            mark_session_active = getattr(self.session_handler, "mark_session_active", None)
-            if callable(mark_session_active):
-                mark_session_active(runtime_session_key)
-
             from modules.agents import native_quota
 
             if not native_quota.admit(context, await native_quota.claude_account(client)):
-                from core.native_dispatch_phase import mark_prewrite_input_retired
-
-                mark_prewrite_input_retired(context, "native_binding_changed")
                 self.controller.mark_turn_complete(context)
                 self._release_service_runtime_turn(context)
                 await self._remove_ack_reaction(request)
                 return
+            mark_session_active = getattr(self.session_handler, "mark_session_active", None)
+            if callable(mark_session_active):
+                mark_session_active(runtime_session_key)
             # Prepare message with file attachment info if present
             message = self._prepare_message_with_files(request)
             message = self.render_input(message, getattr(request, "input_metadata", None))

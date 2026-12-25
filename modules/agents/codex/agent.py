@@ -712,11 +712,7 @@ class CodexAgent(BaseAgent):
                     config=inputs.hub_config,
                 )
                 bind_launch(request.context, launch)
-            identity = inputs.identity.get("credential") if inputs.identity.get("subscription") else None
-            if not native_quota.admit(request.context, identity):
-                from core.native_dispatch_phase import mark_prewrite_input_retired
-
-                mark_prewrite_input_retired(request.context, "native_binding_changed")
+            if not native_quota.admit(request.context, codex_inputs=inputs):
                 self._event_handler._release_stream_turn(request.context)
                 await self._remove_ack_reaction(request)
                 return
@@ -2208,7 +2204,13 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
-        credential, subscribed = native_quota.codex_identity(Path(codex_home).expanduser(), env, codex_config.extra_args)
+        try:
+            credential, subscribed = native_quota.codex_identity(Path(codex_home).expanduser(), env, codex_config.extra_args)
+        except Exception:
+            # An unknown credential must not select a previous account's generation.
+            import secrets
+
+            credential, subscribed = secrets.token_hex(32), None
         return _LaunchInputs(
             hub_config=hub_config,
             binary=binary,
@@ -5149,7 +5151,7 @@ class CodexAgent(BaseAgent):
                 self._touch_runtime(runtime)
             self._touch_session_activity(request.base_session_id)
         if runtime is not None and method in ("error", "turn/completed"):
-            from .quota_windows import refused_turn
+            from modules.agents.codex.quota_windows import refused_turn
 
             if (tid := refused_turn(method, params)) and self._turn_registry.is_active_turn(tid):
                 windows = getattr(runtime.transport, "quota_windows", None)

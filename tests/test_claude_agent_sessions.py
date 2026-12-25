@@ -2318,7 +2318,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         agent._remove_ack_reaction = AsyncMock()
 
         request = SimpleNamespace(
-            context=SimpleNamespace(),
+            context=SimpleNamespace(platform_specific={}),
             message="hello",
             working_path="/tmp/work",
             base_session_id="wechat_o9",
@@ -4806,11 +4806,19 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             ("overage", {}), (None, {}), ("new_window", {}),
             ("five_hour", {"raw": {"isUsingOverage": True}}),
             ("five_hour", {"overage_status": "allowed"}),
-            ("seven_day", {"overage_status": "rejected"}),
+            ("seven_day", {"overage_status": "unknown"}),
+            ("overage", {"overage_status": "rejected"}),
+            (None, {"overage_status": "rejected"}),
         ):
             with self.subTest(window=window, extra=extra):
                 info = RateLimitInfo(status="rejected", rate_limit_type=window, resets_at=stamp, **extra)
                 self.assertEqual(claude_failure_reason(SimpleNamespace(error="rate_limit"), info), ("quota_exhausted", None))
+
+        # Handwritten forms reported in anthropics/claude-code #103820, #104690 and #57096.
+        for window in ("seven_day", "five_hour"):
+            info = RateLimitInfo(status="rejected", rate_limit_type=window, resets_at=stamp, overage_status="rejected")
+            self.assertEqual(claude_failure_reason(SimpleNamespace(error="rate_limit"), info),
+                             ("quota_exhausted", datetime.fromtimestamp(stamp, timezone.utc)))
 
     async def test_result_is_error_fails_without_error_subtype(self):
         controller = _StubController()

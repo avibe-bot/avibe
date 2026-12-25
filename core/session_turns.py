@@ -7511,8 +7511,7 @@ class SessionTurnManager:
         """Hydrate a durable Turn's routing context from its initial Deliveries: its source and text."""
 
         delivery = deliveries[0]
-        if wait := quota.native_wait(delivery):
-            resolved._native_quota_trial = wait
+        resolved._native_quota_trial = quota.native_wait(delivery) if delivery_store.is_quota_row(delivery) else None
         delivery_payload = self._hydrate_delivery_batch_context(resolved, deliveries)
         resolved.platform_specific["turn_token"] = str(turn["id"])
         resolved.platform_specific["delivery_start_attempt_id"] = str(turn["start_attempt_id"])
@@ -12097,7 +12096,7 @@ class SessionTurnManager:
                 head, not verified and delivery_store.quota_trial_deferred(conn, route),
             ):
                 return None
-            if delivery_store.outage_trial_slots(conn, route, verified=verified):
+            if delivery_store.outage_trial_slots(conn, route, verified=verified or bool(quota.native_wait(head))):
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
                 return None
