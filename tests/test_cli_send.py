@@ -1,6 +1,6 @@
 """Pin PR 1 vibe send protocol, CLI registration, and numbered Harness headers."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import io
 import sys
@@ -26,6 +26,7 @@ def invoke(monkeypatch, capsys):
     parser = cli.build_parser()
     submit = Mock()
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
 
     def run(*argv, stdin="brief\n"):
         monkeypatch.setattr(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin)
@@ -211,15 +212,20 @@ def _hhmm(iso: str) -> str:
 
 def test_send_when_later_kept_and_waiting_snapshot(invoke):
     run, submit = invoke
-    t1, t2 = "2026-12-24T11:37:00Z", "2026-12-24T11:38:00+00:00"
+    now = datetime.now().astimezone()
+    older = now - timedelta(days=1)
+    t_old = older.isoformat()
+    t_today = now.isoformat()
     submit.return_value = result({
         "ok": True, "number": 50417, "kept": True,
-        "waiting": [{"number": 50415, "at": t1}, {"number": 50416, "at": t2}],
+        "waiting": [{"number": 50415, "at": t_old}, {"number": 50416, "at": t_today}],
+        "waiting_remaining": 4,
     })
     assert run("product", "--when", "later") == (
         0,
         "Kept for product as 50417, until it reads its inbox.\n"
-        f"Still waiting there: 50415 ({_hhmm(t1)}), 50416 ({_hhmm(t2)}). Take one back: vibe outbox withdraw NUMBER\n",
+        f"Still waiting there: 50415 ({older.strftime('%m-%d %H:%M')}), 50416 ({now.strftime('%H:%M')}) and 4 older. "
+        "To take one back: vibe outbox withdraw NUMBER\n",
     )
     submit.assert_called_once()
     args = submit.call_args.args[0]["arguments"]
@@ -240,11 +246,12 @@ def test_send_when_later_kept_as_answer(invoke):
 
 def test_send_push_prints_waiting_snapshot_when_present(invoke):
     run, submit = invoke
-    t1 = "2026-12-24T11:37:00Z"
+    now = datetime.now().astimezone()
+    t1 = now.isoformat()
     submit.return_value = result({"ok": True, "run": {"number": 50416}, "waiting": [{"number": 50415, "at": t1}]})
     assert run("product", "--when", "next") == (
         0,
-        f"Sent as product/50416.\nStill waiting there: 50415 ({_hhmm(t1)}). Take one back: vibe outbox withdraw NUMBER\n",
+        f"Sent as product/50416.\nStill waiting there: 50415 ({now.strftime('%H:%M')}). To take one back: vibe outbox withdraw NUMBER\n",
     )
     submit.assert_called_once()
 
@@ -256,6 +263,10 @@ def test_send_push_prints_waiting_snapshot_when_present(invoke):
      "you have not read 50414 yet. `vibe inbox read product/50414` shows it."),
     ("product", {"ok": False, "code": "needs_session"},
      "--when later needs a Session, run it from inside one."),
+    ("product", {"ok": False, "code": "invalid_control_request", "error": "Invalid Agent Run arguments"},
+     "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."),
+    ("product", {"ok": False, "code": "unsupported_operation", "error": "This service does not support the requested operation"},
+     "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."),
     ("product", {"ok": False, "code": "future_limit", "error": "Too many waiting."},
      "Too many waiting."),
 ])
@@ -267,7 +278,8 @@ def test_send_later_refusals_and_unknown_code_fallback(invoke, address, payload,
 
 
 @pytest.mark.parametrize("mode", ["timeout", "execution_unknown", "missing_kept"])
-def test_send_later_uncertain_points_to_outbox(invoke, mode):
+def test_send_later_uncertain_points_to_outbox(invoke, monkeypatch, mode):
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
     run, submit = invoke
     if mode == "timeout":
         submit.side_effect = internal_client.InternalServerTimeout
@@ -280,6 +292,17 @@ def test_send_later_uncertain_points_to_outbox(invoke, mode):
         "Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.\n",
     )
     submit.assert_called_once()
+
+
+def test_send_uncertain_without_caller_omits_outbox_hint(invoke, monkeypatch):
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerTimeout
+    assert run("product") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept.\n",
+    )
 
 
 def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
@@ -301,7 +324,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  --no-reply        no answer and no read receipt wanted\n"
         "  --when now        joins the running Turn, or starts one (default)\n"
         "  --when next       waits until the running Turn has ended\n"
-        "  --when later      kept until the other one reads its inbox; wakes nobody\n"
+        "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -448,7 +471,7 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     )
 
 
-def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
+def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     """Real command and header output for PR 1 copy review (run with pytest -s to print)."""
     run, submit = invoke
     captured: list[tuple[str, str]] = []
@@ -500,8 +523,12 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     _, err = run("product")
     captured.append(("service_away", err.rstrip("\n")))
     submit.side_effect = internal_client.InternalServerTimeout
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
     _, err = run("product")
     captured.append(("uncertain", err.rstrip("\n")))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    _, err = run("product")
+    captured.append(("uncertain_no_caller", err.rstrip("\n")))
 
     for label, spec in [
         ("header_bot", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414}),
@@ -559,6 +586,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
     assert expected["service_away"] == "Not sent: the Avibe service is not running."
     assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
+    assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"
     assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
     assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"

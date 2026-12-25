@@ -325,6 +325,14 @@ class VibeArgumentParser(argparse.ArgumentParser):
             self.error_help_command = "vibe vault generate --help"
         if self.prog == "vibe" and parsed_args[:1] == ["send"]:
             self.plain_error = "Not sent: {message}. See `vibe send --help`."
+        elif self.prog == "vibe" and parsed_args[:2] == ["inbox", "read"]:
+            self.plain_error = "{message}. See `vibe inbox read --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
+            self.plain_error = "{message}. See `vibe inbox --help`."
+        elif self.prog == "vibe" and parsed_args[:2] == ["outbox", "withdraw"]:
+            self.plain_error = "Not withdrawn: {message}. See `vibe outbox withdraw --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["outbox"]:
+            self.plain_error = "{message}. See `vibe outbox --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:

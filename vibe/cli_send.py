@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 import sys
 from typing import Any
@@ -16,7 +16,7 @@ Send a message to a Bot or a Session of this Avibe. The text comes from standard
   --no-reply        no answer and no read receipt wanted
   --when now        joins the running Turn, or starts one (default)
   --when next       waits until the running Turn has ended
-  --when later      kept until the other one reads its inbox; wakes nobody
+  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody
 example:
   vibe send product <<'MSG_END'
   The build is done.
@@ -49,11 +49,15 @@ def _safe(text: str) -> str:
     return "".join(" " if ch in "\t\r\n" else "" if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} else ch for ch in text)
 
 
-def _local_time(value: Any, fmt: str = "%m-%d %H:%M") -> str:
+def _local_dt(value: Any) -> datetime:
     if not isinstance(value, str):
         raise ValueError
     dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone().strftime(fmt)
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone()
+
+
+def _local_time(value: Any, fmt: str = "%m-%d %H:%M") -> str:
+    return _local_dt(value).strftime(fmt)
 
 
 def _error(line: str) -> int:
@@ -61,7 +65,14 @@ def _error(line: str) -> int:
     return 1
 
 
-def refusal_text(code: str, name: str, number: str | int | None, error: str = "", bots: Any = None) -> str | None:
+def refusal_text(
+    code: str, name: str, number: str | int | None, error: str = "", bots: Any = None, *, later: bool = False,
+) -> str | None:
+    if later and (
+        code == "unsupported_operation"
+        or (code == "invalid_control_request" and error == "Invalid Agent Run arguments")
+    ):
+        return "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."
     handles = [b for b in bots if isinstance(b, str) and b] if isinstance(bots, list) else []
     unknown = (
         f'there is no Bot or Session "{name}" here. The Bots are {", ".join(handles)}; a Session goes by its id.'
@@ -88,14 +99,23 @@ def refusal_text(code: str, name: str, number: str | int | None, error: str = ""
     return text if text is not None else error if isinstance(error, str) and error.strip() else None
 
 
-def _refusal(code: str, name: str, number: str | int | None, error: str = "", bots: Any = None) -> int | None:
-    msg = refusal_text(code, name, number, error, bots)
+def _refusal(
+    code: str, name: str, number: str | int | None, error: str = "", bots: Any = None, *, later: bool = False,
+) -> int | None:
+    msg = refusal_text(code, name, number, error, bots, later=later)
     return _error(f"Not sent: {msg}") if msg is not None else None
+
+
+def _has_caller() -> bool:
+    from core.caller_context import caller_context_from_env
+
+    return caller_context_from_env() is not None
 
 
 def _uncertain(*, later: bool = False) -> int:
     word = "kept" if later else "sent"
-    return _error(f"Not certain: no clear answer came from the service, so this may have been {word}. `vibe outbox --all` shows it if so.")
+    tail = " `vibe outbox --all` shows it if so." if _has_caller() else ""
+    return _error(f"Not certain: no clear answer came from the service, so this may have been {word}.{tail}")
 
 
 def _read_text(text_file: str | None) -> str | int:
@@ -118,17 +138,23 @@ def _read_text(text_file: str | None) -> str | int:
     return text if text.strip() else _refusal("empty_message", "", None, "")
 
 
-def _waiting_line(waiting: Any) -> str | None:
+def _waiting_line(waiting: Any, remaining: Any = 0, *, today: date | None = None) -> str | None:
     if not isinstance(waiting, list):
         return None
+    today_date = today or datetime.now().astimezone().date()
     shown = []
     for item in waiting:
         if isinstance(item, dict) and type(item.get("number")) is int and item["number"] > 0:
             try:
-                shown.append(f"{item['number']} ({_local_time(item.get('at'), '%H:%M')})")
+                dt = _local_dt(item.get("at"))
+                stamp = dt.strftime("%H:%M") if dt.date() == today_date else dt.strftime("%m-%d %H:%M")
+                shown.append(f"{item['number']} ({stamp})")
             except (TypeError, ValueError):
                 pass
-    return f"Still waiting there: {', '.join(shown)}. Take one back: vibe outbox withdraw NUMBER" if shown else None
+    if not shown:
+        return None
+    older = f" and {remaining} older" if type(remaining) is int and remaining > 0 else ""
+    return f"Still waiting there: {', '.join(shown)}{older}. To take one back: vibe outbox withdraw NUMBER"
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -161,7 +187,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         return _uncertain(later=later)
     if response["exit_code"]:
         number = address.answers if address.answers is not None else payload.get("number")
-        rc = _refusal(payload.get("code", ""), address.name, number, payload.get("error", ""), payload.get("bots"))
+        rc = _refusal(payload.get("code", ""), address.name, number, payload.get("error", ""), payload.get("bots"), later=later)
         return _uncertain(later=later) if rc is None else rc
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
         payload["run"].get("number") if isinstance(payload.get("run"), dict) else None
@@ -171,6 +197,6 @@ def cmd_send(args: argparse.Namespace) -> int:
     answering = f", answering {address.answers}" if address.answers is not None else ""
     print(f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
           if later else format_sent_echo(address.name, number, answers=address.answers))
-    if line := _waiting_line(payload.get("waiting")):
+    if line := _waiting_line(payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
     return 0

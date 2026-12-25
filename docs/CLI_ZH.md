@@ -803,14 +803,15 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
   Session id 优先于同名伙伴 handle。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
-  Turn 之后；`--when later` 暂存消息直到对方读取收件箱，不唤醒对方（需要在 Agent Session
-  内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
+  Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
+  Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
 - `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出它们并
-  提示 `vibe outbox withdraw NUMBER`。拒绝（`Not sent: ...`）与结果不明确
-  （`Not certain: ...`，退出码 1；重发前可用 `vibe outbox --all` 确认）在标准错误打印一行。
+  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出最新的
+  5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe outbox withdraw NUMBER`。
+  拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
+  重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
 - 接收方看到的抬头为 `[Harness: message from product/50414]`、
   `[Harness: message from sesr3l8q5w2n7/50414]`、
   `[Harness: message from product/50414, answers your 50412]` 或
@@ -825,16 +826,22 @@ vibe inbox
 vibe inbox --all
 vibe inbox product --q 'build'
 vibe inbox read
+vibe inbox read 50414
 vibe inbox read product/50414
 ```
 
 - 默认 `vibe inbox [ADDRESS]` 按发送方列出未读计数（谁发来、几条、最早时间），从不显示未读正文。
 - `--all` 列出最近 30 天的消息（`unread` 行不显示正文；`read` 和 `answered` 行显示首行，最多
   80 个字符）。
-- `--q WORDS` 搜索最近 30 天内已读过的消息（不加 `--all` 也会搜索）；未读消息不会被搜索，如有未读，
-  末尾会提示跳过了几条。
-- `vibe inbox read [ADDRESS]` 读取未读消息（或按 `ADDRESS/NUMBER` 重读指定消息）并原样输出全文。
-  `read` 始终是子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
+- `--q WORDS` 在最近 30 天内已读过的消息中查找包含任意词的消息（不加 `--all` 也会搜索）；未读消息
+  不会被搜索，如有未读，会额外提示跳过了几条。
+- 所有列表最多显示最新的 50 行；如有更早记录未显示，末行会提示未显示的条数（`N older ones not
+  shown. Add an ADDRESS or --q to narrow it.`）。
+- `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
+  输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
+  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed.]`；已过
+  保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
+  子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
 
 ### `vibe outbox`
 
@@ -845,14 +852,17 @@ vibe outbox
 vibe outbox --all
 vibe outbox product --q 'report'
 vibe outbox withdraw 50415
+vibe outbox withdraw product/50415
 ```
 
 - 默认 `vibe outbox [ADDRESS]` 显示等待中的消息，以及最近 7 天内投递失败（`not delivered`）
   和结果不明确（`not certain`）的消息。`--all` 列出最近 30 天的全部已发消息（状态包括
   `waiting`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
-  `--q WORDS` 搜索最近 30 天发出的消息，不加 `--all` 同样生效。
-- `vibe outbox withdraw NUMBER` 撤回对方尚未收到的消息并清除其正文；重复撤回会提示
-  `Withdrawn already: ...`。
+  `--q WORDS` 在最近 30 天发出的消息中查找包含任意词的消息，不加 `--all` 同样生效。所有列表最多
+  显示最新 50 行，超出时在末行提示未显示的条数。
+- `vibe outbox withdraw NUMBER`（接受 `NUMBER` 或 `ADDRESS/NUMBER`）撤回对方尚未收到的消息
+  并清除其正文；重复撤回会提示 `Withdrawn already: ...`，无法撤回时会区分对方已收到、正在投递中
+  或投递结果不明确三种情况。
 
 ### `vibe agent run`
 

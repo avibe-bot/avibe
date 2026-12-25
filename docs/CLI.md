@@ -1198,18 +1198,19 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   spelling.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
-  until the receiver reads its inbox without waking it (requires an Agent
-  Session, and is refused while the receiver is waiting for your answer or when
-  answering an unread message).
+  up to 30 days until the receiver reads its inbox without waking it (requires
+  an Agent Session, and is refused while the receiver is waiting for your answer
+  or when answering an unread message).
 - `--no-reply` marks informational messages: no answer and no read receipt are
   wanted.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If older messages from your Session are still waiting
-  at that receiver, a second line lists them and points to
+  at that receiver, a second line lists the newest 5 (with dates when not from
+  today, plus `and N older` when more exist) and points to
   `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
-  outcomes (`Not certain: ...`, exit 1; check with `vibe outbox --all` before
-  sending again) print one line on stderr.
+  outcomes (`Not certain: ...`, exit 1; inside a Session, points to
+  `vibe outbox --all` before sending again) print one line on stderr.
 - The receiver sees `[Harness: message from product/50414]`,
   `[Harness: message from sesr3l8q5w2n7/50414]`,
   `[Harness: message from product/50414, answers your 50412]`, or
@@ -1226,6 +1227,7 @@ vibe inbox
 vibe inbox --all
 vibe inbox product --q 'build'
 vibe inbox read
+vibe inbox read 50414
 vibe inbox read product/50414
 ```
 
@@ -1233,12 +1235,20 @@ vibe inbox read product/50414
   many, since when`) and never shows unread text.
 - `--all` lists messages from the last 30 days (`unread` rows omit text; `read`
   and `answered` rows show the first line up to 80 characters).
-- `--q WORDS` searches messages you have already read in the last 30 days (even
-  without `--all`). Unread messages are never searched; if any exist, the last
-  line reports how many were skipped.
-- `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by
-  `ADDRESS/NUMBER`) and prints the full text verbatim. `read` is always the
-  verb; a Bot named `read` is addressed by its Session id (`ses_read`).
+- `--q WORDS` finds messages with any of the words among messages you have
+  already read in the last 30 days (even without `--all`). Unread messages are
+  never searched; if any exist, an extra line reports how many were skipped.
+- Every list shows up to the newest 50 rows; if older ones exist, the last line
+  reports how many were omitted (`N older ones not shown. Add an ADDRESS or --q
+  to narrow it.`).
+- `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
+  or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
+  starts with one of Avibe's own header forms with `> `, leaving all other lines
+  untouched). Each header includes `, answers your NUMBER` when answering and a
+  second `[No reply needed.]` line when sent with `--no-reply`; if the text of
+  an older read message has been erased, it prints `The text of NUMBER is no
+  longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
+  its Session id (`ses_read`).
 
 ### `vibe outbox`
 
@@ -1251,16 +1261,21 @@ vibe outbox
 vibe outbox --all
 vibe outbox product --q 'report'
 vibe outbox withdraw 50415
+vibe outbox withdraw product/50415
 ```
 
 - Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
   (`not delivered`) and uncertain (`not certain`) ones from the last 7 days.
   `--all` lists the last 30 days (`waiting`, `delivered`, `answered`,
-  `withdrawn`, `not delivered`, `not certain`); `--q WORDS` searches what you
-  sent in the last 30 days even without `--all`.
-- `vibe outbox withdraw NUMBER` takes back a message the receiver has not
-  received yet and erases its stored text. Repeated withdrawal reports
-  `Withdrawn already: ...`.
+  `withdrawn`, `not delivered`, `not certain`); `--q WORDS` finds messages with
+  any of the words among what you sent in the last 30 days even without `--all`.
+  Lists show up to the newest 50 rows and report omitted older rows on the last
+  line.
+- `vibe outbox withdraw NUMBER` (accepting `NUMBER` or `ADDRESS/NUMBER`) takes
+  back a message the receiver has not received yet and erases its stored text.
+  Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
+  whether the receiver already has it, it is being handed over now, or its
+  delivery is not certain.
 
 ### `vibe agent run`
 
