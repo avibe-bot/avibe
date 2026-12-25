@@ -638,6 +638,40 @@ def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
     assert all(ch not in err_lines[0] for ch in ("\r", "\u2028", "\u2029", "\u202e", "\x1b"))
 
 
+@pytest.mark.parametrize("verb", ("list", "log", "read"))
+def test_a_blocked_senders_letter_is_never_called_unread(capsys, verb):
+    quiet = ("Your user has blocked harbor; harbor is not told. "
+             "This letter came without a notice and is deleted 30 days after it came.")
+    letter = dict(id="01JQUIET000000000000000000", route="incoming", from_addr="mia@harbor", to_addr="bob@local",
+                  date="2026-12-25T00:00:00+00:00", subject="", hops=1, read_at=None, quiet="blocked")
+    if verb == "read":
+        letter["body"] = "hello"
+    for read_at, kept, state in ((None, "blocked", "quiet"), ("2026-12-25T01:00:00+00:00", "blocked", "read"),
+                                 (None, None, "unread")):
+        payload = {"ok": True, "letters": [{**letter, "read_at": read_at, "quiet": kept}]}
+        assert not mail_cli.render_response(SimpleNamespace(mail_command=verb, json=True), payload)
+        assert payload["letters"][0].get("status") == (quiet if kept else None)
+        mail_cli.print_result(verb, payload)
+        out = capsys.readouterr().out
+        assert (quiet in out) == bool(kept)
+        if verb != "read":
+            assert out.split()[1] == state
+
+
+@pytest.mark.parametrize("verb", ("send", "reply"))
+def test_writing_to_a_blocked_friend_says_that_the_answer_comes_quietly(capsys, verb):
+    quiet = ("Your user has blocked harbor; harbor is not told. As long as the block stands, "
+             "its answers come without a notice and are deleted after 30 days.")
+    for blocked in (True, False):
+        payload = dict(ok=True, outcome="accepted", to_addr="mia@harbor", id="01JSENT0000000000000000000")
+        if blocked:
+            payload["answers_quiet"] = True
+        assert not mail_cli.render_response(SimpleNamespace(mail_command=verb, json=True), payload)
+        assert payload["message"].endswith(quiet) == blocked
+        mail_cli.print_result(verb, payload)
+        assert capsys.readouterr().out.splitlines() == [payload["message"], f"id: {payload['id']}"]
+
+
 def test_lost_connection_to_local_service_for_remote_send_and_reply(monkeypatch, capsys):
     def lost(*_a, **_kw):
         raise internal_client.InternalServerTimeout()

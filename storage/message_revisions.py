@@ -255,14 +255,7 @@ def pending(conn: Connection, row: dict) -> None:
             _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
 
 
-def _has_envelope(conn: Connection, row: dict) -> bool:
-    # Keep the previous release's private index as a rollback fence until its removal.
-    return 'envelope' in row['content'] or conn.exec_driver_sql(
-        'SELECT 1 FROM session_envelopes WHERE message_id=?', (row['id'],),
-    ).first() is not None
-
-
-def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> str | None:
+def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
     content, metadata, text = row['content'], row['metadata'], row['text']
     if files or content.get('attachments') or metadata.get('attachments') or 'file://' in text:
         return 'attachment'
@@ -273,8 +266,6 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
         return 'card'
     if secrets or '$<' in text or metadata.get('vault_request_type') or content.get('secret_requests'):
         return 'vault_marker'
-    if _has_envelope(conn, row):
-        return 'envelope'
     return None
 
 
@@ -293,14 +284,13 @@ def topic_receipt(conn: Connection, row: dict, parsed) -> None:
     sid = row['session_id']
     with optional(conn, invalidate=sid):
         display = _receipt(conn, row, final=parsed is not None, committed=False, files=bool(parsed and parsed.files),
-                           secrets=bool(parsed and parsed.secret_requests), author_id=row['author_id'],
-                           envelope=parsed is not None and parsed.envelope is not None)
+                           secrets=bool(parsed and parsed.secret_requests), author_id=row['author_id'])
         if display:
             row.update(Projection(conn).take(display, sid, row['type']))
 
 
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-             author_id: str | None, turn_token: str | None = None, envelope: bool = False) -> dict | None:
+            author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     generation = writer_generation(conn)
@@ -342,9 +332,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         'SELECT 1 FROM context_message_epochs WHERE message_id=? AND event_id=?', (mid, root),
     ).first():
         return
-    reason = _unsupported(conn, row, files=files, secrets=secrets) if final else None
-    if envelope:
-        reason = 'envelope'
+    reason = _unsupported(row, files=files, secrets=secrets) if final else None
     turn = row['metadata'].get('turn_id') or turn_token
     if (not final or row['type'] != 'result' or identity != author or author_id != author or reason
             or (turn and (not isinstance(turn, str) or not web_only(conn, sid, turn)))):

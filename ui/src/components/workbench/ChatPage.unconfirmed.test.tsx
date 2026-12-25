@@ -301,6 +301,28 @@ describe('a steer without a receipt yet', () => {
   });
 });
 
+describe('a message the server refused for certain', () => {
+  it('says that it was not sent, with the reason if there is one, and offers the same two actions', async () => {
+    mount([unconfirmed({ unsent: true }), unconfirmed({ id: 'u2', text: 'and the prices', unsent: true, error: { message: 'Sign in again.' } })]);
+
+    await screen.findByText('and the prices');
+    expect(screen.getByText('chat.queue.unconfirmed.unsent')).toBeTruthy();
+    expect(screen.getByText(/chat\.queue\.unconfirmed\.unsentReason/)).toBeTruthy();
+    expect(screen.queryByText('chat.queue.unconfirmed.status')).toBeNull();
+    expect(screen.getAllByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ })).toHaveLength(2);
+  });
+});
+
+describe('removing a row the server no longer gives up', () => {
+  it('asks the queue again and shows what the server holds', async () => {
+    mount([unconfirmed()]);
+    await screen.findByText('also add the concurrency limits');
+    mocks.api.removeQueuedMessage.mockResolvedValue({ removed: false });
+    await act(async () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' }).click());
+    expect(await screen.findByText('also add the concurrency limits')).toBeTruthy();
+  });
+});
+
 describe('after the old row was dismissed', () => {
   it('a queue read that still lists it, landing late, does not bring it back', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) });
