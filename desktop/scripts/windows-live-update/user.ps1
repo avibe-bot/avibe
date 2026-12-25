@@ -23,15 +23,18 @@ function Save-Journey {
     $report | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $next -Encoding utf8
     [IO.File]::Move($next, (Join-Path $work 'journey.json'), $true)
 }
-function Enter-Phase([string] $Phase) {
-    $report.phase = $Phase
-    if ($Phase -ceq 'native_handoff') {
+function Mark-Committed {
+    if (!$committedToNativeJourney) {
         $script:committedToNativeJourney = $true
         $report.committed = $true
-        # Once committed past clicking Update, any crash or watchdog timeout must
-        # land as FAIL in persisted evidence rather than inheriting NOT RUN.
+        # Once Update has been clicked, any subsequent crash, validation failure, or
+        # watchdog timeout must persist as FAIL rather than inheriting NOT RUN.
         $report.verdict = 'FAIL'
     }
+}
+function Enter-Phase([string] $Phase) {
+    $report.phase = $Phase
+    if ($Phase -ceq 'native_handoff') { Mark-Committed }
     Save-Journey
 }
 function Run-Child([string] $File, [string[]] $Arguments, [int] $Seconds) {
@@ -133,6 +136,9 @@ function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] 
     if ($Action -eq 'install' -and $receipt.ContainsKey('check_clicked') -and $receipt['check_clicked'] -eq $true) {
         $report.observations.explicit_check_dispatched = 'Trusted Desktop panel > Check for updates'
     }
+    if ($Action -eq 'install' -and $receipt.ContainsKey('update_clicked') -and $receipt['update_clicked'] -eq $true) {
+        Mark-Committed
+    }
     Save-Journey
     if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
     if ($Action -notin 'workbench', 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
@@ -187,13 +193,19 @@ function Observe-Handoff {
             } catch { }
         }
     }
+    $targetPyPrefix = if ($scenario -ceq 'rollback') { (Join-Path $runtimeRoot $data.runtime) + '\' } else { $null }
     $rows = @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='powershell.exe' OR Name='update.exe' OR Name='cua-driver.exe' OR Name='python.exe'" -OperationTimeoutSec 5)
     $snapshot = @(); $newDesktop = $null
     foreach ($row in $rows) {
         $role = $null
         if ($row.ExecutablePath -eq $shell) { $role = 'avibe-desktop.exe' }
         elseif ($row.ExecutablePath -eq (Join-Path $install 'computer-use\cua-driver.exe')) { $role = 'cua-driver.exe' }
-        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $role = 'bundled-python.exe' }
+        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            if ($targetPyPrefix -and $row.ExecutablePath.StartsWith($targetPyPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'rollback_target_python_executed_despite_deny'
+            }
+            $role = 'bundled-python.exe'
+        }
         elseif ($requestDir -and $row.Name -eq 'powershell.exe' -and $row.CommandLine -and $row.CommandLine.Contains((Join-Path $requestDir 'install.ps1'), [StringComparison]::OrdinalIgnoreCase)) {
             $role = 'updater-powershell.exe'
             if (!$helper) { $script:helper = Pinned-Process $row; if ($helper) { $report.handoff.helper_pid = $helper.Id } }
@@ -363,7 +375,10 @@ function Block-TargetRuntimeExecutionWhileInstallerRunning {
         $acl.AddAccessRule($denyRule)
         Set-Acl -LiteralPath $py -AclObject $acl
         $null = $blockedTargetPythons.Add($py)
-        # Confirm ordering: installer had not exited before Set-Acl and no target Python is running.
+        # Re-verify pinned installer is still running AFTER Set-Acl completes so an
+        # installer exit during Set-Acl cannot earn the pre-exit ordering flag.
+        $installer.Refresh()
+        if ($installer.HasExited) { throw 'rollback_obstacle_missed_installer_window' }
         Assert-NoTargetPythonRunning
         $report.observations.rollback_obstacle_applied = $true
         $report.observations.rollback_obstacle_before_installer_exit = $true
@@ -579,7 +594,6 @@ try {
         $candidate = Observe-Handoff
         if ($scenario -ceq 'rollback') {
             Block-TargetRuntimeExecutionWhileInstallerRunning
-            Assert-NoTargetPythonRunning
         }
         if ($report.handoff.helper_error -or $report.handoff.restore_error -or $report.handoff.dialog -or
             ($null -ne $report.handoff.installer_exit -and $report.handoff.installer_exit -ne 0)) { throw 'native_installer_or_rollback_failed' }

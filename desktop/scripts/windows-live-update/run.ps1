@@ -181,7 +181,13 @@ try {
     $workerVerdict = [string]$result.verdict
     $workerPhase = [string]$result.phase
     if ($workerVerdict -cnotin 'PASS', 'FAIL', 'NOT RUN') { throw 'worker_verdict_invalid' }
-    if ($workerVerdict -ceq 'NOT RUN' -and $workerPhase -cnotin 'ordinary_user', 'gui_preflight', 'live_offer_and_click') {
+    $workerCommitted = ($result.PSObject.Properties['committed'] -and $result.committed -eq $true)
+    $installClicked = ($result.PSObject.Properties['observations'] -and $result.observations -and
+        $result.observations.PSObject.Properties['live_offer_and_click_install'] -and
+        $result.observations.live_offer_and_click_install -and
+        $result.observations.live_offer_and_click_install.PSObject.Properties['update_clicked'] -and
+        $result.observations.live_offer_and_click_install.update_clicked -eq $true)
+    if ($workerVerdict -ceq 'NOT RUN' -and ($workerCommitted -or $installClicked -or $workerPhase -cnotin 'ordinary_user', 'gui_preflight', 'live_offer_and_click')) {
         $workerVerdict = 'FAIL'
     }
     $report.verdict = $workerVerdict
