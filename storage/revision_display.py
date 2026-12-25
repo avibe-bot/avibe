@@ -7,7 +7,7 @@ from storage.agent_session_rows import is_bot_session_id, is_partner_topic
 from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
 
-FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision')
+FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision', 'revision_restored')
 PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', 'held_revision')
 
 
@@ -61,6 +61,8 @@ class Projection:
             return output
         if kind != 'result' or type(number) is not int or number < 1 or not self.enabled:
             return {}
+        if values['revision_restored'] is not True:
+            values.pop('revision_restored')
         values['withdrawn'] = withdrawn
         return values
 

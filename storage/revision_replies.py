@@ -140,7 +140,7 @@ class Admission:
             ''', (did, self.sid, mid, self.generation, frozen)))
             if self.target == mid and r < k:
                 split = True
-                frozen = _restore(conn, self.sid, mid, self.held, did)
+                frozen = _restore(conn, self.sid, mid, self.held, did, held=True)
         elif self.head and self.head['freeze_delivery_id'] != did and self.head['reason'] is None:
             # Another reply now relies on this display. Even if it retires,
             # the original Delivery can no longer undo or re-pin the split.
@@ -162,10 +162,14 @@ class Admission:
         return None
 
 
-def _restore(conn, sid, mid, source, did):
+def _restore(conn, sid, mid, source, did, *, held=False):
     if not source:
         return None
     display = {**source, 'frozen_from': f'{mid}@{_origin(source)}'}
+    if held:
+        display['revision_restored'] = True
+    else:  # Suspending a rejected send puts the partner's newer words back.
+        display.pop('revision_restored', None)
     return message_revisions.change_display(conn, sid, mid, display, freeze=did)
 
 
@@ -268,7 +272,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     if not display:
         return
     body = {key: value for key, value in display.items()
-            if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
+            if key not in ('revision', 'revised_at', 'revision_restored', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
     text = body.pop('text', '') or ''
     body['kind'] = 'output'
     body['revision_successor'] = True
@@ -321,7 +325,7 @@ def _resume(conn, split):
                                   (did,)))
         return
     source = _snapshot(conn, sid, mid, split['answered_revision'])
-    revision = _restore(conn, sid, mid, source, did)
+    revision = _restore(conn, sid, mid, source, did, held=True)
     if revision is not None:
         _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='pending', frozen_revision=? WHERE delivery_id=?",
                                   (revision, did)))
