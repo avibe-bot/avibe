@@ -244,7 +244,7 @@ async def test_a_word_hosts_its_files_once_and_carries_no_controls(talk, managem
     monkeypatch.setattr(media_service, '_probe_image_dimensions', checked)
     before = history(engine, sid)
     for n, refused in enumerate((links + '\n$<TOKEN>', declaration)):
-        with pytest.raises(RoomRefused, match='empty_message|room_secret_request'):
+        with pytest.raises(RoomRefused, match='room_nothing_to_show|room_secret_request'):
             await step(engine, tid, f'refused{n}', address=sid, words=refused)
     assert history(engine, sid) == before
     await step(engine, tid, 'report', address=sid, words='Report: ' + links + declaration + '\n---\n[Yes] | [No]')

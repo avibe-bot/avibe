@@ -20,12 +20,12 @@ T02_IM_REPLY_RULE = (
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
     "You speak only with `vibe send`, in any room, whenever you have something to say. "
+    "Nobody sees your final message: an answer you write there is lost. "
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
     "your words\n"
     "MSG_END\n"
-    "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there.\n"
-    "Nobody sees your final message; keep it to a few words."
+    "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there."
 )
 
 #: The same section where topics are on: what a room is, and the commands a partner lives in them by.
@@ -34,6 +34,7 @@ T03_TOPICS_SECTION = (
     "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
     "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
     "You speak only with `vibe send`, in any topic, whenever you have something to say. "
+    "Nobody sees your final message: an answer you write there is lost. "
     "The first line of an input names its topic; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
     "your words\n"
@@ -42,8 +43,7 @@ T03_TOPICS_SECTION = (
     "The command prints your message's number. `vibe send --edit {handle}/50434` changes it until the user writes below it "
     "and notifies nobody, so a result is a new message.\n"
     "`vibe topic new --title 'short title'` opens a topic with its first words (on stdin), `vibe topic` lists yours, "
-    "`vibe topic read ADDRESS` reads one back.\n"
-    "Nobody sees your final message; keep it to a few words."
+    "`vibe topic read ADDRESS` reads one back."
 )
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.

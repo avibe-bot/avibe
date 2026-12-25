@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 from core.read_attribution import track_read_op
-from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+from core.caller_context import CALLER_CONTEXT_ENV_NAMES, caller_context_from_env
 from core.control_requests import OPERATIONS, ControlRequest, failure, result
 
 logger = logging.getLogger(__name__)
@@ -485,9 +485,12 @@ async def _put_away(controller, request, text, run_sync) -> list:
     from vibe import cli
     from vibe.authorization import instance_owner_context
 
+    caller = caller_context_from_env(request.caller_env)
+
     def look():
         with _warm_stores(controller).session_engine.connect() as conn:
-            return named_put_away(conn, cli._cli_invocation_authority(request.caller_env) or instance_owner_context(), text)
+            return named_put_away(conn, cli._cli_invocation_authority(request.caller_env) or instance_owner_context(),
+                                  caller.session_id if caller else None, text)
 
     try:
         return await run_sync(look)

@@ -11,6 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
+from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
@@ -224,11 +225,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         raise RoomRefused('room_too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)
     if strip_silent_blocks(text) != text:
         raise RoomRefused('room_silent')
-    parsed = process_reply(text, keep_file_links=True, include_quick_replies=quick_replies)
+    parsed = process_reply(without_citation_markers(text), keep_file_links=True, include_quick_replies=quick_replies)
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     if not parsed.text.strip():
-        raise RoomRefused('empty_message')
+        raise RoomRefused('room_nothing_to_show')
     for link in parsed.files:
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')

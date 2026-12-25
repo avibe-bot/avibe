@@ -76,13 +76,18 @@ def test_speaking_texts_verbatim_constants_and_renderers():
     assert speaking_texts.speaking_section("product") == (
         "## Speaking\n"
         "You speak only with `vibe send`, in any room, whenever you have something to say. "
+        "Nobody sees your final message: an answer you write there is lost. "
         "The first line of an input shows where it came from; to write there:\n"
         "vibe send product/50433 <<'MSG_END'\n"
         "your words\n"
         "MSG_END\n"
-        "Your main chat is `product`: when an input has no address and you have something to say, send it there.\n"
-        "Nobody sees your final message; keep it to a few words."
+        "Your main chat is `product`: when an input has no address and you have something to say, send it there."
     )
+    # Where it says how to speak, it says that the final message is no way to: some models answer there when he asks
+    # for one command and a word (probe of 2026-12-26).
+    for topics in (False, True):
+        assert (", whenever you have something to say. Nobody sees your final message: an answer you write there is lost. The first line"
+                in speaking_texts.speaking_section("product", topics=topics))
     woodpecker = speaking_texts.speaking_section("woodpecker").splitlines()
     assert woodpecker[2] == "vibe send woodpecker/50433 <<'MSG_END'"
     assert (
