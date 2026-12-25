@@ -745,6 +745,15 @@ class StreamAssembler:
         if state["encrypted_content"]:
             self.set_thinking_signature(key, after)
 
+    def mark_plain_reasoning(self, key: Hashable) -> None:
+        # The marker describes the text already in the block. Never replace an encrypted
+        # item, including one received in an earlier snapshot of this output index.
+        if key in self._closed_reasoning_keys or self._reasoning_items.get(key, {}).get("encrypted_content"):
+            return
+        index = self._slots.get(("thinking", key))
+        if index is not None and index not in self._thinking_signature_buffers:
+            self.set_thinking_signature(key, "responses.reasoning_text")
+
     def reasoning_key_for_id(self, item_id: str | None) -> Hashable | None:
         if not item_id:
             return None

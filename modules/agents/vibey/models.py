@@ -155,6 +155,9 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
     if not isinstance(raw_developer_instructions_wire, bool):
         raise HopResolutionError("hop developer_instructions_wire is invalid")
     developer_instructions_wire = raw_developer_instructions_wire
+    reasoning = hop.get("responses_reasoning")
+    if reasoning is not None and (protocol != "openai_responses" or reasoning not in ("part", "parts")):
+        raise HopResolutionError("hop responses_reasoning is invalid")
     endpoint = ModelEndpoint(
         protocol=protocol,
         base_url=base_url,
@@ -165,6 +168,7 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         cache_ttl=cache_ttl,
         cache_ttl_wire=cache_ttl_wire,
         developer_instructions_wire=developer_instructions_wire,
+        responses_reasoning=reasoning,
         source_id=hop["source_id"],
         source_identity=hop["source_identity"],
         via_hub=True,

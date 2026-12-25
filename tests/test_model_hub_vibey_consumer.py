@@ -202,6 +202,7 @@ def _signed_history(protocol):
             {"input": [
                 {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque-reasoning",
                  "summary": [{"type": "summary_text", "text": "Visible reasoning"}]},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "private"}]},
                 {"type": "reasoning", "id": "rs_hidden", "encrypted_content": "opaque-only", "summary": []},
                 {"type": "message", "role": "assistant", "content": [
                     {"type": "output_text", "text": "Answer", "signature": "opaque-text"},
@@ -1400,6 +1401,28 @@ def test_both_hop_resolution_copies_state_the_same_contract():
     # The copies differ only in prose and in where `protocol` points (both name the same four values).
     for name in set(agent_core["properties"]) - {"protocol"}:
         assert constraints(agent_core["properties"][name]) == constraints(model_hub["properties"][name]), name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay", [False, True])
+async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(tmp_path, monkeypatch, relay):
+    from vibe.model_hub_runtime import api_key_vendors as catalog
+
+    entry = catalog.APIKeyVendorCatalogEntry(
+        "fixture", "Fixture", "https://api.example/v1", "openai_responses", responses_reasoning="parts",
+    )
+    monkeypatch.setitem(catalog._catalog_by_id(), "fixture", entry)
+    source = _source("src_primary01", "Primary", vendor="fixture", protocol="openai_responses")
+    source.base_url = "https://relay.example/v1" if relay else entry.official_base_url
+    service = _vibey_service(tmp_path, [source])
+    gateway = ModelHubTurnGateway(service)
+    try:
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        hop = await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-hop")
+        _validate("hop-resolution.schema.json", hop)
+        assert selection_from_hop(hop).endpoint.responses_reasoning == (None if relay else "parts")
+    finally:
+        await gateway.close()
 
 
 @pytest.mark.asyncio

@@ -389,6 +389,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         return
                     if event_type is None:
                         continue
+                    if request.endpoint.responses_reasoning == "part":
+                        _normalize_reasoning_part(chunk)
                     shape_error = validate_wire_shape(
                         chunk,
                         event_type,
@@ -515,6 +517,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 return
                             if output_index not in reasoning:
                                 continue
+                            if request.endpoint.responses_reasoning and event_type == "response.reasoning_text.delta":
+                                assembler.mark_plain_reasoning(output_index)
                             emitted = assembler.thinking_delta(output_index, value)
                             if emitted is not None:
                                 yield emitted
@@ -649,6 +653,14 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         else:
                             # A hosted call takes its place in the output order now; its done item fills it in.
                             _add_hosted_call(assembler, item, output_index, hosted, finished=False)
+                    elif event_type == "response.reasoning_text.done":
+                        output_index = _output_index(chunk)
+                        text = _string(chunk.get("text"))
+                        if request.endpoint.responses_reasoning and output_index in reasoning and text:
+                            assembler.mark_plain_reasoning(output_index)
+                            emitted = assembler.replace_thinking(output_index, text)
+                            if emitted is not None:
+                                yield emitted
                     elif event_type == "response.reasoning_summary_text.done":
                         continue
                     elif event_type == "response.reasoning_summary_part.done":
@@ -861,7 +873,10 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                             if item.get("type") == "reasoning":
                                 reasoning.add(output_index)
                                 assembler.merge_reasoning_item(output_index, item)
-                                summary_text = _reasoning_summary_text(item)
+                                plain = _plain_reasoning_text(item) if request.endpoint.responses_reasoning else None
+                                if plain is not None:
+                                    assembler.mark_plain_reasoning(output_index)
+                                summary_text = plain or _reasoning_summary_text(item)
                                 if summary_text is not None:
                                     emitted = assembler.replace_thinking(output_index, summary_text)
                                     if emitted is not None:
@@ -1041,7 +1056,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 return
                             response_error = response_value
                         terminal_output_error, terminal_refusal = _finish_response(
-                            response_body, event_type, assembler, reasoning, hosted
+                            response_body, event_type, assembler, reasoning, hosted, bool(request.endpoint.responses_reasoning),
                         )
                         refusal = refusal or terminal_refusal
                         if terminal_output_error is not None:
@@ -1189,7 +1204,9 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 return
                             assembler.set_usage(_responses_usage(response_body.get("usage")))
                             # The calls it ran before failing were billed: its partial keeps them and what they cost.
-                            finish_error, _ = _finish_response(response_body, event_type, assembler, reasoning, hosted)
+                            finish_error, _ = _finish_response(
+                                response_body, event_type, assembler, reasoning, hosted, bool(request.endpoint.responses_reasoning),
+                            )
                             if finish_error is not None:
                                 terminal = assembler.terminal(finish_error)
                                 if terminal is not None:
@@ -1272,7 +1289,6 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         "response.content_part.added",
                         "response.content_part.done",
                         "response.output_text.done",
-                        "response.reasoning_text.done",
                     }:
                         continue
                     else:
@@ -1297,7 +1313,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                     reasons = responses_native.ineligible(request, wire)
                 if grant and not reasons:
                     driver = responses_native.drive(self._client, request, wire, cancel, assembler, translate,
-                        lambda m: _message_to_response(m, request.supports_images, loaded_images), self._served_hop_resolver)
+                        lambda m: _message_to_response(m, request, loaded_images), self._served_hop_resolver)
                     try:
                         async for event in driver:
                             yield event
@@ -1368,7 +1384,7 @@ def build_responses_payload(
     input_items = [
         item
         for message in messages
-        for item in _message_to_response(message, request.supports_images, loaded_images)
+        for item in _message_to_response(message, request, loaded_images)
     ]
     payload: dict[str, Any] = {"model": request.endpoint.model_id}
     if request.endpoint.developer_instructions_wire:
@@ -1439,9 +1455,10 @@ def wire_request(
 
 def _message_to_response(
     message: Any,
-    supports_images: bool,
+    request: ModelRequest,
     loaded_images: Mapping[str, LoadedImage] | None = None,
 ) -> list[dict[str, Any]]:
+    supports_images = request.supports_images
     if isinstance(message, UserMessage):
         return [{"role": "user", "content": _response_content(message.content, supports_images, input_text=True, loaded_images=loaded_images)}]
     if isinstance(message, AssistantMessage):
@@ -1455,7 +1472,12 @@ def _message_to_response(
                     }
                 )
             elif isinstance(block, ThinkingBlock):
-                if block.signature is not None:
+                if block.signature == "responses.reasoning_text":
+                    shape = request.endpoint.responses_reasoning
+                    if shape and block.text and not block.redacted:
+                        part = {"type": "reasoning_text", "text": block.text}
+                        items.append({"type": "reasoning", "content": part if shape == "part" else [part]})
+                elif block.signature is not None:
                     details = _reasoning_signature(block.signature)
                     if details is not None:
                         items.append({"type": "reasoning", **details})
@@ -1538,6 +1560,7 @@ def _apply_terminal_output_items(
     assembler: StreamAssembler,
     reasoning: set[int],
     hosted: frozenset[str] = frozenset(),
+    plain_reasoning: bool = False,
 ) -> tuple[ProviderError | None, bool]:
     if not isinstance(items, list):
         return None, False
@@ -1559,6 +1582,9 @@ def _apply_terminal_output_items(
             if state_index is None:
                 continue
             assembler.merge_reasoning_item(state_index, item, terminal_backfill=True)
+            if plain_reasoning and (text := _plain_reasoning_text(item)):
+                assembler.mark_plain_reasoning(state_index)
+                assembler.replace_thinking(state_index, text)
         elif item_type == "message":
             content_error = _message_content_error(item)
             if content_error is not None:
@@ -1584,6 +1610,7 @@ def _finish_response(
     assembler: StreamAssembler,
     reasoning: set[int],
     hosted: frozenset[str],
+    plain_reasoning: bool = False,
 ) -> tuple[ProviderError | None, bool]:
     """What every terminal Response carries beyond its status, read once for completed, incomplete and failed alike:
     the hosted facts in its usage, the output items the stream did not finish, and the posts its answer cites.
@@ -1596,7 +1623,7 @@ def _finish_response(
     output = response_body.get("output")
     if output is not None and not isinstance(output, list):
         return assembler.error(f"{event_type} response output must be an array", kind="invalid_request"), False
-    error, refusal = _apply_terminal_output_items(output, assembler, reasoning, hosted)
+    error, refusal = _apply_terminal_output_items(output, assembler, reasoning, hosted, plain_reasoning)
     _cite_x_posts(assembler)
     return error, refusal
 
@@ -1788,6 +1815,22 @@ def _has_response_error(chunk: Mapping[str, Any]) -> bool:
 
 def _responses_error_body(error: Mapping[str, Any]) -> str:
     return json.dumps({"error": dict(error)}, ensure_ascii=False)
+
+
+def _normalize_reasoning_part(chunk: dict[str, Any]) -> None:
+    """Normalize only the declared single-part reasoning dialect before wire validation."""
+    response = chunk.get("response")
+    output = response.get("output") if isinstance(response, Mapping) else None
+    for item in (chunk.get("item"), *(output if isinstance(output, list) else ())):
+        if isinstance(item, dict) and item.get("type") == "reasoning" and isinstance(item.get("content"), dict):
+            item["content"] = [item["content"]]
+
+
+def _plain_reasoning_text(item: Mapping[str, Any]) -> str | None:
+    parts = item.get("content")
+    if not parts or item.get("encrypted_content") or not all(part.get("type") == "reasoning_text" for part in parts):
+        return None
+    return "".join(_string(part.get("text")) for part in parts) or None
 
 
 def _reasoning_summary_text(item: Mapping[str, Any]) -> str | None:

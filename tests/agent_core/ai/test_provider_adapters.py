@@ -1193,6 +1193,51 @@ async def test_responses_sets_client_side_state_rules_and_keeps_reasoning_item()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["parts", "part"])
+@pytest.mark.parametrize("snapshot", ["item", "terminal", "encrypted"])
+async def test_responses_plain_reasoning_round_trips_only_on_its_declared_source(shape, snapshot):
+    from core.agent_core.messages import message_from_dict, message_to_dict
+
+    request = _request("openai_responses")
+    endpoint = replace(request.endpoint, provider="fixture", source_identity="first", responses_reasoning=shape)
+    request = replace(request, endpoint=endpoint)
+    part = {"type": "reasoning_text", "text": "fixture"}
+    reason = {"type": "reasoning", "content": [part] if shape == "parts" else part}
+    call = {"type": "function_call", "name": "bash", "id": "fc_1", "call_id": "call_1", "arguments": "{}"}
+    frames = [
+        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs"}},
+        {"type": "response.reasoning_text.delta", "output_index": 0, "delta": "fix"},
+        {"type": "response.output_item.done", "output_index": 0, "item": {**reason, "id": "rs", "summary": []}},
+        {"type": "response.output_item.done", "output_index": 1, "item": call},
+        {"type": "response.completed", "response": {"status": "completed", "output": [reason, call]}},
+    ]
+
+    expected = reason
+    if snapshot == "terminal":
+        del frames[1:3]
+    elif snapshot == "encrypted":
+        frames[-1]["response"]["output"][0] = {"type": "reasoning", "id": "rs", "encrypted_content": "cipher"}
+        expected = {**reason, "id": "rs", "summary": [], "encrypted_content": "cipher", "content": [part]}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        final = (await _events(OpenAIResponsesAdapter(client), request))[-1]
+    assert isinstance(final, Done)
+    reply = message_from_dict(message_to_dict(final.message))
+    result = ToolResultMessage(tool_call_id="call_1", tool_name="bash", content=(TextBlock(text="ok"),))
+    follow = replace(request, messages=(*request.messages, reply, result))
+    wire = await build_wire_request(follow, gateway=False)
+    assert wire.body["input"][1:] == [
+        expected, call, {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+    ]
+    other = replace(follow, endpoint=replace(endpoint, source_identity="second"))
+    assert "fixture" not in json.dumps((await build_wire_request(other, gateway=False)).body["input"])
+
+
+@pytest.mark.asyncio
 async def test_responses_summary_done_adds_separator() -> None:
     body = (
         'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}\n\n'

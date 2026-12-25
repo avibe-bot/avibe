@@ -179,7 +179,13 @@ def without_opaque_history(request: Mapping[str, Any]) -> Mapping[str, Any]:
     payload = dict(request)
     for field in ("messages", "input", "contents"):
         if field in payload:
-            payload[field] = _plain_history(payload[field])
+            history = payload[field]
+            if field == "input" and isinstance(request, ModelHubRequest) and isinstance(history, list):
+                # Vibey renders private plaintext for its primary only, never as a fallback's assistant text.
+                history = [item for item in history if not (
+                    isinstance(item, dict) and item.get("type") == "reasoning" and set(item) == {"type", "content"}
+                )]
+            payload[field] = _plain_history(history)
     if isinstance(request, ModelHubRequest):
         return request.with_payload(payload)
     return payload

@@ -119,6 +119,8 @@ class ModelEndpoint:
     # Live controller admission only. Never project into ordinary headers, previews or artifacts.
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
+    # Only declared Sources accept clear reasoning content, as one typed part or an array.
+    responses_reasoning: Literal["part", "parts"] | None = None
 
 
 @dataclass(frozen=True)
