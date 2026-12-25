@@ -15403,7 +15403,7 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
 
         payload = message_deliveries.public_delivery_payload(row)
-        if row["state"] in ENQUEUED_SUBMISSION_STATES:
+        if row["state"] in ENQUEUED_SUBMISSION_STATES or row["state"] == "reserved":
             payload["queued"] = True
         if row["state"] == "queued":
             payload["type"] = "queued"
@@ -15427,9 +15427,8 @@ async def sessions_messages_create(session_id: str):
         )
         status = 200 if accepted else 202
         if state == "reserved":
-            body["queued"] = True
             return {"_response": {"body": body, "pending": True}}
-        elif state == "retired":
+        if state == "retired":
             body["dispatch_error"] = "dispatch_failed"
             status = 409
         return {"_response": {"body": body, "status": status}}
@@ -15740,6 +15739,9 @@ async def sessions_messages_create(session_id: str):
 
         with engine.connect() as conn:
             current = message_deliveries.get_delivery(conn, str(message["id"]))
+            if current is None:
+                return {**message, "state": "retired"}
+            held_retry = retry_for and current["state"] == "queued" and message_deliveries.failure_retry_state(current) == "reserved"
             materialized_payload = (
                 message_deliveries.execution_delivery_payload(conn, current)
                 if current is not None and current.get("snapshot_json") is None and current.get("message_id")
@@ -15755,9 +15757,9 @@ async def sessions_messages_create(session_id: str):
                 session_id, WORKSPACE_NOTICE_SESSION_ID,
             }:
                 retry_notice = None
-        if current is None:
-            return {**message, 'state': 'retired'}
         payload = _delivery_response_payload(materialized_payload or current)
+        if held_retry:
+            payload["_held_retry"] = True
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -15779,21 +15781,21 @@ async def sessions_messages_create(session_id: str):
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload
 
-    def _retire_unclaimed_delivery(reason: str) -> dict:
+    def _retire_unclaimed_delivery(reason: str) -> bool:
         from storage import message_deliveries
         from storage.agent_session_rows import reserve_write_lock
 
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            message_deliveries.retire_reserved(
+            retired = message_deliveries.retire_reserved(
                 conn,
                 session_id,
                 str(message["id"]),
                 reason=reason,
             )
-            if reserved_answer is not None:
+            if reserved_answer is not None and retired:
                 message_answers.failed(conn, session_id, web_push_user_key, reserved_answer, str(message["id"]), reason)
-        return _current_delivery_response()
+        return retired
 
     try:
         result = await internal_client.dispatch_async(dispatch_payload)
@@ -15807,25 +15809,38 @@ async def sessions_messages_create(session_id: str):
         status, body = None, {}
 
     rejected = status is not None and status >= 400 and (body.get("ok") is False or body.get("error") or body.get("code"))
+    retired = False
     if rejected:
-        current = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
-    else:
+        try:
+            retired = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
+        except Exception as exc:
+            # A rolled-back retirement still leaves the reservation recoverable.
+            logger.warning("Could not retire Delivery %s: %s", message["id"], type(exc).__name__)
+    try:
         current = await asyncio.to_thread(_current_delivery_response)
+    except Exception as exc:
+        logger.warning("Could not refresh Delivery %s: %s", message["id"], type(exc).__name__)
+        current = dict(message)
+        if retired:
+            current["state"] = "retired"
+        elif not rejected:
+            status = None
+        current["_held_retry"] = bool(retry_for and message["state"] == "queued")
+    held_retry = current.pop("_held_retry", False)
     state = current["state"]
-    if state == "retired" or (retry_for and rejected and status == 409 and state != "accepted"):
+    if state == "retired":
         if retry_for and status == 409:
             return jsonify({**current, **body}), 409
         if retry_for and not rejected:
             return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
         return jsonify({**current, "dispatch_error": "dispatch_failed", "detail": body}), 502 if rejected else 409
 
-    pending = status != 202
-    if pending and retry_for and state == "queued":
-        # A retained input predates the Retry click. The original hold is not
-        # a recoverable reservation of that click; keep the action available.
-        action = (current.get("retry_notice") or {}).get("content", {}).get("failure_retry") or {}
-        if action.get("state") == "reserved":
-            return jsonify({**current, "dispatch_error": "dispatch_failed" if rejected else "internal_unavailable"}), 502
+    pending = status != 202 or body.get("delivery_state") == "reserved"
+    if pending and held_retry:
+        # The original hold predates this Retry click. Keep the action available.
+        if status == 409:
+            return jsonify({**current, **body}), 409
+        return jsonify({**current, "dispatch_error": "dispatch_failed" if rejected else "internal_unavailable"}), 502
 
     answer_receipt = None
     if reserved_answer is not None and state in ADMITTED_DELIVERY_STATES:
@@ -15852,11 +15867,16 @@ async def sessions_messages_create(session_id: str):
             current["dispatch_error"] = "dispatch_pending"  # Native operation receipt contract.
     if state == "accepted" or (status == 202 and body.get("delivery_state") == "accepted"):
         accepted_id = current.get("message_id") or body.get("message_id") or message["id"]
-        accepted = await _session_db(engine.connect, messages_service.get_message, accepted_id, session_id=session_id)
+        try:
+            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_id, session_id=session_id)
+        except Exception as exc:
+            logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
+            accepted = None
         if accepted is not None:
             response = {
                 **accepted, **(body if status == 202 else {}),
-                "delivery_id": message["id"], "delivery_state": "accepted", "message_id": accepted_id, "queued": False,
+                "delivery_id": message["id"], "state": "accepted", "delivery_state": "accepted",
+                "message_id": accepted_id, "queued": False,
                 **{key: current[key] for key in ("draft", "draft_advanced", "answer", "retry_notice") if key in current},
             }
             return _taken_message(response) if pending else (jsonify(response), 201)

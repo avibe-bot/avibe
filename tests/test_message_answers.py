@@ -742,7 +742,12 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
         assert first.get_json()["answer"]["outcome"] is None
     assert answered_at() is None
     monkeypatch.setattr(internal_client, "dispatch_async", real_dispatch)
-    replay = r["post"](free=free).get_json()["answer"]
+    replay_response = r["post"](free=free)
+    replay = replay_response.get_json()["answer"]
+    if failure in ("unavailable", "timeout"):
+        assert replay_response.status_code == 200
+        assert replay_response.get_json()["dispatch_pending"] is True
+        assert replay_response.get_json()["id"] == first.get_json()["id"] == replay["delivery_id"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
     assert answered_at() is None

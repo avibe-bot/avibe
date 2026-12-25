@@ -798,7 +798,7 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     assert row["metadata"]["client_message_id"] == "client-2"
 
 
-@pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500"])
+@pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500", "busy_read"])
 def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript(
     isolated_state, tmp_path, monkeypatch, error_kind,
 ):
@@ -808,7 +808,17 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     _, session_id = _make_session(tmp_path)
     published = []
 
+    import sqlite3
+
+    read = message_deliveries.get_delivery
+
+    def busy_read(*args):
+        monkeypatch.setattr(message_deliveries, "get_delivery", read)
+        raise sqlite3.OperationalError("database is locked")
+
     async def fail_after_connect(_payload):
+        if error_kind == "busy_read":
+            monkeypatch.setattr(message_deliveries, "get_delivery", busy_read)
         if error_kind == "timeout":
             raise internal_client.InternalServerTimeout("acceptance unknown")
         if error_kind == "unavailable":
@@ -855,6 +865,24 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     assert visible["messages"] == []
     assert delivery is not None and delivery["state"] == "reserved"
     assert "message.new" not in [event_type for event_type, _data in published]
+
+
+def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path):
+    from vibe import internal_client, ui_server
+
+    _, sid = _make_session(tmp_path)
+
+    async def retire(payload):
+        with create_sqlite_engine().begin() as conn:
+            assert message_deliveries.retire_reserved(conn, sid, payload["user_message_id"], reason="cancelled")
+        raise internal_client.InternalServerTimeout("ack lost")
+
+    client = ui_server.app.test_client()
+    with patch.object(internal_client, "dispatch_async", side_effect=retire):
+        result = client.post(f"/api/sessions/{sid}/messages", json={"text": "stop"}, headers=csrf_headers(client))
+    assert result.status_code == 409
+    assert result.get_json()["state"] == "retired"
+    assert "dispatch_pending" not in result.get_json()
 
 
 def test_route_definitive_dispatch_rejection_retires_reserved_delivery(

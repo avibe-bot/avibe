@@ -153,7 +153,9 @@ paging cursor, and no live window replaces it. The send carries
 answers with, on its queue row, and on the Message the event stream publishes.
 For 24 hours from submission, resending the same input with that id as the same
 reader in the same session returns the existing Delivery without clearing a
-newer draft. A reservation still awaiting dispatch is not acknowledged as sent.
+newer draft. A committed reservation awaiting a controller wake, including
+while the service restarts, returns 200 with `dispatch_pending: true`,
+`queued: true` and its Delivery id. This acknowledges storage, not execution.
 A definitive pre-acceptance rejection can retry dispatch on the same Delivery;
 a timeout with unknown acceptance cannot start a second dispatch. A new id, or
 distinct message content sent by a client that recycles ids, starts a separate

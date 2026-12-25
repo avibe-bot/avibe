@@ -415,9 +415,9 @@ def test_post_messages_returns_full_accepted_row_when_materialization_races_clai
     assert body["queued"] is False
 
 
-def test_post_messages_timeout_after_acceptance_keeps_materialized_text(isolated_state, tmp_path):
-    """If dispatch_async times out after the Delivery already materialized (snapshot_json=None),
-    the 504 response still carries the materialized type/author/text instead of null/empty."""
+@pytest.mark.parametrize("late_response", ["timeout", "negative"])
+def test_post_messages_timeout_after_acceptance_keeps_materialized_text(isolated_state, tmp_path, late_response):
+    """A lost or negative wake response cannot undo an already materialized Message."""
 
     from vibe import internal_client
     from vibe.ui_server import app
@@ -458,6 +458,8 @@ def test_post_messages_timeout_after_acceptance_keeps_materialized_text(isolated
             assert message_deliveries.materialize_start_acceptance(
                 conn, turn_id=turn_id, evidence={"kind": "test"}
             )
+        if late_response == "negative":
+            return {"status_code": 500, "body": {"error": "late rejection"}}
         raise internal_client.InternalServerTimeout("dispatch timed out after accept")
 
     client = app.test_client()
@@ -471,8 +473,10 @@ def test_post_messages_timeout_after_acceptance_keeps_materialized_text(isolated
         )
 
     body = response.get_json()
-    assert response.status_code == 504, body
-    assert body["dispatch_error"] == "dispatch_pending"
+    assert response.status_code == 200, body
+    assert body["dispatch_pending"] is True and body["queued"] is False
+    assert body["delivery_state"] == "accepted"
+    assert body["message_id"] == body["id"]
     assert body["type"] == "user"
     assert body["author"] == "user"
     assert body["text"] == "timed out after accept"
