@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select
 
 from config.v2_config import V2Config
+from core import mail_key_notices
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
 from core.mail_names import letters_released, open_generation
@@ -78,8 +79,10 @@ def read_marker(raw: str | None) -> dict:
 
 
 class ExchangeWork:
-    def __init__(self, engine: Engine, supervisor: RuntimeWorkSupervisor):
+    def __init__(self, engine: Engine, supervisor: RuntimeWorkSupervisor, translate=None):
         self.engine = engine
+        self._translate = translate
+        self._key_notice = None
         self.supervisor = supervisor
         self.service: MailExchange | None = None
         self.stopped = False
@@ -190,6 +193,7 @@ class ExchangeWork:
         if not wake and elapsed < self._due:
             return min(_SAMPLE, self._due - elapsed)
         delay = self.service.tick(wake=wake, links_back=self._links_pending)
+        self._key_notice = self.service.key_notice()
         # Time spent doing work is not an idle gap. Keep the clock sample
         # across the tick, though: the machine can sleep during a pull too.
         self._last_idle = suspend_elapsed()
@@ -209,6 +213,9 @@ class ExchangeWork:
 
     async def process(self, item: RuntimeWorkItem) -> None:
         delay = await self.supervisor.run_sync(self._tick)
+        row, self._key_notice = self._key_notice, None
+        if row and self._translate and not self.stopped:
+            await mail_key_notices.deliver(self.engine, row, self._translate)
         if not self.stopped and delay is not None:
             if self._hint is not self._handled or self._friends is not self._checked:
                 delay = min(1, delay)
