@@ -47,7 +47,8 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "topic {address} is archived.",
+    "room_archived": "{archived}.",
+    "room_archived_restorable": "{archived}. `vibe topic restore {address}` brings it back.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
     "room_too_long": "the message is too long; the limit is {limit} characters.",
     "room_too_long_generic": "the message is too long.",
@@ -152,6 +153,20 @@ def _local_time(value: Any, fmt: str = "%m-%d %H:%M") -> str:
     return _local_dt(value).strftime(fmt)
 
 
+def archived_fact(topic: Mapping[str, Any]) -> str:
+    """One plain fact about a topic that was put away: by whom and when, as far as that is known."""
+    address, by, at = _safe(str(topic.get("address") or "")), topic.get("by"), topic.get("at")
+    if not by or not at:
+        return f"{address} is archived"
+    return f"{address} was archived by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
+
+
+def print_put_away(payload: Mapping[str, Any]) -> None:
+    """After words that were sent: which of the topics they link to are archived."""
+    for topic in payload.get("put_away") or ():
+        print(f"{archived_fact(topic)}.")
+
+
 def _error(line: str) -> int:
     print(_safe(" ".join(line.splitlines())), file=sys.stderr)
     return 1
@@ -176,7 +191,9 @@ def _room_refusal_text(
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":
-        return ROOM_REFUSALS["room_archived"].format(address=addr)
+        # The service adds by whom only for a caller that can bring the topic back.
+        return ROOM_REFUSALS["room_archived_restorable" if "by" in data else "room_archived"].format(
+            archived=archived_fact({**data, "address": addr}), address=addr)
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:
@@ -577,6 +594,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
             return _uncertain(later=later, room_address=room_target)
         print(format_sent_echo(room_addr, room_num))
+        print_put_away(payload)
         return 0
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
         payload["run"].get("number") if isinstance(payload.get("run"), dict) else None
@@ -591,6 +609,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         print(f"{address.name}'s when: {_safe(when_card.strip())}")
     if line := _waiting_line(address.name, payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
+    print_put_away(payload)
     return 0
 
 
@@ -674,6 +693,7 @@ def _change(args: argparse.Namespace) -> int:
         else:
             print(f"Withdrawn: {ref}. A notification already shown keeps the old words." if args.withdraw
                   else f"Changed {ref}. The number stays; nobody was notified.")
+        print_put_away(payload)
         return 0
     if code == "invalid_text":
         code = str(payload.get("reason") or "")

@@ -212,7 +212,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     _live(conn, turn, caller)
     if not main:
         if binding.status != 'active':
-            raise RoomRefused('room_archived', address=address)
+            from storage.topic_list import put_away_for
+            from vibe.authorization import default_authorization_context
+
+            facts = put_away_for(conn, default_authorization_context(), [sid])
+            raise RoomRefused('room_archived', **(facts[0] if facts else {'address': address}))
         if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)

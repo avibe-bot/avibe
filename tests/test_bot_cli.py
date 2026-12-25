@@ -353,6 +353,27 @@ def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
         assert not conn.exec_driver_sql('SELECT id FROM agent_runs WHERE session_id=?', (topic,)).all()
 
 
+def test_who_writes_to_a_bot_is_told_that_a_topic_it_names_was_put_away(home):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from storage import topic_list_setting, workbench_sessions_service
+    from vibe.authorization import instance_owner_context
+    from vibe.internal_client import control_request_sync
+
+    store = scheduled_tasks.TaskExecutionStore()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bot = bots.create_bot(display_name='Research', handle='research')
+    with store.sqlite_backend.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        gone, here = (workbench_sessions_service.create_partner_topic(
+            conn, agent_id=bot.agent.id, title='Drawing', project_id=None, opened_from=None) for _ in range(2))
+        workbench_sessions_service.set_partner_topic_archived(conn, gone, True, authorization_context=instance_owner_context())
+    sent = control_request_sync(new_request('message.send', dict(
+        address='main', message=f'Opened #<{gone}> and #<{here}>', queue=False, no_reply=False)).to_payload())['payload']
+    assert sent['ok'] and [(topic['address'], topic['by']) for topic in sent['put_away']] == [(gone, 'user')]
+
+
 def test_help_examples_parse_against_the_real_cli():
     """The examples in ``vibe bot --help`` and ``vibe agent run --help`` are live callers."""
     examples = re.findall(r"^\s+(vibe (?:bot|agent run) .+)$", cli._bot_examples_text() + cli._agent_run_examples_text(), re.M)
