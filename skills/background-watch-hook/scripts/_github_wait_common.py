@@ -474,7 +474,6 @@ class ResponseCache:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
             try:
-                os.chmod(fd, 0o600)
                 with os.fdopen(fd, "wb") as fp:
                     fp.write(compressed)
                 os.replace(tmp_name, path)

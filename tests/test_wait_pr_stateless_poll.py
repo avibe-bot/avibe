@@ -632,3 +632,65 @@ def test_stateless_poll_503_and_rate_limit_emit_poll_wait_preserve_cache_and_rec
     assert code == 0, err
     assert "issue_comment #5001" in out
     assert server.rest_304 >= 3  # untouched endpoints still revalidated via preserved cache!
+
+
+def test_http_cache_save_file_is_owner_only_and_cleans_tmp_on_write_failure(tmp_path: Path) -> None:
+    """save_file relies on mkstemp owner-only permissions (no os.chmod) and closes/cleans up on failure."""
+    import stat
+
+    _load_wait_pr()
+    common = sys.modules["_github_wait_common"]
+    cache = common.ResponseCache()
+    cache.store("https://api.github.com/repos/avibe-bot/avibe/pulls/77", 'W/"v1"', {"number": 77})
+    cache_file = tmp_path / "pr-77.json.http-cache.json.gz"
+
+    # 1. Successful save without calling os.chmod (Windows Python 3.12 rejects fd-based os.chmod).
+    with patch.object(common.os, "chmod", side_effect=AssertionError("must not call os.chmod")):
+        cache.save_file(cache_file, owner="avibe-bot/avibe", token_fingerprint="fp1")
+    assert cache_file.exists()
+    saved_bytes = cache_file.read_bytes()
+    if os.name != "nt":
+        assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 2. Write failure inside fdopen: fd must be closed, .tmp deleted, existing cache intact, no error raised.
+    opened_fds: list[int] = []
+    real_mkstemp = common.tempfile.mkstemp
+    real_fdopen = common.os.fdopen
+
+    def _tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd, name
+
+    class _FailingWriter:
+        def __init__(self, real_fp):
+            self._fp = real_fp
+
+        def __enter__(self):
+            self._fp.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._fp.__exit__(exc_type, exc, tb)
+
+        def write(self, _data):
+            raise OSError("simulated disk full")
+
+    with (
+        patch.object(common.tempfile, "mkstemp", side_effect=_tracking_mkstemp),
+        patch.object(common.os, "fdopen", side_effect=lambda fd, mode: _FailingWriter(real_fdopen(fd, mode))),
+    ):
+        cache.save_file(cache_file, owner="avibe-bot/avibe", token_fingerprint="fp1")
+
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened_fds[0])
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert cache_file.read_bytes() == saved_bytes
+
+    # 3. Replace failure: .tmp deleted and no error escapes.
+    with patch.object(common.os, "replace", side_effect=OSError("simulated replace failure")):
+        cache.save_file(cache_file, owner="avibe-bot/avibe", token_fingerprint="fp1")
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert cache_file.read_bytes() == saved_bytes
