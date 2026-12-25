@@ -829,6 +829,10 @@ class _EndQueueHold:
     expiry: asyncio.TimerHandle | None = None
     resumed: asyncio.Task | None = None
 
+    def allows_wait_retirement(self, _row: dict[str, Any]) -> bool:
+        # The off-loop writer may run after a successor creates its own wait.
+        return not self.released.is_set()
+
 
 @dataclass
 class _InFlightAdmission:
@@ -6337,6 +6341,8 @@ class SessionTurnManager:
         context: "MessageContext",
     ) -> DeliveryResult:
         await self._join_session_delivery_admission(request.session_id)
+        if self.end_lost_its_hold(request.session_id):
+            return DeliveryResult(None, None, "refused", reason="stop_failed")
         delivery_id: str | None = None
         successor_id: str | None = None
         interrupt_target_id: str | None = None
@@ -15181,6 +15187,8 @@ class SessionTurnManager:
 
         async def held() -> dict:
             try:
+                if hold.released.is_set():
+                    return {"ok": False, "error": "stop_failed"}
                 return await end()
             finally:
                 hold.tasks.discard(asyncio.current_task())
@@ -15359,6 +15367,8 @@ class SessionTurnManager:
                 free = False
             except Exception:
                 return None  # a failed probe isn't evidence of contention
+            if self.end_lost_its_hold(session_id):
+                return None
             with self._sqlite_engine().connect() as conn:
                 owner = delivery_store.active_turn(conn, session_id)
                 if not owner:
@@ -15464,6 +15474,10 @@ class SessionTurnManager:
         await self._join_session_delivery_admission(session_id)
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
+        # Graph End can outlive its hold. Recheck after waits, before choosing
+        # either the in-memory target or the durable owner below.
+        if self.end_lost_its_hold(session_id):
+            return {"ok": False, "code": "stop_failed", "session_id": session_id}
         # The pinned wait outlives its Turn. Retire it before the exact owner
         # check in _cancel_durable_owner, even if settlement won the race.
         normalized_agent_run_id = (
@@ -15492,6 +15506,10 @@ class SessionTurnManager:
             return result
         canceled_wait = False
         wait_failure = None
+        hold = self._end_queue_holders.get(session_id)
+        matches = _pinned.matches_wait if _pinned else None
+        if matches is None and hold and asyncio.current_task() in hold.tasks:
+            matches = hold.allows_wait_retirement
 
         async def retire_wait() -> bool:
             nonlocal wait_failure
@@ -15500,7 +15518,7 @@ class SessionTurnManager:
 
                 return await self._run_off_loop(partial(
                     quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by=PERSON if person_stop else None,
-                    **({"matches": _pinned.matches_wait} if _pinned else {}),
+                    **({"matches": matches} if matches else {}),
                 ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
@@ -15521,6 +15539,8 @@ class SessionTurnManager:
 
                 live_before = await self._run_off_loop(live_turn)
             canceled_wait = await retire_wait()
+        if self.end_lost_its_hold(session_id):
+            return {"ok": False, "code": "stop_failed", "session_id": session_id}
         try:
             result = await self._cancel_durable_owner(
                 session_id, turn, live_before=live_before, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
