@@ -2408,6 +2408,7 @@ class ClaudeAgent(BaseAgent):
                             pending[0]._claude_rejected_window = (
                                 info if getattr(info, "status", None) == "rejected" else None
                             )
+                            pending[0]._claude_answered_since_rejection = False
                         continue
                     if self.claude_client._is_skip_message(message):
                         continue
@@ -2628,6 +2629,8 @@ class ClaudeAgent(BaseAgent):
 
                         pending_requests = self._pending_requests.get(composite_key) or []
                         pending_request = pending_requests[0] if pending_requests else None
+                        if (assistant_text or toolcalls) and getattr(pending_request, "_claude_rejected_window", None):
+                            pending_request._claude_answered_since_rejection = True
                         self._adopt_pending_turn_token(context, pending_request)
 
                         pending = self._pending_assistant_message.pop(composite_key, None)
@@ -3967,7 +3970,10 @@ class ClaudeAgent(BaseAgent):
         failure_context = getattr(pending_request, "context", context)
         kind = None
         if pending_request is not None:
-            reason, reset = claude_failure_reason(message, getattr(pending_request, "_claude_rejected_window", None))
+            reason, reset = claude_failure_reason(
+                message, getattr(pending_request, "_claude_rejected_window", None),
+                answered=getattr(pending_request, "_claude_answered_since_rejection", False),
+            )
             kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
         await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
         handled_auth = await emit_backend_failure(

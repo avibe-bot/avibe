@@ -73,24 +73,43 @@ def codex_failure_reason(error: Any) -> str | None:
     return "unclassified_error"
 
 
-def claude_failure_reason(message: Any, rejected: Any) -> tuple[str | None, datetime | None]:
-    if rejected is not None:
-        from core.handlers.model_hub.retry import provider_quota_reset
+def _claude_subscription_reset(rejected: Any) -> datetime | None:
+    from core.handlers.model_hub.retry import provider_quota_reset
 
-        reset = None
-        stamp = getattr(rejected, "resets_at", None)
-        if type(stamp) is int and getattr(rejected, "rate_limit_type", None) in (
-            "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "overage",
-        ):
-            try:
-                reset = provider_quota_reset(datetime.fromtimestamp(stamp, timezone.utc), None, datetime.now(timezone.utc))
-            except (OverflowError, OSError, ValueError):
-                pass
-        return "quota_exhausted", reset
+    stamp = getattr(rejected, "resets_at", None)
+    raw = getattr(rejected, "raw", None)
+    if (
+        type(stamp) is not int
+        or getattr(rejected, "rate_limit_type", None) not in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+        or getattr(rejected, "overage_status", None) is not None
+        or getattr(rejected, "is_using_overage", False)
+        or (isinstance(raw, dict) and (raw.get("isUsingOverage") or raw.get("is_using_overage")))
+    ):
+        return None
+    try:
+        return provider_quota_reset(datetime.fromtimestamp(stamp, timezone.utc), None, datetime.now(timezone.utc))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def claude_failure_reason(
+    message: Any, rejected: Any, *, answered: bool = False,
+) -> tuple[str | None, datetime | None]:
+    # A window can be rejected while paid overage continues the Turn. A
+    # different terminal error is not evidence that quota ended that work.
     error = getattr(message, "error", None)
-    if isinstance(error, str) and error:
-        return {"rate_limit": "rate_limited", "server_error": "server_error"}.get(error, "unclassified_error"), None
     status = getattr(message, "api_error_status", None)
-    if status is not None:
-        return _status_reason(status), None
-    return ("unclassified_error" if error else None), None
+    if error and error != "rate_limit":
+        return ("server_error" if error == "server_error" else "unclassified_error"), None
+    status_reason = _status_reason(status) if status is not None else None
+    if status_reason is not None and status_reason != "rate_limited":
+        return status_reason, None
+    rate_limited = error == "rate_limit" or status_reason == "rate_limited"
+    if not rate_limited and (
+        getattr(message, "terminal_reason", None) not in (None, "", "completed")
+        or getattr(message, "subtype", None) not in (None, "", "success", "error", "failed")
+    ):
+        return "unclassified_error", None
+    if rejected is not None and (rate_limited or not answered):
+        return "quota_exhausted", _claude_subscription_reset(rejected)
+    return ("rate_limited" if rate_limited else None), None

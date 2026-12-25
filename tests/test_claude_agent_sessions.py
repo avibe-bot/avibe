@@ -4718,19 +4718,31 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         from modules.agents.native_failure import native_failure_for_context
 
         stamp = int(datetime.now(timezone.utc).timestamp()) + 3600
-        for status, error, code, reset, succeeds, reason in (
-            ("rejected", "rate_limit", 429, stamp, False, "quota_exhausted"),
-            ("rejected", None, None, -1, False, "quota_exhausted"),
-            ("rejected", None, None, 10**30, False, "quota_exhausted"),
-            ("rejected", None, None, stamp, True, None),
-            ("allowed_warning", None, None, stamp, True, None),
-            ("allowed_warning", "rate_limit", None, stamp, False, "rate_limited"),
-            ("allowed", None, 429, None, False, "rate_limited"),
-            ("allowed", None, 503, None, False, "server_error"),
-            ("allowed", "server_error", None, None, False, "server_error"),
-            ("allowed", "billing_error", None, None, False, "unclassified_error"),
+        for status, error, code, reset, succeeds, reason, between in (
+            ("rejected", "rate_limit", 429, stamp, False, "quota_exhausted", None),
+            ("rejected", None, 429, stamp, False, "quota_exhausted", "answer"),
+            ("rejected", None, None, stamp, False, "quota_exhausted", None),
+            ("rejected", None, None, stamp, False, None, "answer"),
+            ("rejected", "server_error", None, stamp, False, "server_error", "answer"),
+            ("rejected", "authentication_failed", None, stamp, False, "unclassified_error", "answer"),
+            ("rejected", "invalid_request", None, stamp, False, "unclassified_error", "answer"),
+            ("rejected", "billing_error", None, stamp, False, "unclassified_error", None),
+            ("rejected", None, 503, stamp, False, "server_error", "answer"),
+            ("rejected", None, 400, stamp, False, "unclassified_error", "answer"),
+            ("rejected", None, 503, stamp, False, "server_error", None),
+            ("rejected", None, 429, stamp, False, "rate_limited", "allowed"),
+            ("rejected", "rate_limit", None, stamp, False, "rate_limited", "allowed_warning"),
+            ("rejected", None, None, -1, False, "quota_exhausted", None),
+            ("rejected", None, None, 10**30, False, "quota_exhausted", None),
+            ("rejected", None, None, stamp, True, None, None),
+            ("allowed_warning", None, None, stamp, True, None, None),
+            ("allowed_warning", "rate_limit", None, stamp, False, "rate_limited", None),
+            ("allowed", None, 429, None, False, "rate_limited", None),
+            ("allowed", None, 503, None, False, "server_error", None),
+            ("allowed", "server_error", None, None, False, "server_error", None),
+            ("allowed", "billing_error", None, None, False, "unclassified_error", None),
         ):
-            with self.subTest(status=status, error=error, code=code, reset=reset, succeeds=succeeds):
+            with self.subTest(status=status, error=error, code=code, reset=reset, succeeds=succeeds, between=between):
                 controller = _StubController()
                 controller._get_session_key = lambda context: "avibe::project::p1"
                 controller.emit_agent_message = AsyncMock()
@@ -4752,6 +4764,10 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
                 async def frames():
                     info = RateLimitInfo(status=status, rate_limit_type="five_hour", resets_at=reset)
                     yield RateLimitEvent(rate_limit_info=info, uuid="event", session_id="native-session")
+                    if between == "answer":
+                        yield AssistantMessage(content=[TextBlock(text="paid reply")], model="claude")
+                    elif between:
+                        yield RateLimitEvent(rate_limit_info=RateLimitInfo(status=between), uuid="update", session_id="native-session")
                     if error:
                         yield AssistantMessage(content=[TextBlock(text="failed")], model="<synthetic>", error=error)
                     yield type("ResultMessage", (), {
@@ -4774,9 +4790,27 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     [(kind, fact)] = records
                     self.assertEqual(kind, reason)
+                    if reason is None:
+                        self.assertIsNone(fact)
+                        continue
                     self.assertEqual((fact.backend, fact.turn_id, fact.reason), ("claude", "T1", reason))
                     timed = reason == "quota_exhausted" and reset == stamp
                     self.assertEqual(fact.reset_at, datetime.fromtimestamp(stamp, timezone.utc) if timed else None)
+
+    def test_claude_reset_requires_an_unambiguous_subscription_window(self):
+        from claude_agent_sdk.types import RateLimitInfo
+        from modules.agents.native_failure import claude_failure_reason
+
+        stamp = int(datetime.now(timezone.utc).timestamp()) + 3600
+        for window, extra in (
+            ("overage", {}), (None, {}), ("new_window", {}),
+            ("five_hour", {"raw": {"isUsingOverage": True}}),
+            ("five_hour", {"overage_status": "allowed"}),
+            ("seven_day", {"overage_status": "rejected"}),
+        ):
+            with self.subTest(window=window, extra=extra):
+                info = RateLimitInfo(status="rejected", rate_limit_type=window, resets_at=stamp, **extra)
+                self.assertEqual(claude_failure_reason(SimpleNamespace(error="rate_limit"), info), ("quota_exhausted", None))
 
     async def test_result_is_error_fails_without_error_subtype(self):
         controller = _StubController()
