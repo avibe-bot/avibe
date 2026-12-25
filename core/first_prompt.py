@@ -6,14 +6,15 @@ FIRST_TITLE_LIMIT = 40
 
 
 def first_prompt_title(text: str, *, limit: int = FIRST_TITLE_LIMIT) -> str:
-    """Take whole words from already trimmed text, or a prefix if none fits."""
+    """Prefer a word boundary unless it costs more than half the title budget."""
     prefix = text[:max(0, limit)]
     if not prefix or len(text) <= limit:
         return prefix
     if prefix[-1].isspace() or text[limit].isspace():
         return prefix.rstrip()
     words = prefix.rsplit(None, 1)
-    if len(words) == 2:
+    # One early space before an unspaced sentence must not cost most of the title.
+    if len(words) == 2 and len(words[0]) >= limit // 2:
         return words[0]
 
     # Unspaced scripts and long first words: back up over a split emoji or accent.

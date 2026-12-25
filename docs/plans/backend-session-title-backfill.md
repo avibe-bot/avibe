@@ -100,9 +100,10 @@ Implication:
 - Claude should expose a low-confidence derived title from the first user
   message, with source `derived_first_prompt`, not `backend`.
 - Trim and join nonblank lines with a space, dropping the footer after a
-  standalone `---` separator. Keep up to 40 characters, stopping before a
-  partial word. If even the first token is longer, take a bounded prefix
-  (including for unspaced Chinese). Empty input gives no title.
+  standalone `---` separator. Keep up to 40 characters. If the cut falls
+  inside a word, back up to the last space only if at least 20 characters
+  remain. Otherwise keep the prefix, even for a long URL, so one early space
+  cannot discard most of a Chinese title. Empty input gives no title.
 
 ## Data Ownership
 
