@@ -24,6 +24,7 @@ from scripts import smoke_desktop_case_d as case_d  # noqa: E402
 from scripts import smoke_desktop_first_open_attach as base  # noqa: E402
 from scripts import smoke_desktop_rc8_proof as rc8  # noqa: E402
 from scripts import smoke_published_intel_desktop as intel_smoke  # noqa: E402
+from scripts.ipc_row import witness  # noqa: E402
 
 PORT = base.PORT
 UPDATE_STATUS_REL = case_d.APP_SUPPORT_REL / "update-status.json"
@@ -1129,11 +1130,19 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
     ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
     orig = _extract_signed_app(prev_spec, dl_dir, case_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    ipc, extra = None, {}
     try:
+        if os.environ.get("MACOS_GATE_IPC_CONTINUITY") == "true":
+            wheel = base.verified_wheel(prev_spec.tag, prev_spec.package_version, dl_dir, token=token)
+            desktop_env.update(AVAULT_STORE="file", AVAULT_HOME=str(home / "ipc-vault"))
+            ipc = witness.Row(home, desktop_env, prev_spec.package_version)
+            ipc.install(wheel)
         proc = _launch_and_hydrate(orig, desktop_env, case_root, owned_pids, "_predecessor")
         ps_before = evaluate_single_runtime(_ps_case(case_root), orig["slot_prefix"], proc.pid)
         owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
         sentinel = _create_sentinel(avibe_home, prev_spec.tag)
+        if ipc:
+            ipc.start(ps_before["service"], _local_request)
         click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
         deadline, new_pid = time.monotonic() + 360.0, None
         while time.monotonic() < deadline:
@@ -1166,13 +1175,21 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
             raise GateError("updated_workbench_not_hydrated", "product_failure")
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=False)
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
+        if ipc:
+            extra["ipc_continuity"] = {"wheel_sha256": base.sha256_file(wheel), **ipc.finish(ps_after["service"], target_spec.package_version)}
         _kill_quiet(new_pid, 15)
         time.sleep(1.5)
         intel_smoke.stop_bundled_runtime(home, ref["manifest"], desktop_env)
         _wait_zero_case_processes(case_root)
-        return {"case": "b_self_update", "previous_tag": prev_spec.tag, "target_tag": target_spec.tag, "check_action": plan["check_action"], "previous_dmg_sha256": orig["dmg_sha256"], "target_dmg_sha256": ref["dmg_sha256"], "updated_binary_sha256": updated_sha, "runtime_id": ref["runtime_id"], "old_pids_all_gone": True, "rollback_cleanup": cleanup_snap, "sentinel_preserved": sentinel_ok, "click_methods": click_methods, "new_runtime_slots": ps_after["slots"]}
+        return {"case": "b_self_update", "previous_tag": prev_spec.tag, "target_tag": target_spec.tag, "check_action": plan["check_action"], "previous_dmg_sha256": orig["dmg_sha256"], "target_dmg_sha256": ref["dmg_sha256"], "updated_binary_sha256": updated_sha, "runtime_id": ref["runtime_id"], "old_pids_all_gone": True, "rollback_cleanup": cleanup_snap, "sentinel_preserved": sentinel_ok, "click_methods": click_methods, "new_runtime_slots": ps_after["slots"], **extra}
+    except witness.Failure as exc:
+        raise GateError(f"ipc_{exc}", "product_failure") from None
     finally:
-        _cleanup_case(case_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        try:
+            if ipc:
+                ipc.close()
+        finally:
+            _cleanup_case(case_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
 def _write_verdict(evidence_dir: Path, verdict: dict[str, Any]) -> str:
