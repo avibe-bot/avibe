@@ -748,20 +748,25 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <GraphSearchController
-          windowSel={windowSel}
-          projectSel={projectSel}
-          nodesById={nodesById}
-          displayTriggerIds={displayTriggerIds}
-          searchStaleRef={searchStaleRef}
-          onSelect={onSelectResult}
-        />
-        <SegmentedRadio
-          value={mode}
-          onChange={setMode}
-          ariaLabel={t('agents.graph.filters.modeLabel')}
-          options={modeOptions}
-        />
+        {/* What one partner started is what works now, all of it: these would change nothing there. */}
+        {!normalizedFromHandle && (
+          <>
+            <GraphSearchController
+              windowSel={windowSel}
+              projectSel={projectSel}
+              nodesById={nodesById}
+              displayTriggerIds={displayTriggerIds}
+              searchStaleRef={searchStaleRef}
+              onSelect={onSelectResult}
+            />
+            <SegmentedRadio
+              value={mode}
+              onChange={setMode}
+              ariaLabel={t('agents.graph.filters.modeLabel')}
+              options={modeOptions}
+            />
+          </>
+        )}
         <FilterDropdown
           icon={CLOCK_ICON}
           label={t(`agents.graph.window.${windowSel}`)}
@@ -795,10 +800,12 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
           </span>
         ) : null}
         <span className="flex-1" />
-        <label className="inline-flex items-center gap-2 text-[12px] text-muted">
-          {t('agents.graph.filters.showBackground')}
-          <Switch checked={showBackground} onCheckedChange={setShowBackground} label={t('agents.graph.filters.showBackground')} />
-        </label>
+        {!normalizedFromHandle && (
+          <label className="inline-flex items-center gap-2 text-[12px] text-muted">
+            {t('agents.graph.filters.showBackground')}
+            <Switch checked={showBackground} onCheckedChange={setShowBackground} label={t('agents.graph.filters.showBackground')} />
+          </label>
+        )}
         {/* Mobile has no canvas legend, so surface the disabled-trigger toggle here;
             otherwise a transient search-reveal can never be turned off on mobile. Its
             checked state tracks the effective value, so a transient reveal shows as on

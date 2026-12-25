@@ -1419,6 +1419,8 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
 
 
   useLayoutEffect(() => {
+    // Without the partners this page has none of their writes to show: one still out belongs to the page before.
+    if (hidePartners) return undefined;
     const host: PartnerQueueHost = {
       beginMutation: (name: string) => {
         const coordinator = selectedCoordinatorRef.current;
@@ -1435,7 +1437,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
           commitSelected(agent);
         }
       },
-      onError: (error: unknown, seq: number) => {
+      onError: (_name: string, error: unknown, seq: number) => {
         publishMutationError(error, seq);
       },
       onBurstDone: (name: string, shouldReconcile: boolean) => {
@@ -1446,7 +1448,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       },
     };
     return hostPartnerRouteWrites(host);
-  }, [beginResourceError, commitSelected, publishMutationError, reconcileSelected]);
+  }, [beginResourceError, commitSelected, hidePartners, publishMutationError, reconcileSelected]);
 
   const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!selected) return undefined;
@@ -1710,36 +1712,40 @@ export const PartnerAgentDetail: React.FC<{
     if (surfaceActive) void read();
     else invalidateEffortMenus();
   }, [read, surfaceActive]);
-  // The same partner can be changed from its chat, on another device, or by itself.
-  useEffect(
-    () => api.connectWorkbenchEvents({ onConnected: () => { void read(); }, onBotsChanged: () => { void read(); } }),
-    [api, read],
-  );
+  // The same partner can be changed from its chat, on another device, or by itself. While a choice made
+  // here is out, the read waits for it.
+  useEffect(() => {
+    const again = () => { if (!readAfterPartnerRouteWrite(agentName)) void read(); };
+    return api.connectWorkbenchEvents({ onConnected: again, onBotsChanged: again });
+  }, [agentName, api, read]);
 
   const committed = useCallback((next: VibeAgentFull) => {
     seqRef.current += 1;
     setAgent(next);
   }, []);
+  // One page is told about every partner's writes: those of the partner he has just left are not this one's.
   useEffect(() => hostPartnerRouteWrites({
-    beginMutation: () => {
+    beginMutation: (name) => {
+      if (name !== agentName) return 0;
       setError(null);
       return ++seqRef.current;
     },
     onCommitted: (name, next) => { if (name === agentName) committed(next); },
-    onError: (value) => { fail('write', value); },
-    onBurstDone: () => { void read(); },
+    onError: (name, value) => { if (name === agentName) fail('write', value); },
+    onBurstDone: (name) => { if (name === agentName) void read(); },
   }), [agentName, committed, fail, read]);
 
   const onChange = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!agent) return undefined;
     if (isPartnerRoutePatch(agent, null, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
-    seqRef.current += 1;
+    const seq = ++seqRef.current;
     setError(null);
     try {
       const result = await api.updateVibeAgent(agent.name, patch);
       if (!result.ok) throw result;
-      if (result.agent) committed(result.agent);
-      else await read();
+      // Something newer has settled meanwhile: this answer may still hold the model from before it.
+      if (result.agent && seq === seqRef.current) committed(result.agent);
+      else if (!readAfterPartnerRouteWrite(agentName)) await read();
       return result.agent;
     } catch (value) {
       fail('write', value);

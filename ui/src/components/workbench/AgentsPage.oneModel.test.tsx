@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
@@ -633,6 +634,61 @@ describe("a partner's settings beside 智能", () => {
     await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
     expect((await within(panel()).findByRole('alert')).textContent).toContain('not offered');
     await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+  });
+
+  it('leaves what was refused for one partner out of the next one', async () => {
+    let refuse: (reason: unknown) => void = () => {};
+    const agentsRef = { current: [botRow('cso'), botRow('pm', { model: 'claude-sonnet-5-6' })] };
+    const api = makeApi(agentsRef, { updateVibeAgent: vi.fn(() => new Promise((_, reject) => { refuse = reject; })) });
+    const bots = makeBotsState([makeBot('cso'), makeBot('pm')]);
+    function Two() {
+      const [name, setName] = useState('cso');
+      return <><button type="button" onClick={() => setName('pm')}>next partner</button><PartnerAgentDetail key={name} agentName={name} onClose={vi.fn()} /></>;
+    }
+    renderAgents(api, { bots, page: <Two /> });
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('next partner'));
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-sonnet-5-6'));
+    await act(async () => refuse(new Error('not offered')));
+    expect(within(panel()).queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps a model chosen while its instructions were being saved', async () => {
+    let saved: (value: unknown) => void = () => {};
+    const { api, agentsRef } = await open();
+    const before = full(agentsRef.current[0]);
+    const write = api.updateVibeAgent.getMockImplementation()!;
+    api.updateVibeAgent.mockImplementation((name: string, patch: Record<string, unknown>) => (
+      'system_prompt' in patch ? new Promise((resolve) => { saved = resolve; }) : write(name, patch)
+    ));
+    fireEvent.click(within(panel()).getByText('agents.detail.systemPrompt'));
+    const prompt = panel().querySelector('textarea')!;
+    fireEvent.change(prompt, { target: { value: 'Be brief.' } });
+    fireEvent.blur(prompt);
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', expect.objectContaining({ system_prompt: 'Be brief.' })));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra'));
+    // The answer to the instructions was written before the model changed.
+    await act(async () => saved({ ...before, agent: { ...before.agent, system_prompt: 'Be brief.' } }));
+    expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra');
+  });
+
+  it('does not read in the middle of a choice', async () => {
+    let done: () => void = () => {};
+    const { api, agentsRef } = await open();
+    api.updateVibeAgent.mockImplementation(() => new Promise((resolve) => {
+      done = () => { agentsRef.current = [{ ...agentsRef.current[0], model: 'gpt-6-astra' }]; resolve(full(agentsRef.current[0])); };
+    }));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
+    api.getVibeAgent.mockClear();
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
+    expect(api.getVibeAgent).not.toHaveBeenCalled();
+    await act(async () => done());
+    await waitFor(() => expect(api.getVibeAgent).toHaveBeenCalled());
   });
 
   it('is never opened by itself among the Agents it is not listed with', async () => {

@@ -54,9 +54,6 @@ vi.mock('../../../context/ApiContext', async () => {
   return { ...actual, useApi: () => apiRef.current };
 });
 
-const showToast = vi.hoisted(() => vi.fn());
-vi.mock('../../../context/ToastContext', () => ({ useToast: () => ({ showToast }) }));
-
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
   lng: 'zh',
@@ -947,13 +944,45 @@ describe('WaitsPage', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
-  it('says it when a change on a row was refused', async () => {
-    const api = createFakeApi();
-    api.setHarnessTaskEnabled.mockRejectedValue(new Error('refused'));
+  it('sends one change for two quick presses, and keeps each row to its own', async () => {
+    const api = createFakeApi(makeWaitsResult([makeWaitRow({ id: 'task_1' }), makeWaitRow({ id: 'task_2', name: '周报' })]));
+    let paused: (value: unknown) => void = () => {};
+    api.setHarnessTaskEnabled.mockReturnValue(new Promise((resolve) => { paused = resolve; }));
+    let deleted: (value: unknown) => void = () => {};
+    api.deleteHarnessTask.mockReturnValue(new Promise((resolve) => { deleted = resolve; }));
     apiRef.current = api;
     renderWaitsPage();
-    await screen.findByText('每日同步检查');
-    await act(async () => { fireEvent.click(row('task:task_1').getByRole('button', { name: '暂停' })); });
-    expect(showToast).toHaveBeenCalledWith('refused', 'error');
+    await screen.findByText('周报');
+    const pause = row('task:task_1').getByRole('button', { name: '暂停' });
+    act(() => { pause.click(); pause.click(); });
+    expect(api.setHarnessTaskEnabled).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(row('task:task_2').getByRole('button', { name: '删除' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(api.deleteHarnessTask).toHaveBeenCalledExactlyOnceWith('task_2'));
+    // The first one is done; the second is still on its way out.
+    await act(async () => paused({ ok: true }));
+    const held = (id: string) => (row(id).getByRole('button', { name: '删除', hidden: true }) as HTMLButtonElement).disabled;
+    expect(held('task:task_1')).toBe(false);
+    expect(held('task:task_2')).toBe(true);
+    await act(async () => deleted({ ok: true }));
+  });
+
+  it('closes the column when the open one is deleted, and does not go back to one deleted before', async () => {
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1440);
+    const all = [makeWaitRow({ id: 'task_1' }), makeWaitRow({ id: 'task_2', name: '周报' })];
+    const api = createFakeApi(makeWaitsResult(all));
+    apiRef.current = api;
+    renderWaitsPage();
+    await screen.findByText('周报');
+    for (const id of ['task_1', 'task_2']) {
+      fireEvent.click(document.querySelector(`[data-wait-row="task:${id}"]`)!);
+      await waitFor(() => expect(api.getHarnessTask).toHaveBeenLastCalledWith(id, expect.anything()));
+    }
+    api.getHarnessTask.mockClear();
+    fireEvent.click(row('task:task_2').getByRole('button', { name: '删除' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(document.querySelector('[data-wait-open]')).toBeNull());
+    expect(api.getHarnessTask).not.toHaveBeenCalled();
   });
 });

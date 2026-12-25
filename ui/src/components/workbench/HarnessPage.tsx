@@ -31,7 +31,8 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
-import { DEFAULT_TAB, harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
+import { isHarnessRunsRoute } from '../../lib/harnessRoutes';
+import { harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
 import type {
   HarnessDefinitionCounts,
   HarnessDefinitionStatus,
@@ -198,7 +199,6 @@ export const HarnessPage: React.FC = () => {
   // switch must read as read-only instead of silently reverting.
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
-  const [tab, setTab] = useState<TabKey>(DEFAULT_TAB);
   const [tasks, setTasks] = useState<HarnessTask[]>([]);
   const [watches, setWatches] = useState<HarnessWatch[]>([]);
   const [runs, setRuns] = useState<HarnessRun[]>([]);
@@ -251,6 +251,9 @@ export const HarnessPage: React.FC = () => {
   // specific run. One-way URL -> state, keyed per-param so a user's tab click
   // (which doesn't touch the URL) is never clobbered by a re-sync.
   const [searchParams, setSearchParams] = useSearchParams();
+  // `?run=` alone names a run too, and is the Runs list with that run open.
+  const tabInAddress: TabKey = isHarnessRunsRoute(searchParams) ? 'runs' : harnessTabFromParam(searchParams.get('tab'));
+  const [tab, setTab] = useState<TabKey>(tabInAddress);
   const [sessionFilter, setSessionFilter] = useState<string | undefined>(undefined);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   const [bannerEnabled, setBannerEnabled] = useState(true);
@@ -261,13 +264,12 @@ export const HarnessPage: React.FC = () => {
     return () => window.clearTimeout(timeout);
   }, [search]);
 
-  const tabParam = searchParams.get('tab');
   const sessionParam = searchParams.get('session');
   const runParam = searchParams.get('run');
   const definitionParam = searchParams.get('definition');
   useEffect(() => {
-    setTab(harnessTabFromParam(tabParam));
-  }, [tabParam]);
+    setTab(tabInAddress);
+  }, [tabInAddress]);
   // ?definition=<id> — a run row's trigger chip pointing back at the task/watch
   // that produced it. Seeding the search box (rather than a hidden filter) keeps
   // the narrowing visible and removable; the definition search already matches
@@ -793,7 +795,7 @@ export const HarnessPage: React.FC = () => {
               onClick={() => {
                 setTab(key);
                 setSelection(null);
-                if (key !== 'runs' && searchParams.get('tab') === 'runs') {
+                if (key !== 'runs' && tabInAddress === 'runs') {
                   setSearchParams(
                     (prev) => {
                       const next = new URLSearchParams(prev);

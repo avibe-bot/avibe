@@ -49,8 +49,8 @@ export interface WaitsPageViewProps {
   /** Pause or go on, and delete, on the row itself; absent for a reader who may not. */
   onRowPause?: (row: WaitRowViewModel) => void;
   onRowDelete?: (row: WaitRowViewModel) => void;
-  /** The row (`task:<id>`) whose change is out. */
-  pendingKey?: string | null;
+  /** The rows (`task:<id>`) whose change is out. */
+  pendingKeys?: ReadonlySet<string>;
   /** Opened detail element (rendered on the right on desktop, full screen on phone). */
   detail?: ReactNode;
   /** Create button action (omitted if viewer cannot create). */
@@ -114,7 +114,7 @@ export function WaitsPageView({
   onSelect,
   onRowPause,
   onRowDelete,
-  pendingKey = null,
+  pendingKeys,
   detail = null,
   onOpenCreate,
   runsTo = '/harness?tab=runs',
@@ -273,7 +273,7 @@ export function WaitsPageView({
                 actions={onRowDelete ? (
                   <HarnessRowActions
                     enabled={row.pauseAction !== 'resume'}
-                    pending={pendingKey === row.key}
+                    pending={pendingKeys?.has(row.key) ?? false}
                     onToggle={row.pauseAction && onRowPause ? () => onRowPause(row) : undefined}
                     onDelete={() => onRowDelete(row)}
                   />
