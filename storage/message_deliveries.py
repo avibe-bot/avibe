@@ -4352,7 +4352,8 @@ def topic_only(conn, turn_id, *, read=False):
         ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
     # Callers have established a topic start. Before acceptance, including
     # start failure and recovery, no shared input has opened this Turn.
-    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
+    # Read to the end: a short-circuited result can pin a WAL snapshot even after pool check-in.
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids).all())
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

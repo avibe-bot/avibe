@@ -156,6 +156,11 @@ HARNESS_SOURCE_FIELDS = (
     "no_reply",
     "suppress_report_hint",
     "im_origin",
+    "message_number",
+    "answers",
+    "message_sender",
+    "failed_message_number",
+    "failed_message_target",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -223,7 +228,7 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     return " ".join(fields)
 
 
-def harness_source(spec: Mapping[str, Any], *, wake: Mapping[str, Any] | None = None) -> str:
+def harness_source(spec: Mapping[str, Any]) -> str:
     """The label of the ``[Harness: ...]`` line for an input no person typed.
 
     Read from the dispatch provenance the scheduler writes (``task_trigger_kind`` and the
@@ -272,19 +277,30 @@ def harness_source(spec: Mapping[str, Any], *, wake: Mapping[str, Any] | None = 
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
         # A run that asked for no callback still tells its sender when it did not complete.
-        parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
-        parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
+        failed = spec.get("failed_message_number")
+        if type(failed) is int and failed > 0:
+            target = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
+            parts = ["your message", str(failed), f"to {target}" if target else "", "did not complete"]
+        else:
+            parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
+            parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
     elif trigger == "agent_run" and source_kind == "callback":
         # A terminal callback's actor is ``<run>:terminal:<status>``; the run is the parent.
         parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
         parts = ["callback of run", parent, origin]
+    elif trigger == "agent_run" and source_kind in {"agent", "cli"} and type(number := spec.get("message_number")) is int and number > 0:
+        if source_kind == "cli":
+            return f"message {number} from the CLI"
+        sender = _token(spec.get("message_sender")) or (bot.group(1) if bot else session)
+        if not sender:
+            return f"message {number}"
+        answers = spec.get("answers")
+        reply = f", answers your {answers}" if type(answers) is int and answers > 0 else ""
+        return f"message from {sender}/{number}{reply}"
     elif trigger == "agent_run":
         parts = ["agent run", run_id, origin or ("from the CLI" if source_kind == "cli" else "")]
     else:
         parts = [trigger or "background input", run_id, origin]
-    if wake:
-        parts.extend([f"room=avibe::channel::{wake['wake_topic_id']}",
-                      _TOPIC_FIELDS.format(title=im_name(wake.get('wake_topic_title')))])
     return " ".join(part for part in parts if part)
 
 

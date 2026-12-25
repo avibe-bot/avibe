@@ -8836,6 +8836,9 @@ def test_agent_run_callbacks_only_terminal_status_after_partial_output(
     assert [run["message"] for run in callback_runs] == [expected_message]
     assert callback_runs[0]["source_actor"] == f"{request.id}:notice:{terminal_status}"
     assert callback_runs[0]["metadata"]["source_session_id"] == "target-session"
+    assert callback_runs[0]["metadata"]["failed_message_number"] == original["metadata"]["message_number"]
+    assert callback_runs[0]["metadata"]["failed_message_target"] == "target-session"
+    assert "message_number" not in callback_runs[0]["metadata"]
     assert original["callback_run_id"] == callback_runs[0]["id"]
 
 
