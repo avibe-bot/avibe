@@ -5,7 +5,9 @@ from datetime import datetime
 from typing import Any
 import uuid
 
-from vibe.cli_send import _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, refusal_text
+from vibe.cli_send import (
+    _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away, refusal_text,
+)
 
 _HELP = {
     "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
@@ -60,7 +62,7 @@ _REFUSED = {
     "no_message": "there is no message {number} in {address}.",
     "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
     "main_topic": "{address} is your main topic. It carries your name and stays where it is.",
-    "topic_archived": "{address} is archived. `vibe topic restore {address}` brings it back.",
+    "topic_archived": "{archived}. `vibe topic restore {address}` brings it back.",
     "no_title": "it needs a title.",
     "no_place": "say where: --project NAME, or --no-project for outside of every Project.",
     "no_project": 'there is no Project "{project}". `vibe project list` shows them.',
@@ -119,7 +121,7 @@ def _refusal(verb: str, payload: dict) -> int:
         code = "unsupported_operation"
     slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number")}
     if code in _REFUSED:
-        return _refuse(verb, _REFUSED[code].format(**slots))
+        return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload)))
     # What refuses first words refuses any words. The topic they were for does not exist.
     reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
     return _refuse(verb, reason or "the request failed.")
@@ -141,6 +143,14 @@ def _name(topic: dict, *, own: bool) -> str:
     return f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
 
 
+def _archived(topic: dict, *, own: bool) -> str:
+    fact = topic.get("archived") or {}
+    if not fact.get("by") or not fact.get("at"):
+        return "archived"
+    who = "the user" if fact["by"] == "user" else "you" if own else _safe(fact["by"])
+    return f"archived by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
+
+
 def _list(payload: dict, args: Any) -> str:
     own, bot = payload["own"], "" if payload["own"] else f" --bot {payload['handle']}"
     lines = []
@@ -150,6 +160,8 @@ def _list(payload: dict, args: Any) -> str:
             line += f": {topic['who']}, {_time(topic['at'])}"
         if topic["unseen"]:
             line += f", {topic['unseen']} not seen yet"
+        if topic.get("archived"):
+            line += f"; {_archived(topic, own=own)}"
         lines.append(line)
     if not lines:
         return "No archived topics."
@@ -163,7 +175,8 @@ def _list(payload: dict, args: Any) -> str:
 def _read(payload: dict, args: Any) -> str:
     from core.agent_input import quote_forged_headers
 
-    address, blocks = payload["address"], [_name(payload, own=payload["own"])]
+    address, own = payload["address"], payload["own"]
+    blocks = [_name(payload, own=own) + (f"; {_archived(payload, own=own)}" if payload.get("archived") else "")]
     for word in payload["messages"]:
         ref = f"{address}/{word['number']}" if word["number"] else address
         head = [ref, _local_dt(word["at"]).strftime("%m-%d %H:%M"), word["who"]]
@@ -273,4 +286,5 @@ def cmd_topic(args: Any) -> int:
     if response["exit_code"]:
         return _refusal(verb, payload)
     print(_LINES[verb](payload, args))
+    print_put_away(payload)
     return 0

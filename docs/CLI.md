@@ -1296,7 +1296,8 @@ vibe topic restore topk7m2x9qf4c
   of every Project and is the owner's alone; in a Project that other people can
   read, they read the topic too, and the answer says so.
 - `archive` takes a topic out of the list and keeps its messages; `restore`
-  brings it back.
+  brings it back. A Bot that writes to an archived topic, or links to one in a
+  message, is told who archived it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
 
 ### `vibe inbox`

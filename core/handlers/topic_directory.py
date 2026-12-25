@@ -107,7 +107,8 @@ def _facts(conn, session) -> dict:
     project = conn.scalar(select(func.coalesce(scopes.c.display_name, scopes.c.native_id)).where(
         scopes.c.id == session['scope_id'])) if session['scope_id'] else None
     return {'address': session['id'], 'title': session['title'], 'project': project,
-            'title_by': (session['metadata'] or {}).get('title_source')}
+            'title_by': (session['metadata'] or {}).get('title_source'),
+            'archived': next(iter(topic_list.put_away(conn, [session['id']])), None)}
 
 
 def _words(conn, caller, room, **window) -> list[dict]:
@@ -230,7 +231,7 @@ def _rename(engine, caller, args, invocation) -> dict:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
-        _active(session)
+        _active(conn, session)
         before = _facts(conn, session)
         if title != before['title'] or before['title_by'] not in sessions.DELIBERATE_TITLE_SOURCES:
             session = sessions.update_session(conn, session['id'], title=title, title_source='agent',
@@ -246,7 +247,7 @@ def _move(engine, caller, args, invocation) -> dict:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
-        _active(session)
+        _active(conn, session)
         project = _project(conn, caller, args.project)
         try:
             _, event = topic_list.move(conn, caller.authority, session['id'], {
@@ -258,9 +259,9 @@ def _move(engine, caller, args, invocation) -> dict:
     return {'address': session['id'], 'title': session['title'], **_placed(project)}
 
 
-def _active(session) -> None:
+def _active(conn, session) -> None:
     if session['status'] != 'active':
-        raise TopicRefused('topic_archived', address=session['id'])
+        raise TopicRefused('topic_archived', **topic_list.put_away(conn, [session['id']])[0])
 
 
 def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
@@ -272,7 +273,8 @@ def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
             conn, platform='avibe', topics=True, session_ids=[session['id']]).get(session['id'], 0) if archived else 0
         try:
             if (session['status'] == 'archived') != archived:
-                sessions.set_partner_topic_archived(conn, session['id'], archived, authorization_context=caller.authority)
+                sessions.set_partner_topic_archived(
+                    conn, session['id'], archived, authorization_context=caller.authority, by_partner=True)
         except sessions.RestoreError:
             raise TopicRefused('project_archived', address=session['id'], project=facts['project']) from None
     _publish_event('session.activity', {
