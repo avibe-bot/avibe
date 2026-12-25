@@ -1771,7 +1771,10 @@ def test_release_notes_fallback_through_collect_generate_and_stage_1_markers(tmp
     assert override is not None and override.line() == unverified_line
 
 
-@pytest.mark.parametrize("workflow_name", ["release_ai.yml", "desktop-release.yml", "publish.yml", "release-mirror.yml"])
+@pytest.mark.parametrize(
+    "workflow_name",
+    ["release_ai.yml", "desktop-release.yml", "publish.yml", "release-mirror.yml", "android-release.yml"],
+)
 def test_release_workflows_never_interpolate_dispatch_inputs_or_tags_into_shell_run(workflow_name):
     workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8"))
     for job_name, job in workflow["jobs"].items():
