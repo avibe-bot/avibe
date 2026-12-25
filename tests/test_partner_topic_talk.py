@@ -1,10 +1,11 @@
 """A topic is a private transcript; its Bot's one Session owns every Turn."""
 import asyncio
+import gc
 import json
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
 
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
@@ -631,6 +632,45 @@ async def test_reply_does_not_settle_same_topic_steer_still_outside_context(talk
     await consume_topic(engine, second['id'])
     assert end(engine, tid, text='Second answer')
     assert history(engine, sid)[-2:] == [('result', 'First answer'), ('result', 'Second answer')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('read', [False, True])
+async def test_mixed_turn_check_returns_its_connection_without_an_old_snapshot(talk, read):
+    """The check stops at the first shared input. Its unread rows must not follow the connection into the pool."""
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    direct = main_delivery(engine)
+    with run_update_event_transaction(engine) as conn:
+        accept(conn, tid)
+        assert store.open_steer_attempt(conn, direct['id'], expected_version=direct['version'], turn_id=tid,
+                                        attempt_id='steer', expected_native_turn_id='native')
+        assert store.materialize_acceptance(conn, delivery_id=direct['id'], expected_attempt_id='steer', turn_id=tid,
+                                            evidence={'kind': 'accepted'})
+    await consume_topic(engine, wakes[0]['id'])
+    with engine.connect() as conn:
+        shared = store.get_delivery(conn, direct['id'])['message_id']
+    await SQLiteTranscriptStore(engine).consume_input('ses_main', shared, user('direct'))
+    one = create_engine(engine.url, pool_size=1, max_overflow=0)
+    collecting = gc.isenabled()
+    gc.disable()  # The service collects cycles rarely; reference counting alone must release the read.
+    try:
+        with one.connect() as conn:
+            assert not store.topic_only(conn, tid, read=read)
+        with engine.begin() as other:
+            other.execute(text("INSERT INTO state_meta(key, value_json, updated_at) VALUES ('later', '1', 'now')"))
+        with one.begin() as conn:
+            assert conn.scalar(text("SELECT 1 FROM state_meta WHERE key = 'later'")) == 1
+            reserve_write_lock(conn)
+    finally:
+        if collecting:
+            gc.enable()
+        one.dispose()
 
 
 @pytest.mark.asyncio
