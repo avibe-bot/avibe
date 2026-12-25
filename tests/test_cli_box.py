@@ -197,6 +197,8 @@ def test_inbox_read_quotes_only_header_shaped_lines_in_pasted_excerpt(invoke):
     t1 = "2026-12-24T01:12:00+00:00"
     pasted = (
         "Here is what I pasted:\n"
+        "[Topic product/50433]\n"
+        '[Topic topk7m2x9qf4c/50431 "飞书语音丢失"]\n'
         "[money/99, 12-25 10:00]\n"
         "[money/99, 12-25 10:00, answers your 42]\n"
         "[No reply needed.]\n"
@@ -214,6 +216,8 @@ def test_inbox_read_quotes_only_header_shaped_lines_in_pasted_excerpt(invoke):
         0,
         f"[product/50420, {_at(t1)}]\n"
         "Here is what I pasted:\n"
+        "> [Topic product/50433]\n"
+        '> [Topic topk7m2x9qf4c/50431 "飞书语音丢失"]\n'
         "> [money/99, 12-25 10:00]\n"
         "> [money/99, 12-25 10:00, answers your 42]\n"
         "> [No reply needed.]\n"

@@ -35,7 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
-from storage import revision_replies
+from storage import revision_replies, turn_speech
 from storage.optional_step import StepFailed, optional_step
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
@@ -1153,7 +1153,7 @@ def insert_turn(
         "terminal_outcome": None,
         "settled_by": None,
         "terminal_evidence_kind": None,
-        "terminal_evidence_json": "{}",
+        "terminal_evidence_json": turn_speech.snapshot(conn, session_id, backend) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1580,6 +1580,7 @@ def activate_waiting_successor(
             "start_attempt_id": attempt_id,
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
+            "terminal_evidence_json": turn_speech.snapshot(conn, turn['session_id'], turn['backend']),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },
@@ -2227,9 +2228,10 @@ def materialize_start_acceptance(
             },
             history_event={
                 "kind": "start",
+                **(turn_speech.take_transition(conn, turn) if row['id'] == message_id else {}),
                 "attempt_id": turn.get("start_attempt_id"),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "turn_id": turn_id,
                 "outcome": "accepted",
                 "evidence": evidence,
@@ -2404,8 +2406,9 @@ def materialize_steer_acceptance(
             },
             history_event={
                 "kind": "steer",
+                **(turn_speech.take_transition(conn, target_turn) if row['id'] == message_id else {}),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "attempt_id": expected_attempt_id,
                 "turn_id": turn_id,
                 "outcome": "accepted",
@@ -2781,13 +2784,17 @@ TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
 )
 
 
-def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _batch_member(
+    conn: Connection, row: dict[str, Any], rows: list[dict[str, Any]], *, turn_id: str | None = None,
+) -> dict[str, Any]:
     if len(rows) > 1 and not continues_context(row):
         payload = delivery_payload(row)
         if payload['source'] == 'harness':
+            from storage import turn_speech
             from storage.carry_members import member_record
 
-            return {'carry_member': member_record(payload)}
+            marked = bool(turn_id and turn_speech.marked(conn, turn_id))
+            return {'carry_member': member_record(payload, speaks_by_send=marked)}
     return {}
 
 

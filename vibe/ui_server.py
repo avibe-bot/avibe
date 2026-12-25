@@ -16820,6 +16820,12 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         data = dict(envelope["data"])
         changed = False
+        if data.get('type') in ('harness', 'annotation') and context is not None and not getattr(context, 'is_instance_owner', False):
+            from storage.messages_service import project_triggers
+
+            with _projects_engine().connect() as conn:
+                if project_triggers(conn, [data], context):
+                    return json.dumps({'type': event_type, 'data': data}, separators=(',', ':'))
         if 'revision' in data or 'withdrawn' in data:
             from storage import revision_display
             with _projects_engine().connect() as conn:

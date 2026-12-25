@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timezone
+import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Mapping
 import unicodedata
+import uuid
 
 _HELP = """usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
@@ -27,6 +29,40 @@ _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
 #: Single shared confirmation echo for every ``vibe send`` (Session and partner room alike).
 SENT_ECHO = "Sent as {address}/{number}{answering}."
 
+#: Room refusal sentences (Piece A / ``speaks_by_send``); every word lives in one catalog.
+ROOM_REFUSALS = {
+    "room_not_found": "there is no topic {address}.",
+    "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
+    "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
+    "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
+    "room_stopped": "this Turn was stopped.",
+    "room_archived": "topic {address} is archived.",
+    "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
+    "room_too_long": "the message is too long; the limit is {limit} characters.",
+    "room_too_long_generic": "the message is too long.",
+    "room_silent": "a message cannot contain <silent>. To say nothing, send nothing.",
+    "room_secret_request": "{address} cannot show a request for a secret. Ask for it in {handle}, or with `vibe vault request`.",
+    "room_secret_request_generic": "{address} cannot show a request for a secret. Ask for it with `vibe vault request`.",
+    "room_when": "--when is for messages to Sessions. Send to {address} without it.",
+    "room_file_unavailable": "{file} was not found or could not be read.",
+    "room_file_other": "{file} cannot be attached ({reason}).",
+    "room_unavailable": "the message could not be saved. Try again.",
+    "room_old_service": "the running Avibe service does not know this way of speaking yet. It will after its next restart; do not restart it for this.",
+}
+#: Refusal codes that rest strictly on the message words/flags themselves (safe to report after an unclear first try).
+_CONTENT_REFUSAL_CODES = frozenset({
+    "room_too_long",
+    "room_silent",
+    "room_secret_request",
+    "room_when",
+    "room_wrong_answer",
+    "empty_message",
+})
+ROOM_UNCERTAIN = (
+    "Not certain: no clear answer came from the service. "
+    "These words may already stand in {address}; if you send them again, they may stand there twice."
+)
+
 
 def format_sent_echo(address: str, number: int, *, answers: int | None = None) -> str:
     """Format the ``vibe send`` confirmation line (with optional answered message number)."""
@@ -39,7 +75,7 @@ def add_send_parser(subparsers: Any) -> None:
                                    usage=_HELP.splitlines()[0].removeprefix("usage: "), exact_help=_HELP,
                                    plain_error=_PARSE_ERROR, allow_abbrev=False)
     parser.add_argument("address")
-    parser.add_argument("extra", nargs="*")
+    parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
@@ -65,14 +101,74 @@ def _error(line: str) -> int:
     return 1
 
 
-def refusal_text(
-    code: str, name: str, number: str | int | None, error: str = "", bots: Any = None, *, later: bool = False,
+def _room_refusal_text(
+    code: str, name: str, number: str | int | None, payload: Mapping[str, Any] | None,
 ) -> str | None:
-    if later and (
+    data = payload if isinstance(payload, Mapping) else {}
+    addr = str(data.get("address") or name or "").strip()
+    handle = str(data.get("handle") or "").strip()
+    if code == "room_not_found":
+        return ROOM_REFUSALS["room_not_found"].format(address=addr)
+    if code == "room_no_live_turn":
+        if handle:
+            return ROOM_REFUSALS["room_no_live_turn"].format(handle=handle)
+        return ROOM_REFUSALS["room_no_live_turn_generic"]
+    if code == "room_background":
+        return ROOM_REFUSALS["room_background"].format(address=handle or addr)
+    if code == "room_stopped":
+        return ROOM_REFUSALS["room_stopped"]
+    if code == "room_archived":
+        return ROOM_REFUSALS["room_archived"].format(address=addr)
+    if code == "room_wrong_answer":
+        ref = data.get("number")
+        if ref is None:
+            ref = number
+        if ref is not None and addr:
+            return ROOM_REFUSALS["room_wrong_answer"].format(number=ref, address=addr)
+    if code == "room_too_long":
+        limit = data.get("limit")
+        if type(limit) is int and limit > 0:
+            return ROOM_REFUSALS["room_too_long"].format(limit=limit)
+        return ROOM_REFUSALS["room_too_long_generic"]
+    if code == "room_silent":
+        return ROOM_REFUSALS["room_silent"]
+    if code == "room_secret_request":
+        if handle:
+            return ROOM_REFUSALS["room_secret_request"].format(address=addr, handle=handle)
+        return ROOM_REFUSALS["room_secret_request_generic"].format(address=addr)
+    if code == "room_when":
+        return ROOM_REFUSALS["room_when"].format(address=addr)
+    if code == "room_file_refused":
+        file_path = str(data.get("file") or "").strip() or "a file"
+        reason = str(data.get("reason") or "").strip()
+        if reason in {"unavailable", "not_registered"}:
+            return ROOM_REFUSALS["room_file_unavailable"].format(file=file_path)
+        return ROOM_REFUSALS["room_file_other"].format(file=file_path, reason=reason or "refused")
+    if code == "room_unavailable":
+        return ROOM_REFUSALS["room_unavailable"]
+    return None
+
+
+def refusal_text(
+    code: str,
+    name: str,
+    number: str | int | None,
+    error: str = "",
+    bots: Any = None,
+    *,
+    later: bool = False,
+    payload: Mapping[str, Any] | None = None,
+    speech_call: bool = False,
+) -> str | None:
+    if later and not speech_call and (
         code == "unsupported_operation"
         or (code == "invalid_control_request" and error == "Invalid Agent Run arguments")
     ):
         return "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."
+    if speech_call and code == "invalid_control_request" and error == "Invalid Agent Run arguments":
+        return ROOM_REFUSALS["room_old_service"]
+    if (room_msg := _room_refusal_text(code, name, number, payload)) is not None:
+        return room_msg
     handles = [b for b in bots if isinstance(b, str) and b] if isinstance(bots, list) else []
     unknown = (
         f'there is no Bot or Session "{name}" here. The Bots are {", ".join(handles)}; a Session goes by its id.'
@@ -100,9 +196,19 @@ def refusal_text(
 
 
 def _refusal(
-    code: str, name: str, number: str | int | None, error: str = "", bots: Any = None, *, later: bool = False,
+    code: str,
+    name: str,
+    number: str | int | None,
+    error: str = "",
+    bots: Any = None,
+    *,
+    later: bool = False,
+    payload: Mapping[str, Any] | None = None,
+    speech_call: bool = False,
 ) -> int | None:
-    msg = refusal_text(code, name, number, error, bots, later=later)
+    msg = refusal_text(
+        code, name, number, error, bots, later=later, payload=payload, speech_call=speech_call,
+    )
     return _error(f"Not sent: {msg}") if msg is not None else None
 
 
@@ -112,10 +218,26 @@ def _has_caller() -> bool:
     return caller_context_from_env() is not None
 
 
-def _uncertain(*, later: bool = False) -> int:
+def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
+    if room_address:
+        return _error(ROOM_UNCERTAIN.format(address=room_address))
     word = "kept" if later else "sent"
     tail = " `vibe outbox --all` shows it if so." if _has_caller() else ""
     return _error(f"Not certain: no clear answer came from the service, so this may have been {word}.{tail}")
+
+
+def _is_own_room_target(target_name: str, speech_call: str) -> bool:
+    if not speech_call or not target_name:
+        return False
+    from core.bots import bot_handle_for_session_id
+    from core.caller_context import caller_context_from_env
+    from storage.agent_session_rows import is_partner_topic
+
+    if is_partner_topic(target_name):
+        return True
+    caller = caller_context_from_env()
+    own_handle = bot_handle_for_session_id(caller.session_id) if caller is not None else None
+    return bool(own_handle and target_name == own_handle)
 
 
 def _read_text(text_file: str | None) -> str | int:
@@ -162,38 +284,92 @@ def cmd_send(args: argparse.Namespace) -> int:
     from core.send_address import AddressError, SendAddress, parse_address
     from vibe import internal_client
 
+    speech_call = os.environ.get("AVIBE_SPEECH_CALL", "")
+    raw_suffix: str | None = None
     try:
         address = parse_address(args.address)
     except AddressError as exc:
-        if exc.code != "unknown_address":
+        # Inside a partner's live Turn (AVIBE_SPEECH_CALL), let the server's
+        # core/send_address.py parse partner topics (top...) and old msg_... ids;
+        # still refuse obvious foreign IM/mail addresses locally.
+        raw_name, _, suffix = args.address.strip().partition("/")
+        if speech_call and (
+            (exc.code == "foreign_address" and "::" not in raw_name and "@" not in raw_name)
+            or exc.code == "wrong_answer"
+        ):
+            address = SendAddress(raw_name)
+            raw_suffix = suffix or None
+        elif exc.code != "unknown_address":
             return _refusal(exc.code, exc.name, exc.suffix, "")
-        address = SendAddress(exc.name)
+        else:
+            address = SendAddress(exc.name)
     if args.extra:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
     if isinstance(message := _read_text(args.text_file), int):
         return message
     later = args.when == "later"
-    arguments = {"address": args.address, "message": message, "no_reply": args.no_reply,
-                 **({"later": True} if later else {"queue": args.when == "next"})}
-    request = new_request("message.send", arguments)
-    try:
-        response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
-    except internal_client.InternalServerUnavailable:
-        return _error("Not sent: the Avibe service is not running.")
-    except internal_client.InternalServerTimeout:
-        return _uncertain(later=later)
+    arguments: dict[str, Any] = {
+        "address": args.address,
+        "message": message,
+        "no_reply": args.no_reply,
+        **({"later": True} if later else {"queue": args.when == "next"}),
+    }
+    if speech_call:
+        arguments["operation_key"] = uuid.uuid4().hex
+        arguments["speech_call"] = speech_call
+    room_target = address.name if _is_own_room_target(address.name, speech_call) else None
+    attempts = 2 if room_target else 1
+    response = None
+    for attempt in range(attempts):
+        request = new_request("message.send", arguments)
+        try:
+            response = internal_client.control_request_sync(
+                request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS,
+            )
+        except internal_client.InternalServerUnavailable:
+            if attempt > 0:
+                return _uncertain(later=later, room_address=room_target)
+            return _error("Not sent: the Avibe service is not running.")
+        except internal_client.InternalServerTimeout:
+            if attempt + 1 < attempts:
+                continue
+            return _uncertain(later=later, room_address=room_target)
+        if response["execution"] == "execution_unknown":
+            if attempt + 1 < attempts:
+                continue
+            return _uncertain(later=later, room_address=room_target)
+        break
+    assert response is not None
     payload = response["payload"]
-    if response["execution"] == "execution_unknown":
-        return _uncertain(later=later)
     if response["exit_code"]:
-        number = address.answers if address.answers is not None else payload.get("number")
-        rc = _refusal(payload.get("code", ""), address.name, number, payload.get("error", ""), payload.get("bots"), later=later)
-        return _uncertain(later=later) if rc is None else rc
+        code = payload.get("code", "")
+        if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
+            return _uncertain(later=later, room_address=room_target)
+        number: str | int | None = address.answers if address.answers is not None else raw_suffix
+        if number is None:
+            number = payload.get("number")
+        rc = _refusal(
+            code,
+            address.name,
+            number,
+            payload.get("error", ""),
+            payload.get("bots"),
+            later=later,
+            payload=payload,
+            speech_call=bool(speech_call),
+        )
+        return _uncertain(later=later, room_address=room_target) if rc is None else rc
+    if payload.get("kind") == "room":
+        room_addr, room_num = payload.get("address"), payload.get("number")
+        if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
+            return _uncertain(later=later, room_address=room_target)
+        print(format_sent_echo(room_addr, room_num))
+        return 0
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
         payload["run"].get("number") if isinstance(payload.get("run"), dict) else None
     )
     if type(number) is not int or number <= 0:
-        return _uncertain(later=later)
+        return _uncertain(later=later, room_address=room_target)
     answering = f", answering {address.answers}" if address.answers is not None else ""
     print(f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
           if later else format_sent_echo(address.name, number, answers=address.answers))

@@ -587,7 +587,7 @@ class LocalJobHost:
             "response_seq": call.response_seq,
             "tool_call_id": call.tool_call_id,
             "backend": "pipe",
-            "command": command,
+            "command": "" if "AVIBE_SPEECH_CALL" in env else command,
             "cwd": cwd,
             "timeout_s": timeout_s,
             "created_at": _iso(created),
@@ -622,6 +622,8 @@ class LocalJobHost:
         if not _WINDOWS:
             marker += ":" + os.fsencode(job_dir).hex()
         child_env = dict(env)
+        if not child_env.get('AVIBE_SPEECH_CALL'):
+            child_env.pop('AVIBE_SPEECH_CALL', None)
         child_env[PROCESS_IDENTITY_ENV] = marker
         if self._shell.powershell:
             # Python writes a pipe in the ANSI code page otherwise; the bootstrap makes everything else UTF-8. Only
