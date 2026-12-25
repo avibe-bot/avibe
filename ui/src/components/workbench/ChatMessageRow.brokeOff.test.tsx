@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,7 +9,7 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
-import { normalizeSessionInfo } from '../../lib/sessionInfo';
+import { DENIED_INSTANCE_CAPABILITIES, normalizeSessionInfo } from '../../lib/sessionInfo';
 import { MessageRow } from './ChatMessageRow';
 
 const i18n = createInstance();
@@ -19,7 +19,9 @@ void i18n.use(initReactI18next).init({
 
 afterEach(cleanup);
 
-const label = (metadata: Record<string, unknown>, content: Record<string, unknown> = {}) => {
+const member = { remote: true, capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true } };
+
+const draw = (metadata: Record<string, unknown>, content: Record<string, unknown> = {}, owner = true) => {
   const message = {
     id: 'end', scope_id: null, session_id: 'ses_release', platform: 'avibe', author: 'agent', type: 'notify', source: 'agent',
     author_id: null, author_name: null, native_message_id: null, parent_native_message_id: null,
@@ -30,15 +32,16 @@ const label = (metadata: Record<string, unknown>, content: Record<string, unknow
     <I18nextProvider i18n={i18n}>
       <ToastProvider>
         <MemoryRouter>
-          <InstanceAuthorizationProvider session={normalizeSessionInfo({ remote: false })}>
-            <MessageRow message={message} messageFontSize={13} />
+          <InstanceAuthorizationProvider session={normalizeSessionInfo(owner ? { remote: false } : member)}>
+            <MessageRow message={message} messageFontSize={13} onFailureRetry={async () => true} />
           </InstanceAuthorizationProvider>
         </MemoryRouter>
       </ToastProvider>
     </I18nextProvider>,
   );
-  return container.querySelector('[data-message-id="end"] .font-semibold')?.textContent;
+  return container;
 };
+const label = (...args: Parameters<typeof draw>) => draw(...args).querySelector('[data-message-id="end"] .font-semibold')?.textContent;
 const failed = { event: 'backend_failure', backend: 'vibey', failure_id: 'turn:t1', turn_id: 't1' };
 
 describe('the first word of a notice about failed work', () => {
@@ -54,5 +57,30 @@ describe('the first word of a notice about failed work', () => {
     ['no failure', {}, {}],
   ])('stays a notice for %s', (_name, metadata, content) => {
     expect(label(metadata, content)).toBe('通知');
+  });
+});
+
+describe('重试 on work that took a message from a private topic', () => {
+  const button = () => screen.queryByRole('button', { name: '重试' });
+
+  it('stands there for the owner alone', () => {
+    draw({ ...failed, retry_owner_only: true });
+    expect(button()).toBeTruthy();
+    cleanup();
+    draw({ ...failed, retry_owner_only: true }, {}, false);
+    expect(button()).toBeNull();
+    cleanup();
+    // Any other failed work: whoever may write here, as before.
+    draw(failed, {}, false);
+    expect(button()).toBeTruthy();
+  });
+
+  it('is not offered to others in the shape of going on with Vibey either', () => {
+    const next = { ...failed, retry_owner_only: true, failure_next_step: 'continue_on_vibey' };
+    draw(next, {}, false);
+    expect(screen.queryAllByRole('button', { name: /Vibey/ })).toEqual([]);
+    cleanup();
+    draw(next);
+    expect(screen.getAllByRole('button', { name: /Vibey/ })).toHaveLength(1);
   });
 });
