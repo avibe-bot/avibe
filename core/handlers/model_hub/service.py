@@ -1086,8 +1086,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.ask_source_cli: (
             Callable[[BackendName, str], Awaitable[Mapping[str, tuple[str, ...] | None]]] | None
         ) = None
-        self._native_asks: dict[asyncio.Future[Mapping[str, tuple[str, ...] | None]], BackendName] = {}
-        self._native_sign_ins: list[BackendName] = []
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -2105,29 +2103,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """Ask the CLI that runs this Source's turns, under the gate that admits those turns."""
 
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
-        if backend in self._native_sign_ins:
-            raise ModelHubError("discovery_failed", status=502)
-
-        async def listing() -> Mapping[str, tuple[str, ...] | None]:
-            ready = self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source)
-            return await self.ask_source_cli(backend, source.id) if ready else {}
-
-        ask = asyncio.ensure_future(listing())
-        self._native_asks[ask] = backend
-        ask.add_done_callback(self._native_asks.pop)  # Until it has ended, it may hold the lease.
+        listed: Mapping[str, tuple[str, ...] | None] = {}
         try:
-            await asyncio.wait({ask})
-        finally:
-            if not ask.done():
-                ask.cancel()
-                await asyncio.wait({ask})
-        error = None if ask.cancelled() else ask.exception()
-        if error is not None:
+            if self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
+                listed = await self.ask_source_cli(backend, source.id)
+        except Exception as exc:
             # A CLI error may carry account context.
-            logger.info("Native Source %s did not list its models (%s)", source.id, type(error).__name__)
-        if ask.cancelled() or error is not None or not ask.result():
+            logger.info("Native Source %s did not list its models (%s)", source.id, type(exc).__name__)
+        if not listed:
             raise ModelHubError("discovery_failed", status=502)
-        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in ask.result().items()]
+        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in listed.items()]
 
     def _guess_native_models(
         self, source: ModelHubSourceConfig,
@@ -7669,21 +7654,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
+        from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
+
         source = self._source(self.store.load(), source_id)
         if source.supply_channel != "native_cli":
             return await self._reauth_subscription(source_id)
-        # A sign-in goes before a listing, since both need this CLI's credential lease: withdraw the one that runs and
-        # let none start until the sign-in holds the lease. Not under the lock, for a CLI takes a moment to end.
-        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[source.vendor])
-        self._native_sign_ins.append(backend)
+        # The sign-in takes the credential itself, but under the lock, where nothing should wait for a listing's CLI.
         try:
-            if asks := [ask for ask, asked in self._native_asks.items() if asked == backend]:
-                for ask in asks:
-                    ask.cancel()
-                await asyncio.wait(asks)
-            return await self._reauth_subscription(source_id)
-        finally:
-            self._native_sign_ins.remove(backend)
+            async with NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).reserved():
+                return await self._reauth_subscription(source_id)
+        except NativeMigrationBlockedError:
+            raise ModelHubError("migration_native_busy", status=409) from None
 
     async def _reauth_subscription(self, source_id: str) -> dict:
         from core.backend_restart import NativeMigrationBlockedError

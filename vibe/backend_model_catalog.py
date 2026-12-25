@@ -1615,8 +1615,7 @@ def backend_model_snapshot(backend: str, *, schedule_refresh: bool = True, catal
     }
     reasoning_options = {"": _reasoning_option_items(default_efforts)}
     for entry in merged:
-        efforts = entry.get("reasoning_efforts") or default_efforts
-        reasoning_options[entry["id"]] = _reasoning_option_items(efforts)
+        reasoning_options[entry["id"]] = _reasoning_option_items(_suggested_efforts(entry, default_efforts))
 
     if backend_key == "codex" and not catalog_only:
         # Cut over the existing picker and its metadata together. The separate
@@ -1634,7 +1633,7 @@ def backend_model_snapshot(backend: str, *, schedule_refresh: bool = True, catal
             # saved removals; only a positively identified Hub bypasses them.
             identity = inventory_identity("codex", config) if config is not None else None
             public = tuple(
-                PickerModel(entry["id"], entry.get("label"), reasoning_efforts=entry.get("reasoning_efforts") or default_efforts)
+                PickerModel(entry["id"], entry.get("label"), reasoning_efforts=_suggested_efforts(entry, default_efforts))
                 for entry in merged
             )
             menu = read_menu("codex", identity, fallback=public)
@@ -1658,6 +1657,8 @@ def backend_model_snapshot(backend: str, *, schedule_refresh: bool = True, catal
         "models": models,
         "model_labels": model_labels,
         "reasoning_options": reasoning_options,
+        # The options above also suggest what every model of the backend takes, for one that nobody describes.
+        "stated_efforts": {entry["id"]: entry["reasoning_efforts"] for entry in merged if entry["efforts_stated"]},
         "sources": [name for name, entries in sources if entries],
         "source": " + ".join(name for name, entries in sources if entries),
         "live": False,
@@ -1753,10 +1754,7 @@ def backend_builtin_snapshot(
             {
                 "id": entry["id"],
                 "display_name": builtin_display_name(backend_key, entry["id"], entry.get("label")),
-                "reasoning_efforts": list(
-                    entry.get("reasoning_efforts")
-                    or _DEFAULT_REASONING_EFFORTS[backend_key]
-                ),
+                "reasoning_efforts": list(_suggested_efforts(entry, _DEFAULT_REASONING_EFFORTS[backend_key])),
             }
             for entry in merged
             if not (backend_key == "claude" and entry["id"] == "default")
@@ -1799,21 +1797,9 @@ def _versioned_builtin_snapshot(
     return {**content, "generation": generation}
 
 
-def catalog_reasoning_efforts_for_model(backend: str, model: str | None) -> list[str] | None:
-    if not model:
-        return None
-    snapshot = backend_model_snapshot(backend, schedule_refresh=False)
-    if not snapshot.get("ok"):
-        return None
-    entries = snapshot.get("reasoning_options", {}).get(model)
-    if not isinstance(entries, list):
-        return None
-    efforts = []
-    for entry in entries:
-        value = entry.get("value") if isinstance(entry, dict) else None
-        if isinstance(value, str) and value and value != "__default__":
-            efforts.append(value)
-    return efforts or None
+def _suggested_efforts(entry: Mapping[str, Any], default: Sequence[str]) -> Sequence[str]:
+    """What a menu offers for a merged row: what is stated, also when that is nothing, else the backend's default."""
+    return entry["reasoning_efforts"] if entry["efforts_stated"] else default
 
 
 def merge_model_sources(
@@ -1841,6 +1827,7 @@ def merge_model_sources(
                     "id": model,
                     "label": entry.get("label") or model,
                     "reasoning_efforts": list(entry.get("reasoning_efforts") or []),
+                    "efforts_stated": "reasoning_efforts" in entry,
                     "source": source_name,
                 }
                 merged[model] = current
@@ -1849,8 +1836,9 @@ def merge_model_sources(
 
             if current.get("label") == model and entry.get("label"):
                 current["label"] = entry["label"]
-            if not current.get("reasoning_efforts") and entry.get("reasoning_efforts"):
+            if not current["efforts_stated"] and "reasoning_efforts" in entry:
                 current["reasoning_efforts"] = list(entry["reasoning_efforts"])
+                current["efforts_stated"] = True
 
     return [merged[model] for model in order]
 
@@ -1868,10 +1856,7 @@ def _claude_sources(
         *(local_models if local_models is not None else load_catalog_models()),
         *DEFAULT_CLAUDE_MODEL_ALIASES,
     ]:
-        entry = {
-            "id": model,
-            "reasoning_efforts": _legacy_claude_reasoning_efforts(model),
-        }
+        entry = {"id": model}
         label = format_claude_model_label(model)
         if label != model:
             entry["label"] = label
@@ -1896,16 +1881,6 @@ def _codex_sources(
         ("remote", [entry for entry in remote_entries if not _model_hidden(entry)]),
         ("bundled", bundled_entries),
         ("legacy", built_in),
-    ]
-
-
-def _legacy_claude_reasoning_efforts(model: str) -> list[str]:
-    from modules.agents.opencode.utils import build_claude_reasoning_options
-
-    return [
-        entry["value"]
-        for entry in build_claude_reasoning_options(model)
-        if entry.get("value") != "__default__"
     ]
 
 
@@ -1978,7 +1953,7 @@ def _antigravity_sources(
             else:
                 if fallback_entry.get("label"):
                     existing["label"] = fallback_entry["label"]
-                if fallback_entry.get("reasoning_efforts"):
+                if "reasoning_efforts" in fallback_entry:
                     existing["reasoning_efforts"] = list(fallback_entry["reasoning_efforts"])
 
         enriched_live: list[dict[str, Any]] = []
