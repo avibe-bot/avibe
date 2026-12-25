@@ -28,6 +28,7 @@ from core.message_dispatcher import ActivityOutputDeliveryError
 from core.message_output import (
     HARNESS_RUN_ID_TRIGGER_KINDS,
     MessageOutput,
+    process_ended,
     terminal_output_for,
     terminal_turn_output,
 )
@@ -1038,6 +1039,9 @@ class ClaudeAgent(BaseAgent):
 
         # A forced Stop must carry joined inputs just like an accepted interrupt.
         stopped = contained and getattr(client, "_vibe_intentional_teardown", None) == "stopped"
+        output = terminal_output_for(request)
+        if not contained and get_claude_client_returncode(client) is not None:
+            output = process_ended(output)
         await emit_output(
             self.controller,
             context,
@@ -1045,7 +1049,7 @@ class ClaudeAgent(BaseAgent):
                 outcome=TurnOutcome.STOPPED if stopped else TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
                 silent=True,
                 terminal_error=None if contained else diagnostic,
-                output=terminal_output_for(request),
+                output=output,
             ),
         )
 

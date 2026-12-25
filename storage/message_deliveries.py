@@ -2660,6 +2660,12 @@ def terminalize_turn(
     )
     if stopped:
         evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
+    broke_off = outcome == "failed" and turn["start_receipt_outcome"] == "accepted"
+    if broke_off and not facts:
+        from storage.person_stop import cut_cause
+
+        if cause := cut_cause(evidence):
+            evidence["cut"] = {"cause": cause, "at": terminal_at, "turn_id": turn_id}
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
@@ -2691,7 +2697,7 @@ def terminalize_turn(
     quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
-        if stopped:
+        if stopped or broke_off and (turn["backend"] == "vibey" or "cut" in evidence):
             try:
                 with optional_step(conn):
                     from storage.person_stop import record
@@ -2700,7 +2706,8 @@ def terminalize_turn(
             except StepFailed:
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
-                logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+                logging.getLogger(__name__).warning("%s projection failed for Turn=%s", "Stop" if stopped else "Ending", turn_id)
+        if stopped:
             try:
                 with optional_step(conn):
                     from storage.person_stop import mark
