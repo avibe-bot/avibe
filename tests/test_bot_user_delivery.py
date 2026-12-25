@@ -334,3 +334,145 @@ def test_with_the_setting_on_an_unrelated_section_being_recovered_does_not_turn_
 
     assert [request.text for request in steers] == ["while recovering"]
     assert _delivery(engine, response.get_json()["id"])["state"] == "accepted"
+
+
+def test_post_messages_returns_full_accepted_row_when_materialization_races_claimed_dispatch(
+    isolated_state, tmp_path
+):
+    """When dispatch_async reports 'claimed' before materialization clears snapshot_json,
+    POST /api/sessions/<id>/messages must return the materialized Message (201), never an
+    empty untyped 202 body."""
+
+    from vibe.ui_server import app
+
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="claude")
+    engine = create_sqlite_engine()
+
+    async def dispatch_then_materialize(payload):
+        delivery_id = str(payload["user_message_id"])
+        turn_id = message_deliveries.new_turn_id()
+        with engine.begin() as conn:
+            row = message_deliveries.get_delivery(conn, delivery_id)
+            assert row is not None
+            message_deliveries.insert_turn(
+                conn,
+                turn_id=turn_id,
+                session_id=session_id,
+                initial_delivery_id=delivery_id,
+                state="starting",
+                backend="claude",
+            )
+            message_deliveries.open_start_attempt(
+                conn,
+                delivery_id,
+                expected_version=row["version"],
+                turn_id=turn_id,
+                attempt_id=message_deliveries.new_attempt_id(),
+            )
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert message_deliveries.bind_native_start(
+                conn,
+                turn_id,
+                expected_version=turn["version"],
+                runtime_key="runtime-key",
+                runtime_turn_id="runtime-token",
+                native_turn_id="native-turn",
+            ) is not None
+            # Materialize into messages and wipe snapshot_json AFTER the controller's
+            # dispatch_async already captured delivery_state='claimed'.
+            assert message_deliveries.materialize_start_acceptance(
+                conn, turn_id=turn_id, evidence={"kind": "test"}
+            )
+        return {
+            "status_code": 202,
+            "body": {
+                "ok": True,
+                "session_id": session_id,
+                "delivery_id": delivery_id,
+                "message_id": None,
+                "delivery_state": "claimed",
+                "queued": False,
+            },
+        }
+
+    client = app.test_client()
+    headers = csrf_headers(client, ORIGIN)
+    with patch("vibe.internal_client.dispatch_async", side_effect=dispatch_then_materialize):
+        response = client.post(
+            f"/api/sessions/{session_id}/messages",
+            json={"text": "hello after reload"},
+            headers=headers,
+            base_url=ORIGIN,
+        )
+
+    body = response.get_json()
+    assert response.status_code == 201, body
+    assert body["type"] == "user"
+    assert body["author"] == "user"
+    assert body["text"] == "hello after reload"
+    assert body["delivery_state"] == "accepted"
+    assert body["message_id"] == body["id"]
+    assert body["queued"] is False
+
+
+def test_post_messages_timeout_after_acceptance_keeps_materialized_text(isolated_state, tmp_path):
+    """If dispatch_async times out after the Delivery already materialized (snapshot_json=None),
+    the 504 response still carries the materialized type/author/text instead of null/empty."""
+
+    from vibe import internal_client
+    from vibe.ui_server import app
+
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="claude")
+    engine = create_sqlite_engine()
+
+    async def materialize_then_timeout(payload):
+        delivery_id = str(payload["user_message_id"])
+        turn_id = message_deliveries.new_turn_id()
+        with engine.begin() as conn:
+            row = message_deliveries.get_delivery(conn, delivery_id)
+            assert row is not None
+            message_deliveries.insert_turn(
+                conn,
+                turn_id=turn_id,
+                session_id=session_id,
+                initial_delivery_id=delivery_id,
+                state="starting",
+                backend="claude",
+            )
+            message_deliveries.open_start_attempt(
+                conn,
+                delivery_id,
+                expected_version=row["version"],
+                turn_id=turn_id,
+                attempt_id=message_deliveries.new_attempt_id(),
+            )
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert message_deliveries.bind_native_start(
+                conn,
+                turn_id,
+                expected_version=turn["version"],
+                runtime_key="runtime-key",
+                runtime_turn_id="runtime-token",
+                native_turn_id="native-turn",
+            ) is not None
+            assert message_deliveries.materialize_start_acceptance(
+                conn, turn_id=turn_id, evidence={"kind": "test"}
+            )
+        raise internal_client.InternalServerTimeout("dispatch timed out after accept")
+
+    client = app.test_client()
+    headers = csrf_headers(client, ORIGIN)
+    with patch("vibe.internal_client.dispatch_async", side_effect=materialize_then_timeout):
+        response = client.post(
+            f"/api/sessions/{session_id}/messages",
+            json={"text": "timed out after accept"},
+            headers=headers,
+            base_url=ORIGIN,
+        )
+
+    body = response.get_json()
+    assert response.status_code == 504, body
+    assert body["dispatch_error"] == "dispatch_pending"
+    assert body["type"] == "user"
+    assert body["author"] == "user"
+    assert body["text"] == "timed out after accept"

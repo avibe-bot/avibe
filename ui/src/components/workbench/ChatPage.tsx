@@ -150,6 +150,26 @@ const emptyRuntimeState = (): SessionRuntimeState => ({
   connection: 'unknown',
 });
 
+/** Whether a `POST /messages` body carries a complete transcript row we can
+ *  install in place of the optimistic pending send. A 202 delivery ack whose
+ *  snapshot was cleared on acceptance can omit `type`, `author`, or `text`;
+ *  installing it would pin an empty bubble under the real `id` and cause
+ *  subsequent `message.new` and `reconcile` reads to skip it as a duplicate. */
+const isCompleteSentRow = (
+  candidate: unknown,
+  sentText: string,
+): candidate is WorkbenchMessage => {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const row = candidate as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id) return false;
+  if (typeof row.type !== 'string' || !isTranscriptMessage({ type: row.type })) return false;
+  if (typeof row.author !== 'string' || !row.author) return false;
+  if (sentText.trim().length > 0 && (typeof row.text !== 'string' || !row.text.trim())) {
+    return false;
+  }
+  return true;
+};
+
 const backgroundActivitySignature = (
   state: Pick<SessionRuntimeState, 'background_activities' | 'pending_activity_output_count'>,
 ): string => {
@@ -3358,14 +3378,31 @@ export const ChatPage: React.FC = () => {
         // historical window (also one the stream detached meanwhile), it lands
         // once the live tail is in place; a failed reload leaves it below the
         // window, as before.
-        if (body?.id) {
-          const message = body as WorkbenchMessage;
+        if (isCompleteSentRow(body, text)) {
           await (latestWindow ?? (historicalWindowRef.current ? moveToLatest() : null));
           if (sessionId !== sessionIdRef.current) return;
-          appendMessage(message);
+          appendMessage(body);
           // Not drawn in the transcript (undecided, or a queue guess a turn ending
           // beat): it appears there in this render, and the transcript follows it.
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
+        } else {
+          // The server accepted the send without returning a full transcript row
+          // (for example, a 202 delivery acknowledgement whose snapshot was already
+          // cleared on acceptance). Keep the pending row in the transcript until
+          // message.new or a post-send tail read delivers the durable row — never
+          // replace the user's words with an empty placeholder.
+          await (latestWindow ?? (historicalWindowRef.current ? moveToLatest() : null));
+          if (sessionId !== sessionIdRef.current) return;
+          settledLater = true;
+          movePendingSend(clientId, 'transcript');
+          queuedSendsRef.current.set(clientId, {
+            sessionId,
+            deliveryId: String(body?.id ?? ''),
+            afterQueueRead: queueReadGenerationRef.current,
+            afterTranscriptRead: transcriptReadGenerationRef.current,
+          });
+          if (place !== 'transcript') setSentRowFollow((n) => n + 1);
+          if (!historicalWindowRef.current) void reconcile({ force: true });
         }
       } catch (err) {
         if (!metadata?.quick_reply_for) {
@@ -3404,6 +3441,7 @@ export const ChatPage: React.FC = () => {
       steerSetting,
       readerPrincipal,
       refreshQueue,
+      reconcile,
       markWorking,
       reloadLatestMessages,
       t,

@@ -269,8 +269,26 @@ def addressed(rows):
     return result
 
 
+def _quota_notice(turn, cut):
+    """Explain this ending only. A private answer never inherits the main chat's wait."""
+    from storage.quota_notices import future_reset
+
+    if (turn['terminal_outcome'] != 'failed' or turn.get('start_receipt_outcome') != 'accepted'
+            or not isinstance(cut, dict) or cut.get('cause') != 'quota_cut'
+            or cut.get('turn_id') != turn['id'] or cut.get('at') != turn['terminal_at']
+            or cut.get('backend') != turn['backend'] or not cut.get('source_id')):
+        return None
+    source = cut.get('source_label')
+    if not isinstance(source, str) or not source.strip():
+        return None
+    notice = {'source': source, 'waiting': False}
+    if future_reset(cut):
+        notice['reset_at'] = cut['reset_at']
+    return notice
+
+
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, wake=False, notice=False):
+            prepared=None, wake=False, notice=False, quota_notice=None, person_stopped=False):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -295,19 +313,29 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
-        parsed = process_reply(text, keep_file_links=True)
-        error = failed or not parsed.text.strip()
-        body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
-        if parsed.files and not error:
-            from core.workbench_media import rewrite_agent_media
+        if failed and match and (quota_notice or person_stopped):
+            from vibe.i18n import t
 
-            body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=body, prepared=prepared)
-        options = buttons or [item.text for item in parsed.buttons]
-        buttons = {'quick_replies': options} if options and not error else {}
+            error = True
+            if quota_notice:
+                body = t('partnerTopic.quota', lang, source=quota_notice['source'])
+                content = {'quota_notice': quota_notice}
+            else:
+                body, content = t('partnerTopic.personStopped', lang), {}
+        else:
+            parsed = process_reply(text, keep_file_links=True)
+            error = failed or not parsed.text.strip()
+            body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
+            if parsed.files and not error:
+                from core.workbench_media import rewrite_agent_media
+
+                body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=body, prepared=prepared)
+            options = buttons or [item.text for item in parsed.buttons]
+            content = {'quick_replies': options} if options and not error else {}
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error or notice else 'result',
-            text=body, content=buttons, native_message_id=native, read_on_insert=bool(wake and topic.status == 'archived'))
+            text=body, content=content, native_message_id=native, read_on_insert=bool(wake and topic.status == 'archived'))
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(update)
     return sid, status, row
@@ -333,15 +361,15 @@ def reply(conn, call, sid, receipt, text, reply_to, *, prepared=None):
     return change
 
 
-def _defer(conn, change):
+def _defer(conn, change, *, retired=None, push=True):
     if change and PENDING in conn.info:
-        conn.info[PENDING].append(change)
+        conn.info[PENDING].append((*change, retired, push))
 
 
 def retire(conn, row):
     if sid := origin(row):
         if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True):
-            _defer(conn, (*change, row['id']))
+            _defer(conn, change, retired=row['id'])
 
 
 def _said(conn, turn):
@@ -381,6 +409,11 @@ def settle(conn, turn, rows):
             if inputs.difference(json.loads(pending or '{}')):
                 silent = False
                 break
+    ending = facts.get('ending')
+    quota_notice = _quota_notice(turn, ending)
+    # A system cancel can also settle as stopped. Only the originating control identifies a person.
+    person_stopped = (turn['terminal_outcome'] == 'canceled' and turn['settled_by'] == 'stopped'
+                      and ending == {'cause': 'person_stop', 'at': turn['terminal_at'], 'turn_id': turn['id']})
     said = _said(conn, turn)
     for sid in dict.fromkeys((*rooms, *wakes)):
         wake_ids = wakes.get(sid, set())
@@ -395,15 +428,19 @@ def settle(conn, turn, rows):
         # notification remains the Run's job. A private earlier answer stands.
         wake = bool(inputs & wake_ids and not failed and text.strip() and deliveries.topic_only(conn, turn['id']))
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
-                             buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'), wake=wake))
+                             buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'), wake=wake,
+                             quota_notice=quota_notice, person_stopped=person_stopped), push=not person_stopped)
 
 
 def publish(engine, change):
+    _publish(engine, *change)
+
+
+def _publish(engine, sid, status, row, retired=None, push=True):
     from core import message_mirror
 
-    sid, status, row, *retired = change
-    for did in retired:
-        publish_accepted(engine, did)
+    if retired:
+        publish_accepted(engine, retired)
     message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
     if not row:
         return
@@ -412,6 +449,10 @@ def publish(engine, change):
     try:
         with engine.connect() as conn:
             inbox = messages_service.get_inbox_session(conn, sid)
-        message_mirror.publish_inbox_answer(row, inbox)
+        if not push:
+            if inbox is not None:
+                message_mirror._publish_event('inbox.session.updated', inbox)
+        else:
+            message_mirror.publish_inbox_answer(row, inbox)
     except Exception:
         logging.getLogger(__name__).exception('Could not announce committed topic answer')

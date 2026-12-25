@@ -1085,11 +1085,6 @@ def _strip_file_links_with_mask(text: str, markdown_mask: str) -> Tuple[str, str
     return "".join(text_parts), "".join(mask_parts)
 
 
-@dataclass(frozen=True)
-class PlainFileName:
-    name: str
-
-
 def _replace_file_links(text: str, replacement) -> str:
     """Replace eligible file-link destinations while preserving Markdown syntax."""
     matches = _file_link_matches(text)
@@ -1098,15 +1093,9 @@ def _replace_file_links(text: str, replacement) -> str:
     parts: List[str] = []
     cursor = 0
     for match in matches:
-        value = replacement(match)
-        if isinstance(value, PlainFileName):
-            parts.append(text[cursor : match.start()])
-            parts.append(re.sub(r'([\\`*_\[\]<>~&|])', r'\\\1', ' '.join(value.name.splitlines())))
-            cursor = match.end()
-        else:
-            parts.append(text[cursor : match.start(3)])
-            parts.append(value)
-            cursor = match.end(3)
+        parts.append(text[cursor : match.start(3)])
+        parts.append(replacement(match))
+        cursor = match.end(3)
     parts.append(text[cursor:])
     return "".join(parts)
 

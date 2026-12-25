@@ -320,6 +320,8 @@ export type WorkbenchMessage = {
   revision?: number;
   /** UTC ISO timestamp of the latest rewrite or withdrawal; null for revision 1. */
   revised_at?: string | null;
+  /** True on a message put back to the very words the owner had read, after he answered them late. */
+  revision_restored?: boolean;
   /** True when the Bot withdrew this message; the row remains in the list with cleared content. */
   withdrawn?: boolean;
   /** Highest revision of this message shown to the owner on any device; null/absent if none recorded. */

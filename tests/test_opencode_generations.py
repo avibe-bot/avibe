@@ -2379,4 +2379,5 @@ def test_a_turn_keeps_the_opencode_settings_it_was_admitted_with(monkeypatch):
 
     assert prompts and prompts[0]["model"] == {"providerID": "openai", "modelID": "gpt-5.4"}
     assert prompts[0]["reasoning_effort"] == "high"
+    assert request.context.platform_specific["run_route"] == {"model": "gpt-5.4", "reasoning_effort": "high"}
     assert "include_computer_use" not in prompt_options
