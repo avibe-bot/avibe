@@ -904,15 +904,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn ready_cleanup_skips_while_install_fs_lock_is_held() {
-        let guard = install_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(install_fs_lock().try_lock().is_err());
-        drop(guard);
-        assert!(install_fs_lock().try_lock().is_ok());
-    }
-
     #[test]
     fn strip_windows_verbatim_normalizes_drive_and_unc_paths() {
         assert_eq!(

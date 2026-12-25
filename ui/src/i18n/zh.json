@@ -7343,6 +7343,7 @@
       "attempting": "正在重试…"
     },
     "notifyLabel": "通知",
+    "brokeOffLabel": "中断了",
     "retryRequested": "已重试",
     "workspaceNotice": {
       "openSession": "打开会话"
@@ -7377,6 +7378,7 @@
       "earlier_other": "更早的 {{count}} 条通知"
     },
     "turnInProgress": "当前回合还在进行中，请等待回复后再发送。",
+    "stopNow": "急停",
     "stopFailed": "没能联系到 Agent 来停止，它可能还在运行。",
     "source": {
       "scheduled": "定时任务",
@@ -7402,8 +7404,7 @@
         "stopped_unattributed": "上一轮被停止了。下面的消息是在那一轮进行时收到的。除非其中有消息这样要求，否则不要继续已停止的工作。",
         "failed": "更早的一轮出错中断了，下面的消息可能已经处理过。",
         "failed_user": "更早的一轮出错中断了，用户的上一条消息和下面的消息可能都已经处理过。",
-        "refreshed": "更早的一轮因为重启被打断了，下面的消息可能已经处理过。",
-        "goesOn": "前面有一轮出错中断了，接着做没做完的。"
+        "refreshed": "更早的一轮因为重启被打断了，下面的消息可能已经处理过。"
       },
       "agentFallback": "智能体"
     },
@@ -7483,7 +7484,6 @@
       "send": "发送",
       "queueSend": "排队发送",
       "sending": "发送中…",
-      "stop": "停止",
       "attach": "添加附件",
       "voice": "语音输入",
       "voiceShortcutHint": "按下{{shortcut}}进行语音输入，再按一下完成，按 ESC 取消",
@@ -9786,6 +9786,7 @@
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
       "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
+      "rolledBack": "Avibe {{version}} 没能启动，已自动换回现在这个版本，没有删除任何数据。",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
       "updatedNamed": "{{name}} 已更新",

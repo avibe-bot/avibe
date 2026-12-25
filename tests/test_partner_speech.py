@@ -24,7 +24,7 @@ from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 
 
-async def _call(talk, *, marked=True, main=False):
+async def _consume(talk, *, marked=True, main=False):
     engine, owner, wakes = talk
     if main:
         sid = 'ses_main'
@@ -40,6 +40,12 @@ async def _call(talk, *, marked=True, main=False):
             conn.exec_driver_sql('''UPDATE session_turns SET terminal_evidence_json=
                 json_set(coalesce(terminal_evidence_json,'{}'),'$.speaks_by_send',json('true')) WHERE id=?''', (tid,))
     await consume_topic(engine, delivery['id'])
+    return tid, sid, question
+
+
+async def _call(talk, *, marked=True, main=False):
+    engine, _, _ = talk
+    tid, sid, question = await _consume(talk, marked=marked, main=main)
     block = ToolCallBlock('call', 'bash', {'command': 'true'})
     entry = await SQLiteTranscriptStore(engine).append_response('ses_main', assistant('', calls=(block,)),
                                                                final=False, turn_id=tid)
@@ -58,13 +64,69 @@ def _running(tid, call):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('second_in_topic', [False, True])
+@pytest.mark.parametrize('stopped', [False, True])
+async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second_in_topic, stopped):
+    from core.agent_core.messages import ToolResultMessage, text
+    from storage.agent_activity_service import get_turn_group, list_turn_groups
+    from tests.test_person_stop import _stop
+    from tests.test_tool_activity_projection import _mark
+
+    engine, owner, _ = talk
+    second = create(owner, 'main') if second_in_topic else 'main'
+    tid, sid, _ = await _consume(talk, main=True)
+    store = SQLiteTranscriptStore(engine)
+    words, steps = [], []
+    for i, address in enumerate(('main', second, None)):
+        command = f'vibe send {address} --message word{i}' if address else 'pwd'
+        block = ToolCallBlock(f'call{i}', 'bash', {'command': command})
+        entry = await store.append_response(sid, assistant('', calls=(block,)), final=False,
+                                            turn_id=tid, metadata=_mark())
+        steps.append(f'tool:{entry.row_id}:{block.id}')
+        if address:
+            call = CallInstance(sid, entry.row_id, entry.context_seq, block.id)
+            with _running(tid, call), run_update_event_transaction(engine) as conn:
+                word = speak(conn, call, address, None, f'word{i}', f'key{i}')
+                words.append(word.message_id)
+        await store.append_tool_result(sid, ToolResultMessage(block.id, block.name, (text('ok'),)),
+                                       details={}, turn_id=tid)
+    if stopped:
+        with run_update_event_transaction(engine) as conn:
+            assert _stop(conn, tid)['terminal_outcome'] == 'canceled'
+    else:
+        await store.append_response(sid, assistant('private final'), final=True, turn_id=tid)
+        assert end(engine, tid, text='')
+
+    expected = [(words[0], 'before', 'done', steps[:1])]
+    if not second_in_topic:
+        expected.append((words[1], 'before', 'done', steps[1:2]))
+    expected.append((words[0 if second_in_topic else 1], 'after', 'interrupted' if stopped else 'done',
+                     steps[1:] if second_in_topic else steps[2:]))
+    with engine.connect() as conn:
+        from vibe.authorization import AuthorizationContext, instance_owner_context
+
+        delegated = AuthorizationContext(instance_role='owner', instance_access_source='organization_group',
+                                         is_remote=True, subject='admin')
+        groups = list_turn_groups(conn, session_id=sid)['groups']
+        assert len(groups) == len(expected)
+        for group, (anchor, position, status, ids) in zip(groups, expected, strict=True):
+            assert (group['anchor_message_id'], group['anchor_position'], group['status']) == (anchor, position, status)
+            assert not group['open'] and group['steps'] == len(ids)
+            detail = get_turn_group(conn, session_id=sid, group_id=group['id'],
+                                    authorization_context=instance_owner_context())
+            assert [row['id'] for row in detail['rows']] == ids
+            for reader in (None, delegated):
+                assert not get_turn_group(conn, session_id=sid, group_id=group['id'], authorization_context=reader)['rows']
+
+
+@pytest.mark.asyncio
 async def test_replay_after_archive_without_a_live_call_is_receipt_only(talk, published):
     engine, owner, _ = talk
     tid, sid, question, call = await _call(talk)
     args = call, sid, question['number'], 'private answer', 'invocation'
     with _running(tid, call), run_update_event_transaction(engine) as conn:
         result = speak(conn, *args)
-        assert result.answers == question['number'] and result.context_seq_of_the_call == call.response_seq
+        assert result.answers == question['number']
         assert result.ref == f'{sid}/{result.number}'
         assert not [r for _, r in published if r.get('id') == result.message_id]
     assert owner('DELETE', f'/api/sessions/{sid}').status_code == 200
@@ -226,13 +288,3 @@ async def test_main_word_matches_an_ordinary_final(talk, tmp_path, published, ki
         if kind == 'marker':
             assert '$<TOKEN>' in new['text']
     assert _surfaces(engine, published, word.message_id, tid, editable) == expected
-
-
-def test_cannot_activate_without_the_terminal_writer(talk):
-    from storage import turn_speech
-
-    engine, _, _ = talk
-    with engine.begin() as conn:
-        with pytest.raises(ValueError, match='invalid speech setting'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
-        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'

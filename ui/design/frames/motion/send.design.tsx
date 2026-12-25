@@ -1,6 +1,6 @@
 // Sending a message (docs/plans/web-ui-motion.md M1, M2), as shipped: the shipped ChatPage with a draft
 // typed. Sending (the screenshot clicks Send; in the canvas, press it) plays the shipped motion: the
-// message rises out of the composer while the conversation glides up, Send turns into Stop, and the
+// message rises out of the composer while the conversation glides up, the send button stays, and the
 // working bubble follows a beat later. A refused send goes back the way it came and the text is back in
 // the composer. Each frame settles where its moment ends.
 import { frames } from '../../frame';

@@ -241,6 +241,7 @@ class _ParserCapture(NamedTuple):
     stderr: io.StringIO
     stderr_encoding: str
     terminal_columns: int | None
+    caller_env: Optional[Mapping[str, str]] = None
 
 
 _PARSER_CAPTURE: ContextVar[_ParserCapture | None] = ContextVar("avibe_cli_parser_capture", default=None)
@@ -251,6 +252,7 @@ def _capture_parser_io(
     *,
     stderr_encoding: str = "utf-8",
     terminal_columns: int | None = None,
+    caller_env: Optional[Mapping[str, str]] = None,
 ):
     """Capture argparse help/usage/error output for one request without touching process stdio."""
     capture = _ParserCapture(
@@ -258,12 +260,28 @@ def _capture_parser_io(
         stderr=io.StringIO(),
         stderr_encoding=stderr_encoding,
         terminal_columns=terminal_columns,
+        caller_env=caller_env,
     )
     token = _PARSER_CAPTURE.set(capture)
     try:
         yield capture.stdout, capture.stderr
     finally:
         _PARSER_CAPTURE.reset(token)
+
+
+def _visible_action(action):
+    if not isinstance(action, argparse._SubParsersAction):
+        return action
+    hidden = _hidden_subcommand_names(action, dynamic_only=True)
+    if not hidden:
+        return action
+    import copy
+
+    visible_choices = [a for a in action._choices_actions if a.dest not in hidden]
+    proxy = copy.copy(action)
+    proxy._choices_actions = visible_choices
+    proxy.metavar = "{" + ",".join(a.dest for a in visible_choices) + "}"
+    return proxy
 
 
 class VibeArgumentParser(argparse.ArgumentParser):
@@ -274,10 +292,58 @@ class VibeArgumentParser(argparse.ArgumentParser):
         self.plain_error = kwargs.pop("plain_error", None)
         super().__init__(*args, **kwargs)
 
+    def _has_dynamic_hidden_subcommands(self) -> bool:
+        return any(
+            isinstance(action, argparse._SubParsersAction)
+            and bool(_hidden_subcommand_names(action, dynamic_only=True))
+            for action in self._actions
+        )
+
+    def format_usage(self):
+        if not self._has_dynamic_hidden_subcommands():
+            return super().format_usage()
+        formatter = self._get_formatter()
+        formatter.add_usage(
+            self.usage,
+            [_visible_action(action) for action in self._actions],
+            self._mutually_exclusive_groups,
+        )
+        return formatter.format_help()
+
     def format_help(self):
         if self.exact_help is not None:
-            return self.exact_help
-        return super().format_help()
+            return self.exact_help() if callable(self.exact_help) else self.exact_help
+        if not self._has_dynamic_hidden_subcommands():
+            return super().format_help()
+        formatter = self._get_formatter()
+        formatter.add_usage(
+            self.usage,
+            [_visible_action(action) for action in self._actions],
+            self._mutually_exclusive_groups,
+        )
+        formatter.add_text(self.description)
+        for action_group in self._action_groups:
+            formatter.start_section(action_group.title)
+            formatter.add_text(action_group.description)
+            formatter.add_arguments([_visible_action(action) for action in action_group._group_actions])
+            formatter.end_section()
+        formatter.add_text(self.epilog)
+        return formatter.format_help()
+
+    def _check_value(self, action, value):
+        if action.choices is not None and value not in action.choices and (hidden := _hidden_subcommand_names(action)):
+            visible = [choice for choice in action.choices if choice not in hidden]
+            proxy = SimpleNamespace(
+                choices=visible,
+                option_strings=action.option_strings,
+                dest=action.dest,
+                metavar=action.metavar,
+            )
+            try:
+                super()._check_value(proxy, value)
+            except argparse.ArgumentError as exc:
+                raise argparse.ArgumentError(action, exc.message) from None
+        super()._check_value(action, value)
 
     def _get_formatter(self, *args, **kwargs):
         capture = _PARSER_CAPTURE.get()
@@ -2517,17 +2583,33 @@ def _agent_run_examples_text() -> str:
     ))
 
 
-def _hide_subcommands(subparsers, *names: str) -> None:
-    """Keep internal subcommands runnable while leaving them out of help and usage.
+def _hidden_subcommand_names(action, *, dynamic_only: bool = False) -> set[str]:
+    rules = getattr(action, "_hidden_subcommand_rules", ())
+    hidden: set[str] = set()
+    for names, when in rules:
+        if dynamic_only and when is None:
+            continue
+        if when is None or when():
+            hidden.update(names)
+    return hidden
+
+
+def _hide_subcommands(subparsers, *names: str, when: Callable[[], bool] | None = None) -> None:
+    """Keep internal subcommands runnable while leaving them out of help, usage, and error choices.
 
     ``help=argparse.SUPPRESS`` on a subcommand is not honored by the help listing,
     which prints a literal ``==SUPPRESS==`` row and still names it in the choices.
     """
-
-    subparsers._choices_actions = [  # type: ignore[attr-defined]
-        action for action in subparsers._choices_actions if action.dest not in names  # type: ignore[attr-defined]
-    ]
-    subparsers.metavar = "{" + ",".join(action.dest for action in subparsers._choices_actions) + "}"  # type: ignore[attr-defined]
+    rules = getattr(subparsers, "_hidden_subcommand_rules", None)
+    if rules is None:
+        rules = []
+        subparsers._hidden_subcommand_rules = rules  # type: ignore[attr-defined]
+    rules.append((tuple(names), when))
+    if when is None:
+        subparsers._choices_actions = [  # type: ignore[attr-defined]
+            action for action in subparsers._choices_actions if action.dest not in names  # type: ignore[attr-defined]
+        ]
+        subparsers.metavar = "{" + ",".join(action.dest for action in subparsers._choices_actions) + "}"  # type: ignore[attr-defined]
 
 
 def _write_json(path, payload):
@@ -4425,6 +4507,10 @@ def _watch_projection_payload(watch: Mapping[str, object], *, brief: bool = Fals
     no waiter runtime has ever been observed.
     """
 
+    from storage.job_watch_privacy import project
+
+    # Mutation fallbacks may carry the resident Watch rather than a read-store row.
+    watch = project(watch)
     if not brief:
         return _definition_detail_payload(watch)
     name = watch.get("name")
@@ -4724,8 +4810,10 @@ def _who_not_found(exc: Exception, args) -> str | None:
 
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import render
+    from vibe.who_output import cmd_who_friend, render
 
+    if args.who_command in ('add', 'remove'):
+        return cmd_who_friend(args)
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
@@ -4740,9 +4828,13 @@ def cmd_who(args) -> int:
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
         now = datetime.now(timezone.utc)
+        setting_when = getattr(args, "when", None) is not None
         if target or args.bot or args.all or getattr(args, "q", None):
             raise ValueError('vibe who set writes only the caller Session\'s own line.')
         if not caller:
+            if setting_when:
+                print("This needs a Session: run it from inside one.", file=sys.stderr)
+                return 1
             raise TaskCliError(
                 'vibe who set requires an Avibe Agent caller Session.',
                 code='missing_caller_session',
@@ -4750,6 +4842,43 @@ def cmd_who(args) -> int:
                 help_command='vibe who set --help',
             )
         target = caller
+        if setting_when:
+            when_line = args.when
+            if when_line == '-':
+                when_line = _read_utf8_input('-', flag='who set --when').removesuffix('\n').removesuffix('\r')
+            from core.services import who as who_service
+
+            set_when_fn = getattr(who_service, "set_when", None)
+            if not callable(set_when_fn):
+                raise TaskCliError(
+                    "This Avibe does not support `vibe who set --when` yet.",
+                    code="unsupported_operation",
+                    help_command=help_command,
+                )
+            engine = _open_session_engine(read_only=False)
+            try:
+                try:
+                    with engine.begin() as conn:
+                        set_when_fn(conn, target, when_line)
+                except ValueError as exc:
+                    if str(exc) == "invalid_when":
+                        raise ValueError(
+                            "Keep --when to one line of at most 200 characters, with ordinary spaces and no tabs or joined emoji, or empty to remove it."
+                        ) from exc
+                    raise
+                except LookupError as exc:
+                    raise WhoNotFound(f"No Session {target}.") from exc
+                with engine.connect() as conn:
+                    conn.exec_driver_sql("BEGIN")
+                    payload = Roster(conn, None, now).snapshot(
+                        session_id=target, handle=args.bot, all_rows=args.all)
+            finally:
+                engine.dispose()
+            if args.json:
+                _print_cli_payload('who', **payload)
+            else:
+                print(render(payload))
+            return 0
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
@@ -17382,7 +17511,24 @@ def build_parser(*, account_browser: bool = False):
     own = who_set.add_mutually_exclusive_group()
     own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
     own.add_argument('--clear', action='store_true', help='Remove the own line')
+    own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+    who_add = who_commands.add_parser(
+        'add',
+        help='Propose a friend on another Avibe to your user.',
+        error_help_command='vibe who add --help',
+    )
+    who_add.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
+    who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
+    who_remove = who_commands.add_parser(
+        'remove',
+        help='Take back a friend request you proposed.',
+        error_help_command='vibe who remove --help',
+    )
+    who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
+    from vibe import cli_send as _cli_send
+
+    _hide_subcommands(who_commands, 'add', 'remove', when=lambda: not _cli_send.caller_has_mailbox())
 
     who_read = VibeArgumentParser(
         prog='vibe who',
@@ -17417,7 +17563,7 @@ def build_parser(*, account_browser: bool = False):
                 continue
             first_pos = tok
             break
-        if first_pos == 'set':
+        if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
         return who_read.parse_known_args(tokens, namespace)
 
@@ -18820,7 +18966,7 @@ def build_parser(*, account_browser: bool = False):
     )
     watch_remove_parser.add_argument("watch_id", help="Watch ID from 'vibe watch list'")
     _add_json_noop(watch_remove_parser)
-    _hide_subcommands(subparsers, "desktop")
+    _hide_subcommands(subparsers, "desktop", "mail")
     subparsers.metavar = "COMMAND"
     return parser
 
@@ -19218,6 +19364,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
+    ("who", "add"): "owner",
+    ("who", "remove"): "owner",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",
@@ -19446,6 +19594,9 @@ def _room_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    "letter.send": _mail_operation,
+    "letter.retract": _mail_operation,
+    "mail.propose": _mail_operation,
     "mail.addresses": _mail_operation,
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,

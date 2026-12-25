@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -497,6 +498,7 @@ class TurnInputsPending(RuntimeError):
 
 
 class TurnResultPrivacy(Enum):
+    QUIET = "quiet"
     SHAREABLE = "shareable"
     PERSON_INPUT = "person_input"
     UNKNOWN = "unknown"
@@ -541,6 +543,8 @@ def classify_turn_result(
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
+        if run.get('status') == 'succeeded' and json.loads(turn['terminal_evidence_json']).get('speaks_by_send'):
+            return TurnResultPrivacy.QUIET
         # Check unresolved steers before accepted inputs, so a late acceptance
         # cannot slip between those reads. A snapshot does not wait, but it
         # cannot quote text while a native steer might already have been written.
@@ -1208,8 +1212,12 @@ class TaskExecutionRequest:
         compare=False,
     )
 
+    # Admission response only; never serialize the recipient's current card with the Run.
+    message_when: str | None = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(replace(self, observed_activation_identity=None))
+        payload.pop('message_when', None)
         payload.pop("observed_activation_identity", None)
         return payload
 

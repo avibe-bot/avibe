@@ -11,7 +11,7 @@ from storage import message_deliveries as store, messages_service, quota_continu
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _start_topic, accept, create, main_delivery, send, start, status, talk,
+    _start_topic, accept, accept_with_topic_steer, create, main_delivery, send, start, status, talk,
 )
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quota_continuation import _evidence
@@ -161,6 +161,32 @@ def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, manag
     assert owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).status_code == 200
     assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['first_unread_message_id'] is None
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
+
+
+def test_quota_trial_keeps_the_private_retry_boundary(talk, management_http):
+    from storage import turn_speech
+
+    engine, owner, wakes = talk
+    main = 'ses_main'
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, True)
+    send(owner, sid)
+    tid = accept_with_topic_steer(engine, main_delivery(engine), wakes[0])
+    assert _finish(engine, tid)
+    with engine.connect() as conn:
+        trial = quota_continuations.pending(conn, main)
+        assert trial and quota_continuations.latest_cut_turn_id(trial) == tid
+    again = start(engine, [trial], tid='quota_trial')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+        notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', source='agent',
+            author='agent', message_type='notify', text='failed', metadata={
+                'event': 'backend_failure', 'failure_id': again, 'turn_id': again})
+        assert notice['metadata']['retry_owner_only'] is True
+        assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
+    denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})
+    assert denied.status_code == 409
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):

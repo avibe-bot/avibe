@@ -90,8 +90,10 @@ def test_a_failed_row_never_undoes_the_stop(managers, caplog):
     assert caplog.text.count("Stop mark failed") == 1
 
 
+@pytest.mark.parametrize("speaks", [False, True], ids=["answers", "speaks_by_sending"])
 @pytest.mark.parametrize("opened_by", ["topic", "chat", "topic_then_chat", "chat_then_topic"])
-def test_a_turn_a_private_topic_joined_leaves_no_row(talk, opened_by):  # noqa: F811
+def test_only_a_partner_that_speaks_by_sending_tells_of_a_stopped_private_topic(talk, opened_by, speaks):  # noqa: F811
+    """Its main chat gets the one row, also when only a topic was in the Turn. No topic gets one."""
     engine, owner, wakes = talk
     send(owner, create(owner, "main"))
     chat = main_delivery(engine)
@@ -99,8 +101,12 @@ def test_a_turn_a_private_topic_joined_leaves_no_row(talk, opened_by):  # noqa: 
     tid = start(engine, [first])
     with engine.begin() as conn:
         assert accept(conn, tid)
+        if speaks:
+            conn.exec_driver_sql("""UPDATE session_turns SET terminal_evidence_json=
+                json_set(coalesce(terminal_evidence_json,'{}'),'$.speaks_by_send',json('true')) WHERE id=?""", (tid,))
     if "then" in opened_by:
         _steer(engine, second, tid, 1)
     with engine.begin() as conn:
         assert _stop(conn, tid)["terminal_outcome"] == "canceled"
-        assert [row["session_id"] for row in _rows(conn)] == (["ses_main"] if opened_by == "chat" else [])
+        assert [row["session_id"] for row in _rows(conn)] == (
+            ["ses_main"] if speaks or opened_by == "chat" else [])

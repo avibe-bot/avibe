@@ -2411,7 +2411,9 @@
   },
   "partnerTopic": {
     "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
-    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
+    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。",
+    "notSent": "话题里有消息没有发出。",
+    "startFailed": "没能启动，话题里有消息没有发出。"
   },
   "topicList": {
     "error": {

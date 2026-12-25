@@ -682,7 +682,7 @@ def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
     # A topic uses a Harness header to address replies, but the owner's word
-    # keeps its P1 slot after refusal and survives Stop before native write.
+    # keeps its P1 slot after refusal and follows personal Stop semantics.
     # Trust the admission record, never a sender label or Message metadata.
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     topic = snapshot.get("source") == "harness" and _owner_topic(row)
@@ -960,7 +960,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'quota_notice', 'carry_render', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1382,6 +1382,7 @@ def cas_delivery(
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
     stopped_by: str | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1399,9 +1400,11 @@ def cas_delivery(
     if (values.get("state") == "queued" and values.get("priority") == "p3"
             and current["priority"] == "p1" and _person_to_bot(conn, current)):
         next_values["priority"] = "p1"
+    topic_unsent = person_stopped
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
-            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # A person's Stop of a proven unwritten start leaves an unsent input;
+            # archive, removal and old refusals do not.
             # The original POST handles its own refusal unless another request
             # already acknowledged this same reservation while the wake ran.
             refused = history_event.get("reason") in {
@@ -1410,7 +1413,10 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
-            if (refused or replayed) and is_web_composer_input(current):
+            topic_unsent = person_stopped or refused or (
+                history_event.get('kind') == 'start' and history_event.get('outcome') == 'not_written'
+            )
+            if (person_stopped or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -1429,7 +1435,7 @@ def cas_delivery(
         revision_replies.transition(conn, current, values['state'], history_event or {})
     if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
         from core import partner_topics
-        partner_topics.retire(conn, current)
+        partner_topics.retire(conn, current, unsent=topic_unsent)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -2541,6 +2547,7 @@ def record_definitive_attempt(
     next_priority: str | None = None,
     next_turn_id: str | None = None,
     receipt: dict[str, Any] | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     delivery = get_delivery(conn, delivery_id)
     if delivery is None:
@@ -2575,6 +2582,7 @@ def record_definitive_attempt(
         expected_version=expected_version,
         expected_states=expected_states,
         values=values,
+        person_stopped=person_stopped,
         history_event={
             "kind": history_kind,
             "attempt_id": delivery.get("current_attempt_id"),
@@ -2616,6 +2624,13 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
     return {}
 
 
+def quiet_end(turn: dict, evidence: dict) -> None:
+    if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
+        evidence.update(speaks_by_send=True, result_text='', delegation_receipt_eligible=False)
+        for key in ('topic_media_text', 'topic_media', 'topic_buttons'):
+            evidence.pop(key, None)
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2632,6 +2647,7 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    quiet_end(turn, evidence)
     facts = evidence.pop("quota_cut", None)
     if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
         from storage.agent_session_rows import is_bot_session_id
@@ -2645,7 +2661,11 @@ def terminalize_turn(
             evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
-        outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
+        outcome == "canceled" and turn["start_receipt_outcome"] == "accepted"
+        and (settled_by == "stopped" or (
+            settled_by == "adapter_not_active" and evidence_kind == "stop_not_active"
+            and turn["control_receipt_outcome"] == "not_active"
+        ))
         and (
             (turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling") and person_stop_origin(turn))
             # With no runtime there is no interrupt receipt. A direct Stop may
@@ -2656,6 +2676,12 @@ def terminalize_turn(
     )
     if stopped:
         evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
+    broke_off = outcome == "failed" and turn["start_receipt_outcome"] == "accepted"
+    if broke_off and not facts:
+        from storage.person_stop import cut_cause
+
+        if cause := cut_cause(evidence):
+            evidence["cut"] = {"cause": cause, "at": terminal_at, "turn_id": turn_id}
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
@@ -2687,7 +2713,7 @@ def terminalize_turn(
     quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
-        if stopped:
+        if stopped or broke_off and (turn["backend"] == "vibey" or "cut" in evidence):
             try:
                 with optional_step(conn):
                     from storage.person_stop import record
@@ -2696,7 +2722,8 @@ def terminalize_turn(
             except StepFailed:
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
-                logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+                logging.getLogger(__name__).warning("%s projection failed for Turn=%s", "Stop" if stopped else "Ending", turn_id)
+        if stopped:
             try:
                 with optional_step(conn):
                     from storage.person_stop import mark
@@ -2759,7 +2786,8 @@ TURN_CARRY_LINES = {
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
-_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
+# A Stop can find that the adapter has already lost the Turn.
+_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled", "adapter_not_active"})
 #: ``Connection.info`` key: notices a late acceptance owes, by Turn, for the Turn owner.
 LATE_CARRY_NOTICES_KEY = "avibe.late_turn_carry_notices"
 #: ``Connection.info`` key: a late acceptance queued a carried input.

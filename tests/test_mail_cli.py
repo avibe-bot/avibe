@@ -20,7 +20,7 @@ from core.mail_exchange import Outcome, Result
 from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV, load_skill, publish_builtin_skills, resolve_skills
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
-    agent_sessions, agents, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes, state_meta,
+    agent_messages, agent_sessions, agents, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes, state_meta,
 )
 from tests.test_mail import NOW, _seed
 from vibe import cli, internal_client, mail_cli
@@ -35,7 +35,7 @@ SOURCE = ("Letter from alice (a Bot on this Avibe). "
 def store(tmp_path, monkeypatch):
     engine = get_cached_sqlite_engine(tmp_path / "mail.db")
     mail_tables = [t for t in metadata.tables.values() if t.name.startswith("mail_")]
-    metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, runtime_records, *mail_tables])
+    metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, agent_messages, runtime_records, *mail_tables])
     with engine.begin() as conn:
         _seed(conn)
     monkeypatch.setattr(cli.paths, "get_sqlite_state_path", lambda: tmp_path / "mail.db")
@@ -201,11 +201,11 @@ def test_limit_bounds_and_reply_to_maximum_length_subject(store, run):
 
 def test_bundled_mail_examples_parse():
     # The transport tests cannot see a stale flag in the packaged Skill.
-    text = (Path(__file__).parents[1] / "skills/use-mail/SKILL.md").read_text()
-    examples = re.findall(r"^vibe mail .+$", text, re.MULTILINE) + re.findall(r"`(vibe mail [^`]+)`", text)
+    text = (Path(__file__).parents[1] / "skills/use-letters/SKILL.md").read_text()
+    examples = re.findall(r"`(vibe [^`]+)`", text)
     parser = cli.build_parser()
-    assert {parser.parse_args(shlex.split(line)[1:]).mail_command for line in examples} == {
-        "send", "list", "read", "reply", "addresses",
+    assert {parser.parse_args(shlex.split(line)[1:]).command for line in examples} == {
+        "who", "send", "inbox", "outbox",
     }
 
 
@@ -277,27 +277,27 @@ def test_builtin_catalog_and_addresses_follow_only_the_calling_bot(store, run, t
     catalog = publish_builtin_skills(source_root=Path(__file__).parents[1] / "skills", destination_root=tmp_path / "skills")
     monkeypatch.setenv(BUILTIN_SKILLS_ROOT_ENV, str(catalog))
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
-    assert load_skill("use-mail", tmp_path) is not None
+    assert load_skill("use-letters", tmp_path) is not None
     selected = resolve_skills(tmp_path, mailbox_session="ses_alice")
-    assert "use-mail" in {s.name for s in selected}
-    assert "use-mail" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="")}
+    assert "use-letters" in {s.name for s in selected}
+    assert "use-letters" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="")}
     assert [a["name"] for a in run("ses_alice", "addresses")["addresses"]] == ["alice"]
     with store.engine.begin() as conn:
         conn.execute(mail_names.update().filter_by(bot="alice").values(closed_at=NOW.isoformat()))
     assert run("ses_alice", "addresses")["addresses"] == []
-    assert load_skill("use-mail", tmp_path, resolved_skills=selected) is None
-    assert "use-mail" in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_bob")}
-    assert "use-mail" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_alice")}
+    assert load_skill("use-letters", tmp_path, resolved_skills=selected) is None
+    assert "use-letters" in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_bob")}
+    assert "use-letters" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_alice")}
     other = resolve_skills(tmp_path, avibe_home=tmp_path / "other", builtin_catalog_root=catalog)
-    assert "use-mail" not in {s.name for s in other}
+    assert "use-letters" not in {s.name for s in other}
     with store.engine.begin() as conn:
         conn.execute(mail_names.update().values(closed_at="now"))
-    assert "use-mail" not in {s.name for s in resolve_skills(tmp_path)}
-    assert load_skill("use-mail", tmp_path) is None
-    local = tmp_path / ".agents/skills/use-mail/SKILL.md"
+    assert "use-letters" not in {s.name for s in resolve_skills(tmp_path)}
+    assert load_skill("use-letters", tmp_path) is None
+    local = tmp_path / ".agents/skills/use-letters/SKILL.md"
     local.parent.mkdir(parents=True)
-    local.write_text("---\nname: use-mail\ndescription: Project mail\n---\nLocal body\n")
-    assert load_skill("use-mail", tmp_path).body == "Local body\n"
+    local.write_text("---\nname: use-letters\ndescription: Project mail\n---\nLocal body\n")
+    assert load_skill("use-letters", tmp_path).body == "Local body\n"
     for argv in ((*SEND, "--body", "test"), ("list",), ("read",), ("reply", "x", "--body", "test")):
         run(None, *argv, error="not_a_bot")
     # With every mailbox closed the owner still looks through the history and clears it.
@@ -400,8 +400,14 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
         ),
     }
     # Fails whenever a new Outcome member is added without a sentence.
+    if hasattr(Outcome, "TAKEN_BACK"):
+        expected[Outcome.TAKEN_BACK] = "Not sent: it was taken back before it left this Avibe."
     missing = [member for member in Outcome if member.value not in mail_cli.OUTCOME_SENTENCES]
     assert not missing, f"Outcome members missing sentences: {missing}"
+    assert mail_cli.outgoing_outcome({"state": "failed", "reason": "taken_back"}) == "taken_back"
+    assert mail_cli.outcome_sentence("taken_back", "bob@other.avibe.email") == (
+        "Not sent: it was taken back before it left this Avibe."
+    )
     expected[Outcome.REFUSED] = expected[Outcome.NO_SUCH_BOT]
     expected[Outcome.HELD] = expected[Outcome.KEY_CHANGED]  # Rows of an earlier version.
     assert set(expected) == set(Outcome)

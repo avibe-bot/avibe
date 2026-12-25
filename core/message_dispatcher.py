@@ -89,7 +89,7 @@ from storage.background import (
 )
 from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
-from vibe.message_types import TRANSCRIPT_COPY_KEY
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -3081,6 +3081,15 @@ class ConsolidatedMessageDispatcher:
         spec = context.platform_specific or {}
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
+        if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
+            # Before acceptance only the Turn owner can distinguish an exhausted
+            # start from a retry, Stop or rejection of just this input.
+            tid = spec.get('turn_token')
+            if not tid:
+                return True
+            with get_cached_sqlite_engine().connect() as conn:
+                turn = deliveries.get_turn(conn, tid)
+            return not turn or turn['start_receipt_outcome'] != 'accepted'
         # The committed response is already classified in its writer. Otherwise
         # use one indexed Turn probe, invalidated by any accepted steer.
         from core.tool_activity import SOURCE_KEY
@@ -3139,6 +3148,8 @@ class ConsolidatedMessageDispatcher:
         - ``"normal"`` (default): delivered / persisted / streamed as usual.
         - ``"process"``: an intermediate ``assistant`` row that stays in the
           process log only and is never promoted to a Web ``interim`` bubble.
+        - ``"unfinished"``: an answer that broke off as its Turn ended; its Web
+          ``interim`` bubble is kept however short it is.
         - ``"silent"``: settles the dot + releases the SSE waiter for a terminal
           ``result``, then returns WITHOUT delivering, persisting, or streaming.
           Used when lifecycle settlement must not add another visible bubble,
@@ -3198,7 +3209,11 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        topic_private = self._topic_private(context, output_semantics)
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        speech_end = marked and mutates_turn_lifecycle
+        topic_private = not speech_end and self._topic_private(context, output_semantics)
+        if speech_end:
+            text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle:
             return None
 
@@ -3321,7 +3336,7 @@ class ConsolidatedMessageDispatcher:
         # (docs/plans/reply-and-turn-end.md, rule 5).
         ends_without_reply = mutates_turn_lifecycle and not (text and text.strip())
         turn_reply: Optional[str] = None
-        if ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
+        if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run
@@ -4459,6 +4474,7 @@ class ConsolidatedMessageDispatcher:
                 narration.text,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
+                metadata={UNFINISHED_KEY: existing_row_id or True} if level == "unfinished" else None,
                 presentation=decision,
             )
         # Persist the intermediate log row BEFORE the mute filter so muted

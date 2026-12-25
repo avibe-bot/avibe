@@ -13,6 +13,7 @@ import {
   knownLocalStoreChat,
   noteLocalStoreStreamGap,
   noteLocalStoreStreamState,
+  readLocalStoreChat,
   readLocalStoreWindow,
   recordLocalStorePage,
   recordLocalStoreStreamRow,
@@ -67,6 +68,26 @@ afterEach(async () => {
 });
 
 describe('localStore IndexedDB I/O optimizations', () => {
+  it('drops a row that was taken away from memory in the moment it leaves the disk, a read under way included', async () => {
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a'),
+      { kind: 'tail' },
+      { messages: rows(1, 5), next_before_id: null },
+      session('ses_a', 5),
+      chrome,
+    );
+    await vi.waitFor(() => expect(knownLocalStoreChat('ses_a')?.messages).toHaveLength(5), SETTLE);
+    const known = () => knownLocalStoreChat('ses_a')?.messages.map((message) => message.id);
+    // A read of the whole chat goes out just before.
+    const reading = readLocalStoreChat('ses_a');
+    await recordLocalStoreStreamRow({ id: row(3).id, session_id: 'ses_a', removed: true } as WorkbenchMessage);
+    const left = [1, 2, 4, 5].map((n) => row(n).id);
+    expect(known()).toEqual(left);
+    await reading;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(known()).toEqual(left);
+  });
+
   it('patches hot RAM cache incrementally and coalesces rapid stream writes into one transaction without loadHot cursor reads', async () => {
     await recordLocalStorePage(
       beginLocalStoreRead('ses_a'),
