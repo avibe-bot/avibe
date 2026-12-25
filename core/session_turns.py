@@ -13241,6 +13241,8 @@ class SessionTurnManager:
                 else:
                     reservation = latest
             if retired:
+                if delivery_store.is_web_composer_input(reservation):
+                    self._publish_queue_update(target_session)
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13272,6 +13274,8 @@ class SessionTurnManager:
                     admission=result.admission,
                 )
                 if result.state != "reserved":
+                    if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
+                        self._publish_queue_update(target_session)
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(

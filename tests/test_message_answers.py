@@ -705,7 +705,7 @@ def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_save
     assert not any("SCAN " in plan for plan in plans), plans
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "timeout", "lost_ack"])
+@pytest.mark.parametrize("failure", ["refused", "unavailable", "timeout", "lost_ack"])
 @pytest.mark.parametrize('free', [False, True])
 def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure, free):
     """MESSAGE-DELIVERY-340: a reservation fences contenders but is not evidence of admission."""
@@ -728,24 +728,35 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
     async def failed(payload):
         if failure == "lost_ack":
             await real_dispatch(payload)
+        if failure == "refused":
+            return {"status_code": 400, "body": {"error": "invalid input"}}
         if failure == "unavailable":
             raise internal_client.InternalServerUnavailable("not connected")
         raise internal_client.InternalServerTimeout("ack lost")
 
     monkeypatch.setattr(internal_client, "dispatch_async", failed)
-    assert r["post"](free=free).status_code in (502, 504)
+    first = r["post"](free=free)
+    assert first.status_code == (502 if failure == "refused" else 200)
+    if failure in ("unavailable", "timeout"):
+        assert first.get_json()["dispatch_pending"] is True
+        assert first.get_json()["answer"]["outcome"] is None
     assert answered_at() is None
     monkeypatch.setattr(internal_client, "dispatch_async", real_dispatch)
-    replay = r["post"](free=free).get_json()["answer"]
+    replay_response = r["post"](free=free)
+    replay = replay_response.get_json()["answer"]
+    if failure in ("unavailable", "timeout"):
+        assert replay_response.status_code == 200
+        assert replay_response.get_json()["dispatch_pending"] is True
+        assert replay_response.get_json()["id"] == first.get_json()["id"] == replay["delivery_id"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
     assert answered_at() is None
     contender = r["post"]("second")
-    if failure == "unavailable":
+    if failure == "refused":
         assert contender.get_json()["answer"]["outcome"] == "accepted"
     else:
         assert contender.get_json()["answer"]["outcome"] == "already_handled"
-    assert len(r["starts"]) == (0 if failure == "timeout" else 1)
+    assert len(r["starts"]) == (0 if failure in ("timeout", "unavailable") else 1)
 
 
 def test_question_revision_shared_vectors(answer_route):
