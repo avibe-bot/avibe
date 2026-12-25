@@ -1,5 +1,6 @@
-import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 
 import { ApiProvider } from '@/context/ApiContext';
 import { BotRosterProvider } from '@/context/BotRosterProvider';
@@ -11,7 +12,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
-import { useTranslation } from 'react-i18next';
+import { setArchiveRestoreUiEnabledForTests } from '@/components/workbench/sessionArchived';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
@@ -21,6 +22,7 @@ import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/cont
 import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 import { ROOT, type TopicState } from '@/lib/topicList/state';
 import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
@@ -127,8 +129,13 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
     projectsLoaded: !fixtures.projectsLoading,
     projectsError: null,
     activate: () => () => {},
+    activateUnscoped: () => () => {},
     sessionsOf: (projectId: string) => ({
-      sessions: loading.has(projectId) ? null : fixtures.sessionsByProject?.[projectId] ?? [],
+      sessions: loading.has(projectId)
+        ? null
+        : projectId === UNSCOPED_SESSIONS_KEY
+          ? (fixtures.unscopedSessions ?? fixtures.sessionsByProject?.[projectId] ?? [])
+          : (fixtures.sessionsByProject?.[projectId] ?? []),
       loading: loading.has(projectId),
       loadingMore: loadingMore.has(projectId),
       cursor: more.has(projectId) ? 'more' : null,
@@ -293,6 +300,11 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  useLayoutEffect(() => {
+    if (fixtures.archiveRestoreUi === undefined) return;
+    setArchiveRestoreUiEnabledForTests(fixtures.archiveRestoreUi);
+    return () => setArchiveRestoreUiEnabledForTests(null);
+  }, [fixtures.archiveRestoreUi]);
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(

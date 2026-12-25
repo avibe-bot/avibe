@@ -403,30 +403,100 @@ class SQLiteTranscriptStore:
                     "header": rendered.header,
                     "body_text_block": rendered.body_text_block,
                     "files": [list(item) for item in rendered.files],
+                    **({"quoted_body": True} if rendered.quoted_body else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the
                 # switch marker, so its host context cannot be rebuilt on retry.
                 render["handoff_chars"] = rendered.handoff_chars
+            active_message = message
+            active_model = model
+            alt_models = [model]
+            if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
+                from core.agent_input import has_unnumbered_topic_header, stamp_main_room_number
+
+                if has_unnumbered_topic_header(active_message, session_id):
+                    try:
+                        from storage import room_numbers
+
+                        number = room_numbers.number_for(conn, session_id, message_id)
+                    except Exception:
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "Could not read room number for %s", message_id, exc_info=True
+                        )
+                        number = None
+                    if type(number) is int and number > 0:
+                        active_message = stamp_main_room_number(active_message, session_id, number)
+                        active_model = _canonical(
+                            {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                        )
+                        alt_models.append(active_model)
+            from storage.agent_session_rows import is_bot_session_id
+
+            if is_bot_session_id(session_id):
+                is_first = False
+                try:
+                    from storage import turn_speech
+
+                    first_fn = getattr(turn_speech, "first_input", None)
+                    is_first = bool(callable(first_fn) and first_fn(conn, message_id))
+                except ImportError:
+                    is_first = False
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "Could not read first_input for %s", message_id, exc_info=True
+                    )
+                if is_first:
+                    from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
+
+                    if (
+                        render
+                        and isinstance(render.get("header"), str)
+                        and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
+                    ):
+                        render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
+                    if render.get("handoff_chars"):
+                        render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
+                    base_with_transition = stamp_speaking_transition(message)
+                    active_message = stamp_speaking_transition(active_message)
+                    active_model = _canonical(
+                        {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                    )
+                    alt_models.append(
+                        _canonical(
+                            {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
+                        )
+                    )
+                    alt_models.append(active_model)
             if seq is not None:
                 # A replay may supply the decoded canonical message, without transient render bookkeeping.
                 if render and render != meta.get("carry_render"):
                     raise TranscriptError(f"input {message_id} has different rendering facts")
-                # A retried commit of the same input is the committed entry; anything
-                # else would rewrite a context row after commit.
-                if content.get("model") != model:
+                # A retried commit of the same input is the committed entry (including when
+                # the first commit stored the unstamped line after a transient room-number error).
+                stored_model = content.get("model")
+                if stored_model not in alt_models:
                     raise TranscriptError(f"input {message_id} is already in the context")
-            else:
-                seq = _next_context_seq(conn, session_id)
-                conn.execute(
-                    messages.update()
-                    .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
-                    .values(context_seq=seq, content_json=json.dumps({**content, "model": model}), updated_at=utc_now_iso_z(timespec="microseconds"),
-                            **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+                stored_msg = message_from_dict(stored_model["message"]) if stored_model != active_model else active_message
+                return ContextEntry(
+                    session_id, seq, "input", message_id, message=stored_msg,
+                    payload={**stored_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
+                    created_at=_epoch(row["created_at"]),
                 )
+            seq = _next_context_seq(conn, session_id)
+            conn.execute(
+                messages.update()
+                .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
+                .values(context_seq=seq, content_json=json.dumps({**content, "model": active_model}), updated_at=utc_now_iso_z(timespec="microseconds"),
+                        **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+            )
             return ContextEntry(
-                session_id, seq, "input", message_id, message=message,
-                payload={**model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
+                session_id, seq, "input", message_id, message=active_message,
+                payload={**active_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
             )
 
         return await self._write(session_id, work)

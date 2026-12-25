@@ -222,27 +222,45 @@ def _desktop_computer_use_supported() -> bool:
     return desktop_computer_use_shell_is_live()
 
 
+def _desktop_control_profile(host: str) -> tuple[str, str] | None:
+    from core.computer_use import (
+        COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_SCHEMA_VERSION, windows_computer_use_supported,
+    )
+
+    if host == "macos":
+        return COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+    if host == "windows":
+        if COMPUTER_USE_WINDOWS_SCHEMA_VERSION != 1 or (os.name == "nt" and not windows_computer_use_supported()):
+            return None
+        return COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
+    return None
+
+
 async def _desktop_control_setting_supported() -> bool:
     """Compatibility predicate for callers that only need a boolean."""
 
-    if _desktop_host_platform() != "macos":
+    profile = _desktop_control_profile(_desktop_host_platform())
+    if profile is None:
         return False
     if not await asyncio.to_thread(_desktop_computer_use_supported):
         return False
     from vibe import internal_client
-    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
 
     try:
         capabilities = await internal_client.desktop_capabilities()
     except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
         return False
-    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+    return capabilities.get("computer_use_desktop_profile") == profile[0]
 
 
 async def _desktop_control_setting_availability() -> dict[str, Any]:
     """Describe whether the full-desktop switch can be enabled on this host."""
 
-    if _desktop_host_platform() != "macos":
+    host = _desktop_host_platform()
+    profile = _desktop_control_profile(host)
+    if profile is None:
         return {
             "supported": False,
             "available": False,
@@ -256,11 +274,6 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
         }
 
     from vibe import internal_client
-    from core.computer_use import (
-        COMPUTER_USE_DESKTOP_PROFILE,
-        COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
-        effective_computer_use_status,
-    )
 
     try:
         capabilities = await internal_client.desktop_capabilities()
@@ -270,7 +283,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": "controller_unavailable",
         }
-    if capabilities.get("computer_use_desktop_profile") != COMPUTER_USE_DESKTOP_PROFILE:
+    if capabilities.get("computer_use_desktop_profile") != profile[0]:
         return {
             "supported": True,
             "available": False,
@@ -283,7 +296,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
     from core.computer_use import effective_computer_use_status
 
     status = await asyncio.to_thread(effective_computer_use_status)
-    if status.status == "needs_permission":
+    if host == "macos" and status.status == "needs_permission":
         return {
             "supported": True,
             "available": False,
@@ -297,14 +310,20 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             reason = "desktop_runtime_unavailable"
         elif reason in {"state_unverified", "invalid_state_file", "snapshot_invalid"}:
             reason = "computer_use_state_unverified"
+        if host == "windows":
+            if reason in {"lock_unverified", "pipe_unverified", "token_unverified"}:
+                reason = "computer_use_state_unverified"
+            elif reason not in {
+                "computer_use_off", "desktop_runtime_unavailable", "desktop_profile_unavailable",
+                "controller_unavailable", "computer_use_state_unverified", "session_locked",
+            }:
+                reason = "unavailable"
         return {
             "supported": True,
             "available": False,
             "reason": reason,
         }
-    if status.state is None or (
-        status.state.tool_snapshot.sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
-    ):
+    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
         return {
             "supported": True,
             "available": False,
@@ -3236,6 +3255,10 @@ async def enforce_instance_role_capabilities():
             raise InstanceAuthorizationError(minimum_role)
         require_instance_role(context, minimum_role)
     except InstanceAuthorizationError:
+        if request.method == 'POST' and request.path.endswith('/restore'):
+            resource = _project_access_resource(request.path)
+            if resource and resource[0] == 'session' and is_partner_topic(resource[1]):
+                return jsonify({'code': 'not_found'}), 404
         if _context_owner_path(request.path):
             return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
@@ -3540,7 +3563,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments', 'restore'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -9655,7 +9678,7 @@ def remote_access_direct_release():
         return jsonify({"ok": False, "error": "direct_suspend_forbidden"}), 403
     from vibe import direct_lifecycle
 
-    body = request.get_json(silent=True)
+    body = request.json
     token = body.get("token") if isinstance(body, dict) and set(body) == {"token"} else None
     if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
@@ -12701,11 +12724,15 @@ def sessions_list():
     before_id = request.args.get("before_id") or None
     # ``q`` powers the chat composer ``#``-mention global title search.
     title_query = request.args.get("q") or None
+    unscoped = request.args.get("unscoped") == "1"
 
     engine = _projects_engine()
     with track_read_op("ui_sessions_list") as span, engine.connect() as conn:
+        if unscoped:
+            conn.exec_driver_sql("BEGIN")  # same snapshot for switch, page and unread
         result = workbench_sessions_service.list_sessions(
             conn,
+            unscoped=unscoped,
             scope_id=scope_id,
             status=status,
             limit=limit,
@@ -12818,17 +12845,32 @@ def sessions_create():
                 if not _has_runtime_management_access(context):
                     raise workbench_sessions_service.ProjectAccessDeniedError
                 if not agent_id and not agent_name:
-                    default = ensure_default_agent_access(conn, user_context=context, missing_is_error=True)
+                    default = ensure_default_agent_access(conn, user_context=context)
+                    if default is None:
+                        return _coded_error_response(
+                            "root_chat_default_agent_missing", t("error.rootChatDefaultAgentMissing", _request_ui_language()), 404,
+                        )
                     agent_id = default.id
-                workdir = sessions_service.root_chat_workdir()
             if agent_id or agent_name:
                 identity = _workbench_selected_identity(conn, None if root else project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
+            if root:
+                from config.workdirs import ensure_workdir
+
+                try:
+                    workdir = sessions_service.root_chat_workdir()
+                    ensure_workdir(workdir)
+                except (OSError, RuntimeError) as err:
+                    return _coded_error_response(
+                        "root_chat_workdir_unavailable", t("error.rootChatWorkdirUnavailable", _request_ui_language()),
+                        403 if isinstance(err, PermissionError) else 500,
+                    )
             session = workbench_sessions_service.create_session(
                 conn,
                 scope_id=scope_id,
+                workdir_prepared=root,
                 agent_backend=agent_backend,
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -13789,7 +13831,7 @@ async def sessions_update(session_id: str):
     payload = request.json or {}
     if is_partner_topic(session_id):
         if payload == {"status": "active"}:
-            return await _partner_topic_archive(session_id, False)
+            return await _restore_session(session_id, wrapped=False)
         if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
@@ -14039,6 +14081,10 @@ async def sessions_cli_activity(session_id: str):
 
 @app.route("/api/sessions/<session_id>/restore", methods=["POST"])
 async def sessions_restore(session_id: str):
+    return await _restore_session(session_id, wrapped=True)
+
+
+async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
     from vibe.sse_broker import broker
 
@@ -14059,7 +14105,7 @@ async def sessions_restore(session_id: str):
             "session_id": session_id, "event": "restored", "visibility": session["visibility"],
             "scope_id": session["scope_id"], "project_id": session["project_id"],
         })
-    return jsonify({"session": session})
+    return jsonify({"session": session} if wrapped else session)
 
 
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
@@ -14184,7 +14230,7 @@ async def _archive_publish_run_updates(
         )
 
 
-async def _partner_topic_archive(session_id: str, archived: bool):
+async def _partner_topic_archive(session_id: str):
     from storage.workbench_sessions_service import set_partner_topic_archived
     from vibe.sse_broker import broker
 
@@ -14192,14 +14238,14 @@ async def _partner_topic_archive(session_id: str, archived: bool):
 
     def commit():
         with _projects_engine().begin() as conn:
-            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+            return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
 
     try:
         session = await asyncio.to_thread(commit)
     except LookupError:
         return jsonify({"code": "not_found"}), 404
     broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
-                                        "event": "archived" if archived else "created"})
+                                        "event": "archived"})
     return jsonify(session)
 
 
@@ -14224,7 +14270,7 @@ async def sessions_archive(session_id: str):
     from vibe.sse_broker import broker
 
     if is_partner_topic(session_id):
-        return await _partner_topic_archive(session_id, True)
+        return await _partner_topic_archive(session_id)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
@@ -16774,6 +16820,12 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         data = dict(envelope["data"])
         changed = False
+        if data.get('type') in ('harness', 'annotation') and context is not None and not getattr(context, 'is_instance_owner', False):
+            from storage.messages_service import project_triggers
+
+            with _projects_engine().connect() as conn:
+                if project_triggers(conn, [data], context):
+                    return json.dumps({'type': event_type, 'data': data}, separators=(',', ':'))
         if 'revision' in data or 'withdrawn' in data:
             from storage import revision_display
             with _projects_engine().connect() as conn:

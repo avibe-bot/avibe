@@ -41,6 +41,7 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectList';
@@ -750,6 +751,8 @@ export function SidebarTopics({
                   {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
                 </button>
               )}
+
+              <ArchivedChatsRow variant="sidebar" />
             </>
           )}
         </div>

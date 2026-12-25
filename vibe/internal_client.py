@@ -1621,12 +1621,15 @@ async def desktop_capabilities(
             }
             # Absence (including an older Controller) or an unknown profile
             # preserves the legacy pair; never pass through filesystem selectors.
-            from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_TOOL_PROFILE
+            from core.computer_use import (
+                COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE,
+            )
 
             if payload.get("computer_use_tool_profile") == COMPUTER_USE_TOOL_PROFILE:
                 result["computer_use_tool_profile"] = COMPUTER_USE_TOOL_PROFILE
-                if payload.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE:
-                    result["computer_use_desktop_profile"] = COMPUTER_USE_DESKTOP_PROFILE
+                desktop = payload.get("computer_use_desktop_profile")
+                if desktop in (COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE):
+                    result["computer_use_desktop_profile"] = desktop
             if "computer_use_windows_schema" in payload:
                 windows_schema = payload["computer_use_windows_schema"]
                 if isinstance(windows_schema, bool) or not isinstance(windows_schema, int) or windows_schema < 0:

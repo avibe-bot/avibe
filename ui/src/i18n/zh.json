@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "当前的 Avibe 和 Avibe Desktop 版本不一致，暂时不能操作整个桌面。把两边都更新到最新版后重新打开。",
           "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
           "computerUseOff": "电脑操作尚未开启。先开启电脑操作，才能允许操作整个桌面。",
-          "computerUseStateUnverified": "Avibe 无法验证这台 Mac 上的电脑操作状态。",
+          "computerUseStateUnverified": "Avibe 无法确认这台电脑上的电脑操作状态。",
           "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
           "screenRecording": "缺少屏幕与系统音频录制权限。请在系统设置中允许 Avibe，然后回到这里。",
           "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
@@ -5144,6 +5144,9 @@
     },
     "openControlPanel": "进入控制面板",
     "projectsLabel": "项目",
+    "unscopedSessions": {
+      "title": "不在项目里的会话"
+    },
     "addProject": "打开项目",
     "addSession": "在该项目新建会话",
     "projectActions": "项目操作",
@@ -5169,17 +5172,33 @@
     "sessionShownToast": "已显示到前台",
     "sessionArchive": "归档会话",
     "archiveSession": {
-      "title": "永久归档此会话？",
-      "body": "会话「{{name}}」将被永久归档，且无法恢复。",
+      "title": "归档「{{name}}」？",
+      "body": "之后可以找回，内容都在。",
+      "bodyWithDetail": "之后可以找回，内容都在。{{detail}}",
+      "endsTasks": "它的定时会删除。",
+      "endsWatches": "它的等待会删除。",
+      "endsShowPage": "它的 Show Page 会下线。",
+      "endsTasksWatches": "它的定时和等待会删除。",
+      "endsTasksShowPage": "它的定时会删除，Show Page 会下线。",
+      "endsWatchesShowPage": "它的等待会删除，Show Page 会下线。",
+      "endsTasksWatchesShowPage": "它的定时和等待会删除，Show Page 会下线。",
       "checking": "正在检查关联资源…",
-      "previewError": "无法确认关联资源——它们仍会被永久删除。",
-      "reclaimIntro": "以下关联资源会被一并永久删除：",
+      "previewError": "无法确认关联的定时、等待、Show Page 或进行中的工作——归档时仍会结束它们。",
+      "reclaimIntro": "同时会结束：",
       "reclaimTasks": "{{n}} 个定时任务",
       "reclaimWatches": "{{n}} 个 Watch",
       "reclaimRuns": "{{n}} 个进行中的任务",
       "reclaimQueued": "{{n}} 条排队中的消息",
-      "noReclaim": "此会话没有关联的定时任务或 Watch。",
-      "confirm": "永久归档"
+      "noReclaim": "没有进行中的任务或排队中的消息。",
+      "confirm": "归档",
+      "permanent": {
+        "title": "永久归档此会话？",
+        "body": "会话「{{name}}」将被永久归档，且无法恢复。",
+        "previewError": "无法确认关联资源——它们仍会被永久删除。",
+        "reclaimIntro": "以下关联资源会被一并永久删除：",
+        "noReclaim": "此会话没有关联的定时任务或 Watch。",
+        "confirm": "永久归档"
+      }
     },
     "projectsEmpty": "添加项目，开始工作",
     "projectsLoading": "加载项目中…",
@@ -7075,8 +7094,17 @@
     "back": "返回",
     "untitled": "未命名会话",
     "archived": {
+      "label": "已归档",
+      "restore": "找回",
+      "archiveUnfinished": "它还在收尾，过一会儿再点。",
+      "cannotRestore": "这个会话不能找回。",
+      "notFound": "这个会话已经不在了。",
+      "projectArchived": "它原来的项目「{{name}}」也归档了。先重新打开那个项目，再找回它。",
+      "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
+      "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，无法再修改。"
+      "editBlocked": "该会话已归档，无法再修改。",
+      "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
       "quote": "引用",
@@ -10829,6 +10857,12 @@
         "failed": "没有关上，再试一次。"
       }
     }
+  },
+  "archived": {
+    "title": "已归档",
+    "entry": "已归档 · {{count}}",
+    "empty": "没有已归档的会话。",
+    "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "通讯录",

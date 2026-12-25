@@ -684,7 +684,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -697,6 +697,8 @@
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
+    "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one on the Agents page.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -1334,7 +1336,7 @@
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the Mac desktop. Ask the user to check the Computer Use permissions, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -2415,7 +2417,7 @@
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
-      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchived": "This topic is archived.",
       "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
       "sessionFork": {
         "agentUnavailable": {

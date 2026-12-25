@@ -185,6 +185,16 @@ async def test_quiet_requires_a_real_anchor_and_proven_empty_attempt(episode, mo
     assert _end(gate, tid, evidence=evidence)["quota_owner"]
     assert mid in _notices(engine, SID)
     assert len(asks) == 1 + int(case == "missing_anchor")
+    if case == "unknown_output":
+        with engine.connect() as conn:
+            owner = quota.pending(conn, SID)
+            assert owner and quota.latest_cut_turn_id(owner) == tid
+            assert "model_output_possible" not in quota.current_cut(conn, owner)
+        _, retry = await _accept(_manager(engine), SID)
+        with engine.connect() as conn:
+            turn = store.get_turn(conn, retry)
+            assert turn["initial_delivery_id"] == owner["id"]
+            assert "Before the cut it may have begun to write." in turn["dispatch_text"]
 
 
 @pytest.mark.asyncio
