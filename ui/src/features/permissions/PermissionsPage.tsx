@@ -63,7 +63,6 @@ import type {
   AccessEntry,
   AccessRole,
   DirectoryGroup,
-  ProjectAccessRole,
   PermissionProject,
   PermissionsResponse,
   PrincipalKind,
