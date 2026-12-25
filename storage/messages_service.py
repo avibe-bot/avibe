@@ -28,6 +28,7 @@ from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
+    is_partner_topic,
     visible_bot_session_ids,
 )
 from core.agent_input import RETRY_HARNESS_SOURCE
@@ -143,6 +144,18 @@ def _row_to_payload(
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
         content.pop("retry_done", None)
+        if row.get('type') == 'error' and row.get('author') == 'agent' and is_partner_topic(row.get('session_id')):
+            # A topic's stored quota error can explain the cut, never grant an action.
+            content.pop('quota_continuation', None)
+            notice = content.pop('quota_notice', None)
+            if isinstance(notice, dict) and notice.get('waiting') is False:
+                from storage.quota_notices import future_reset
+
+                source = notice.get('source')
+                if isinstance(source, str) and source.strip():
+                    content['quota_notice'] = {'source': source, 'waiting': False}
+                    if future_reset(notice):
+                        content['quota_notice']['reset_at'] = notice['reset_at']
         # The public payload (also used for revision receipts) still has both spellings.
         if row.get("content_text") is not None:
             content.setdefault("text", row["content_text"])
@@ -1947,7 +1960,18 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
+def _topic_error_predicate():
+    # In a private topic an error takes the place of the answer. Seek the
+    # reserved range after all four equality keys of ix_messages_unread_session.
+    from storage.agent_session_rows import SESSION_ID_ALPHABET
+
+    c = messages.c
+    return and_(c.type == 'error', c.author == 'agent', c.read_at.is_(None),
+                c.session_id >= 'top', c.session_id < 'toq',
+                c.session_id.op('GLOB')('top' + f'[{SESSION_ID_ALPHABET}]' * 10))
+
+
+def unread_message_predicates(only_session: str | None = None, *, topics=True) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -1955,6 +1979,8 @@ def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
     catalog = _unread_catalog_predicates()
+    if topics and 'error' not in _UNREAD_TYPES and (not only_session or is_partner_topic(only_session)):
+        catalog = (*catalog, _topic_error_predicate())
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
@@ -2041,7 +2067,7 @@ def unread_counts(
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)))
-    # Workspace notices have no scope, so their branch cannot contribute here.
+    # Workspace notices and private topic answers have no scope, so neither branch contributes here.
     counts: dict[str, int] = {}
     for predicate in _unread_catalog_predicates():
         for scope, count in conn.execute(query.where(predicate)).all():
@@ -2092,10 +2118,11 @@ def unread_counts_by_session(
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
+    # The branches are disjoint: one statement, and each arm still seeks its own index.
+    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session, topics=topics)]
     counts: dict[str, int] = {}
-    for predicate in unread_message_predicates(only_session):
-        for session_id, count in conn.execute(query.where(predicate)).all():
-            counts[session_id] = counts.get(session_id, 0) + int(count)
+    for session_id, count in conn.execute(union_all(*arms)).all():
+        counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
 
 
@@ -2157,11 +2184,14 @@ def unread_summary(
         for predicate in _unread_catalog_predicates()
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
-    if workspace_predicate is not None:
+    special = [_bot_ending_predicate()] if workspace_predicate is not None else []
+    if topics and 'error' not in _UNREAD_TYPES:
+        special.append(_topic_error_predicate())
+    for predicate in special:
         arms.append(
             select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
                    messages.c.session_id.label("session_id"), func.count().label("cnt"))
-            .where(_unread_platform_filter(platform), _bot_ending_predicate(), *hidden_filters)
+            .where(_unread_platform_filter(platform), predicate, *hidden_filters)
             .group_by(messages.c.platform, messages.c.session_id)
             .having(_session_not_excluded(topics))
         )
@@ -2277,7 +2307,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates(session_id):
+    for predicate in unread_message_predicates(session_id, topics=topics):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)
@@ -2458,7 +2488,7 @@ def list_inbox_sessions(
         # A post-commit card publisher may be on an autocommit connection. Its
         # preview and count must come from one statement, not two snapshots.
         probes = []
-        for predicate in unread_message_predicates():
+        for predicate in unread_message_predicates(topics=topics):
             probe = select(func.count()).where(messages.c.session_id == session_id_column, predicate)
             if platform is not None:
                 probe = probe.where(messages.c.platform == platform)
@@ -2802,7 +2832,6 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    from storage.agent_session_rows import is_partner_topic
     from storage import topic_list_setting
     topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
     rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1)["sessions"]

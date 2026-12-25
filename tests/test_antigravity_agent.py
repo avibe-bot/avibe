@@ -196,7 +196,9 @@ async def test_model_and_dependent_effort_applied_in_order_and_fails_explicitly(
             assert expected in h.controller.events("notify")[0][1] and h.controller.events("result")[0][2].get("is_error") is True
         assert len(h.rpcs("session/prompt")) == prompts_before
         h.controller.emitted.clear()
-        await h.agent.handle_message(make_request(message="hello", workdir=h.workdir, model="model-beta", effort="ultra-invalid"))
+        adjusted = make_request(message="hello", workdir=h.workdir, model="model-beta", effort="ultra-invalid")
+        await h.agent.handle_message(adjusted)
+        assert adjusted.context.platform_specific["run_route"] == {"model": "model-beta", "reasoning_effort": "medium"}
         assert not h.controller.events("result")[0][2].get("is_error")
         assert "uses reasoning effort" in h.controller.events("notify")[0][1]
 
