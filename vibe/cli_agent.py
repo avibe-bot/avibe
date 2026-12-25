@@ -1083,8 +1083,12 @@ def _enqueue_agent_run(
 
     def waiting(number):
         if number and source_actor:
-            with get_cached_sqlite_engine(read_only=True).connect() as conn:
-                return older_waiting(conn, source_actor, session_id, number) or None
+            try:
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    return older_waiting(conn, source_actor, session_id, number)
+            except Exception:
+                cli.logger.warning('Could not check older waiting messages after admission')
+        return None
 
     try:
         address = resolve_run_address(args)
@@ -1299,7 +1303,7 @@ def _enqueue_agent_run(
                 response = keep_message(conn, source_actor, session_id, message, answers=address.answers, no_reply=args.no_reply)
             kept = response.get('number') if response['ok'] else None
             if older := waiting(kept):
-                response['waiting'] = older
+                response.update(older)
             return response, None
         if address and address.answers is not None:
             provenance_metadata["answers"] = address.answers
@@ -1368,7 +1372,7 @@ def _enqueue_agent_run(
             ),
         }
         if older := waiting(request.metadata.get('message_number')):
-            (payload if sending else payload['run'])['waiting'] = older
+            (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id
     except Exception as exc:
         if reserved_session_id:

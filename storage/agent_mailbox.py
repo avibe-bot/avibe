@@ -1,5 +1,6 @@
 """Session-owned envelopes. Held text never enters the Run or delivery machinery."""
 
+from collections import namedtuple
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 import json
@@ -76,6 +77,8 @@ def _erase(conn, where, params, now, state='not_delivered'):
 
 
 def expire_messages(conn: Connection, now: datetime) -> int:
+    if not conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE body_until<=? LIMIT 1', (now.isoformat(),)).first():
+        return 0
     return _erase(conn, 'number IN (SELECT number FROM agent_messages WHERE body_until<=? ORDER BY body_until LIMIT 100)',
                   (now.isoformat(),), now)
 
@@ -150,7 +153,7 @@ def _push(row, *, incoming):
     return 'not_certain'
 
 
-def _rows(conn, sid, incoming, where, now, *, number=None, body=False, target=None):
+def _query(sid, incoming, where, now, *, number=None, body=False, target=None, content=True):
     peer, owner = ('sender', 'receiver') if incoming else ('receiver', 'sender')
     # For explicit number sets drive the join by rowid, not the caller's entire history.
     access = 'NOT INDEXED' if where.startswith('m.number') else ''
@@ -169,7 +172,7 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False, target=No
                 OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
             t.start_attempt_id, d.current_attempt_id, t.start_receipt_outcome,
-            CASE WHEN :target IS NULL AND m.run_id IS NOT NULL AND m.held_state IS NULL THEN r.prompt
+            CASE WHEN NOT :content THEN NULL WHEN m.run_id IS NOT NULL AND m.held_state IS NULL THEN r.prompt
               WHEN m.body_until>:now AND (m.held_state='read' OR :body) THEN b.body END AS content
         FROM agent_messages m {access} LEFT JOIN agent_sessions s ON s.id=m.{peer}_session_id
         LEFT JOIN agents g ON g.id=s.agent_id
@@ -177,10 +180,20 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False, target=No
         LEFT JOIN session_turns t ON t.id=d.turn_id LEFT JOIN agent_message_bodies b ON b.number=m.number
         WHERE m.{owner}_session_id=:sid AND m.held_state IS NOT 'room' AND {where}
     """
-    params = dict(sid=sid, incoming=incoming, body=body, now=now.isoformat(), number=number, target=target,
+    params = dict(sid=sid, incoming=incoming, body=body, content=content, now=now.isoformat(), number=number, target=target,
                   month=(now-_MONTH).isoformat(), week=(now-_WEEK).isoformat(), earliest=(now-_MONTH-_WEEK).isoformat())
-    for row in conn.exec_driver_sql(sql, params):
-        yield row, row.peer if row.shadowed or row.handle == 'read' else row.handle or row.peer
+    return sql, params
+
+
+def _name(row):
+    return row.peer if row.shadowed or row.handle == 'read' else row.handle or row.peer
+
+
+def _rows(conn, *args, **kwargs):
+    sql, params = _query(*args, **kwargs)
+    with conn.exec_driver_sql(sql, params) as rows:
+        for row in rows:
+            yield row, _name(row)
 
 
 def _state(row, now, *, incoming):
@@ -194,6 +207,45 @@ def _matches(row, name, address):
     return not address or address in (row.peer, name) or ('*' in address and fnmatchcase(name or '', address))
 
 
+_Candidate = namedtuple('Candidate', '''number run_id sender_session_id held_state settled_at body_until created_at
+    peer peer_status delivery_id cancel_requested target source_actor source_kind run_type session_id dedupe_key
+    message_id handle shadowed status completed_at delivery delivery_history_json current_receipt_outcome
+    start_attempt_id current_attempt_id start_receipt_outcome content''')
+
+
+def _page(conn, query, match, *, summary=False, limit=50):
+    # Filter before LIMIT, including native attempt evidence and Python's Unicode casefold.
+    # Materialize only keys; newest = highest admission number, not a client's clock.
+    sql, params = query
+    fields = ','.join(_Candidate._fields)
+    group = ('SELECT max(number) AS number,count(*) AS n,min(created_at) AS since FROM candidates '
+             'WHERE hit=1 GROUP BY peer' if summary else
+             'SELECT number,1 AS n,created_at AS since FROM candidates WHERE hit=1')
+    page = f'''WITH candidates AS MATERIALIZED (
+        SELECT number,peer,created_at,box_match({fields}) AS hit FROM ({sql})
+    ), hits AS MATERIALIZED ({group}), newest AS (
+        SELECT number FROM agent_messages NOT INDEXED WHERE number IN (SELECT number FROM hits)
+        ORDER BY number DESC LIMIT :limit
+    ) SELECT count(*),coalesce(sum(n),0),
+        (SELECT count(*) FROM candidates WHERE hit=2),
+        json_group_object(number,json_array(n,since)) FILTER (WHERE number IN (SELECT number FROM newest))
+      FROM hits'''
+    db = conn.connection.driver_connection
+    db.create_function('box_match', len(_Candidate._fields), lambda *args: match(_Candidate(*args)))
+    try:
+        total, unread, skipped, selected = conn.exec_driver_sql(page, dict(params, limit=limit)).one()
+    finally:
+        db.create_function('box_match', len(_Candidate._fields), None)
+    keys = {int(k): v for k, v in json.loads(selected).items()}
+    return keys, total-len(keys), unread, skipped
+
+
+def _selected(conn, sid, incoming, keys, now):
+    if keys:
+        yield from _rows(conn, sid, incoming, 'm.number IN (SELECT value FROM json_each(:number))', now,
+                         number=json.dumps(list(keys)), body=not incoming)
+
+
 def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int) -> tuple[dict, int]:
     """Lists cost no body bytes; only reading consumes the shared budget."""
     words = (q or '').casefold().split()
@@ -204,32 +256,40 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int) -> 
         where = "m.held_state='waiting'" if summary else _HISTORY
     else:
         where = 'm.created_at>=:month' if all_rows else _OPEN
-    groups, items, unsearched = {}, [], 0
-    for row, name in _rows(conn, sid, incoming, where, now, body=not incoming):
-        if not _matches(row, name, address):
-            continue
+
+    def match(row):
+        if not _matches(row, _name(row), address):
+            return 0
         state = _state(row, now, incoming=incoming)
         if incoming:
             if state in ('not_delivered', 'withdrawn') or (state == 'waiting' and row.run_id):
-                continue
+                return 0
             if search and state == 'waiting':
-                unsearched += 1
-                continue
-            state = 'unread' if state == 'waiting' else 'read'
+                return 2
         elif not all_rows and state != 'waiting':
             end = row.completed_at or row.settled_at or row.body_until or row.created_at
             if state not in ('not_delivered', 'not_certain') or _utc_instant(end) <= now-_WEEK:
-                continue
-        content = row.content if incoming or row.run_id or row.peer_status == 'active' else None
+                return 0
         if words:
-            folded = (content or '').casefold()
-            if not any(word in folded for word in words):
-                continue
+            folded = (content_of(row) or '').casefold()
+            return any(word in folded for word in words)
+        return 1
+
+    def content_of(row):
+        return row.content if incoming or row.run_id or row.peer_status == 'active' else None
+
+    query = _query(sid, incoming, where, now, body=not incoming, content=bool(words))
+    keys, remaining, unread, unsearched = _page(conn, query, match, summary=summary)
+    items = []
+    for row, name in _selected(conn, sid, incoming, keys, now):
         if summary:
-            group = groups.setdefault(name, dict(address=name, count=0, since=row.created_at))
-            group['count'] += 1
-            group['since'] = min(group['since'], row.created_at)
+            count, since = keys[row.number]
+            items.append(dict(address=name, count=count, since=since))
             continue
+        content = content_of(row)
+        state = _state(row, now, incoming=incoming)
+        if incoming:
+            state = 'unread' if state == 'waiting' else 'read'
         if state in ('read', 'delivered') and row.answered:
             state = 'answered'
         if not incoming and state == 'read':
@@ -239,9 +299,9 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int) -> 
             item['text'] = next((line.strip()[:80] for line in content.splitlines() if line.strip()), '')
         items.append(item)
     if summary:
-        return dict(ok=True, unread=sum(g['count'] for g in groups.values()), senders=list(groups.values())), budget
+        return dict(ok=True, unread=unread, senders=items, remaining=remaining), budget
     items.sort(key=lambda i: (i['at'], i['number']))
-    result = dict(ok=True, items=items, remaining=0)
+    result = dict(ok=True, items=items, remaining=remaining)
     if search:
         result['unsearched'] = unsearched
     return result, budget
@@ -251,35 +311,37 @@ def read_box(conn, sid, *, address, number, now, budget: int) -> tuple[dict, int
     """Writer reserved before authorization. Only a fresh budget guarantees one oversized body."""
     where = 'm.number=:number' if number else "m.held_state='waiting' ORDER BY m.created_at,m.number"
     items, changed, total = [], [], 0
-    matches = {}
+    matches, erased = {}, False
     for row, name in _rows(conn, sid, True, where, now, number=number):
         if not _matches(row, name, address):
             continue
         state = _state(row, now, incoming=True)
+        item = dict(number=row.number, address=name, at=row.created_at, state='read',
+                    answers=row.answers, reply_wanted=bool(row.reply_wanted))
         if state == 'waiting' and not row.run_id:
             total += 1
             if len(matches) < 100:
-                matches[row.number] = (name, row.created_at)
+                matches[row.number] = item
+        elif state == 'read' and not row.content:
+            erased = True
         elif state in ('read', 'delivered') and row.content:
             total += 1
             size = len(row.content.encode())
             if size <= budget or budget == READ_BUDGET:
-                items.append(dict(number=row.number, address=name, at=row.created_at, state='read', text=row.content))
+                items.append(dict(item, text=row.content))
                 budget = max(0, budget-size)
     if matches and budget:
-        bodies = conn.exec_driver_sql('SELECT number,body FROM json_each(?) JOIN agent_message_bodies ON number=value '
-                                      'ORDER BY key', (json.dumps(list(matches)),))
-        for key, content in bodies:
-            size = len(content.encode())
-            if size > budget and budget != READ_BUDGET:
-                break
-            budget = max(0, budget-size)
-            name, at = matches[key]
-            items.append(dict(number=key, address=name, at=at, state='read', text=content))
-            changed.append(key)
-        bodies.close()
+        sql = 'SELECT number,body FROM json_each(?) JOIN agent_message_bodies ON number=value ORDER BY key'
+        with conn.exec_driver_sql(sql, (json.dumps(list(matches)),)) as bodies:
+            for key, content in bodies:
+                size = len(content.encode())
+                if size > budget and budget != READ_BUDGET:
+                    break
+                budget = max(0, budget-size)
+                items.append(dict(matches[key], text=content))
+                changed.append(key)
     if number and not total:
-        return dict(ok=False, code='not_to_you', number=number), budget
+        return dict(ok=False, code='text_erased' if erased else 'not_to_you', number=number), budget
     if changed:
         count = conn.exec_driver_sql("""
             UPDATE agent_messages SET held_state='read',settled_at=?,body_until=?
@@ -299,11 +361,12 @@ def _retractable(row, now):
     if (row.cancel_requested or row.target != row.peer or row.run_type != 'agent_run'
             or row.source_kind != 'agent' or row.source_actor != row.sender_session_id):
         return False
+    binding = {'session_id': row.session_id, 'dedupe_key': row.dedupe_key}
     return row.delivery_id is None or (row.session_id == row.peer and not row.message_id
-        and policy_for(row.delivery).run_cancel == 'retire' and not deliveries.is_quota_row(row._mapping))
+        and policy_for(row.delivery).run_cancel == 'retire' and not deliveries.is_quota_row(binding))
 
 
-def older_waiting(conn, sender, receiver, number) -> list[dict]:
+def older_waiting(conn, sender, receiver, number) -> dict | None:
     """One non-authoritative snapshot after send. Never scan a pair's delivered history."""
     now = utc_now()
     where = """m.number IN (
@@ -314,9 +377,11 @@ def older_waiting(conn, sender, receiver, number) -> list[dict]:
         UNION ALL SELECT number FROM agent_messages INDEXED BY ix_agent_messages_in
         WHERE receiver_session_id=:target AND held_state='waiting' AND sender_session_id=:sid AND body_until>:now
     ) AND m.number<:number AND m.receiver_session_id=:target"""
-    rows = _rows(conn, sender, False, where, now, number=number, target=receiver)
-    return sorted((dict(number=r.number, at=r.created_at) for r, _ in rows if _retractable(r, now)),
-                  key=lambda item: (item['at'], item['number']))
+    query = _query(sender, False, where, now, number=number, target=receiver, content=False)
+    keys, remaining, _, _ = _page(conn, query, lambda row: _retractable(row, now), limit=5)
+    if not keys:
+        return None
+    return dict(waiting=[dict(number=n, at=keys[n][1]) for n in sorted(keys)], waiting_remaining=remaining)
 
 
 def _withdraw_push(conn, row, now):
@@ -331,13 +396,15 @@ def _withdraw_push(conn, row, now):
         raise RuntimeError('mailbox_changed')
 
 
-def withdraw(conn, sid, *, number, now) -> dict:
-    for row, name in _rows(conn, sid, False, 'm.number=:number', now, number=number):
+def withdraw(conn, sid, *, number, now, address=None) -> dict:
+    for row, name in list(_rows(conn, sid, False, 'm.number=:number', now, number=number)):
+        if not _matches(row, name, address):
+            break
         if row.held_state == 'withdrawn':
             return dict(ok=True, number=number, address=name, already=True)
         if not _retractable(row, now):
             state = _state(row, now, incoming=False)
-            code = 'not_delivered' if state == 'not_delivered' else 'already_read'
+            code = {'waiting': 'handing_over', 'read': 'already_read', 'delivered': 'already_read'}.get(state, state)
             return dict(ok=False, code=code, number=number, address=name)
         if row.run_id:
             _withdraw_push(conn, row, now)

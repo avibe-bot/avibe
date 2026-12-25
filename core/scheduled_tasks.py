@@ -5296,6 +5296,8 @@ class ScheduledTaskService:
                 source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
                 metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
             )
+        if failure_only and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
+            return None  # The sender already got the withdrawal result.
         if failure_only and status not in {"failed", "canceled"}:
             return None
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)

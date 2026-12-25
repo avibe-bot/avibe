@@ -95,7 +95,7 @@ def test_upgrade_preserves_waiting_body_and_original_number_through_rollback(db)
 
 def test_kept_never_wakes_and_receiver_cannot_search_or_preview(db):
     assert keep(db) == dict(ok=True, number=1, kept=True)
-    assert box(db) == dict(ok=True, unread=1, senders=[dict(address=ALICE, count=1, since=START.isoformat())])
+    assert box(db) == dict(ok=True, unread=1, remaining=0, senders=[dict(address=ALICE, count=1, since=START.isoformat())])
     assert box(db, all=True)['items'] == [dict(number=1, address=ALICE, at=START.isoformat(), state='unread')]
     assert box(db, q='Secret') == box(db, all=True, q='absent') == dict(ok=True, items=[], remaining=0, unsearched=1)
     assert out(db, address='b*b', q='none SECRET')[0]['text'] == 'first'
@@ -206,9 +206,41 @@ def test_only_numbered_answer_counts_and_a_withdrawn_answer_disappears(db):
     assert out(db, all=True)[0]['state'] == 'delivered'
     assert withdraw(db, 3, BOB)['ok']
     assert box(db, all=True)['items'][0]['state'] == 'read'
-    keep(db, sender=BOB, receiver=ALICE, answers=1)
-    assert read(db, 'bob/4', ALICE)['items'][0]['number'] == 4
+    keep(db, sender=BOB, receiver=ALICE, answers=1, no_reply=True)
+    answer = read(db, 'bob/4', ALICE)['items'][0]
+    assert answer['number'] == 4 and answer['answers'] == 1 and answer['reply_wanted'] is False
+    assert read(db, '4', ALICE)['items'] == [answer]
     assert out(db, all=True)[0]['state'] == 'answered'
+
+
+def test_number_alone_and_exact_peer_are_checked_before_settlement(db):
+    # The old number-only withdrawal cannot catch a client dropping a mismatched peer.
+    keep(db)
+    assert box(db, ALICE, 'outbox.withdraw', number=1, address=FORK)['code'] == 'not_yours'
+    assert read(db, FORK+'/1')['code'] == 'not_to_you'
+    assert read(db, '*/1')['code'] == 'invalid_address'
+    assert box(db)['unread'] == 1
+    assert box(db, ALICE, 'outbox.withdraw', number=1, address='bob')['ok']
+    assert read(db, '1')['code'] == 'not_to_you'
+    push(db, 'script', sender=None, status='succeeded')
+    assert read(db, '2')['items'][0]['text'] == 'prompt script'
+
+
+def test_only_newest_matching_numbers_survive_the_query_limit(db):
+    # A post-limit filter or a count of all candidates would include the wrong older rows.
+    for _ in range(52):
+        keep(db, 'hit')
+    keep(db, 'miss')
+    keep(db, sender=FORK)
+    page = box(db, ALICE, 'outbox.list', q='hit')
+    assert page['remaining'] == 2 and [i['number'] for i in page['items']] == list(range(3, 53))
+    page = box(db, all=True, address=ALICE)
+    assert page['remaining'] == 3 and [i['number'] for i in page['items']] == list(range(4, 54))
+    with db.connect() as conn:
+        result = store.older_waiting(conn, ALICE, BOB, 54)
+        assert [i['number'] for i in result['waiting']] == list(range(49, 54)) and result['waiting_remaining'] == 48
+    assert len(read(db)['items']) == 54
+    assert box(db, q='hit')['remaining'] == 2
 
 
 def test_exact_bytes_whole_messages_remaining_and_lost_result(db):
@@ -285,7 +317,7 @@ def test_expiry_runs_on_distinct_clocks_even_if_sweep_is_late(db, clock):
     assert not out(db)
     assert read(db, ALICE+'/2')['items'][0]['number'] == 2
     now = clock(59)
-    assert read(db, ALICE+'/2')['code'] == 'not_to_you'
+    assert read(db, ALICE+'/2')['code'] == 'text_erased'
     with db.begin() as conn:
         assert store.expire_messages(conn, now) == 1 and not store.expire_messages(conn, now)
         assert conn.exec_driver_sql('SELECT held_state FROM agent_messages ORDER BY number').all() == [('not_delivered',), ('read',)]
@@ -306,7 +338,7 @@ def test_sender_teardown_preserves_unread_and_reread_until_their_deadlines(db, c
     assert read(db, ALICE+'/1')['items'][0]['text'] == 'read earlier'
     assert read(db, ALICE)['items'][0]['text'] == 'report\nwhole text'
     clock(31)
-    assert read(db, ALICE+'/1')['code'] == 'not_to_you'
+    assert read(db, ALICE+'/1')['code'] == 'text_erased'
     assert read(db, ALICE+'/2')['items'][0]['text'] == 'report\nwhole text'
 
 
@@ -334,7 +366,8 @@ def test_receiver_archive_erases_both_states_without_changing_a_read(db):
         assert not conn.exec_driver_sql('SELECT * FROM agent_message_bodies').first()
     assert withdraw(db)['code'] == 'already_read'
     assert withdraw(db, 2)['code'] == 'not_delivered'
-    assert read(db, ALICE+'/1')['code'] == 'not_to_you'
+    assert read(db, ALICE+'/1')['code'] == 'text_erased'
+    assert read(db, FORK+'/1')['code'] == 'not_to_you'
     assert all('text' not in item for item in out(db, all=True))
 
 
@@ -368,7 +401,8 @@ def test_push_handoff_evidence_not_run_success_or_current_queue_alone(db, clock)
     assert read(db, ALICE+'/5')['items'][0]['text'] == 'prompt lost'
     assert read(db, ALICE+'/2')['code'] == 'not_to_you'
     assert read(db, ALICE+'/6')['items'][0]['text'] == 'prompt done'
-    assert withdraw(db, 4)['code'] == withdraw(db, 5)['code'] == 'already_read'
+    assert withdraw(db, 4)['code'] == 'already_read'
+    assert withdraw(db, 5)['code'] == 'not_certain'
     clock(7)
     assert len(out(db)) == 2 and len(out(db, all=True)) == 6
     assert out(db, q='prompt') == out(db, all=True)
@@ -455,7 +489,7 @@ def test_live_attempt_waits_only_while_it_is_the_sole_open_write(db, kind, bound
             deliveries.insert_turn(conn, turn_id='t', session_id=BOB, initial_delivery_id='initial', state='active', backend='vibey')
             steer = deliveries.open_steer_attempt(conn, 'live', expected_version=1, turn_id='t', attempt_id='a',
                                                   expected_native_turn_id='n')
-    assert withdraw(db, 1)['code'] == 'already_read'
+    assert withdraw(db, 1)['code'] == ('not_certain' if boundary == 'earlier' else 'handing_over')
     with db.connect() as conn:
         assert not store.older_waiting(conn, ALICE, BOB, 2)
     if boundary != 'earlier':
@@ -582,11 +616,12 @@ def test_older_waiting_is_the_retractable_subset_for_one_pair_only(db):
     keep(db, receiver=FORK)
     last = keep(db)['number']
     with db.connect() as conn:
-        assert store.older_waiting(conn, ALICE, BOB, last) == [dict(number=n, at=START.isoformat()) for n in (1, 2, 3)]
-    assert withdraw(db, 4)['code'] == withdraw(db, 5)['code'] == 'already_read'
+        assert store.older_waiting(conn, ALICE, BOB, last)['waiting'] == [dict(number=n, at=START.isoformat()) for n in (1, 2, 3)]
+    assert withdraw(db, 4)['code'] == 'already_read'
+    assert withdraw(db, 5)['code'] == 'not_certain'
     assert not withdraw(db, 3)['already']
     with db.connect() as conn:
-        assert [r['number'] for r in store.older_waiting(conn, ALICE, BOB, last)] == [1, 2]
+        assert [r['number'] for r in store.older_waiting(conn, ALICE, BOB, last)['waiting']] == [1, 2]
 
 
 def test_failed_retirement_rolls_back_run_cancel_and_snapshot(db):
@@ -618,12 +653,15 @@ def test_shared_read_budget_never_commits_an_unreturned_body(db):
 
 
 def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
-    statements = []
+    statements, plans = [], []
 
     @event.listens_for(db, 'before_cursor_execute')
-    def capture(_conn, _cursor, sql, params, *_):
+    def capture(conn, _cursor, sql, params, *_):
         if 'agent_messages' in sql and not sql.startswith('EXPLAIN'):
             statements.append((sql, params))
+            # The visibility predicate only lives for the duration of the statement.
+            with conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params) as result:
+                plans.append('\n'.join(r[3] for r in result))
 
     keep(db)
     box(db)
@@ -634,9 +672,10 @@ def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
     with db.begin() as conn:
         store.older_waiting(conn, ALICE, BOB, 2)
         store.archive_mailbox(conn, BOB, START)
-        store.expire_messages(conn, START)
-        plans = ['\n'.join(r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params))
-                 for sql, params in statements]
+        before = len(statements)
+        assert store.expire_messages(conn, START) == 0
+        assert len(statements) == before + 1 and statements[-1][0].strip().startswith('SELECT')
+        assert sum('ORDER BY number DESC LIMIT' in sql for sql, _ in statements) == 5
         assert len(conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()) <= 6
         assert not any(i.name == 'ix_agent_runs_sender_end' for i in conn.exec_driver_sql('PRAGMA index_list(agent_runs)'))
     plan = '\n'.join(plans)
@@ -646,5 +685,10 @@ def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
         assert 'ix_agent_messages_'+index in plan, plan
     assert plan.count('ix_agent_messages_out (sender_session_id=? AND created_at>') == 2, plan
     assert plan.count('ix_agent_messages_in (receiver_session_id=? AND held_state=?)') >= 3, plan
-    for scan in ('SCAN m ', 'SCAN agent_', 'SCAN r ', 'TEMP B-TREE', 'ix_agent_messages_out (sender_session_id=?)'):
+    # Sender grouping may aggregate the caller's unread set. No ordering or per-send sort.
+    for (sql, _), detail in zip(statements, plans):
+        if 'GROUP BY peer' not in sql:
+            assert 'TEMP B-TREE' not in detail, detail
+    for scan in ('SCAN m ', 'SCAN agent_', 'SCAN r ', 'SCAN d ', 'TEMP B-TREE FOR ORDER BY',
+                 'ix_agent_messages_out (sender_session_id=?)'):
         assert scan not in plan, plan

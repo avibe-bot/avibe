@@ -210,6 +210,34 @@ def test_control_keeps_without_enqueue_and_guards_numbered_answers(home, monkeyp
     assert submit('message.send', address=f'main/{n}', **send)['run']['number'] > k
 
 
+def test_advisory_failure_never_changes_a_committed_send(home, monkeypatch):
+    # A second read can fail after commit; retrying the reported error would
+    # duplicate the work. Normal waiting snapshots never exercise this path.
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from vibe.internal_client import control_request_sync
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name='Receiver', handle='receiver')
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    ids = []
+    with patch('storage.agent_mailbox.older_waiting', side_effect=RuntimeError('private')) as fail, \
+            patch.object(cli.logger, 'warning') as logged:
+        for op, fields in [('message.send', dict(address='receiver', queue=True)),
+                           ('message.send', dict(address='receiver', later=True)),
+                           ('agent.run', dict(bot='receiver', queue=True))]:
+            response = control_request_sync(new_request(op, dict(message='private', no_reply=False, **fields)).to_payload())
+            payload = response['payload']
+            assert payload['ok'] and 'waiting' not in payload and 'waiting' not in payload.get('run', {})
+            run = payload if fields.get('later') else payload['run']
+            ids.append((run['number'], run.get('id')))
+        assert fail.call_count == logged.call_count == 3 and 'private' not in str(logged.call_args_list)
+    with scheduled_tasks.TaskExecutionStore().sqlite_backend.engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT number,run_id FROM agent_messages ORDER BY number').all() == ids
+        assert ids[0][1] and ids[1][1] is None and ids[2][1]
+
+
 def test_send_lost_confirmation_never_refuses_an_admitted_run(home, monkeypatch):
     from core.bots import BotService
     from core.control_requests import new_request

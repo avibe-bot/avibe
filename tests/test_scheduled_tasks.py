@@ -10214,10 +10214,10 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
     assert activity_store.list_activities() == []
 
 
-@pytest.mark.parametrize('sync', [False, True])
-def test_withdrawn_push_notifies_its_waiter_without_answering_for_the_target(tmp_path, monkeypatch, sync):
-    # Ordinary cancellation can suppress callbacks. A withdrawal instead owes one
-    # terminal result, but that result must not close an older open delegation.
+@pytest.mark.parametrize('waiter', ['own', 'sync', 'other'])
+def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch, waiter):
+    # The command already told its author. The usual cancellation callback would
+    # start a redundant Turn. Neither it nor a different waiter answers for the target.
     from storage.agent_mailbox import withdraw
     from storage.agent_session_rows import reserve_write_lock
     from storage.background_turn_runs import run_update_event_transaction
@@ -10227,10 +10227,11 @@ def test_withdrawn_push_notifies_its_waiter_without_answering_for_the_target(tmp
     caller = _make_avibe_session(monkeypatch, tmp_path)
     target = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_box_target')
     assert target != caller
+    callback = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_waiter') if waiter == 'other' else caller
     requests = TaskExecutionStore()
     request = requests.enqueue_agent_run(
-        session_id=target, message='private', agent_name='worker', callback_session_id=caller,
-        callback_active=not sync, source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
+        session_id=target, message='private', agent_name='worker', callback_session_id=callback,
+        callback_active=waiter != 'sync', source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
     )
     service = ScheduledTaskService(
         controller=_avibe_controller_double(
@@ -10243,14 +10244,16 @@ def test_withdrawn_push_notifies_its_waiter_without_answering_for_the_target(tmp
     with run_update_event_transaction(requests.sqlite_backend.engine) as conn:
         reserve_write_lock(conn)
         assert withdraw(conn, caller, number=number, now=utc_now())['ok']
-    if sync:
+    if waiter == 'sync':
         assert asyncio.run(_wait_for_run_result(requests, request.id, wait_timeout=1))['status'] == 'canceled'
     asyncio.run(service._drain_callbacks())
     asyncio.run(service._drain_callbacks())
     callbacks = [r for r in requests.list_runs() if r['source_kind'] == 'callback']
-    assert len(callbacks) == (0 if sync else 1)
-    if not sync:
-        assert callbacks[0]['session_id'] == caller
+    assert len(callbacks) == (1 if waiter == 'other' else 0)
+    if waiter == 'own':
+        assert requests.get_run(request.id)['callback_status'] == 'skipped'
+    if waiter == 'other':
+        assert callbacks[0]['session_id'] == callback
         assert callbacks[0]['metadata']['failed_message_number'] == number
         assert 'source_session_id' not in callbacks[0]['metadata']
 
