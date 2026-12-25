@@ -28,6 +28,7 @@ _IMAGE_ERROR = re.compile(
     r"invalid_image(?:_format|_data)?|image_too_large|image_parse_error|unsupported_image_format)\b", re.I,
 )
 _PATH = re.compile(r"(?:messages|contents|input)\.\d+(?:\.(?:content|parts|output)\.\d+|\.functionResponse)*")
+_CROWD = re.compile(r"too many images|maximum (?:of |number of )?(\d{1,9}) images|\b\d+ \+ \d+ > (\d{1,9})\b", re.I)
 _LIMIT = re.compile(r"(?:exceeds?|limit|max(?:imum)?|larger than)\D{0,48}(\d{1,12})\s*(MB|KB|bytes|px|pixels)", re.I)
 
 
@@ -59,10 +60,10 @@ def _pictures(message: dict, path: str = ""):
     """Walk message parts only: neither tool arguments nor plain text are pictures."""
     kind = message.get("type")
     if kind == "image":
-        yield path, message["source"]["data"]
+        yield path, (message.get("source") or {}).get("data") or ""
     elif kind in ("image_url", "input_image"):
-        url = message["image_url"]
-        yield path, (url if isinstance(url, str) else url["url"]).partition(";base64,")[2]
+        url = message.get("image_url")
+        yield path, (url if isinstance(url, str) else (url or {}).get("url") or "").partition(";base64,")[2]
     elif "functionResponse" in message:
         yield from _pictures(message["functionResponse"], path + ".functionResponse")
     elif "inlineData" in message:
@@ -146,11 +147,20 @@ class ImageTrial:
         images, explicit = {}, set()
         for path, data in _pictures(content):
             for digest, mime in self.sent.get(hashlib.sha256(data.encode()).digest(), ()):
+                images.pop(digest, None)  # for count limits, order duplicates by their newest occurrence
                 images[digest] = data, mime
                 if path in places:
                     explicit.add(digest)
                 if location and path == location[0]:
                     self.named.add(digest)
+        if images and _CROWD.search(detail):
+            # A count limit is not evidence against any part, even when the error points at the excess one.
+            self.named.clear()
+            limits = [int(n) for found in _CROWD.finditer(detail) for n in found.groups() if n]
+            keep = min(limits[0] if limits else len(images) // 2, len(images) - 1)
+            oldest = frozenset(list(images)[: len(images) - keep])
+            self.confirmed.update(oldest)  # this run only; never add these to the persistent record
+            return oldest
         if explicit:
             self.named = explicit  # structured paths are exhaustive and outrank both text and local checks
             return frozenset(explicit)

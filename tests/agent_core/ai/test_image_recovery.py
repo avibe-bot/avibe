@@ -172,11 +172,31 @@ async def test_ambiguous_refusal_tries_recent_then_all_and_only_remembers_succes
     await store.append_response(SESSION, assistant(), final=True)
     new = _png((20, 20))
     recent = await picture(media, new, "new")
-    bodies, reason = await run(protocol, media, store, ["Too many images"] * (3 if failure else 2), blocks=(recent,))
+    bodies, reason = await run(protocol, media, store, [ERROR] * (3 if failure else 2), blocks=(recent,))
     assert [(sent(body, GOOD), sent(body, new)) for body in bodies] == [(True, True), (True, False), (False, False)]
     assert reason == ("error" if failure else "completed")
     bodies, _ = await run(protocol, media, store, [], turn="again")
     assert sent(bodies[0], GOOD) == sent(bodies[0], new) == failure
+
+
+@pytest.mark.parametrize("detail,keep", [
+    ("Too many images: maximum of 5 images", 5),
+    ("Too many images: 5 + 1 > 5", 5),
+    ("Too many images", 3),
+])
+async def test_count_refusal_keeps_new_pictures_and_does_not_blacklist_old_ones(media, detail, keep):
+    store = InMemoryTranscriptStore()
+    raws = [_png((15 + i, 15)) for i in range(6)]
+    old = tuple([await picture(media, raw) for raw in raws[:-1]])
+    await store.consume_input(SESSION, "history", UserMessage(old))
+    await store.append_response(SESSION, assistant(), final=True)
+    bodies, reason = await run("anthropic", media, store, lambda body: detail if all(sent(body, r) for r in raws) else None,
+                               blocks=(await picture(media, raws[-1]),))
+    assert reason == "completed" and len(bodies) == 2
+    assert [raw for raw in raws if sent(bodies[1], raw)] == raws[-keep:]
+    assert not media.refused_images("first")
+    bodies, _ = await run("anthropic", media, store, [], turn="roomier")
+    assert all(sent(bodies[0], raw) for raw in raws)
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
