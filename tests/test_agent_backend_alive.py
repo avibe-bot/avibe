@@ -206,14 +206,16 @@ class CodexBackendAliveTests(unittest.TestCase):
                     transport._stop_requested = True
                 elif cause == "retiring":
                     generation.retiring = True
+                    transport._stop_requested = True
                 elif cause == "teardown":
                     generation.runtime.teardown = object()
+                    transport._stop_requested = True
                 elif cause == "replaced":
                     self._replace(agent, "/repo", types.SimpleNamespace(is_alive=True))
                 proc.returncode = -9
                 transport.is_alive = False
                 if cause == "running":
-                    self.assertEqual(diagnose()[1], "Codex quit unexpectedly.")
+                    self.assertEqual(diagnose()[1], "❌ Codex quit unexpectedly.")
                 else:
                     self.assertIsNone(diagnose())
 

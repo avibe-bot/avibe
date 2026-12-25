@@ -172,6 +172,8 @@ class _CodexRuntime:
     activation: RuntimeActivationIdentity | None = None
     # base_session_id -> the Codex thread loaded in this process for it
     threads: dict[str, str] = field(default_factory=dict)
+    # base_session_id -> its unfinished Turn when this process was found dead
+    lost_turns: dict[str, Any] = field(default_factory=dict)
     # thread id -> set when this process reports ``thread/closed``
     released_threads: dict[str, asyncio.Event] = field(default_factory=dict)
     last_activity: float = field(default_factory=time.monotonic)
@@ -412,24 +414,25 @@ class CodexAgent(BaseAgent):
                 exit_checked = True
                 if (
                     process is not accepted_process or generation is None
-                    or self._session_generations.get(base_session_id) is not generation
-                    or generation.retiring or generation.stopped or generation.runtime.teardown is not None
-                    or self.transport_for_session(base_session_id) is not transport
                     or self._shutting_down or getattr(self.controller, "shutdown_requested", False)
                     or getattr(transport, "_stop_requested", False)
                 ):
                     return None
-                registry = getattr(self, "_turn_registry", None)
-                turn_id = registry.get_active_turn(base_session_id) if registry else None
-                state = registry.get_turn(turn_id) if turn_id else None
+                # Another chat's next message, or the sweep, may already have
+                # retired the dead process and forgotten its Sessions.
+                state = generation.runtime.lost_turns.get(base_session_id)
+                if state is None and self._session_generations.get(base_session_id) is generation:
+                    registry = getattr(self, "_turn_registry", None)
+                    turn_id = registry.get_active_turn(base_session_id) if registry else None
+                    state = registry.get_turn(turn_id) if turn_id else None
                 if (state is None or state.request.context is not context or state.terminal_error_notified
-                        or not state.visible_to_user or turn_id in self._user_stopped_turn_ids):
+                        or not state.visible_to_user or state.turn_id in self._user_stopped_turn_ids):
                     return None
                 retry = (getattr(context, "platform", None) == "avibe" and payload.get("turn_token")
                          and not payload.get("task_execution_id"))
                 key = "error.backendProcessTerminatedRetryable" if retry else "error.backendProcessTerminated"
                 cached_diagnosis = (
-                    "backend_runtime_exited_before_terminal", i18n_t(key, language, backend="Codex"),
+                    "backend_runtime_exited_before_terminal", f"❌ {i18n_t(key, language, backend='Codex')}",
                 )
                 return cached_diagnosis
             if failure.kind == "pids":
@@ -1353,7 +1356,7 @@ class CodexAgent(BaseAgent):
             logger.info("Codex turn %s interrupted via /stop", turn_id)
             return True
         except Exception as e:
-            request.stop_failure_reason = "interrupt_failed"
+            request.stop_failure_reason = "interrupt_failed" if transport.is_alive else "runtime_unavailable"
             logger.error("Failed to interrupt Codex turn: %s", e)
             return False
         finally:
@@ -2446,6 +2449,13 @@ class CodexAgent(BaseAgent):
         )
         if not stopped:
             return False
+        # Keep the still-active owners only at the actual detach boundary.
+        # A declined drain must not snapshot a Turn that can still complete.
+        if not kill and not getattr(runtime.transport, "_stop_requested", False):
+            for base_session_id in runtime.threads:
+                turn_id = self._turn_registry.get_active_turn(base_session_id)
+                if turn_id and (turn := self._turn_registry.get_turn(turn_id)) is not None:
+                    runtime.lost_turns[base_session_id] = turn
         self._forget_runtime_sessions(runtime)
         logger.info(
             "Stopped Codex app-server generation %s for cwd=%s%s",
