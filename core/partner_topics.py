@@ -312,8 +312,11 @@ def _worked_on(conn, turn):
             m.context_seq.is_not(None)).order_by(m.context_seq.desc())).all():
         raw = conn.scalar(select(m.content_json).where(m.id == mid))
         content = json.loads(hydrate_tool_result(conn, raw))['model']['message']['content']
-        if calls := [block for block in content if block['type'] == 'tool_call']:
-            return not all(private_topic_reply(call['name'], call['arguments']) for call in calls)
+        steps = [block for block in content if block['type'] in ('tool_call', 'hosted_tool')]
+        if steps:
+            # Hosted work is ordered within the response. Local tools in one batch run alongside the reply.
+            return steps[-1]['type'] == 'hosted_tool' or not all(
+                block['type'] == 'hosted_tool' or private_topic_reply(block['name'], block['arguments']) for block in steps)
     return True
 
 

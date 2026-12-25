@@ -2,7 +2,8 @@
 import pytest
 
 from core.agent_core.ai.provider import Done, ProviderError
-from core.agent_core.messages import ToolCallBlock
+from core.agent_core.ai import hosted
+from core.agent_core.messages import AssistantMessage, HostedSummary, TextBlock, ToolCallBlock
 from modules.agents.base import AgentRequest
 from storage import message_deliveries as store
 from tests.agent_core.fakes import assistant
@@ -23,6 +24,26 @@ def tool(cid='t'):
     return ToolCallBlock(cid, 'echo', {'text': 'x'})
 
 
+def search(provider, *, before=None, after=None):
+    """A native search is stored in the response itself, not as a local tool call."""
+    source = 'src_testsrc1'
+    if provider == 'anthropic':
+        block = hosted.anthropic_hosted_block(
+            {'type': 'server_tool_use', 'name': 'web_search', 'id': 's', 'input': {'query': 'icons'}},
+            {'type': 'web_search_tool_result', 'tool_use_id': 's', 'content': []}, source_id=source)
+    elif provider == 'google':
+        block = hosted.google_hosted_block({'toolCall': {'args': {'queries': ['icons']}}}, {'toolResponse': {}},
+                                           source_id=source, call_id='s')
+    else:
+        item = ({'type': 'custom_tool_call', 'name': 'x_user_search', 'arguments': '{"query":"icons"}'}
+                if provider == 'xai' else {'type': 'web_search_call', 'status': 'completed'})
+        block = hosted.responses_hosted_block(item, source_id=source, call_id='s')
+    calls = tuple(step for step in (before, block, after) if step)
+    content = calls if before or after else (*calls, TextBlock(text=RESULT))
+    return Done(AssistantMessage(content, assistant().origin, 'tool_use' if before or after else 'stop',
+                                 hosted_summary=HostedSummary()))
+
+
 async def run(talk, partner, tmp_path, scripts, *, outcome='completed'):
     """The real loop, from his message in one topic to the settled Turn. Scripts are lists of calls, a final text or an error."""
     engine, owner, wakes = talk
@@ -33,7 +54,7 @@ async def run(talk, partner, tmp_path, scripts, *, outcome='completed'):
     tid = start(engine, wakes)
     made = []
     for step in scripts(sid):
-        made.append([step if isinstance(step, ProviderError) else Done(
+        made.append([step if isinstance(step, (Done, ProviderError)) else Done(
             assistant(step) if isinstance(step, str) else assistant('narration', calls=tuple(step)))])
     h = _Harness(engine, tmp_path, 'avibe', made, session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
@@ -60,6 +81,11 @@ async def run(talk, partner, tmp_path, scripts, *, outcome='completed'):
     ('answer, then a closing remark', lambda s: [[tool()], [say(s, RESULT)], 'Answered in the topic.'], [('result', RESULT)]),
     ('answer, then the same again', lambda s: [[tool()], [say(s, RESULT)], RESULT], [('result', RESULT)]),
     ('first word, work, silent', lambda s: [[say(s, 'I am looking')], [tool()], '<silent>done</silent>'], [('result', 'I am looking')]),
+    *[(f'first word, {provider} search with result', lambda s, p=provider: [[say(s, 'I am looking')], search(p)],
+       [('result', 'I am looking'), ('result', RESULT)]) for provider in ('anthropic', 'openai', 'google', 'xai')],
+    ('first word before search', lambda s: [search('anthropic', before=say(s, 'I am looking')), RESULT],
+     [('result', 'I am looking'), ('result', RESULT)]),
+    ('search then answer', lambda s: [search('anthropic', after=say(s, RESULT)), 'Answered in the topic.'], [('result', RESULT)]),
     ('no first word', lambda s: [[tool()], RESULT], [('result', RESULT)]),
 ])
 async def test_last_words(talk, partner, management_http, tmp_path, published, case, scripts, shown):
