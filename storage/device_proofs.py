@@ -19,6 +19,7 @@ from sqlalchemy import column, literal_column, table
 from config import paths
 from storage import remote_access_authorization_service as auth
 from storage.db import try_admitted_sqlite_writer
+from storage.optional_step import StepFailed, optional_step
 from vibe.authorization import normalize_instance_role
 from vibe.device_metadata import binding_key, describe
 
@@ -99,9 +100,9 @@ def _make_room(conn, binding, subject, now):
     # Do this *before* issue, never on reuse. Stable ID breaks ties when
     # several devices last visited in the same second.
     conn.exec_driver_sql(
-        "UPDATE remote_device_proofs SET revoked_at=? WHERE id=("
-        "SELECT id FROM remote_device_proofs WHERE revoked_at IS NULL AND binding=? AND subject=? "
-        "ORDER BY last_used_at DESC,id DESC LIMIT 1 OFFSET ?)", (now, binding, subject, _LIMIT - 1),
+        "DELETE FROM remote_device_proofs WHERE id=("
+        "SELECT id FROM remote_device_proofs WHERE binding=? AND subject=? "
+        "ORDER BY last_used_at DESC,id DESC LIMIT 1 OFFSET ?)", (binding, subject, _LIMIT - 1),
     )
     conn.exec_driver_sql(
         "DELETE FROM remote_device_proofs WHERE id IN (SELECT id FROM remote_device_proofs "
@@ -252,9 +253,10 @@ def forget_cookie(target):
 
 
 def end(conn, now, *, binding=None, sid=None, selected=None, keeper=None, subject=None, address=False, cookie=None):
-    """Optional participant in an existing revocation transaction. Never a veto."""
+    """Optional participant in an existing revocation transaction. Never a veto, unless SQLite has
+    lost that whole transaction: then the sign-out itself is gone, and its caller must hear of it."""
     try:
-        with conn.begin_nested():
+        with optional_step(conn):
             sql = "UPDATE remote_device_proofs SET revoked_at=? WHERE revoked_at IS NULL"
             if cookie is not None:
                 conn.exec_driver_sql(sql + " AND binding=? AND digest=?", (now, *cookie))
@@ -280,11 +282,11 @@ def end(conn, now, *, binding=None, sid=None, selected=None, keeper=None, subjec
                 _end_binding(conn, binding, now)
             else:
                 conn.exec_driver_sql(sql, (now,))  # Whole-root reset, including orphaned pairings.
-    except Exception:
+    except StepFailed:
         # Do not log database exceptions or parameters. Failure can only
         # distort the quiet count; enforcement must not inherit this policy.
         try:
-            with conn.begin_nested():
+            with optional_step(conn):
                 _count(conn, now, "storage", "end_failed")
-        except Exception:
+        except StepFailed:
             pass

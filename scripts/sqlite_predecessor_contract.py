@@ -74,6 +74,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261220_0129',  # No-op. rc7's optional indexes are harmless to rc6, rc7 and rc8.
     '20261221_0131',  # Optional Turn-end index; no table, column or hard hint change.
     '20261221_0135',  # Optional envelope class seeks; missing index hints retry unhinted.
+    '20261225_0145',  # Neither opener needs the optional proof table (unique within it) or the nullable session link.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

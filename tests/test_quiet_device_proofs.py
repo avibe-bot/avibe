@@ -372,7 +372,7 @@ def test_generation_and_idle_limit_and_device_cap(cfg, monkeypatch):
             value = device_proofs._observe(conn, cfg.remote_access.vibe_cloud, identity, None, CHROME, False, 0)
             assert value
     active = [p for p in rows() if not p.revoked_at]
-    assert len(active) == 100 and first not in {p.id for p in active}
+    assert len(rows()) == len(active) == 100 and first not in {p.id for p in active}
     assert hmac.digest(b"session-secret", b"device-proof:v1:" + value.encode(), "sha256").hex() in {p.digest for p in active}
 
 
@@ -476,3 +476,28 @@ def test_additive_upgrade_old_writer_and_upgrade_again(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT proof_id FROM remote_device_sessions").fetchall() == [(None,), (None,)]
         assert db.execute("SELECT preexisting FROM remote_device_proofs").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("failure", ["ABORT", "ROLLBACK", "count_rollback"])
+def test_a_lost_transaction_is_never_reported_as_a_sign_out(cfg, monkeypatch, failure):
+    """Ending a proof may fail alone. If SQLite dropped the whole transaction with it, the tombstone is gone too:
+    a copied cookie would open the Avibe again after a sign-out that said ok."""
+    c = browser()
+    login(c, cfg, monkeypatch)
+    copied = held(c)
+    if failure == "count_rollback":
+        write("CREATE TRIGGER lose_count BEFORE INSERT ON state_meta "
+              "WHEN NEW.key GLOB 'remote_access.device_proof.v1.counts.*' BEGIN SELECT RAISE(ROLLBACK, 'disk trouble'); END")
+    mode = 'ABORT' if failure == 'count_rollback' else failure
+    write("CREATE TRIGGER lose BEFORE UPDATE ON remote_device_proofs WHEN NEW.revoked_at IS NOT NULL "
+          f"BEGIN SELECT RAISE({mode}, 'disk trouble'); END")
+    response = c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN))
+    write("DROP TRIGGER lose")
+    thief = browser()
+    thief.set_cookie(remote_access.SESSION_COOKIE_NAME, copied, domain="alex.avibe.bot")
+    if failure == "ABORT":
+        assert response.status_code == 200
+        assert thief.get("/api/config", base_url=ORIGIN).status_code == 401
+    else:
+        assert response.status_code == 503 and not response.get_json()["ok"]
+        assert rows("SELECT 1 FROM remote_device_sessions")  # still listed, so it can be signed out again

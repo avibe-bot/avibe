@@ -35,7 +35,8 @@ def upgrade() -> None:
     )
     op.create_index("ix_proofs_live", "remote_device_proofs",
                     ["revoked_at", "binding", "subject", "last_used_at", "id"], if_not_exists=True)
-    op.create_index("ix_proofs_subject", "remote_device_proofs", ["binding", "subject"], if_not_exists=True)
+    op.create_index("ix_proofs_subject", "remote_device_proofs",
+                    ["binding", "subject", "last_used_at", "id"], if_not_exists=True)
     op.create_index("ix_proofs_age", "remote_device_proofs", ["last_used_at"], if_not_exists=True)
 
 
