@@ -73,10 +73,10 @@ def _is_fast_path_argv(argv: list[str]) -> bool:
             if expect_value:
                 expect_value = False
                 continue
-            if token in {"--bot", "--session-id"}:
+            if token in {"--bot", "--session-id", "--q"}:
                 expect_value = True
                 continue
-            if token.startswith(("--bot=", "--session-id=")):
+            if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
             if token in {"--", "set"}:
                 return False
@@ -298,6 +298,11 @@ def _try_fast_dispatch(argv: list[str]) -> int | None:
         or not isinstance(data.get("stdout"), str)
         or not isinstance(data.get("stderr"), str)
     ):
+        return None
+
+    if argv[:1] == ["who"] and data["exit_code"] == 2:
+        # An older running service may not know newer `vibe who` forms (ADDRESS, --q);
+        # fall back to the local CLI parser instead of failing with exit code 2.
         return None
 
     stdout_text = data["stdout"]

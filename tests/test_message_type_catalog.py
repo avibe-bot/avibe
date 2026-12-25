@@ -172,12 +172,15 @@ def test_unread_types_match_current_queries(query: Any) -> None:
     assert types_with("unread") == expected
     # Session counts have two disjoint notice probes: workspace notices
     # and a Bot's first quota ending. Neither makes notify a catalog unread.
+    # They read as the arms of one statement; look into each arm by itself.
+    arms = [arm for statement in connection.statements for arm in getattr(statement, "selects", (statement,))]
     bound = [
-        value for statement in connection.statements
-        for key, value in statement.compile().params.items() if key.startswith("type_")
+        value for arm in arms
+        for key, value in arm.compile().params.items() if key.startswith("type_")
     ]
     if query is messages_service.unread_counts_by_session:
-        workspace, bot = connection.statements[-2:]
+        assert len(connection.statements) == 1
+        workspace, bot = arms[-2:]
         assert "$.quota_bot_ending" in bot.compile().params.values()
         assert "$.quota_bot_ending" not in workspace.compile().params.values()
         assert tuple(bound) == expected + ("notify", "notify")

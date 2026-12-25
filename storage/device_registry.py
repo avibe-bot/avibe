@@ -14,7 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
 from storage.models import remote_device_sessions as sessions
-from storage import device_activity, device_functions, device_health_registry
+from storage import device_activity, device_functions, device_health_registry, device_proofs
 from storage import device_push_registry as device_push
 from storage.models import remote_device_push_links as links, state_meta
 from vibe.authorization import normalize_instance_role
@@ -61,6 +61,7 @@ def retire_binding(binding, *, epoch=None, now):
             from storage.browser_channel_lifecycle import retire_binding_grants
 
             retire_binding_grants(conn, binding, epoch, now)
+        device_proofs.end(conn, now, binding=binding)
         if binding_retired(conn, binding):
             return
         conn.execute(insert(state_meta).values(key=_RETIRED_REGISTRY + binding,
@@ -602,8 +603,10 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def revoke_sid(conn, sid, expiry, now):
+def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None):
     _tombstone(conn, sid, expiry, now)
+    if logout:
+        device_proofs.end(conn, now, sid=sid, cookie=proof)
     pending = []
     row = conn.execute(select(sessions).where(sessions.c.session_id==sid)).mappings().first()
     if row:
@@ -626,7 +629,7 @@ def revoke_sid(conn, sid, expiry, now):
 
 
 def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_epoch=None, delegate=False, receipt_scope=None,
-             prepare=None, by_owner=False, retired_channel_devices=None, open_source=None):
+             prepare=None, by_owner=False, retired_channel_devices=None, open_source=None, address_change=False):
     """One atomic selection + revocation; None device means the caller's bulk scope.
 
     ``prepare(conn)`` runs first inside the same transaction, while the rows this
@@ -720,6 +723,10 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             keep = device_id is None and keeper is not None and target == keeper.device_id
             pending.extend(_end_functions(conn, binding, account, target, now, ids, keep,
                            keeper.device_id if keeper else 'host', subject, visible=(target, account) in visible, codes_only=not caller))
+        if device_id is None:
+            device_proofs.end(conn, now, binding=binding, keeper=caller, subject=subject, address=address_change)
+        elif ids:
+            device_proofs.end(conn, now, selected=stmt)
         if ids:
             from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 

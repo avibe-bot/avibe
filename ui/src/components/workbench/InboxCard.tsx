@@ -69,7 +69,7 @@ export const InboxCard = memo(function InboxCard({
   // A topic may stand in no project: it names none, rather than a product.
   const topics = useTopicListEnabled();
   const projectLabel = s.project_name || s.project_id || (topics ? null : 'avibe');
-  const sessionLabel = s.title?.trim() || s.session_id;
+  const sessionLabel = s.title?.trim() || t('workbench.untitledSession');
   const href = chatHref(s.session_id);
   const opens = useCardOpen(href, () => onOpen(s));
   const markable = canChat && unread > 0;

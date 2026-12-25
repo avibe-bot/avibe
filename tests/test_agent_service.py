@@ -2376,8 +2376,13 @@ def test_late_terminal_from_recovered_owner_cannot_release_successor() -> None:
     asyncio.run(_run())
 
 
-def test_real_child_exit_after_acceptance_recovers_runtime_fifo() -> None:
-    """HFR-002: an owned OS child exit drives the same shared recovery path."""
+@pytest.mark.parametrize("race", ["alone", "queued", "new_session", "sweep", "settings"])
+def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, race) -> None:
+    """HFR-002: an undiagnosed child death must notify each accepted owner, not just free its gate."""
+    from modules.agents.codex.turn_state import CodexTurnRegistry
+    from tests.codex_generation_support import codex_agent_shell, install_codex_transport
+
+    monkeypatch.setattr("modules.agents.codex.agent.observe_agent_resource_pressure", lambda _: None)
 
     async def _run() -> None:
         process = await asyncio.create_subprocess_exec(
@@ -2396,43 +2401,86 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo() -> None:
         service = AgentService(controller=controller)
         controller.agent_service = service
 
+        codex = codex_agent_shell()
+        codex.controller = controller
+        codex._turn_registry = CodexTurnRegistry()
+        codex._user_stopped_turn_ids = set()
+        codex._session_mgr = Mock()
+        codex._ownership_snapshot = AsyncMock(return_value=SimpleNamespace(blocks_dead_transport_replacement=False))
+        generation = install_codex_transport(codex, "/repo", transport, sessions={"first": "a", "room": "b", "idle": "c"})
+        allow_probe = asyncio.Event()
+
         class _ProcessBackedAgent(_RuntimeAgent):
             name = "codex"
+            capture_backend_exit_failure = codex.capture_backend_exit_failure
+
+            def capture_backend_liveness(self, context):
+                probe = codex.capture_backend_liveness(context)
+                # Force the sweep/new admission to win against the slower monitor.
+                if race == "queued" and context.platform_specific["turn_token"] == "first":
+                    return probe
+                return lambda: probe() if allow_probe.is_set() else None
 
             async def handle_message(self, request) -> None:
                 self.started.append(request.message)
+                if request.message == "second":
+                    if race == "queued":
+                        await codex.reap_runtime_generations()
+                        allow_probe.set()
+                    return
+                request.base_session_id = request.message
+                request.context.platform_specific.update(turn_base_session_id=request.message, turn_token=request.message)
+                codex._turn_registry.register_turn(request.message, request)
                 service.mark_runtime_turn_started(request.context)
-
-            def backend_alive(self, _context):
-                return transport.is_alive
 
         agent = _ProcessBackedAgent()
         service.register(agent)
         service._liveness_probe_interval_seconds = 0.005
         service._liveness_failure_grace_seconds = 0.005
-        terminal_calls = 0
+        emitted = {"first": [], "room": []}
 
-        async def _emit(context, *_args, **_kwargs):
-            nonlocal terminal_calls
-            terminal_calls += 1
-            service.release_runtime_turn(context)
-            recovered.set()
+        async def _emit(context, message_type, text, **kwargs):
+            emitted[context.platform_specific["turn_token"]].append((message_type, text))
+            if message_type == "result":
+                service.release_runtime_turn(context)
+                if all(events and events[-1][0] == "result" for events in emitted.values()):
+                    recovered.set()
 
         controller.emit_agent_message = _emit
         first = _request("first", runtime_key="codex:/repo")
+        first.context.platform = "avibe"
+        room = _request("room", runtime_key="codex:/room")
+        room.context.platform = "slack"
         second = _request("second", runtime_key="codex:/repo")
         successor = None
         try:
             await service.handle_message("codex", first)
-            successor = asyncio.create_task(service.handle_message("codex", second))
+            await service.handle_message("codex", room)
+            if race == "settings":
+                generation.retiring = True  # Its accepted Turns stay on the old process.
+            if race == "queued":
+                successor = asyncio.create_task(service.handle_message("codex", second))
             process.kill()
             await process.wait()
             await transport._reader_task
-
-            await asyncio.wait_for(recovered.wait(), timeout=0.5)
-            await asyncio.wait_for(successor, timeout=0.5)
-            assert agent.started == ["first", "second"]
-            assert terminal_calls == 1
+            if race == "new_session":
+                await codex._retire_unusable_generations(codex._unit("/repo"))
+                await codex._unit("/repo").reap()
+                install_codex_transport(codex, "/repo", Mock(), sessions={"new": "d"}, digest="next")
+            elif race == "sweep":
+                await codex.reap_runtime_generations()
+            if race != "queued":
+                allow_probe.set()
+            await asyncio.wait_for(recovered.wait(), timeout=2)
+            if successor is not None:
+                await asyncio.wait_for(successor, timeout=2)
+            if race in {"sweep", "queued", "new_session"}:
+                assert generation.runtime.ended
+            assert agent.started == (["first", "room", "second"] if race == "queued" else ["first", "room"])
+            assert emitted == {
+                "first": [("notify", "❌ Codex quit unexpectedly. You can retry."), ("result", "")],
+                "room": [("notify", "❌ Codex quit unexpectedly."), ("result", "")],
+            }
         finally:
             if process.returncode is None:
                 process.kill()

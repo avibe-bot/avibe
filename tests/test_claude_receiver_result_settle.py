@@ -826,7 +826,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         composite_key = "session-activity-interrupt:/tmp/work"
         primary_request = SimpleNamespace(context=context, output_activities=[])
         agent._pending_requests[composite_key] = [primary_request]
-        agent._ambiguous_interrupt_keys().add(composite_key)
+        agent._ambiguous_interrupt_keys()[composite_key] = (object(), None)
         receiver_task = asyncio.create_task(asyncio.Event().wait())
         activity = SimpleNamespace(metadata={"summary": "activity complete"})
         registry = SimpleNamespace(

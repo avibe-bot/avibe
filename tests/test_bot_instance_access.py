@@ -254,6 +254,65 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
     assert after["last_turn_failed"] is False and after["last_turn_error"] is None
 
 
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
+def test_card_projects_only_open_addresses_for_visible_partners(installed_state, tmp_path, role, monkeypatch):
+    from sqlalchemy import event
+    from core import mail_names
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import state_meta
+    from tests.ui_server_test_helpers import _save_config
+
+    monkeypatch.setattr(internal_client, "list_running_agents", AsyncMock(return_value={}))
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        mail_names.edit(conn, "open", dict(bot="visible", name="alias", note="private"))
+        mail_names.edit(conn, "add", dict(bot="visible", name="writer", writes_from=True))
+        mail_names.edit(conn, "add", dict(bot="visible", name="gone"))
+        mail_names.edit(conn, "close", dict(bot="visible", name="gone"))
+        mail_names.edit(conn, "open", dict(bot="main", name="another"))
+
+    def card(client):
+        response = call(client, "GET", "/api/bots/visible/card")
+        assert response.status_code == 200
+        return response.get_json()["card"]
+
+    def preview(on):
+        with engine.begin() as conn:
+            if on:
+                conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+            else:
+                conn.execute(state_meta.delete().filter_by(key="letters.preview"))
+
+    preview(True)
+    assert "addresses" not in card(signed_client(installed_state, role))  # unpaired
+    client = signed_client(_save_config(tmp_path, paired=True, instance_kind="personal"), role)
+    assert card(client)["addresses"] == [dict(address="writer@alex", writes_from=True),
+                                          dict(address="alias@alex", writes_from=False)]
+    assert all("addresses" not in row for row in call(client, "GET", "/api/bots").get_json()["bots"])
+    for hidden in ("ops", "removed"):
+        assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404
+
+    preview(False)
+    reads = []
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        if "mail_names" in statement or "letters.preview" in parameters:
+            reads.append(statement)
+
+    reader = get_cached_sqlite_engine(read_only=True)
+    event.listen(reader, "before_cursor_execute", capture)
+    try:
+        assert "addresses" not in card(client)
+    finally:
+        event.remove(reader, "before_cursor_execute", capture)
+    assert len(reads) == 1 and "state_meta.key =" in reads[0].replace('"', '') and "mail_names" not in reads[0]
+    preview(True)
+    with engine.begin() as conn:
+        mail_names.edit(conn, "close", dict(bot="visible"))
+    assert "addresses" not in card(client)
+
+
 @pytest.fixture
 def change_partner(installed_state, in_process_cli_control, monkeypatch, capsys):
     from tests.test_bot_cli import _run
@@ -465,7 +524,8 @@ def test_bot_chat_does_not_grant_generic_session_or_turn_authority(installed_sta
                 operation(conn, sid, authorization_context=member)
 
 
-def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch):
+@pytest.mark.parametrize("waiting", [False, True])
+def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch, waiting):
     from storage import message_deliveries
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -479,6 +539,8 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
         assert call(client, "POST", base + "/messages", json={"text": f"{role} queue item"}).status_code == 202
         delivery_id = dispatch.await_args.args[0]["user_message_id"]
         queued.append(delivery_id)
+        if waiting:
+            continue
         with create_sqlite_engine().begin() as conn:
             row = message_deliveries.get_delivery(conn, delivery_id)
             assert message_deliveries.cas_delivery(
@@ -491,9 +553,14 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
     assert call(member, "DELETE", f"{base}/queue/{owner_id}").get_json() == {"removed": False}
     assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 404
     send_now.assert_not_awaited()
-    assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
-    send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
+    if not waiting:
+        assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
+        send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
     assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": True}
+    assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": False}
+    with create_sqlite_engine().connect() as conn:
+        assert message_deliveries.get_delivery(conn, member_id)["state"] == "retired"
+        assert member_id not in {d["id"] for d in message_deliveries.recoverable_reservations(conn, "ses_visible")}
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 

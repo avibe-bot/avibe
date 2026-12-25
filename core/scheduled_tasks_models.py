@@ -502,9 +502,11 @@ class TurnResultPrivacy(Enum):
     UNKNOWN = "unknown"
 
 
-def private_turn_result_message(status: str) -> str:
-    outcome = status if status in {"failed", "canceled"} else "ended"
-    return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+def private_turn_result_message(status: str, privacy: TurnResultPrivacy = TurnResultPrivacy.PERSON_INPUT) -> str:
+    """The outcome without the text, and why: a person's message is claimed only where one is on record."""
+    outcome = i18n_t(f"harness.run.privateCallback.{status if status in {'failed', 'canceled'} else 'ended'}", "en")
+    reason = "personInput" if privacy is TurnResultPrivacy.PERSON_INPUT else "unknown"
+    return f"{outcome} {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
 
 
 def classify_turn_result(
@@ -545,12 +547,14 @@ def classify_turn_result(
         if not require_settled or turn["state"] == "terminal":
             unresolved_steer = turn_has_unresolved_steer(conn, turn_id)
             if not require_settled or not unresolved_steer:
-                if turn_took_person_input(conn, turn_id):
+                if turn_took_person_input(conn, turn_id, own=True):
                     return TurnResultPrivacy.PERSON_INPUT
-                return TurnResultPrivacy.UNKNOWN if unresolved_steer else TurnResultPrivacy.SHAREABLE
+                if unresolved_steer or turn_took_person_input(conn, turn_id):
+                    return TurnResultPrivacy.UNKNOWN
+                return TurnResultPrivacy.SHAREABLE
         if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
-        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
+        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id, own=True) else TurnResultPrivacy.UNKNOWN
 
 
 def _within_turn_input_wait(completed_at: object) -> bool:

@@ -3115,18 +3115,12 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        from storage import device_activity, device_health_registry, session_envelopes, session_digest, source_filter_log
+        from storage import device_activity, device_health_registry, session_digest, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
             try:
                 session_digest.maintain_runs(engine)
             except Exception:
                 logger.warning("Session digest measurement maintenance deferred", exc_info=True)
-            try:
-                self._envelope_cursor = session_envelopes.maintain(
-                    engine, cursor=getattr(self, "_envelope_cursor", None),
-                )
-            except Exception:
-                logger.warning("Session envelope maintenance deferred", exc_info=True)
             source_filter_log.maintain()
             try:
                 from storage import restore_points
@@ -3297,6 +3291,17 @@ class Controller:
                 self._sqlite_backup_start_checked = True
                 self._next_sqlite_backup_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
+        if not (cancel_event and cancel_event.is_set()) and now >= getattr(self, '_next_mailbox_expiry', 0):
+            from config.json_time import utc_now
+            from storage.agent_mailbox import expire_messages
+
+            self._next_mailbox_expiry = now + 60
+            try:
+                with get_cached_sqlite_engine().begin() as conn:
+                    if expire_messages(conn, utc_now()) == 100:
+                        self._next_mailbox_expiry = now
+            except Exception:
+                logger.warning('Mailbox expiry deferred')
         self._message_search_pending = False
         try:
             search_status = run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event)

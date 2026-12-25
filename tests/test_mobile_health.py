@@ -745,8 +745,24 @@ def test_private_identity_covers_hard_links_and_literal_percent_roots(tmp_path, 
     assert files.file_content(str(ordinary)).data == b"ordinary"
 
 
+_DEVFS_ALIAS_SKIP_REASON = "This filesystem has no case-insensitive devfs alias"
+
+
+def _devfs_spelling_params():
+    return [
+        pytest.param(
+            spelling,
+            marks=pytest.mark.skipif(
+                os.name == "posix" and not Path(f"/{spelling}/fd").exists(),
+                reason=_DEVFS_ALIAS_SKIP_REASON,
+            ),
+        )
+        for spelling in ("dev", "DEV", "Dev")
+    ]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor aliases")
-@pytest.mark.parametrize("spelling", ["dev", "DEV", "Dev"])
+@pytest.mark.parametrize("spelling", _devfs_spelling_params())
 @pytest.mark.parametrize("surface", ["file", "register", "media", "show", "runtime", "metadata"])
 @pytest.mark.parametrize("alias_kind", ["fd", "symlink"])
 def test_fd_aliases_cannot_publish_private_bytes(
@@ -771,7 +787,7 @@ def test_fd_aliases_cannot_publish_private_bytes(
     with secret.open("rb") as handle:
         alias = Path(f"/{spelling}/fd/{handle.fileno()}")
         if not alias.parent.exists():
-            pytest.skip("This filesystem has no case-insensitive devfs alias")
+            pytest.skip(_DEVFS_ALIAS_SKIP_REASON)
         if alias_kind == "symlink":
             link = tmp_path / "descriptor-alias.txt"
             link.symlink_to(alias)
@@ -810,7 +826,7 @@ def test_fd_aliases_cannot_publish_private_bytes(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor aliases")
-@pytest.mark.parametrize("spelling", ["dev", "DEV", "Dev"])
+@pytest.mark.parametrize("spelling", _devfs_spelling_params())
 @pytest.mark.parametrize("operation", ["search", "replace"])
 @pytest.mark.parametrize("via_symlink", [False, True])
 def test_descriptor_text_operations_refuse_the_namespace(
@@ -820,7 +836,7 @@ def test_descriptor_text_operations_refuse_the_namespace(
 
     root = Path(f"/{spelling}/fd")
     if not root.exists():
-        pytest.skip("This filesystem has no case-insensitive devfs alias")
+        pytest.skip(_DEVFS_ALIAS_SKIP_REASON)
     if via_symlink:
         alias = tmp_path / "descriptor-root"
         alias.symlink_to(root, target_is_directory=True)

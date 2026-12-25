@@ -268,6 +268,10 @@ def _advance(record, *, open_source=None):
         with mail.transaction(get_cached_sqlite_engine()) as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            # A session may have expired (and been pruned) before this whole-root reset.
+            # After the first write: an optional step needs the transaction it must not lose.
+            from storage import device_proofs
+            device_proofs.end(conn, int(time.time()))
             conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
@@ -281,7 +285,13 @@ def _advance(record, *, open_source=None):
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
             for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
-                removed = conn.execute(table.delete())
+                deletion = table.delete()
+                if table is mail_friend_work:
+                    # Preserve only anonymous local letter expiry. References
+                    # to the old pairing are still cleared in this transaction.
+                    deletion = deletion.where((table.c.kind != "quiet") | (table.c.backend_origin != "")
+                                              | (table.c.local_instance_id != ""))
+                removed = conn.execute(deletion)
                 if table in (mail_friends, mail_friend_work) and removed.rowcount:
                     conn.execution_options(mail_friends_changed=True)
         for generation in generations | {record['registry']}:
