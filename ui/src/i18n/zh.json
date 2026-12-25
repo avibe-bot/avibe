@@ -10784,6 +10784,8 @@
         "wholeAddress": "整个地址",
         "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
         "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
+        "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
+        "meansSendAnyone": "它也可以给它们写信，对方看到的是这个地址。",
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
@@ -10807,6 +10809,7 @@
         "restoreFailed": "没有拿回来，再试一次。",
         "addName": "加一个名字",
         "friendsOnlyNote": "只有好友能给它写信。",
+        "anyoneNote": "别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。",
         "shareAddress": "分享地址",
         "addressCopied": "已复制地址",
         "selectToCopy": "已选中地址，按复制即可。",
@@ -11021,7 +11024,7 @@
         "unblock": "取消拉黑",
         "unblocking": "正在取消…",
         "notFound": "已拉黑里没有这位。",
-        "quietRow": "它的信，在不提醒的信里",
+        "quietRow": "它的信，在垃圾箱里",
         "repliesQuiet": "你的伙伴给它写信，它的回信也不提醒。"
       },
       "add": {
@@ -11094,14 +11097,14 @@
         "more_other": "更早的还有 {{count}} 封。"
       },
       "quiet": {
-        "rowLabel": "不提醒的信",
-        "title": "不提醒的信",
-        "subtitle": "这些信没有提醒任何人。留 30 天，然后自动删除。",
+        "rowLabel": "垃圾箱",
+        "title": "垃圾箱",
+        "subtitle": "这些信没有告诉伙伴。留 30 天，然后自动删除。",
         "empty": "这里没有信。",
         "filteredEmpty": "这位没有留着的信了。",
         "showAll": "查看全部",
         "loadMore": "加载更多",
-        "loadFailed": "暂时读不到不提醒的信，稍后再试。",
+        "loadFailed": "暂时读不到垃圾箱，稍后再试。",
         "retry": "再试一次",
         "reasonBlocked": "你拉黑的",
         "senderLineWithTime_one": "写给{{partners}} · {{count}} 封 · {{time}}",
@@ -11110,7 +11113,7 @@
         "senderLine_other": "写给{{partners}} · {{count}} 封",
         "partnerJoin": "{{first}}、{{second}}",
         "letter": {
-          "backToQuiet": "不提醒的信",
+          "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
           "authorFrameLabel": "{{address}} 写的内容",
           "factsBlockedVerified": "你拉黑的好友 · 地址经过验证。",
@@ -11131,8 +11134,30 @@
           "autoDeleteDays_other": "什么都不做：{{count}} 天后自动删除。",
           "autoDeleteDate": "什么都不做：{{date}} 自动删除。",
           "notHandedOverYet": "还没有交给{{partner}}。",
-          "goneFromQuiet": "这封信已经不在不提醒的信里了。"
-        }
+          "goneFromQuiet": "这封信已经不在垃圾箱里了。",
+          "factsNoName": "没有 {{name}} 这个地址，所以没有告诉任何伙伴，可能写错了。",
+          "factsBlockedStranger": "你拉黑的 · 地址经过验证。"
+        },
+        "nobody": " {{address}}",
+        "reasonNoName": "没有 {{name}} 这个地址，可能写错了"
+      },
+      "strangers": {
+        "title": "陌生人的来信",
+        "subtitle": "来的时候不叫醒伙伴，它有空会看。",
+        "empty": "这里没有信。",
+        "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
+        "reason": {
+          "avibe": "另一台 Avibe 上的，还不是好友",
+          "new_key": "伙伴给它写过信，但它的钥匙换了"
+        },
+        "facts": {
+          "avibe": "还不是好友，没有叫醒{{partner}}。确实是 {{avibe}} 这台 Avibe 发出的；是谁写的，没有人担保。",
+          "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
+        },
+        "add": "加为好友",
+        "block": "拉黑",
+        "addHint": "加为好友：对方也同意以后，它来信就叫醒{{partner}}。",
+        "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。"
       }
     }
   }

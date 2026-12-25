@@ -57,7 +57,8 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
         later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner",
-                                        "nickname", "display_name", "remark", "asked_us", "proposal_bot", "blocked_at"}}
+                                        "nickname", "display_name", "remark", "asked_us", "proposal_bot", "blocked_at"},
+                 models.mail_outbox: {"stranger"}}
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later.get(table, set())
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
@@ -451,7 +452,7 @@ def test_quiet_columns_are_additive_do_not_scan_history_and_preserve_deadlines(t
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         for table in (models.mail_friends, models.mail_letters):
-            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - {"stranger"}
         assert db.execute("PRAGMA index_list(mail_letters)").fetchall() == indexes
         assert db.execute("SELECT blocked_at FROM mail_friends").fetchall() == [("then",)]
         assert db.execute("SELECT due_at FROM mail_friend_work").fetchall() == [("later",)]

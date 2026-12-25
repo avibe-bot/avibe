@@ -102,7 +102,7 @@ class Connection:
         pass
 
     def request(self, method, path, data, headers):
-        _, api, version, instances, caller, mail, action = path.split("/")
+        _, api, version, instances, caller, mail, action = path.split("/", 6)
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
         assert headers.pop("X-Avibe-Mail-Client") == "3"
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
@@ -112,7 +112,7 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384}.get(action, 2048)
+                                 "refuse": 16_384, "notes": 16_384}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
@@ -165,6 +165,9 @@ class RelayDouble:
         self.rows = {}
         self.notes = {}
         self.receipts = {}
+        self.strangers = {}
+        self.taking = set()
+        self.older = False  # A build that knows nothing of strangers.
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -230,6 +233,7 @@ class RelayDouble:
             for key, row in list(self.rows.items()):
                 if row.to == name:
                     self.note(key, "key_replaced")
+            self.strangers = {key: row for key, row in self.strangers.items() if name not in (row.to, row.sender)}
         if transfer:
             self.barred[name] = self.devices[name]
             self.state[name] = uuid4().hex
@@ -244,6 +248,58 @@ class RelayDouble:
             if row.sender == name and row.expires <= self.now < row.expires + timedelta(days=7):
                 yield dict(id=key, letter_id=row.row["letter_id"], reason="expired")
 
+    def stranger(self, name, action, body):
+        """Rules of avibe-backend's lib/mail/strangers.ts. The row never names who wrote it."""
+        if self.older:
+            return 404, {"error": "not_found"}
+        if action == "lookup":
+            return self.apply_lookup(body)
+        if name not in self.keys or body["key_id"] != self.keys[name].key_id or (action != "ack" and not self.live(name)):
+            return 409, {"error": "state_changed"}
+        if action == "send":
+            assert body.keys() == {"key_id", "recipient_id", "recipient_key_id", "letter_id", "sealed"}
+            to = body["recipient_id"]
+            if not self.live(to) or to not in self.taking:
+                return 404, {"error": "no_mailbox"}
+            if self.keys[to].key_id != body["recipient_key_id"]:
+                return 409, {"error": "key_changed"}
+            if any((r.to, r.row["letter_id"]) == (to, body["letter_id"]) for r in self.strangers.values()):
+                return 200, {"accepted": True}
+            if sum(r.to == to for r in self.strangers.values()) >= 100:
+                return 409, {"error": "mailbox_full"}
+            key = uid()
+            self.strangers[key] = SimpleNamespace(to=to, sender=name, lease=self.now, expires=self.now + timedelta(days=14),
+                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
+            return 200, {"accepted": True}
+        if action == "pull":
+            assert body.keys() == {"key_id"}
+            self.taking.add(name)
+            letters = []
+            for row in self.strangers.values():
+                if row.to == name and row.row["key_id"] == body["key_id"] and row.lease <= self.now < row.expires:
+                    row.row = dict(row.row, lease_token=uid())
+                    row.lease = self.now + timedelta(seconds=120)
+                    letters.append(row.row)
+            return 200, dict(letters=letters[:64], poll_after_seconds=300)
+        assert action == "ack" and 0 < len(body["rows"]) <= 64
+        results = []
+        for item in body["rows"]:
+            assert item.keys() == {"id", "lease_token"}
+            row = self.strangers.get(item["id"])
+            if row and row.to == name and row.row.get("lease_token") != item["lease_token"]:
+                results.append(dict(id=item["id"], status=409, error="lease_expired"))
+                continue
+            if row and row.to == name:
+                del self.strangers[item["id"]]
+            results.append(dict(id=item["id"], status=200))
+        return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+    def apply_lookup(self, body):
+        for other, peer in self.keys.items():
+            if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
+                return 200, asdict(peer)
+        return 404, {"error": "no_mailbox"}
+
     def apply(self, name, action, body):
         if self.barred.get(name) == self.devices[name]:
             return 409, {"error": "rebind_required"}
@@ -256,6 +312,8 @@ class RelayDouble:
 
         if action == "get":
             return 200, record()
+        if action.startswith("strangers/"):
+            return self.stranger(name, action.partition("/")[2], body)
         if action in ("put", "delete"):
             if action == "put":
                 x, a = body["seal_key"], body["sign_key"]
@@ -313,10 +371,7 @@ class RelayDouble:
             self.friends_state[name] = uuid4().hex
             return 200, dict(state=self.friends_state[name])
         if action == "lookup":
-            for other, peer in self.keys.items():
-                if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
-                    return 200, asdict(peer)
-            return 404, {"error": "no_mailbox"}
+            return self.apply_lookup(body)
         if action == "notes":
             assert len(body["kept"]) <= 128
             for key in body["kept"]:

@@ -122,12 +122,12 @@ def propose(store: MailStore, session_id: str, args) -> dict:
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter", "read")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        history = action in ("list", "quiet", "letter", "read")
+        history = action in ("list", "quiet", "letter", "read", "strangers", "stranger")
         with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
             cloud, status = resolve_remote_access(config)
@@ -143,10 +143,13 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def run():
         with admitted() as (conn, book, scope, epoch):
-            if action in ("quiet", "letter"):
-                if action == "letter":
+            if action in ("quiet", "letter", "strangers", "stranger"):
+                if action in ("letter", "stranger"):
                     settings.validate(action, data)
-                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"))
+                strangers = action.startswith("stranger")
+                if strangers and not mail_names.strangers_released(conn):
+                    raise MailError("not_offered")
+                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"), strangers=strangers)
             if action == "read":
                 settings.validate(action, data)
                 return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))

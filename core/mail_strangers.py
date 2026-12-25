@@ -1,0 +1,156 @@
+"""Letters from Avibes that are no friends. They come by a lane of their own and wake nobody.
+
+The relay says nothing about who wrote one. The sealed letter does, and the directory has
+to name the same pair. No pin, no friend and no receipt come of it.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from uuid import uuid4
+
+from sqlalchemy import func, select
+
+from core import mail, mail_friends, mail_names, mail_quiet
+from core.mail import Address, Envelope
+from core.mail_content import parse_content
+from core.mail_peer import Opened, PeerMailStore, _ref_scope, _reference, stranger_scope
+from core.mail_pins import Peer, blocked, validate_peer
+from core.ulid import ulid
+from storage.agent_messages import reserve_number
+from storage.models import (
+    mail_decisions as decisions, mail_known as known, mail_letters as letters, mail_numbers,
+    mail_open_limits as limits, mail_peer_refs as refs,
+)
+
+OPENS_PER_MINUTE = 30
+PER_DAY = 1000  # Against a relay that has gone wrong. It has far tighter limits itself.
+
+
+@dataclass(frozen=True)
+class Taken:
+    """The row can go, whatever became of the letter. `wakes` names a Bot that is to be told."""
+
+    stored: bool = False
+    wakes: str | None = None
+
+
+class StrangerStore:
+    def __init__(self, peers: PeerMailStore):
+        self.peers = peers
+        self.store = peers.store
+        self.binding = peers.binding
+        self.scope = asdict(peers.binding)
+
+    def room(self) -> bool:
+        """Before taking a lease, and before every opening. Friends' openings are counted elsewhere."""
+        with self.store._connection() as conn:
+            now = mail._now()
+            opened = conn.scalar(select(func.count()).select_from(limits).filter_by(**self.scope, kind="stranger").where(
+                limits.c.expires_at > now.isoformat(), limits.c.expires_at <= (now + timedelta(minutes=1)).isoformat()))
+            today = conn.scalar(select(func.count()).select_from(limits).filter_by(**self.scope, kind="stranger_day").where(
+                limits.c.expires_at > now.isoformat()))
+            return opened < OPENS_PER_MINUTE and today < PER_DAY
+
+    def reserve(self) -> None:
+        with self.store._connection(write=True) as conn:
+            now = mail._now()
+            for kind, window in (("stranger", timedelta(minutes=1)), ("stranger_day", timedelta(days=1))):
+                mine = limits.delete().filter_by(**self.scope, kind=kind)
+                conn.execute(mine.where((limits.c.expires_at <= now.isoformat()) | (limits.c.expires_at > (now + window).isoformat())))
+                conn.execute(limits.insert().values(**self.scope, kind=kind, entry_id=str(uuid4()),
+                                                    expires_at=(now + window).isoformat()))
+
+    def _pinned(self, conn, opened: Opened) -> tuple[Peer | None, str | None]:
+        """Friends come first, before any question to the directory: a changed key of a friend is no stranger."""
+        friend = self.peers._friend(conn, opened.sender_id)
+        if not friend or friend.state not in ("friend", "stopped", "paused"):
+            return None, None
+        peer = Peer(friend.instance_id, friend.label, friend.seal_key, friend.sign_key, friend.key_id)
+        if friend.state != "friend" or peer.keys() != _keys(opened):
+            return None, "drop"
+        return peer, "blocked" if friend.blocked_at else "friend"
+
+    def unknown(self, opened: Opened) -> bool:
+        """True if the directory has to be asked who signed it."""
+        if opened.kind != 1 or opened.sender_id == self.binding.local_instance_id:
+            return False
+        with self.store._connection() as conn:
+            return self._pinned(conn, opened)[1] is None and not self._settled(conn, opened)
+
+    def _settled(self, conn, opened: Opened) -> bool:
+        return bool(conn.scalar(select(decisions.c.action).filter_by(
+            **self.scope, kind=1, sender_id=opened.sender_id, letter_id=opened.letter_id).limit(1)))
+
+    def receive(self, opened: Opened, content: bytes, directory: Peer | None) -> Taken:
+        """One transaction for the decision and the letter. What does not hold is dropped without a word."""
+        if opened.kind != 1 or opened.sender_id == self.binding.local_instance_id:
+            return Taken()
+        with self.store._connection(write=True, durable=True) as conn:
+            if self._settled(conn, opened):
+                return Taken()
+            peer, standing = self._pinned(conn, opened)
+            result = Taken()
+            row_id = None
+            if standing != "drop":
+                peer = peer or directory
+                if peer and peer.instance_id == opened.sender_id and peer.keys() == _keys(opened):
+                    result, row_id = self._store(conn, opened, content, peer, standing)
+            conn.execute(decisions.insert().values(
+                **self.scope, kind=1, sender_id=opened.sender_id, letter_id=opened.letter_id, sender_key_id=opened.sender_key_id,
+                recipient_key_id=opened.recipient_key_id, action="stored" if row_id else "dropped", row_id=row_id))
+            return result
+
+    def _store(self, conn, opened: Opened, content: bytes, peer: Peer, standing: str | None) -> tuple[Taken, str | None]:
+        try:
+            value = parse_content(content, letter_id=opened.letter_id)
+            validate_peer(peer, self.binding, self.peers.local_label)
+        except (ValueError, RecursionError, mail.MailError):
+            return Taken(), None
+        if value.type != "stranger" or (standing is None and mail_names.reserved(value.from_name)):
+            return Taken(), None
+        bot = mail_names.recipient(conn, value.to_name)
+        if bot and not mail._recipient_enabled(conn, bot):
+            bot = None
+        quiet = stranger = None
+        if not bot:
+            quiet = "no_name"
+        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or mail_friends._entry(
+                conn, self.scope, "blocked", peer.instance_id):
+            quiet = "blocked"
+        if standing is None:
+            wrote = conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
+            stranger = None if wrote == peer.key_id else "new_key" if wrote else "avibe"
+        now = mail._now()
+        # A friend's letter keeps to the friend's threads, whichever way it came.
+        scope = _ref_scope(self.binding, peer.instance_id if standing else stranger_scope(peer))
+        parent = _reference(conn, scope, value.in_reply_to)
+        thread = parent or _reference(conn, scope, value.thread_id)
+        uid = ulid(now)
+        label = self.peers.local_label
+        message_id = f"{uid}@{label}.avibe.email"
+        envelope = Envelope(
+            id=uid, message_id=message_id, in_reply_to=parent.message_id if parent else None,
+            thread_id=thread.thread_id if thread else message_id, route="incoming", verified="peer",
+            from_addr=str(Address(value.from_name, peer.label)), to_addr=str(Address(value.to_name, label)),
+            from_bot=f"{value.from_name}@{peer.instance_id}", to_bot=bot or "", subject=value.subject,
+            date=now.isoformat(), created_at=now.isoformat(), hops=value.hops, size_bytes=len(value.body.encode()),
+            quiet=quiet,
+        )
+        wakes = bot if bot and not quiet and not stranger else None
+        empty = bool(wakes) and not mail._has_unread(conn, bot)
+        conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
+                                             peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
+        conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
+        conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        self.peers.answered(conn, parent, bot)
+        if quiet or stranger:
+            mail_quiet.keep(conn, uid, now)
+        if wakes:
+            mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
+        conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
+        return Taken(stored=True, wakes=wakes), uid
+
+
+def _keys(opened: Opened) -> tuple[str | None, str, str]:
+    return opened.sender_seal_key, opened.sender_sign_key, opened.sender_key_id

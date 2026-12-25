@@ -327,8 +327,8 @@ function OpenMailboxSheetBody({
       />
 
       <ul className="flex list-none flex-col gap-1 text-sm leading-relaxed text-foreground">
-        <li>{t('letters.mailbox.open.meansFriends')}</li>
-        <li>{t('letters.mailbox.open.meansSend')}</li>
+        <li>{t(snapshot?.strangers ? 'letters.mailbox.open.meansAnyone' : 'letters.mailbox.open.meansFriends')}</li>
+        <li>{t(snapshot?.strangers ? 'letters.mailbox.open.meansSendAnyone' : 'letters.mailbox.open.meansSend')}</li>
         <li>{t('letters.mailbox.open.meansIsolated')}</li>
       </ul>
     </MailboxFormSheet>

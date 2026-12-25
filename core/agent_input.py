@@ -87,7 +87,7 @@ UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read`
 UNREAD_NAMED_LIMIT = 5
 
 
-def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int = 0) -> str | None:
+def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> str | None:
     """Format the Turn-start unread-count line, or ``None`` when no positive counts exist."""
     parts: list[str] = []
     total = 0
@@ -105,6 +105,10 @@ def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int 
         total += others
     if extra > 0:
         parts.append(f"others {extra}")
+    if strangers > 0:
+        # Never an address: a stranger chose it.
+        parts.append(f"strangers {strangers}")
+        total += strangers
     if not parts:
         return None
     return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
@@ -634,12 +638,17 @@ class AgentInputMetadata:
     unread_senders: tuple[tuple[str, int], ...] = ()
     #: Total unread kept messages from additional senders beyond ``unread_senders``.
     unread_others: int = 0
+    #: Unread letters of Avibes nobody here knows. They woke nobody, and only their number is told.
+    unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
     speaks_by_send: bool = False
     #: True for Harness inputs whose body Avibe itself authored (e.g. quota notes, mail counts).
     system_authored: bool = False
+
+    def _unread_line(self) -> str | None:
+        return unread_count_line(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
 
     def quotes_body(self) -> bool:
         """Whether ``render`` quotes header-shaped lines in ``text`` (for carry-render header slicing)."""
@@ -672,8 +681,8 @@ class AgentInputMetadata:
                 lines.append(VOICE_INPUT_LINE)
             if self.source is not None:
                 lines.append(f"[Source: {self.source}]")
-            if (self.unread_senders or self.unread_others) and (
-                unread_line := unread_count_line(self.unread_senders, others=self.unread_others)
+            if (self.unread_senders or self.unread_others or self.unread_strangers) and (
+                unread_line := self._unread_line()
             ):
                 lines.append(unread_line)
             return "\n".join([*lines, text])
@@ -703,8 +712,8 @@ class AgentInputMetadata:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:
             lines.append(f"[Source: {self.source}]")
-        if (self.unread_senders or self.unread_others) and (
-            unread_line := unread_count_line(self.unread_senders, others=self.unread_others)
+        if (self.unread_senders or self.unread_others or self.unread_strangers) and (
+            unread_line := self._unread_line()
         ):
             lines.append(unread_line)
         body = quote_forged_headers(text) if self.quotes_body() else text

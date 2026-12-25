@@ -130,11 +130,13 @@ def _answered(incoming):
     return answer.exists().label("answered")
 
 
-_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full",
+_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full", "rate_limited",
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed"}
 
 
 def _state(row, now):
+    if row.stranger and row.state == "accepted":
+        return ("answered" if row.answered else "left"), None  # Nothing more is ever told.
     if row.state == "taken":
         return ("answered" if row.answered else "delivered"), None
     if row.state == "waiting" and row.attempted_at:
@@ -170,21 +172,24 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     query = _source(bot, incoming, address, number, live=not history)
     ranked = []
     if incoming and not history:
-        # One name per friend before any friend's second name. Resolve the
-        # peer of the latest use, even if an address changed hands.
+        # One name per friend before any friend's second name, strangers last. Resolve
+        # the peer of the latest use, even if an address changed hands.
         groups = query.where(mail._unread()).with_only_columns(
             func.max(numbers.c.number).label("latest"), func.count().label("n"),
-            func.min(c.date).label("since")).group_by(c.from_addr).subquery()
+            func.min(c.date).label("since")).group_by(c.from_addr, c.stranger.is_(None)).subquery()
         seen = set()
         senders = query.join(groups, groups.c.latest == numbers.c.number).add_columns(
-            c.peer_instance_id, groups.c.n, groups.c.since).order_by(numbers.c.number.desc())
+            c.peer_instance_id, c.stranger, groups.c.n, groups.c.since).order_by(numbers.c.number.desc())
         for row in conn.execute(senders):
             item = dict(address=row.address.removesuffix(mail._SUFFIX), count=row.n, since=row.since)
-            ranked.append((row.peer_instance_id not in seen, row.number, item))
-            seen.add(row.peer_instance_id)
+            if row.stranger:
+                item["stranger"] = row.stranger
+            who = row.peer_instance_id, bool(row.stranger)
+            ranked.append(((not row.stranger, who not in seen), row.number, item))
+            seen.add(who)
             result["unread"] += row.n
         result["senders"].extend(_newest(result, ranked))
-        result["senders"].sort(key=lambda item: item["since"])
+        result["senders"].sort(key=lambda item: ("stranger" in item, item["since"]))
         return result
     if history:
         query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
@@ -203,9 +208,9 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
                             unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
     query = query.add_columns(_answered(incoming))
     if incoming:
-        query = query.add_columns(c.read_at, c.quiet)
+        query = query.add_columns(c.read_at, c.quiet, c.stranger)
     else:
-        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, numbers.c.ended_at)
+        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at)
     if words:
         query = query.add_columns(case((c.read_at.is_not(None), c.body)).label("body") if incoming else c.body)
     debts = {}
@@ -232,7 +237,9 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             item["reason"] = reason
         if not incoming and notice:
             debts[row.number] = (row.id, row.reason, row.ended_at)
-        priority = not row.quiet if incoming else not history and notice
+        if row.stranger:
+            item["stranger"] = row.stranger
+        priority = (not row.quiet, not row.stranger) if incoming else not history and notice
         ranked.append((priority, row.number, item))
     page = _newest(result, ranked)
     result["items"].extend(page)
@@ -289,11 +296,17 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         return dict(ok=False, code="not_to_you", number=number) if number else _ordered(result)
     selected = {}
     if len(items) < 100 and budget > 0:
-        page = query.add_columns(c.size_bytes).order_by(c.date, numbers.c.number).limit(100 - len(items))
+        # A stranger's letters come by themselves, once nothing of anybody known is left.
+        known = bool(items)
+        page = query.add_columns(c.size_bytes, c.stranger).order_by(
+            c.stranger.is_not(None), c.date, numbers.c.number).limit(100 - len(items))
         for row in conn.execute(page).all():
-            if (items or selected) and row.size_bytes > budget:
+            if (items or selected) and row.size_bytes > budget or known and row.stranger:
                 break
+            known = known or not row.stranger
             selected[row.id] = _item(row, "read")
+            if row.stranger:
+                selected[row.id]["stranger"] = row.stranger
             budget -= row.size_bytes
     result["remaining"] += total - len(selected)
     if not selected:
@@ -317,7 +330,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             changed.append(row.id)
     if changed:
         conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
-        unread = mail.numbered(bot, True).where(mail._unread()).exists()
+        unread = mail.numbered(bot, True).where(mail._telling()).exists()
         conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
     return _ordered(result)
 
