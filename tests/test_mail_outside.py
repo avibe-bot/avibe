@@ -153,6 +153,12 @@ def test_files_lie_where_the_letter_says_and_go_with_it(homes, shell, post, tmp_
     assert not folder.exists()
 
 
+def test_a_link_that_leads_elsewhere_says_so_in_words(homes, shell, post):  # noqa: F811
+    post("page")
+    said = shell("Two", "inbox", "read")[1]
+    assert "> Sign in at avibe.bot/login (really opens https://evil.example/a7)\n" in said and "hidden" not in said
+
+
 def test_a_long_letter_and_one_nobody_could_read(homes, shell, post, tmp_path):  # noqa: F811
     post("long")
     said = shell("Two", "inbox", "read")[1]

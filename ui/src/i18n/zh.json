@@ -11209,7 +11209,8 @@
         "missingJoin": "{{first}}、{{second}}",
         "file": "{{name}}（{{size}}）",
         "cut": "这封信太长，后面的没有带过来。",
-        "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。"
+        "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。",
+        "reallyOpens": "(实际打开的是 {{url}})"
       }
     }
   }

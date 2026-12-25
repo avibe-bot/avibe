@@ -308,14 +308,7 @@ export function QuietBoxView({
                         {title}
                       </span>
                       {cleanName ? (
-                        <span
-                          className={cn(
-                            'ml-0.5 truncate text-xs text-muted',
-                            sender.outside ? 'min-w-0 flex-1' : 'max-w-[45%] shrink',
-                          )}
-                        >
-                          {sender.outside ? sender.address : sender.avibe}
-                        </span>
+                        <span className="ml-0.5 min-w-0 flex-1 truncate text-xs text-muted">{sender.address}</span>
                       ) : null}
                     </span>
                     <span className="truncate text-xs text-muted">{line}</span>

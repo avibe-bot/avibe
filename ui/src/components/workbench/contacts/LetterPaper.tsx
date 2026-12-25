@@ -36,6 +36,11 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
   const moreLine = moreLabel ?? t('contacts.mailFriends.quiet.letter.more', { count: more });
 
+  // avibe.bot marks a link whose words name another place than it leads to.
+  const plain = sanitizeDisplayText(text);
+  const shown = attachments
+    ? plain.replace(/\(≠ (https?:\/\/[^\s()]+)\)/g, (_, url: string) => t('contacts.mailFriends.paper.reallyOpens', { url, interpolation: { escapeValue: false } }))
+    : plain;
   const files = attachments?.files ?? [];
   const left = attachments?.missing ?? [];
   const unreadable = attachments?.cut === true && !text.trim() && files.length === 0;
@@ -91,7 +96,7 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
           </h3>
         ) : null}
         <div data-quiet-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-          <bdi>{sanitizeDisplayText(text)}</bdi>
+          <bdi>{shown}</bdi>
         </div>
         {files.length > 0 ? (
           <ul className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">

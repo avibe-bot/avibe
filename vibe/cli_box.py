@@ -320,7 +320,8 @@ def _render_read_block(item: dict[str, Any]) -> str:
             if item.get("subject"):
                 lines.append(f"subject: {_quote_subject(item['subject'])}")
             if item["text"].strip():
-                lines.append(_quote_letter(item["text"]))
+                # avibe.bot marks a link whose words name another place than it leads to.
+                lines.append(_quote_letter(re.sub(r"\(≠ (https?://[^\s()]+)\)", r"(really opens \1)", item["text"])))
             return "\n".join([*lines, *_outside_tail(outside, item["text"])]) + "\n"
         lines = [head, source]
         if item.get("blocked") is True:

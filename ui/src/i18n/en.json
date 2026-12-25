@@ -11209,7 +11209,8 @@
         "missingJoin": "{{first}}, {{second}}",
         "file": "{{name}} ({{size}})",
         "cut": "This letter is too long; the rest was left behind.",
-        "unreadable": "This letter cannot be opened. Only its sender and subject are known."
+        "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
+        "reallyOpens": "(really opens {{url}})"
       }
     }
   }
