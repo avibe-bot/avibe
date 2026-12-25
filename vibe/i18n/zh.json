@@ -2418,6 +2418,7 @@
     "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
   },
   "partnerTopic": {
+    "opened": "开了新话题",
     "notSent": "话题里有消息没有发出。",
     "startFailed": "没能启动，话题里有消息没有发出。"
   },

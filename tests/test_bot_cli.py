@@ -346,7 +346,8 @@ def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
             conn, agent_id=bot.agent.id, title='Research', project_id=None, opened_from=None,
         )
     request = new_request('message.send', dict(address=topic + suffix, message='hello', queue=False, no_reply=False))
-    assert control_request_sync(request.to_payload())['payload']['code'] == 'unknown_address'
+    refused = control_request_sync(request.to_payload())['payload']
+    assert (refused['code'], refused['handle']) == ('room_of_another', 'research')  # The owner is told whose it is.
     with store.sqlite_backend.engine.connect() as conn:
         assert not conn.exec_driver_sql('SELECT number FROM agent_messages').all()
         assert not conn.exec_driver_sql('SELECT id FROM agent_runs WHERE session_id=?', (topic,)).all()

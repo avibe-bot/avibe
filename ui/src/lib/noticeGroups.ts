@@ -7,7 +7,7 @@
 // carry `row.kind === 'notify'` for message-type routing, but render as their
 // own surfaces rather than status pills, so they stay out of runs.
 import type { WorkbenchMessage } from '../context/ApiContext';
-import { isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice } from './chatMessageTypes';
+import { isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
 import type { TranscriptItem } from './harnessGroups';
@@ -32,7 +32,7 @@ export type GroupedTranscriptItem<M extends Message = WorkbenchMessage> =
 export function isFoldableNoticeRow(message: Message): boolean {
   if (chatRowKind(message).kind !== 'notify') return false;
   if (isConversationResetNotice(message) || isContextReturnedNotice(message)) return false;
-  if (isBotProfileChangedNotice(message)) return false;
+  if (isBotProfileChangedNotice(message) || isTopicOpenedNotice(message)) return false;
   if (message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return false;
   }

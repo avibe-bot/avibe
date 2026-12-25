@@ -492,7 +492,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Now: "
     r"|Source: "
     r"|No reply needed\."
-    r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\]"
+    r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\]"
     r")"
 )
 
@@ -524,7 +524,7 @@ class RoomInputEntry:
 
 
 def topic_title_hint(address: str) -> str:
-    return f"Once the subject is clear, title this topic: vibe session update --session-id {address} --title 'short title' --if-untitled"
+    return f"No title yet. Once the subject is clear: vibe topic title {address} 'short title'"
 
 
 def resolve_room_input(
@@ -535,7 +535,7 @@ def resolve_room_input(
     A batch has one room and becomes one Message, so its first Delivery speaks for all.
     """
     from core.bots import bot_handle_for_session_id
-    from storage import message_deliveries, room_numbers, rooms
+    from storage import room_numbers, rooms, topic_list
 
     handle = bot_handle_for_session_id(session_id)
     topic = rooms.topic_of(delivery)
@@ -543,9 +543,9 @@ def resolve_room_input(
         return None
     title = hint = None
     if topic:
-        title = (conn.exec_driver_sql("SELECT title FROM agent_sessions WHERE id=?", (topic,)).scalar() or "").strip() or None
-        if (message_deliveries.delivery_admission_context(delivery) or {}).get("untitled_topic") is True:
-            hint = topic_title_hint(topic)
+        # Until somebody names it, its first words stand in the list. They are no title, and he just said them.
+        title = topic_list.given_title(conn, topic)
+        hint = None if title else topic_title_hint(topic)
     shown = rooms.shown_id(str(delivery.get("message_id") or delivery["id"]))
     return RoomInputEntry(topic or handle, room_numbers.number_for(conn, topic or session_id, shown), title, hint)
 

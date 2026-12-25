@@ -102,6 +102,7 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
 
 
 BOT_PROFILE_EVENT = "bot_profile_changed"
+TOPIC_OPENED_EVENT = "topic_opened"
 # Like stop: IDs, these transcript-only rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
@@ -1110,7 +1111,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    return True
+    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") != TOPIC_OPENED_EVENT
 
 
 @context_visibility.masked
@@ -1347,7 +1349,7 @@ def append(
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
     if author == "system" and resolved_type == NOTIFY_TYPE and (
-        row_metadata.get("event") == BOT_PROFILE_EVENT
+        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT)
         or (row_metadata.get("event") in ROOM_LINE_EVENTS and is_partner_topic(session_id))
     ):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
