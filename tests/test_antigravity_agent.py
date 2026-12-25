@@ -502,6 +502,7 @@ async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(t
         crash_req = make_request(message="crash_mid_prompt", workdir=h.workdir)
         await h.agent.handle_message(crash_req)
         assert h.controller.events("assistant")[0][1] == "starting before crash"
+        assert h.controller.events("assistant")[0][2]["level"] == "unfinished"
         assert h.controller.emitted[0][0] == "assistant"
         assert "simulated peer crash" in h.controller.events("notify")[0][1] or "exited with code 2" in h.controller.events("notify")[0][1]
         assert h.controller.events("result")[0][2].get("is_error") is True and crash_req.composite_session_id not in h.agent._sessions

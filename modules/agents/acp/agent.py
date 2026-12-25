@@ -301,7 +301,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                     )
                 elif failure:
                     if turn.reply_chunks:
-                        await emit_output(self.controller, request.context, Narration(text="".join(turn.reply_chunks)))
+                        await emit_output(self.controller, request.context, Narration(text="".join(turn.reply_chunks), unfinished=True))
                     # Peer-supplied RPC messages and transport exceptions can contain argv or credentials.
                     detail = (
                         "needs_sign_in"

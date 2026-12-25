@@ -196,9 +196,10 @@ class DefaultPresentationPolicy:
             )
         if presentation.background:
             return decision(outward=False, reason="background")
-        # Long Web narration also keeps a muted, transcript-visible ``interim`` copy;
-        # ``level="process"`` keeps it log-only.
-        copy = presentation.narration_body is not None and interim_worthy(presentation.narration_body)
+        # Long Web narration also keeps a muted, transcript-visible ``interim`` copy, and so does
+        # an answer that broke off, whatever its length; ``level="process"`` keeps it log-only.
+        body = presentation.narration_body
+        copy = body is not None and (interim_worthy(body) or presentation.level == "unfinished" and bool(body.strip()))
         shown = {"transcript": copy, "muted": copy}
         if kind == "toolcall" and not presentation.tools_deliverable:
             return decision(**shown, reason="tools_unsupported")

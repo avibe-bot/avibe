@@ -1135,7 +1135,7 @@ class AntigravityAgent(AcpRuntimeBase):
         text = "".join(turn.reply_chunks).strip()
         turn.reply_chunks.clear()
         if text and not is_antigravity_verification_required_reply(text):
-            await emit_output(self.controller, turn.request.context, Narration(text=text))
+            await emit_output(self.controller, turn.request.context, Narration(text=text, unfinished=True))
 
     async def _settle_turn_incomplete(
         self, session: _RuntimeSession, turn: _ActiveTurn, *, stop_reason: str,
