@@ -304,6 +304,8 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     );
     expect(screen.getByText(title)).toBeTruthy();
     expect(screen.getByText(hint)).toBeTruthy();
+    expect(document.querySelector('svg.lucide-square.fill-current')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-clock')).toBeNull();
     expect(screen.queryByText(rowTag)).toBeNull();
     expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
     expect(screen.getAllByRole('button', { name: sendNow })).toHaveLength(1);
@@ -331,6 +333,8 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
       </I18nextProvider>,
     );
     expect(screen.getByText(title)).toBeTruthy();
+    expect(document.querySelector('svg.lucide-clock')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-square')).toBeNull();
     expect(screen.queryByText(stoppedTitle)).toBeNull();
     expect(screen.queryByText(retryHint)).toBeNull();
     const rows = Array.from(document.querySelectorAll('[data-queue-row="true"]'));
@@ -339,7 +343,7 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     expect(within(rows[1] as HTMLElement).queryByText(rowTag)).toBeNull();
   });
 
-  it('uses stopped-before-start copy instead of the partner busy sentence in a partner chat, and marks rows when mixed', () => {
+  it('uses stopped-before-start copy and filled square in a partner chat, and omits the busy sentence whenever a stopped row stands in a mixed box', () => {
     const stopped = queued({
       id: 'bot-stop-1', source: 'user', author: 'user', text: '先停一下，别急着改',
       content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start',
@@ -360,6 +364,8 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     );
     expect(screen.getByText('已停止，还没发出 · 1')).toBeTruthy();
     expect(screen.getByText('点「立即发送」就会发出，也可以撤回到输入框。')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-square.fill-current')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-clock')).toBeNull();
     expect(screen.queryByText(/忙完就会看到你发的消息/)).toBeNull();
     expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
 
@@ -375,7 +381,9 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
       </I18nextProvider>,
     );
     expect(screen.getByText('还没送达 · 2')).toBeTruthy();
-    expect(screen.getByText(/忙完就会看到你发的消息/)).toBeTruthy();
+    expect(document.querySelector('svg.lucide-clock')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-square')).toBeNull();
+    expect(screen.queryByText(/忙完就会看到你发的消息/)).toBeNull();
     const rows = Array.from(document.querySelectorAll('[data-queue-row="true"]'));
     expect(within(rows[0] as HTMLElement).getByText('已停止')).toBeTruthy();
     expect(within(rows[1] as HTMLElement).queryByText('已停止')).toBeNull();

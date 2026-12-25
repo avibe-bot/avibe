@@ -442,6 +442,33 @@ describe('a stopped-before-start message in a Bot conversation', () => {
     expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
   });
 
+  it('suppresses the busy-partner hint whenever a stopped-before-start row shares the box with an ordinary waiting user message', async () => {
+    const waitingMine = queued('q4', 'user', 'still waiting');
+    mount([stoppedMine, waitingMine]);
+
+    await screen.findByText('still waiting');
+    expect(screen.getByText(/bots\.conversation\.notDelivered/)).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
+    expect(document.querySelector('svg.lucide-clock')).toBeTruthy();
+    expect(document.querySelector('svg.lucide-square')).toBeNull();
+  });
+
+  it('keeps the real hold explanation when a non-stopped row in a partner box is held for a model or failure', async () => {
+    const heldMine = {
+      ...queued('q5', 'user', 'needs model'),
+      requires_explicit_retry: true,
+      retry_reason: 'model_supply_refusal',
+    } as WorkbenchMessage;
+    mount([stoppedMine, heldMine]);
+
+    await screen.findByText('needs model');
+    expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+    expect(screen.getByText('chat.queue.retryHintNoModel')).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
+  });
+
   it('still explains a hidden hold behind a stopped-before-start row when Hide details is on', async () => {
     mocks.bot = bot(true);
     const hiddenHold = {

@@ -1,7 +1,7 @@
 import { memo, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
+import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Square, Terminal, Undo2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -530,10 +530,12 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const behindHiddenHold = isHeld(head) && !rows.includes(head);
   const explained = rows.length === 0 ? queue : behindHiddenHold ? [head] : rows;
   const held = explained.filter(isHeld);
-  // Messages stopped before start carry their own title and hint only when nothing else
-  // stands in the box; mixed with ordinary waiting rows or other holds, the box keeps
-  // today's title and each stopped-before-start row carries a quiet remark instead.
+  // Messages stopped before start carry their own title, filled square sign, and hint only
+  // when nothing else stands in the box (ui/design: chat/early-stop/phone); mixed with
+  // ordinary waiting rows or other holds, the box keeps today's title and clock while each
+  // stopped-before-start row carries a quiet remark instead.
   const onlyStoppedBeforeStart = explained.length > 0 && explained.every(isStoppedBeforeStart);
+  const hasStoppedBeforeStart = rows.some(isStoppedBeforeStart);
   const otherHeld = held.filter((item) => !isStoppedBeforeStart(item));
   const retryRequired = otherHeld.length > 0;
   if (rows.length === 0 && !retryRequired && !onlyStoppedBeforeStart) return null;
@@ -566,7 +568,9 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
       <div className="mx-auto w-full max-w-[1080px] rounded-xl border border-cyan/25 bg-cyan/[0.04] p-2">
         <div className="flex items-center justify-between px-1 pb-1.5">
           <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-[0.1em] text-cyan-ink">
-            <Clock className="size-3" />
+            {onlyStoppedBeforeStart
+              ? <Square className="size-2.5 fill-current" aria-hidden="true" />
+              : <Clock className="size-3" aria-hidden="true" />}
             {title}
           </span>
           <span className="inline-flex items-center gap-1">
@@ -603,10 +607,11 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
               : noModel ? 'chat.queue.retryHintNoModel' : 'chat.queue.retryHint')}
           </p>
         )}
-        {/* Why the user's own message is still here: the Bot's Turn refused it. A
-            message from another Bot or Agent waits behind the user's by design,
-            and a message stopped before start does not send when the Bot finishes. */}
-        {botName && !retryRequired && !onlyStoppedBeforeStart && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item) && !isStoppedBeforeStart(item)) && (
+        {/* Why the user's own message is still here: the Bot's Turn refused it. A line
+            under the title stands only when true of every row, so leave this friendly
+            sentence out whenever any stopped-before-start row stands in the box (failure
+            and model hold explanations above still stand when retryRequired is true). */}
+        {botName && !retryRequired && !onlyStoppedBeforeStart && !hasStoppedBeforeStart && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">{t('bots.conversation.notDeliveredHint', { name: botName })}</p>
         )}
         {rows.length > 0 && (
