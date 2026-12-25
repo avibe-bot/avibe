@@ -130,7 +130,8 @@ export function applyMessageUpdateById(
   if (index < 0) return current;
   if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
-  next[index] = incoming;
+  // An answer that has come stays said (`false`): a read begun before it cannot take it back.
+  next[index] = current[index].unanswered && !incoming.unanswered ? { ...incoming, unanswered: false } : incoming;
   return next;
 }
 
@@ -167,7 +168,7 @@ export function patchReadProvenance(
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
   const received = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
-  const existing = Boolean(received.unanswered) === Boolean(incoming.unanswered)
+  const existing = received.unanswered === false || Boolean(received.unanswered) === Boolean(incoming.unanswered)
     ? received
     : { ...received, unanswered: incoming.unanswered ? true : undefined };
   if (

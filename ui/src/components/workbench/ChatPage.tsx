@@ -2791,6 +2791,8 @@ export const ChatPage: React.FC = () => {
         if (data.session_id !== sessionIdRef.current) return;
         if (typeof data.spoken === 'boolean') {
           const { spoken } = data;
+          // A read of the state that is out was asked before this was known.
+          turnStateRequestRef.current += 1;
           setRuntimeState((current) => (Boolean(current.spoken) === spoken ? current : { ...current, spoken }));
         }
         if (cb.partnerTopic) void cb.syncTurnState({ quiet: true });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { applyMessageUpdateById } from './messageRevision';
 import {
   byCreatedThenId,
   isTranscriptWindowDisjoint,
@@ -164,6 +165,9 @@ describe('mergeById', () => {
     expect(mergeById([plain], [without])[0].unanswered).toBe(true);
     expect(mergeById([without], [plain])[0].unanswered).toBeUndefined();
     expect(mergeById([without], [{ ...without }])[0]).toBe(without);
+    // Answered while a read was out: that read does not take it back.
+    const [answered] = applyMessageUpdateById([without], plain);
+    expect(mergeById([answered], [without])[0].unanswered).toBe(false);
   });
 
   it('takes from a read that a partner has received a message, and never that it waits again', () => {
