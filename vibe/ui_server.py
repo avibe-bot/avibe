@@ -15829,6 +15829,9 @@ async def sessions_messages_create(session_id: str):
     held_retry = current.pop("_held_retry", False)
     state = current["state"]
     if state == "retired":
+        if status == 202 and not retry_for:
+            # Stop may have won after admission. It is not a refused send.
+            return jsonify({**current, **body}), 202
         if retry_for and status == 409:
             return jsonify({**current, **body}), 409
         if retry_for and not rejected:
@@ -16261,12 +16264,15 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
+    from storage.sender_identity import attach_sender_labels
 
-    return [
+    visible = [
         message_deliveries.public_delivery_payload(row)
         for row in message_deliveries.list_queued(conn, session_id, include_steering=True)
         if _queue_item_for_context(conn, session_id, row, context)
     ]
+    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
+    return visible
 
 
 @app.route("/api/sessions/<session_id>/queue", methods=["GET"])

@@ -838,7 +838,7 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
         client = app.test_client()
         response = client.post(
             f"/api/sessions/{session_id}/messages",
-            json={"text": "settle this after the timeout"},
+            json={"text": "settle this after the timeout", "metadata": {"client_message_id": "kept-at-restart"}},
             headers=csrf_headers(client),
         )
 
@@ -866,8 +866,23 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     assert delivery is not None and delivery["state"] == "reserved"
     assert "message.new" not in [event_type for event_type, _data in published]
 
+    if error_kind == "unavailable":
+        from tests.test_internal_server import _reserve_submission
 
-def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path):
+        with create_sqlite_engine().begin() as conn:
+            _reserve_submission(conn, scope_id=None, session_id=session_id, text="not a composer input")
+        with patch("vibe.internal_client.turn_state", AsyncMock(return_value={"body": {}})):
+            for endpoint in ("queue", "bootstrap"):
+                item, = client.get(f"/api/sessions/{session_id}/{endpoint}").get_json()["queued"]
+                assert item["id"] == body["delivery_id"] and item["state"] == "reserved"
+                assert item["text"] == body["text"] and item["created_at"] == body["created_at"]
+                assert item["author"] == item["source"] == "user"
+                assert item["metadata"]["client_message_id"] == "kept-at-restart"
+                assert "_web_push_user_key" not in item["metadata"]
+
+
+@pytest.mark.parametrize("early_stop", [False, True])
+def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path, early_stop):
     from vibe import internal_client, ui_server
 
     _, sid = _make_session(tmp_path)
@@ -875,12 +890,14 @@ def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path):
     async def retire(payload):
         with create_sqlite_engine().begin() as conn:
             assert message_deliveries.retire_reserved(conn, sid, payload["user_message_id"], reason="cancelled")
+        if early_stop:
+            return {"status_code": 202, "body": {"ok": True, "delivery_state": "retired"}}
         raise internal_client.InternalServerTimeout("ack lost")
 
     client = ui_server.app.test_client()
     with patch.object(internal_client, "dispatch_async", side_effect=retire):
         result = client.post(f"/api/sessions/{sid}/messages", json={"text": "stop"}, headers=csrf_headers(client))
-    assert result.status_code == 409
+    assert result.status_code == (202 if early_stop else 409)
     assert result.get_json()["state"] == "retired"
     assert "dispatch_pending" not in result.get_json()
 

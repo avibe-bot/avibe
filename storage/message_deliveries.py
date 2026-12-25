@@ -810,16 +810,23 @@ def count_queued(conn: Connection, session_id: str) -> int:
     return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
 
 
+def is_web_composer_input(row: Mapping[str, Any]) -> bool:
+    """Only the stored admission policy can identify a person's Web reservation."""
+    return any(admitted_by_policy_reason(row, reason) for reason in (
+        "source:web_composer", "bot_conversation", STEER_SESSION_MESSAGES_REASON,
+    ))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
-    """Operational reads stay queued-only. Web also shows live steers, then unconfirmed inputs."""
+    """Operational reads stay queued-only. Web includes waiting sends, steers and unconfirmed inputs."""
     c = message_deliveries.c
     query = select(message_deliveries).where(c.session_id == session_id)
     if include_steering:
         # Use the Session/state index and prefilter history before decoding snapshots.
         query = query.where(
-            c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
+            c.state.in_(("reserved", "queued", "pending_steer", "steering", "reconciling_steer", "retired")),
             or_(c.state != "retired", and_(
                 or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED)),
                 func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
@@ -834,6 +841,8 @@ def list_queued(
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
         if is_quota_row(row):
             continue  # A wait has its own Stop, not a queue item to edit or send.
+        if row["state"] == "reserved" and not is_web_composer_input(row):
+            continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
