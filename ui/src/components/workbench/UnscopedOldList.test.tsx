@@ -1099,6 +1099,70 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(within(group).getByTitle('空闲')).toBeTruthy();
     expect(within(group).queryByTitle('运行中')).toBeNull();
   });
+
+  it('Codex P2: fences in-flight Load more against newer session status and drains a follow-up refresh covering both pages', async () => {
+    let resolvePage2!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    let refreshCalls = 0;
+    let loadMoreCalls = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (!params?.unscoped) return { sessions: [], next_before_id: null };
+      if (params.beforeId) {
+        loadMoreCalls += 1;
+        return new Promise((resolve) => {
+          resolvePage2 = resolve;
+        });
+      }
+      refreshCalls += 1;
+      if (refreshCalls === 1) {
+        return {
+          sessions: [makeSession('sespg1001', '第一页条目')],
+          next_before_id: 'sespg1001',
+        };
+      }
+      // Follow-up refresh returns BOTH page 1 and page 2 with fresh 'running' status!
+      return {
+        sessions: [
+          makeSession('sespg1001', '第一页条目'),
+          makeSession('sespg2002', '第二页正在运行', { agent_status: 'running' }),
+        ],
+        next_before_id: null,
+      };
+    });
+
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '不在项目里的会话' }));
+    await screen.findByText('第一页条目');
+
+    // Start Load more (page 2 in flight).
+    fireEvent.click(within(group).getByRole('button', { name: '加载更多' }));
+    await waitFor(() => expect(loadMoreCalls).toBe(1));
+
+    // Newer SSE status='running' arrives for the page-2 session while Load more is out!
+    act(() => {
+      mock.handlers.forEach((h) => h.onSessionStatus?.({ session_id: 'sespg2002', agent_status: 'running' }));
+    });
+
+    // Stale page 2 answers with older agent_status='idle' -> MUST NOT paint stale 'idle',
+    // and Load more's finally MUST drain the pending refresh covering both pages!
+    await act(async () => {
+      resolvePage2({
+        sessions: [makeSession('sespg2002', '第二页正在运行', { agent_status: 'idle' })],
+        next_before_id: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(refreshCalls).toBe(2));
+    await screen.findByText('第二页正在运行');
+    expect(within(group).getByTitle('运行中')).toBeTruthy();
+  });
 });
 
 describe('Root-chat creation errors through real ApiProvider + WorkbenchProjectsProvider + NewTopicPage + Composer', () => {

@@ -110,6 +110,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
   const pendingRefreshRef = useRef(false);
   const pendingLoadMoreRef = useRef(false);
   const mutatedDuringFlightRef = useRef(false);
+  const loadMoreMutatedRef = useRef(false);
+  const minRefreshCountRef = useRef(0);
   const refreshTimerRef = useRef<{ timer: ReturnType<typeof setTimeout>; firstAt: number } | null>(null);
 
   // Single state-write path: always starts from `stateRef.current` so ref and
@@ -156,7 +158,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
       mutatedDuringFlightRef.current = false;
       const gen = ++generationRef.current;
       const loadedCount = opts?.forceFirstPage ? 0 : (stateRef.current.sessions?.length ?? 0);
-      const limit = Math.max(PAGE_SIZE, Math.min(MAX_REFRESH_LIMIT, loadedCount || PAGE_SIZE));
+      const targetCount = opts?.forceFirstPage ? 0 : Math.max(loadedCount, minRefreshCountRef.current);
+      const limit = Math.max(PAGE_SIZE, Math.min(MAX_REFRESH_LIMIT, targetCount || PAGE_SIZE));
       try {
         const res = await api.listSessions({
           unscoped: true,
@@ -169,6 +172,7 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
         // queued follow-up refresh in `finally` will converge cleanly.
         if (mutatedDuringFlightRef.current) return;
 
+        minRefreshCountRef.current = 0;
         const rawRows = Array.isArray(res?.sessions) ? res.sessions : [];
         if (!isSupportedUnscopedPage(rawRows)) {
           // Older server ignored `unscoped=1` (rows lack `unread`): no group, no cursor.
@@ -269,6 +273,7 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
     const cursor = stateRef.current.cursor;
     if (!cursor || loadingMoreRef.current) return;
     loadingMoreRef.current = true;
+    loadMoreMutatedRef.current = false;
     const gen = generationRef.current;
     commitState({ ...stateRef.current, loadingMore: true });
     void api
@@ -286,6 +291,17 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
           return;
         }
         const unscopedOnly = rawRows.filter((row) => row.scope_id === null);
+        // A newer patch/removal arrived while this page was in flight: avoid
+        // flashing stale status from the older page; remember the expanded row
+        // target so the follow-up refresh in `finally` reloads both pages fresh.
+        if (loadMoreMutatedRef.current) {
+          const curCount = stateRef.current.sessions?.length ?? 0;
+          minRefreshCountRef.current = Math.max(
+            minRefreshCountRef.current,
+            curCount + unscopedOnly.length,
+          );
+          return;
+        }
         const hadScopedRow = unscopedOnly.length !== rawRows.length;
         const cur = stateRef.current;
         const existing = cur.sessions ?? [];
@@ -304,13 +320,20 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
         commitState({ ...stateRef.current, loadingMore: false });
       })
       .finally(() => {
-        // Only clear loadingMoreRef for our own generation so a superseded page
-        // settling late cannot clear a newer Load more's in-flight flag.
+        // Only clear loadingMoreRef and drain pendingRefreshRef for our own
+        // generation so a superseded page settling late cannot clobber a newer one.
         if (gen === generationRef.current) {
           loadingMoreRef.current = false;
+          loadMoreMutatedRef.current = false;
+          if (pendingRefreshRef.current && !inFlightRef.current && isActive() && !isTopicListOn()) {
+            pendingRefreshRef.current = false;
+            queueMicrotask(() => {
+              void runRefresh();
+            });
+          }
         }
       });
-  }, [api, commitState, isActive]);
+  }, [api, commitState, isActive, runRefresh]);
 
   useEffect(() => {
     runLoadMoreRef.current = loadMore;
@@ -324,6 +347,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
     pendingRefreshRef.current = false;
     pendingLoadMoreRef.current = false;
     mutatedDuringFlightRef.current = false;
+    loadMoreMutatedRef.current = false;
+    minRefreshCountRef.current = 0;
     commitState(EMPTY_UNSCOPED);
   }, [clearRefreshTimer, commitState]);
 
@@ -334,7 +359,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
       // read may be about to land that exact chat with an older status; mark the
       // read for one more pass so the newer status is never overwritten.
       if (inFlightRef.current || loadingMoreRef.current) {
-        mutatedDuringFlightRef.current = true;
+        if (inFlightRef.current) mutatedDuringFlightRef.current = true;
+        if (loadingMoreRef.current) loadMoreMutatedRef.current = true;
         pendingRefreshRef.current = true;
       }
       const cur = stateRef.current;
@@ -357,7 +383,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
     (sessionId: string) => {
       if (isTopicListOn() || isBotSessionId(sessionId)) return;
       if (inFlightRef.current || loadingMoreRef.current) {
-        mutatedDuringFlightRef.current = true;
+        if (inFlightRef.current) mutatedDuringFlightRef.current = true;
+        if (loadingMoreRef.current) loadMoreMutatedRef.current = true;
         pendingRefreshRef.current = true;
       }
       const cur = stateRef.current;
