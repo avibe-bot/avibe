@@ -84,7 +84,7 @@ describe('VoiceCard', () => {
     }
   });
 
-  it('shows hintCancel while starting, hides the locked send hint until live except at 4:30, and keeps the held 5 s hint (Rules 5 & 14)', () => {
+  it('shows hintCancel while starting, hides the locked send hint until live including at 4:30, and keeps the held 5 s hint (Rules 5 & 14)', () => {
     const geo = fallbackVoiceArc('composer', { left: 0, top: 0, right: 390, bottom: 844, width: 390, height: 844 });
     const renderOverlay = (
       phase: 'starting' | 'listening' | 'locked',
@@ -123,13 +123,16 @@ describe('VoiceCard', () => {
     expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
     expect(document.querySelector('[data-voice-hint]')).toBeNull();
 
-    // Locked at 4:30 without sound: keeps the near-cap warning line (only exception before 5:00).
+    // Locked at 4:30 without sound: still no send hint pill (no exception without sound).
     rerender(renderOverlay('locked', false, true, 270, 'no_sound'));
-    expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
+    expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+    expect(document.querySelector('[data-voice-hint]')).toBeNull();
 
-    // Once live arrives while locked, the send hint returns.
+    // Once live arrives while locked, the send hint returns; at 4:30 with sound, the near-cap warning shows as always.
     rerender(renderOverlay('locked', false, false, 7));
     expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
+    rerender(renderOverlay('locked', false, false, 270));
+    expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
 
     // Held at 5 s without sound (drawing 4e): keeps the held home hint as drawn.
     rerender(renderOverlay('listening', false, true, 5, 'no_sound'));

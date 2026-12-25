@@ -57,7 +57,7 @@ export function VoiceArcOverlay({
   interruptReason?: HoldInterruptReason | null;
   /** True while the card is showing the starting-microphone copy (`voiceHold` 4+, past 300 ms). */
   starting?: boolean;
-  /** True while waiting for real audio on `voiceHold` 4+ (hides the locked send hint until sound arrives, except the 4:30 near-cap warning). */
+  /** True while waiting for `live` on `voiceHold` 4+ (hides the locked send hint until `live`). */
   awaitingLive?: boolean;
   /** The VoiceCard element rendered above the arc. */
   card: ReactNode;
@@ -81,9 +81,8 @@ export function VoiceArcOverlay({
 
   const hintText = (() => {
     if (locked) {
-      if (nearCap) return t('voice.hintLockedNearCap');
       if (starting || awaitingLive) return null;
-      return t('voice.hintLocked');
+      return nearCap ? t('voice.hintLockedNearCap') : t('voice.hintLocked');
     }
     if (interrupted) {
       if (interruptReason === 'cap') return heard ? t('voice.hintCap') : t('voice.hintCapEmpty');

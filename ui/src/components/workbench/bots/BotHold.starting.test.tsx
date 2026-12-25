@@ -310,7 +310,7 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
     expect(state.impact).toHaveBeenCalledWith('medium');
   });
 
-  it('hides the locked send hint on a page-started Bot strip hold past 5 s until sound arrives, and keeps the 4:30 warning and 5:00 end (Rule 14)', async () => {
+  it('hides the locked send hint on a page-started Bot strip hold past 5 s and at 4:30 until sound arrives, then ends at 5:00 (Rule 14)', async () => {
     const prevWidth = window.innerWidth;
     const prevHeight = window.innerHeight;
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
@@ -360,7 +360,7 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
         expect(screen.getByRole('button', { name: en.voice.send })).toBeTruthy();
       };
 
-      // 1) Locked without sound: no send hint at 5 s beside "No sound from the microphone"; appears when sound arrives at 7 s.
+      // 1) Locked without sound: no send hint at 5 s beside "No sound from the microphone"; appears when sound arrives at 7 s, and 4:30 warning shows as always.
       mountStrip();
       await act(async () => undefined);
       await lockStripHold();
@@ -387,7 +387,13 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
       expect(state.impact).toHaveBeenCalledTimes(1);
       expect(state.impact).toHaveBeenCalledWith('medium');
 
-      // 2) Locked without sound left alone: warning at 4:30, ends at 5:00 with mic closed and noSound note.
+      await act(async () => {
+        vi.advanceTimersByTime(263_000);
+      });
+      expect(screen.getByText('4:30')).toBeTruthy();
+      expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
+
+      // 2) Locked, never any sound: no hint line at 5 s or at 4:30; ends at 5:00 with mic closed and noSound note.
       cleanup();
       await vi.advanceTimersByTimeAsync(20);
       state.takes = [];
@@ -405,7 +411,8 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
         vi.advanceTimersByTime(265_000);
       });
       expect(screen.getByText('4:30')).toBeTruthy();
-      expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
+      expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+      expect(document.querySelector('[data-voice-hint]')).toBeNull();
 
       await act(async () => {
         vi.advanceTimersByTime(30_000);
