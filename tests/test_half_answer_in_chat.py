@@ -75,7 +75,7 @@ async def test_only_the_half_the_turn_ended_on(
     ('<envelope subject="a"/>\nHi.\n<envelope when="secret', '<envelope subject="a"/>\nHi.'),
     # What a whole envelope quotes opens nothing: cut there, its first words would show.
     ('Hi.\n<envelope subject="secret <envelope x"/>', 'Hi.\n<envelope subject="secret <envelope x"/>'),
-    ('Hi.\n<envelope subject="secret <silent"/>\n<silent>b', 'Hi.\n<envelope subject="secret <silent"/>'),
+    ('Hi.\n<envelope subject="secret <silent"/>\n<silent>b', "Hi."),
     # Not ours, not cut, or code: the text stays as written.
     ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("if a <s", "if a <s"),
     ("x <e", "x <e"), ("Use <details", "Use <details"),
