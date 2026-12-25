@@ -131,6 +131,11 @@ _NETWORK_ERROR_RE = re.compile(
     r"(?:timed?\s*out|timeout|connection (?:failed|reset|refused)|network (?:error|unreachable))",
     re.IGNORECASE,
 )
+#: Vibey's own instructions and tools take some 10,000 tokens. A listed length smaller than this leaves no room for a
+#: message and an answer: if it is wrong it would stop a model that works, and if it is right nothing fits anyway.
+_LISTED_CONTEXT_MIN = 16_000
+
+
 @dataclass(frozen=True)
 class ModelHubLaunch:
     backend: BackendName
@@ -1428,7 +1433,8 @@ class ModelHubRuntimeRouter:
         """
         if launch.backend != "vibey" or launch.context_window is not None:
             return launch
-        return replace(launch, context_window=await asyncio.to_thread(listed_context, source, launch.target_model))
+        listed = await asyncio.to_thread(listed_context, source, launch.target_model)
+        return replace(launch, context_window=listed) if (listed or 0) >= _LISTED_CONTEXT_MIN else launch
 
     async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.

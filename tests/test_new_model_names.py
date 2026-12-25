@@ -664,7 +664,7 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
     config.agents["vibey"] = agent = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
     agent.sources.order = [first.id, second.id]
     agent.models = [ModelHubBackendModelConfig(id=name, origin="provider", context_window=length) for name, length in (
-        ("zephyr-1", None), ("routed-1", None), ("silent-1", None), ("sized-1", 50_000))]
+        ("zephyr-1", None), ("routed-1", None), ("silent-1", None), ("tiny-1", None), ("sized-1", 50_000))]
     agent.routes["routed-1"] = ModelHubRouteConfig((ModelHubRouteHopConfig(second.id, "zephyr-1"),))
     adapter = FakeAdapter()
     service, store, _ = _service(tmp_path, config, adapter)
@@ -672,7 +672,7 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
     def lists(source, **lengths):
         async def stated(*_args, **_kwargs):
             return [DiscoveredModel(id=name, context_window=lengths.get(name.replace("-", "_")))
-                    for name in ("zephyr-1", "routed-1", "silent-1", "sized-1")]
+                    for name in ("zephyr-1", "routed-1", "silent-1", "tiny-1", "sized-1")]
 
         monkeypatch.setattr(adapter, "discover_models", stated)
         asyncio.run(service.refresh_source(source.id))
@@ -688,11 +688,12 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
 
         return asyncio.run(describe()).context_window
 
-    lists(first, zephyr_1=1_000_000, routed_1=1_000_000, sized_1=9_000)
+    lists(first, zephyr_1=1_000_000, routed_1=1_000_000, sized_1=90_000, tiny_1=4_096)
     lists(second, zephyr_1=32_000)
-    # The source and the model that serve the Turn decide, whatever else goes by the same name.
-    assert {name: budget(name) for name in ("zephyr-1", "routed-1", "silent-1", "sized-1")} == {
-        "zephyr-1": 1_000_000, "routed-1": 32_000, "silent-1": None, "sized-1": 50_000}
+    # The source and the model that serve the Turn decide, whatever else goes by the same name. A length in which
+    # Vibey could not say a word is no length.
+    assert {name: budget(name) for name in ("zephyr-1", "routed-1", "silent-1", "tiny-1", "sized-1")} == {
+        "zephyr-1": 1_000_000, "routed-1": 32_000, "silent-1": None, "tiny-1": None, "sized-1": 50_000}
     # Nothing of it is in the config, which an earlier release reads too; a restart finds it again.
     assert "1000000" not in json.dumps(store.load().to_payload())
     assert budget("zephyr-1", _service(tmp_path, store.load(), FakeAdapter())[0]) == 1_000_000
