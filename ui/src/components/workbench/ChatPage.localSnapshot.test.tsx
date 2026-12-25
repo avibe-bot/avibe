@@ -1855,13 +1855,14 @@ describe('ChatPage live archive and restore transitions', () => {
 
     // I: Voice send (metadata.input === 'voice', 4th arg of handleComposerSend) answers 409 -> leaves existing draft untouched (voice take stays in voiceTakeStore).
     cachedDrafts.set(RESTORABLE_SESSION, 'typed draft');
+    const voiceSend = mocks.composer!.onSend as unknown as (
+      t: string,
+      a?: unknown,
+      r?: unknown,
+      m?: unknown,
+    ) => Promise<unknown>;
     await act(async () => {
-      await (mocks.composer?.onSend as unknown as (t: string, a?: unknown, r?: unknown, m?: unknown) => Promise<unknown>)(
-        'spoken words',
-        undefined,
-        undefined,
-        { input: 'voice' },
-      );
+      await voiceSend('spoken words', undefined, undefined, { input: 'voice' });
     });
     expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('typed draft');
   });
@@ -2064,7 +2065,7 @@ describe('ChatPage when ARCHIVE_RESTORE_UI_ENABLED is false (exact master parity
     mount(null, `/chat/${RESTORABLE_SESSION}`);
     await screen.findByText('live message');
 
-    const sendFn = mocks.composer?.onSend as unknown as (
+    const sendFn = mocks.composer!.onSend as unknown as (
       t: string,
       a?: unknown,
       r?: unknown,

@@ -104,19 +104,16 @@ export function ArchivedChatsPage() {
   // Read one page on initial load (``minRows <= 0``), or enough pages to cover
   // ``minRows`` on live refreshes and chat returns so reloads never truncate a
   // multi-page list. Voids any in-flight ``loadMore`` and blocks new ones until
-  // the re-read lands.
+  // the re-read lands. Performs state updates only asynchronously so initial
+  // mount effects never call setState synchronously.
   const requestPages = useCallback(
-    (minRows: number, options?: { markReloading?: boolean }) => {
+    (minRows: number) => {
       const generation = ++generationRef.current;
       loadMoreGenRef.current += 1;
       const startedAtSeq = ++readSeqRef.current;
       reloadingRef.current = true;
       loadingMoreRef.current = false;
       autoPagingPausedRef.current = false;
-      if (options?.markReloading) {
-        setReloading(true);
-        setLoadingMore(false);
-      }
 
       const run = async () => {
         let collected: ArchivedChatRow[] = [];
@@ -163,13 +160,22 @@ export function ArchivedChatsPage() {
     [api, filterRestoredBeforeRead],
   );
 
+  const reloadPages = useCallback(
+    (minRows: number) => {
+      setReloading(true);
+      setLoadingMore(false);
+      requestPages(minRows);
+    },
+    [requestPages],
+  );
+
   const retryFirstPage = useCallback(() => {
     setLoading(true);
     setLoadingMore(false);
     setError(false);
     setLoadMoreError(false);
-    requestPages(loadedCountRef.current, { markReloading: true });
-  }, [requestPages]);
+    reloadPages(loadedCountRef.current);
+  }, [reloadPages]);
 
   const loadMore = useCallback(
     (source: 'auto' | 'manual') => {
@@ -249,7 +255,7 @@ export function ArchivedChatsPage() {
         retryFirstPage();
       },
       onProjectsChanged: () => {
-        requestPages(loadedCountRef.current, { markReloading: true });
+        reloadPages(loadedCountRef.current);
       },
       onSessionActivity: (data) => {
         if (data.event === 'restored') {
@@ -263,11 +269,11 @@ export function ArchivedChatsPage() {
           });
         } else if (data.event === 'archived') {
           restoredAtSeqRef.current.delete(data.session_id);
-          requestPages(loadedCountRef.current, { markReloading: true });
+          reloadPages(loadedCountRef.current);
         }
       },
       onConnected: () => {
-        requestPages(loadedCountRef.current, { markReloading: true });
+        reloadPages(loadedCountRef.current);
       },
     });
     return () => {
@@ -276,7 +282,7 @@ export function ArchivedChatsPage() {
       reloadingRef.current = false;
       disconnect();
     };
-  }, [api, requestPages, retryFirstPage]);
+  }, [api, reloadPages, requestPages, retryFirstPage]);
 
   // Restore scroll position ONLY after rows have landed (not while six skeleton
   // rows clamp the scroller to 0 and overwrite the saved offset).
