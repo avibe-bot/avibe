@@ -50,6 +50,8 @@ export function isMessageRowOffloadEligible(
   if (row.kind === 'annotation' || row.kind === 'notify' || row.kind === 'harness' || row.kind === 'goesOn') {
     return false;
   }
+  // What stands under it has buttons that come and go.
+  if (message.unsent || message.delivery_pending) return false;
   const agentAuthored = isAgentAuthored(message);
   if (agentAuthored) {
     if (message.text && message.text.includes('$<')) return false;

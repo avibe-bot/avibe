@@ -124,13 +124,17 @@ vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读�
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # 告诉别人何时应唤醒本 Session、何时消息可稍后再看（最多 200 字，空文本清除）
+now if something is broken, else later
+MSG_END
 ```
 
 `doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
 截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
 改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
-的方式脱敏。
+的方式脱敏。若 Session 或伙伴设置了 `--when` 提示卡，按显式地址查询时（`vibe who ADDRESS`、
+`--bot`、`--session-id` 或 `ADDRESS/NUMBER`）会显示 `when:` 行；列表视图和 `--q` 搜索不显示。
 
 `--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
 id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
@@ -821,7 +825,8 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 - `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出最新的
+  `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
+  下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
   5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe outbox withdraw NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
@@ -937,7 +942,8 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe agent models <agent>` 会列出可用的值。
 
 命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
-`session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。如果当前 Session 发给该接收方的
+`session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。若接收方设置了 `--when`
+提示卡，本 Session 首次发给它以及该提示卡变更后的首次发送会在 `run` 对象中包含 `when`。如果当前 Session 发给该接收方的
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。`--sync` 会用结束后的
 Run 记录替换它；旧记录中的 callback 字段仍可读取。
 

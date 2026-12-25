@@ -2855,6 +2855,40 @@ async def test_an_unreadable_image_is_listed_by_path_and_the_turn_runs(engine, s
     assert harness.controller.im_client.sent == ["seen", "still here"]
 
 
+async def test_readable_image_lists_path_and_survives_restart_and_fork(engine, session, tmp_path, published) -> None:
+    from core.agent_core.messages import ImageBlock
+    from modules.im.base import FileAttachment
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    pic = tmp_path / "chart.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("got it"))]])
+    request = harness.request("send this back")
+    request.files = [FileAttachment(name="chart.png", mimetype="image/png", local_path=str(pic), size=pic.stat().st_size)]
+
+    await harness.agent.handle_message(request)
+
+    first = (await harness.context_rows())[0]
+    expected_line = f"- Image: {pic} (image/png, {pic.stat().st_size} bytes)"
+    assert f"[User Attachments]\n{expected_line}" in first.message.content[-2].text
+    assert isinstance(first.message.content[-1], ImageBlock)
+
+    # Restart / reload reads the stored canonical input with both the path line and ImageBlock intact.
+    reloaded = await SQLiteTranscriptStore(engine).load(SESSION)
+    assert reloaded[0].message == first.message
+
+    # Fork inherits the exact stored input (path line + ImageBlock) from the parent anchor.
+    with engine.begin() as conn:
+        _insert_session(
+            conn,
+            "ses_forked",
+            _SCOPES["avibe"],
+            metadata={"fork_source_session_id": SESSION, "fork_source_context_seq": first.context_seq},
+        )
+    forked = await SQLiteTranscriptStore(engine).load("ses_forked")
+    assert forked[0].message == first.message
+
+
 async def test_resume_sends_a_recovered_initial_input_as_its_turns_dispatch_text(
     engine, session, tmp_path, published
 ) -> None:

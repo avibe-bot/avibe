@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '../support/browserTest';
 import { open, serveProduct } from './support';
 
 // The composer's route trigger names who answers the next message. When the
-// action row runs short — a phone with Queue and Stop showing beside Voice —
+// action row runs short — a phone while the Agent works, Send beside Voice —
 // detail gives way before the Agent: the effort first, then the model, each
 // either whole or gone. The Agent's name is never cut.
 
@@ -100,11 +100,10 @@ async function expectAgentWhole(parts: Locator, name = 'pm-claude') {
 }
 
 for (const width of [320, 390]) {
-  test(`a ${width}px phone with Queue and Stop drops detail whole before touching the Agent's name`, async ({ page }) => {
+  test(`a ${width}px phone drops detail whole before touching the Agent's name`, async ({ page }) => {
     const denied = await serveChat(page, { running: true });
     await page.setViewportSize({ width, height: 760 });
     await open(page, `/chat/${SESSION_ID}`);
-    await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
     await page.locator('main [contenteditable="true"]').last().click();
     await page.keyboard.type('Run the next step after this one');
     await expect(page.getByRole('button', { name: 'Send to queue', exact: true })).toBeVisible();
@@ -142,7 +141,6 @@ test('a name wider than a crowded phone row keeps its beginning and ends in an e
   const denied = await serveChat(page, { running: true, agentName: name });
   await page.setViewportSize({ width: 320, height: 760 });
   await open(page, `/chat/${SESSION_ID}`);
-  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
   await page.locator('main [contenteditable="true"]').last().click();
   await page.keyboard.type('Run the next step after this one');
   await expect(page.getByRole('button', { name: 'Send to queue', exact: true })).toBeVisible();
@@ -167,7 +165,6 @@ for (const { label, confirmed, markAttr } of [
   const denied = await serveChat(page, { running: true, fast: true, confirmed });
   await page.setViewportSize({ width: 320, height: 760 });
   await open(page, `/chat/${SESSION_ID}`);
-  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
   await page.locator('main [contenteditable="true"]').last().click();
   await page.keyboard.type('Run the next step after this one');
   await expect(page.getByRole('button', { name: 'Send to queue', exact: true })).toBeVisible();
