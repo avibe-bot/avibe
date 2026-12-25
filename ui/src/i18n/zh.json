@@ -10567,7 +10567,6 @@
   "topics": {
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
-    "all": "全部 {{count}} 个",
     "unreadCount": "{{count}} 条未读",
     "menu": {
       "move": "移到…",
