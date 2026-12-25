@@ -398,3 +398,59 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
     answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
     assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}
+
+
+@pytest.mark.asyncio
+async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
+    """He stopped the partner before it read his last message. After the reset it reads it, as said here."""
+    from core.agent_input import resolve_room_input
+    from storage.agent_transcript import _queue_reset_steers
+
+    engine, owner, wakes = talk
+    send(owner, here, 'First')
+    tid = await begin(engine, wakes[0])
+    late = send(owner, here, 'Late words', key='late')
+    await hear(engine, tid, wakes[1])
+    assert end(engine, tid, 'canceled')
+    said = shown(owner, here)
+    with engine.begin() as conn:
+        assert _queue_reset_steers(conn, PERSON, tid, after=0)
+        again = store.get_delivery(conn, heard_id(here, late['id']) + '~reset')
+        assert again['session_id'] == PERSON and again['room_id'] == (None if here == PERSON else here)
+        entry = resolve_room_input(conn, PERSON, again, {'source': 'user', 'platform': 'avibe'})
+        assert entry.address == ('main' if here == PERSON else here)
+    start(engine, [again], 'turn_again')
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, 'turn_again')
+        assert conn.exec_driver_sql('SELECT type FROM messages WHERE id=?', (again['id'],)).scalar() == 'agent_initiated'
+    assert shown(owner, here) == said
+
+
+@pytest.mark.asyncio
+async def test_words_in_a_topic_are_not_words_in_the_main_chat(talk):  # noqa: F811
+    """The partner remembers both as said to it. Who reads by Session must not take one for the other."""
+    from datetime import datetime, timezone
+
+    from core.services.who import Roster
+    from core.web_push_notifications import WEB_PUSH_USER_KEYS_METADATA, _web_push_user_keys_for_message
+    from storage.inbox_questions import _humans
+
+    engine, owner, wakes = talk
+    topic = create(owner, 'main')
+    send(owner, topic, 'Topic words')
+    tid = await begin(engine, wakes[0])
+    with engine.begin() as conn:
+        assert messages_service.first_user_text(conn, PERSON) == ''
+        assert messages_service.first_user_text(conn, topic) == 'Topic words'
+        assert list(_humans(conn, None, PERSON)) == [] and len(list(_humans(conn, None, topic))) == 1
+        word = messages_service.append(conn, scope_id=None, session_id=PERSON, platform='avibe', author='agent',
+                                       text='To the main chat', message_type='result')
+        conn.exec_driver_sql("UPDATE messages SET metadata_json=json_object(?, json_array('me')) WHERE author='user'",
+                             (WEB_PUSH_USER_KEYS_METADATA,))
+        assert _web_push_user_keys_for_message(conn, word['id']) == []
+        word = messages_service.append(conn, scope_id=None, session_id=topic, platform='avibe', author='agent',
+                                       text='To the topic', message_type='result')
+        assert _web_push_user_keys_for_message(conn, word['id']) == ['me']
+        roster = Roster(conn, None, now=datetime.now(timezone.utc))
+        assert roster.message(PERSON, 'user', author='user') is None
+    assert end(engine, tid)

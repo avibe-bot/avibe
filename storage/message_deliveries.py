@@ -2032,7 +2032,8 @@ def _insert_message(
         from storage import room_numbers
 
         # The person remembers this row. In a topic, what is shown there is its own row, written with it.
-        room = snapshot.get("room_id")
+        # What a reset puts back is read again, not said again.
+        room = snapshot.get("room_id") if values["type"] == "user" else None
         shown = {**values, "id": shown_id(message_id), "session_id": room} if room else values
         if room:
             conn.execute(messages.insert().values(**shown))

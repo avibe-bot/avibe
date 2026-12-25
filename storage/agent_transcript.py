@@ -1382,7 +1382,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
         {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
     ).scalar() or after
     rows = conn.execute(
-        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, messages)
+        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, message_deliveries.c.room_id, messages)
         .join(messages, messages.c.id == message_deliveries.c.message_id)
         .where(
             message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "steer",
@@ -1408,6 +1408,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
             author="user", source="user", message_type="agent_initiated", text=row["content_text"],
             message_kind=delivery_store.message_kind_from_metadata(metadata),
             content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
+            room_id=row["room_id"],
         )
         delivery_store.insert_delivery(
             conn, delivery_id=f"{original_id}~reset", session_id=session_id, priority="p3", state="queued",

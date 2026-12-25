@@ -1967,7 +1967,7 @@ def first_user_text(conn: Connection, session_id: str) -> str:
     row = conn.execute(
         select(messages.c.content_text, messages.c.content_json)
         .where(messages.c.session_id == session_id)
-        .where(messages.c.type == "user")
+        .where(messages.c.type == "user", _in_chat(messages))
         .order_by(messages.c.created_at.asc(), messages.c.id.asc())
         .limit(1)
     ).first()

@@ -1090,6 +1090,7 @@ def _web_push_owner_metadata_for_message(
         .where(messages.c.platform == "avibe")
         .where(messages.c.author == "user")
         .where(messages.c.type == "user")
+        .where(messages.c.id.not_like(TOPIC_INPUT + "%"))
         .where(messages.c.metadata_json.is_not(None))
         .where(
             or_(
