@@ -1194,7 +1194,7 @@ async def test_responses_sets_client_side_state_rules_and_keeps_reasoning_item()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["parts", "part"])
-@pytest.mark.parametrize("snapshot", ["item", "terminal", "encrypted"])
+@pytest.mark.parametrize("snapshot", ["item", "terminal", "closed-empty", "closed-partial", "mixed", "segmented", "encrypted"])
 async def test_responses_plain_reasoning_round_trips_only_on_its_declared_source(shape, snapshot):
     from core.agent_core.messages import message_from_dict, message_to_dict
 
@@ -1215,17 +1215,43 @@ async def test_responses_plain_reasoning_round_trips_only_on_its_declared_source
     expected = reason
     if snapshot == "terminal":
         del frames[1:3]
+    elif snapshot in {"closed-empty", "closed-partial"}:
+        # The final snapshot may first supply or correct text after output_item.done.
+        frames[2]["item"] = {"type": "reasoning", "id": "rs", "summary": []}
+        if snapshot == "closed-empty":
+            del frames[1]
+    elif snapshot == "mixed":
+        # Summary deltas and snapshot summaries must never become private reasoning input.
+        summary = {"type": "reasoning", "id": "rs", "summary": [{"type": "summary_text", "text": "brief"}]}
+        frames[2]["item"] = frames[-1]["response"]["output"][0] = summary
+        frames[1:2] = [
+            {"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "brief"},
+            {"type": "response.reasoning_text.delta", "output_index": 0, "delta": "fixture"},
+            {"type": "response.reasoning_summary_part.done", "output_index": 0},
+        ]
+    elif snapshot == "segmented":
+        frames[2]["item"] = frames[-1]["response"]["output"][0] = {"type": "reasoning", "id": "rs"}
+        frames[1:2] = [
+            {"type": "response.reasoning_text.delta", "output_index": 0, "content_index": 0, "delta": "fi"},
+            {"type": "response.reasoning_text.done", "output_index": 0, "content_index": 0, "text": "fix"},
+            {"type": "response.reasoning_text.delta", "output_index": 0, "content_index": 1, "delta": "tu"},
+            {"type": "response.reasoning_text.done", "output_index": 0, "content_index": 1, "text": "ture"},
+        ]
     elif snapshot == "encrypted":
         frames[-1]["response"]["output"][0] = {"type": "reasoning", "id": "rs", "encrypted_content": "cipher"}
-        expected = {**reason, "id": "rs", "summary": [], "encrypted_content": "cipher", "content": [part]}
+        expected = {**reason, "id": "rs", "summary": [], "encrypted_content": "cipher"}
 
     def handler(_: httpx.Request) -> httpx.Response:
         body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        final = (await _events(OpenAIResponsesAdapter(client), request))[-1]
+        events = await _events(OpenAIResponsesAdapter(client), request)
+    final = events[-1]
     assert isinstance(final, Done)
+    if snapshot == "closed-partial":
+        assert [event.delta for event in events if isinstance(event, ThinkingDelta)] == ["fix"]
+        assert sum(isinstance(event, BlockEnd) and event.index == 0 for event in events) == 1
     reply = message_from_dict(message_to_dict(final.message))
     result = ToolResultMessage(tool_call_id="call_1", tool_name="bash", content=(TextBlock(text="ok"),))
     follow = replace(request, messages=(*request.messages, reply, result))

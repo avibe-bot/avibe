@@ -1409,21 +1409,52 @@ def test_both_hop_resolution_copies_state_the_same_contract():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("relay", [False, True])
 async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(tmp_path, monkeypatch, relay):
+    import httpx
+
+    from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
+    from core.agent_core.ai.provider import Done, ModelRequest
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.messages import TextBlock, ThinkingBlock, UserMessage
     from vibe.model_hub_runtime import api_key_vendors as catalog
 
     entry = catalog.APIKeyVendorCatalogEntry(
-        "fixture", "Fixture", "https://api.example/v1", "openai_responses", responses_reasoning="parts",
+        "fixture", "Fixture", "https://api.example/v1", "openai_responses", responses_reasoning="part",
     )
     monkeypatch.setitem(catalog._catalog_by_id(), "fixture", entry)
     source = _source("src_primary01", "Primary", vendor="fixture", protocol="openai_responses")
-    source.base_url = "https://relay.example/v1" if relay else entry.official_base_url
-    service = _vibey_service(tmp_path, [source])
+    fallback = _source("src_fallback01", "Fallback", vendor="fixture", protocol="openai_responses")
+    source.base_url, fallback.base_url = entry.official_base_url, "https://relay.example/v1"
+    if relay:
+        source.base_url, fallback.base_url = fallback.base_url, source.base_url
+    part = {"type": "reasoning_text", "text": "fixture"}
+    item = {"type": "reasoning", "id": "rs", "content": part if relay else [part]}
+    frames = [
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg"}},
+        {"type": "response.output_text.delta", "output_index": 1, "delta": "answer"},
+        {"type": "response.completed", "response": {"status": "completed"}},
+    ]
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+    service = _vibey_service(tmp_path, [source, fallback], handles=[
+        InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error")),
+        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=fallback.id, stream_started=True), (body,)),
+    ])
     gateway = ModelHubTurnGateway(service)
     try:
         router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
         hop = await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-hop")
         _validate("hop-resolution.schema.json", hop)
-        assert selection_from_hop(hop).endpoint.responses_reasoning == (None if relay else "parts")
+        endpoint = selection_from_hop(hop).endpoint
+        assert endpoint.responses_reasoning == (None if relay else "part")
+        request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            adapter = OpenAIResponsesAdapter(client, gateway=True)
+            events = [event async for event in adapter.stream(request, CancelToken())]
+        assert [entry[0] for entry in service.adapter.invocations] == [source.id, fallback.id]
+        assert isinstance(events[-1], Done), events[-1]
+        assert events[-1].message.content[0] == ThinkingBlock(
+            "fixture", signature="responses.reasoning_text" if relay else None,
+        )
     finally:
         await gateway.close()
 

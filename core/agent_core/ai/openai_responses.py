@@ -350,6 +350,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             wire = wire_request(request, transformed_messages, gateway=self._gateway, loaded_images=loaded_images)
             async def translate(events: AsyncIterator[Any]) -> AsyncIterator[Any]:
                 nonlocal status, incomplete_reason, refusal
+                shape = assembler.served_responses_reasoning if self._gateway else request.endpoint.responses_reasoning
                 async for event in events:
                     if cancel.cancelled:
                         terminal = assembler.terminal(assembler.aborted(cancel.reason))
@@ -390,10 +391,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         return
                     if event_type is None:
                         continue
-                    if request.endpoint.responses_reasoning == "part":
-                        _normalize_reasoning_part(chunk)
                     shape_error = validate_wire_shape(
-                        chunk,
+                        _normalized_reasoning_part(chunk) if shape == "part" else chunk,
                         event_type,
                         _RESPONSES_WIRE_SHAPES,
                     )
@@ -518,8 +517,10 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 return
                             if output_index not in reasoning:
                                 continue
-                            if request.endpoint.responses_reasoning and event_type == "response.reasoning_text.delta":
-                                assembler.mark_plain_reasoning(output_index)
+                            if shape and event_type == "response.reasoning_text.delta":
+                                assembler.record_plain_reasoning(
+                                    output_index, value, part=_nonnegative(chunk.get("content_index")), delta=True,
+                                )
                             emitted = assembler.thinking_delta(output_index, value)
                             if emitted is not None:
                                 yield emitted
@@ -657,11 +658,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                     elif event_type == "response.reasoning_text.done":
                         output_index = _output_index(chunk)
                         text = _string(chunk.get("text"))
-                        if request.endpoint.responses_reasoning and output_index in reasoning and text:
-                            assembler.mark_plain_reasoning(output_index)
-                            emitted = assembler.replace_thinking(output_index, text)
-                            if emitted is not None:
-                                yield emitted
+                        if shape and output_index in reasoning and text:
+                            assembler.record_plain_reasoning(output_index, text, part=_nonnegative(chunk.get("content_index")))
                     elif event_type == "response.reasoning_summary_text.done":
                         continue
                     elif event_type == "response.reasoning_summary_part.done":
@@ -874,9 +872,9 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                             if item.get("type") == "reasoning":
                                 reasoning.add(output_index)
                                 assembler.merge_reasoning_item(output_index, item)
-                                plain = _plain_reasoning_text(item) if request.endpoint.responses_reasoning else None
+                                plain = _plain_reasoning_text(item) if shape else None
                                 if plain is not None:
-                                    assembler.mark_plain_reasoning(output_index)
+                                    assembler.record_plain_reasoning(output_index, plain)
                                 summary_text = plain or _reasoning_summary_text(item)
                                 if summary_text is not None:
                                     emitted = assembler.replace_thinking(output_index, summary_text)
@@ -1057,7 +1055,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                                 return
                             response_error = response_value
                         terminal_output_error, terminal_refusal = _finish_response(
-                            response_body, event_type, assembler, reasoning, hosted, bool(request.endpoint.responses_reasoning),
+                            response_body, event_type, assembler, reasoning, hosted, bool(shape),
                         )
                         refusal = refusal or terminal_refusal
                         if terminal_output_error is not None:
@@ -1206,7 +1204,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                             assembler.set_usage(_responses_usage(response_body.get("usage")))
                             # The calls it ran before failing were billed: its partial keeps them and what they cost.
                             finish_error, _ = _finish_response(
-                                response_body, event_type, assembler, reasoning, hosted, bool(request.endpoint.responses_reasoning),
+                                response_body, event_type, assembler, reasoning, hosted, bool(shape),
                             )
                             if finish_error is not None:
                                 terminal = assembler.terminal(finish_error)
@@ -1584,8 +1582,7 @@ def _apply_terminal_output_items(
                 continue
             assembler.merge_reasoning_item(state_index, item, terminal_backfill=True)
             if plain_reasoning and (text := _plain_reasoning_text(item)):
-                assembler.mark_plain_reasoning(state_index)
-                assembler.replace_thinking(state_index, text)
+                assembler.record_plain_reasoning(state_index, text, terminal_backfill=True)
         elif item_type == "message":
             content_error = _message_content_error(item)
             if content_error is not None:
@@ -1818,18 +1815,28 @@ def _responses_error_body(error: Mapping[str, Any]) -> str:
     return json.dumps({"error": dict(error)}, ensure_ascii=False)
 
 
-def _normalize_reasoning_part(chunk: dict[str, Any]) -> None:
-    """Normalize only the declared single-part reasoning dialect before wire validation."""
-    response = chunk.get("response")
-    output = response.get("output") if isinstance(response, Mapping) else None
-    for item in (chunk.get("item"), *(output if isinstance(output, list) else ())):
+def _normalized_reasoning_part(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Validate the one-part dialect without changing an encrypted item's replay shape."""
+    def normalize(item: Any) -> Any:
         if isinstance(item, dict) and item.get("type") == "reasoning" and isinstance(item.get("content"), dict):
-            item["content"] = [item["content"]]
+            return {**item, "content": [item["content"]]}
+        return item
+
+    if "item" in chunk:
+        return {**chunk, "item": normalize(chunk["item"])}
+    response = chunk.get("response")
+    if isinstance(response, dict) and isinstance(output := response.get("output"), list):
+        return {**chunk, "response": {**response, "output": [normalize(item) for item in output]}}
+    return chunk
 
 
 def _plain_reasoning_text(item: Mapping[str, Any]) -> str | None:
     parts = item.get("content")
-    if not parts or item.get("encrypted_content") or not all(part.get("type") == "reasoning_text" for part in parts):
+    if isinstance(parts, Mapping):
+        parts = [parts]
+    if not isinstance(parts, list) or item.get("encrypted_content") or not all(
+        isinstance(part, Mapping) and part.get("type") == "reasoning_text" for part in parts
+    ):
         return None
     return "".join(_string(part.get("text")) for part in parts) or None
 
