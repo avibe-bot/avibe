@@ -67,6 +67,7 @@ export const SURFACES: Record<string, string[]> = {
   harness: [
     'src/components/workbench/HarnessPage.tsx',
     'src/components/workbench/waits/WaitsPage.tsx',
+    'src/components/workbench/contacts/ContactsPage.tsx',
   ],
   vaults: [
     'src/components/workbench/VaultsPage.tsx',

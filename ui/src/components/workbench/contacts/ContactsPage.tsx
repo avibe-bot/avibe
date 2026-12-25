@@ -49,6 +49,7 @@ import {
   type FriendListRowModel,
 } from './friendsModel';
 import { PartnerCardView } from './PartnerCardView';
+import { CardWaitRow } from '../waits/CardWaitRow';
 import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
@@ -776,6 +777,7 @@ export function ContactsPage({
         onBack={!isDesktop && detailOpen ? handleBack : undefined}
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
+        renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
         onSelectDealingFriend={(friendId) => openFriendsDetail({ kind: 'friend', id: friendId })}
       />
