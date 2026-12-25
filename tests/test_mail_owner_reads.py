@@ -41,8 +41,10 @@ def _walk(homes, **query):
 def test_both_directions_in_one_line_without_touching_what_the_partner_has_read(homes):
     book = _start(homes)
     _letter(homes)
+    homes.relay.advance(1)  # The clock of these tests stands still. Two letters of one moment have no order.
     _answer(homes, "an answer\nhttps://example.com")
     _next(homes, "One")
+    homes.relay.advance(1)
     last = _letter(homes)
     _letter(homes, "carol")  # Another partner's letters are not in this line.
     unread = _unread(book.store, "bob")
