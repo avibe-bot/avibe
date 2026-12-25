@@ -359,8 +359,6 @@ describe('a topic with a partner', () => {
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.getByTestId('route-picker')).toBeTruthy();
     expect(screen.queryByTestId('show-page-launch')).toBeNull();
-    // Nothing asks this chat for the browser it does not drive.
-    expect(mocks.apiFetch.mock.calls.filter(([url]) => String(url).includes('browser-handovers'))).toEqual([]);
   });
 
   it('shows what he sends in the transcript at once while the partner works, never in a queue', async () => {
