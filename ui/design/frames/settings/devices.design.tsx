@@ -255,6 +255,8 @@ const designFrames = frames([
     { reach: { state: 'off', surface: 'browser', problem: { code: 'claim_in_progress', claimId: 'c1' } }, devices: onlyHost }),
   frame('off-invalid-return', '未开启 · 从 avibe.bot 回来的这一步没有通过验证', at(700),
     { reach: { state: 'off', surface: 'browser', problem: { code: 'invalid_return' } }, devices: onlyHost }),
+  frame('off-name-taken', '未开启 · 绑定完成前这个名字已被注册：说明什么都没有绑定，请再开启并换一个名字', at(700),
+    { reach: { state: 'off', surface: 'browser', problem: { code: 'name_taken' } }, devices: onlyHost }),
   frame('off-active-elsewhere', '未开启 · avibe.bot 拒绝：那个 Avibe 15 分钟内还在另一台电脑上活跃', at(760),
     { reach: { state: 'off', surface: 'browser', problem: { code: 'active_pairing_recent' } }, devices: onlyHost }),
   frame('off-unknown-code', '未开启 · 这一页不认识的拒绝：照实说，带代码', at(700),

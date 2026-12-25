@@ -240,7 +240,10 @@ TEXT = {
         "computer or in another terminal. Finish or cancel that one first.\n"
         "Nothing was bound here."
     ),
-    "name_taken": "This name is already registered.",
+    "name_taken": (
+        "This name is already registered. Nothing was bound.\n"
+        "Run this and choose another:\n" + COMMAND
+    ),
     # The address is the account that confirmed the refusal at avibe.bot, never the Owner's.
     # A computer that was bound before takes a claim only from a browser at its own address
     # (the way out of refused_loopback); a link would be refused again. No reset is offered.

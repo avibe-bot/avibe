@@ -9999,7 +9999,7 @@
         "rateLimitedSoon": "avibe.bot asked to wait, so nothing was bound. Try again shortly.",
         "recovering": "The last attempt may have completed on avibe.bot, but this computer has not finished saving it. Avibe is continuing that same attempt and does not start another.",
         "freshClaim": "The reply from avibe.bot was lost after you accepted, and it cannot be asked for again. This computer is not bound. Turn it on and approve once more.",
-        "nameTaken": "This name is already registered.",
+        "nameTaken": "This name is already registered. Nothing was bound. Turn it on again and choose another name.",
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",

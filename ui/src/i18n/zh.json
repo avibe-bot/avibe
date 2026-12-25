@@ -9999,7 +9999,7 @@
         "rateLimitedSoon": "avibe.bot 要求稍后再试，什么都没有绑定。",
         "recovering": "上一次绑定可能已经在 avibe.bot 上完成，但这台电脑还没有把它保存完。Avibe 正在继续那一次，不会开始新的绑定。",
         "freshClaim": "你确认之后，avibe.bot 的回复没有送到，而且无法重新获取。这台电脑没有绑定。请再开启并确认一次。",
-        "nameTaken": "这个名字已被注册。",
+        "nameTaken": "这个名字已被注册。什么都没有绑定。请再开启一次并换一个名字。",
         "unexplained": "avibe.bot 拒绝了这次请求，没有给出原因。什么都没有绑定。",
         "otherAccount": "这台电脑原来的 Avibe 不在 {{email}} 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",

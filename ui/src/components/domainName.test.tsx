@@ -92,8 +92,12 @@ describe('DomainField', () => {
     expect(zh.domainField.short).toBe('至少 3 个字符');
     expect(en.devices.claim.taken).toBe('This name is already registered.');
     expect(zh.devices.claim.taken).toBe('这个名字已被注册。');
-    expect(en.devices.claim.problem.nameTaken).toBe('This name is already registered.');
-    expect(zh.devices.claim.problem.nameTaken).toBe('这个名字已被注册。');
+    expect(en.devices.claim.problem.nameTaken).toBe(
+      'This name is already registered. Nothing was bound. Turn it on again and choose another name.',
+    );
+    expect(zh.devices.claim.problem.nameTaken).toBe(
+      '这个名字已被注册。什么都没有绑定。请再开启一次并换一个名字。',
+    );
   });
 
   it('says nothing while the field is empty', () => {
