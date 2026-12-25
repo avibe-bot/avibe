@@ -3779,7 +3779,8 @@ export const ChatPage: React.FC = () => {
       if (!sessionId) return;
       setQueue((prev) => prev.filter((m) => m.id !== messageId)); // optimistic
       try {
-        await api.removeQueuedMessage(sessionId, messageId);
+        const { removed } = await api.removeQueuedMessage(sessionId, messageId);
+        if (!removed) void refreshQueue(); // no longer there to take back: show what the server holds
       } catch {
         void refreshQueue(); // restore on failure
       }

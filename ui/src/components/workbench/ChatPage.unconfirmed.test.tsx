@@ -313,6 +313,16 @@ describe('a message the server refused for certain', () => {
   });
 });
 
+describe('removing a row the server no longer gives up', () => {
+  it('asks the queue again and shows what the server holds', async () => {
+    mount([unconfirmed()]);
+    await screen.findByText('also add the concurrency limits');
+    mocks.api.removeQueuedMessage.mockResolvedValue({ removed: false });
+    await act(async () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' }).click());
+    expect(await screen.findByText('also add the concurrency limits')).toBeTruthy();
+  });
+});
+
 describe('after the old row was dismissed', () => {
   it('a queue read that still lists it, landing late, does not bring it back', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) });
