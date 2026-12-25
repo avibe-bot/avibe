@@ -324,5 +324,7 @@ describe('reconcileWorkbenchClaimedDeliveries', () => {
     expect(ids(reconcileWorkbenchClaimedDeliveries(existing, fresh, held))).toEqual([
       'earlier-page', 'first', 'stands', 'said', 'came-meanwhile',
     ]);
+    // Nothing was ever said there, and its reset was undone.
+    expect(reconcileWorkbenchClaimedDeliveries([held[2]], [], [held[2]])).toEqual([]);
   });
 });
