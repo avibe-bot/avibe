@@ -298,7 +298,7 @@ class ShowSessionEventStore:
                     event_payload,
                     anchor,
                     event_id=event_id,
-                    session_id=session_id,
+                    topic=place.topic,
                 )
                 if records_author:
                     event_payload["author"] = _normalize_human_author(author)
@@ -1159,11 +1159,9 @@ def _format_annotation_prompt_text(
     return "\n".join(lines)
 
 
-def show_reply_command(session_id: str, event_id: str) -> str:
+def show_reply_command(event_id: str, topic: str | None) -> str:
     """A partner hears of a mark on a topic's page in its own Session, so the command names the topic."""
-    from storage.agent_session_rows import is_partner_topic
-
-    return f"vibe show reply {event_id}" + (f" --topic {session_id}" if is_partner_topic(session_id) else "")
+    return f"vibe show reply {event_id}" + (f" --topic {topic}" if topic else "")
 
 
 def _format_dispatch_text(
@@ -1172,7 +1170,7 @@ def _format_dispatch_text(
     anchor: dict[str, Any],
     *,
     event_id: str,
-    session_id: str,
+    topic: str | None = None,
 ) -> str:
     if event_type not in ANNOTATION_EVENT_TYPES:
         return _format_transcript_text(event_type, payload, anchor)
@@ -1187,7 +1185,7 @@ def _format_dispatch_text(
             [
                 "",
                 "如需在页面上原位回应，可执行：",
-                f"  {show_reply_command(session_id, event_id)} --message-file - <<'MSG_END'",
+                f"  {show_reply_command(event_id, topic)} --message-file - <<'MSG_END'",
                 "<你的回答>",
                 "MSG_END",
                 "（也可以直接修改页面内容来响应，按场景选择。）",

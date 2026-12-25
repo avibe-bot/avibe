@@ -22,15 +22,15 @@ if TYPE_CHECKING:
 
 def _whose_page(session_id: str) -> dict:
     """A partner has many pages: that of a topic says which topic, by its name. The caller was asked for its right before."""
-    from storage.agent_session_rows import is_partner_topic
+    from storage import rooms
     from storage.models import agent_sessions
 
-    if not is_partner_topic(session_id):
-        return {}
     store = _load_show_page_store(read_only=True)
     try:
         with store.engine.connect() as conn:
-            return {"topic": conn.scalar(agent_sessions.select().with_only_columns(agent_sessions.c.title).where(agent_sessions.c.id == session_id))}
+            topic = rooms.place(conn, session_id).topic
+            title = agent_sessions.select().with_only_columns(agent_sessions.c.title).where(agent_sessions.c.id == topic)
+            return {"topic": conn.scalar(title)} if topic else {}
     finally:
         store.close()
 

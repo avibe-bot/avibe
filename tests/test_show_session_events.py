@@ -708,7 +708,6 @@ def test_show_event_store_records_screenshot_annotation_batch(isolated_state):
         event["payload"],
         event["anchor"],
         event_id=event["id"],
-        session_id="sesplain00000",
     )
     assert "Anchor kind: screenshot" in dispatch_text
     assert "Screenshot: show_asset_screenshot_1" in dispatch_text
@@ -1812,7 +1811,6 @@ def test_annotation_dispatch_text_adds_event_id_and_optional_reply_guidance(inte
         payload,
         {},
         event_id="show_evt_1a2b3c4d",
-        session_id="sesplain00000",
     )
 
     assert dispatch_text.startswith(
@@ -1855,7 +1853,6 @@ def test_annotation_display_and_dispatch_text_are_independent_facts():
         payload,
         {},
         event_id="show_evt_strict_delivery",
-        session_id="sesplain00000",
     )
 
     assert display_text == "Review the selected region."
