@@ -881,6 +881,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(document.querySelector('[data-quiet-open-sender="st_wang"]')!);
     expect(await screen.findByText('body of st_2')).toBeTruthy();
     expect(screen.getByText('还不是好友，没有叫醒发布负责人。确实是 harbor 这台 Avibe 发出的；是谁写的，没有人担保。')).toBeTruthy();
+    expect(screen.getByText(/^什么都不做：/)).toBeTruthy();
     expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?stranger=st_2&sender=st_wang');
     expect(screen.queryByText(/交给/)).toBeNull();
 

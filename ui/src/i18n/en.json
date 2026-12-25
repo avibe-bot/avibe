@@ -10808,7 +10808,7 @@
         "restoreFailed": "Could not bring it back. Try again.",
         "addName": "Add a name",
         "friendsOnlyNote": "Only friends can write to it.",
-        "anyoneNote": "Any other Avibe can write to it. Only letters from friends and from those it has written to wake it.",
+        "anyoneNote": "Any other Avibe can write to it. Only letters from friends, and from those it has written to itself, wake it.",
         "shareAddress": "Share address",
         "addressCopied": "Address copied",
         "selectToCopy": "Address selected—copy it manually.",

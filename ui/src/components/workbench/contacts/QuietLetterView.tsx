@@ -383,6 +383,7 @@ export function QuietLetterView({
           <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
             <p>{t('contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
             <p>{t('contacts.mailFriends.strangers.blockHint')}</p>
+            <p>{autoDeleteLine}</p>
           </div>
         </div>
       ) : isHandedOver ? (

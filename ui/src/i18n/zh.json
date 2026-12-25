@@ -10808,7 +10808,7 @@
         "restoreFailed": "没有拿回来，再试一次。",
         "addName": "加一个名字",
         "friendsOnlyNote": "只有好友能给它写信。",
-        "anyoneNote": "别的 Avibe 都能给它写信。好友和它写过信的，来信才叫醒它。",
+        "anyoneNote": "别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。",
         "shareAddress": "分享地址",
         "addressCopied": "已复制地址",
         "selectToCopy": "已选中地址，按复制即可。",

@@ -343,7 +343,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe('helper'));
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
-    expect(await screen.findByText('别的 Avibe 都能给它写信。好友和它写过信的，来信才叫醒它。')).toBeTruthy();
+    expect(await screen.findByText('别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。')).toBeTruthy();
     expect(screen.queryByText('只有好友能给它写信。')).toBeNull();
   });
 
