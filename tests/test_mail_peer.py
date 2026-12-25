@@ -221,8 +221,9 @@ def test_foreign_references_claimed_time_and_hops_cannot_escape_correspondence(c
     store.read("alice", [top.id], "ses_alice")
     assert store.create("ses_alice", "bob", "", "").hops == 0
     assert client.queue("ses_alice", OTHER, "bob", "", "letter").envelope.hops == 0
+    assert client.queue("ses_alice", BOB, "bob", "", "letter").envelope.hops == 0
     with pytest.raises(MailError, match="hop_limit"):
-        client.queue("ses_alice", BOB, "bob", "", "letter")
+        client.queue("ses_alice", BOB, "bob", "", "letter", reply_to=top.id)
     _at(monkeypatch, days=1, seconds=1)
     assert store.purge(1) == 1 and store.list_for("alice") == [replace(top, read_at=top.date, read_by_session="ses_alice"), middle]
     _at(monkeypatch, days=2)

@@ -388,17 +388,15 @@ class PeerMailStore:
             raise MailError("no_own_mailbox")
         if instance_id is None and target.label in ("local", self.local_label):
             raise MailError("not_this_instance")
-        # An authenticated reply already knows its peer. A label alone never
-        # supplies an immutable identity before lookup.
-        scope = _ref_scope(self.binding, instance_id) if instance_id else asdict(self.binding)
-        exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
         now = mail._now()
-        hops = mail._inherited_hops(conn, session_id, now, peer_match=exchanged if instance_id else None)
+        hops = 0
         uid = ulid(now)
         message_id = f"{uid}@{self.local_label}.avibe.email"
         parent_id = wire_parent = None
         thread_id = wire_thread = message_id
         if reply_to is not None:
+            scope = _ref_scope(self.binding, instance_id) if instance_id else asdict(self.binding)
+            exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
             parent = conn.execute(select(
                 letters.c.hops, letters.c.message_id, letters.c.peer_message_id, letters.c.thread_id, letters.c.to_addr, letters.c.from_addr,
             ).where(
@@ -411,7 +409,7 @@ class PeerMailStore:
             name = parent.to_addr.partition("@")[0]
             if mail_names.recipient(conn, name) != sender:
                 raise MailError("reply_name_closed", name=name)
-            hops = max(hops, parent.hops + 1)
+            hops = parent.hops + 1
             parent_id, wire_parent = parent.message_id, parent.peer_message_id
             thread_id = parent.thread_id
             root = select(letters.c.id).where(letters.c.message_id == thread_id).scalar_subquery()
