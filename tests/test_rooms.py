@@ -147,11 +147,10 @@ def test_archiving_a_topic_takes_back_only_what_waits_there(talk):  # noqa: F811
     a, b = create(owner, 'main'), create(owner, 'main')
     send(owner, a, 'About A', 'one')
     kept = [send(owner, sid, f'About {sid}', sid)['id'] for sid in (b, PERSON)]
-    owner('PUT', f'/api/sessions/{a}/draft', payload={'text': 'unsent'})
     assert owner('DELETE', f'/api/sessions/{a}').status_code == 200
     assert owner('POST', f'/api/sessions/{a}/messages', payload={'text': 'no'}).status_code == 409
     assert owner('POST', f'/api/sessions/{a}/restore').status_code == 200
-    assert waiting(owner, a) == [] and not page(owner, a, 'draft')['text']
+    assert waiting(owner, a) == []
     assert waiting(owner, b) + waiting(owner, PERSON) == kept
 
 

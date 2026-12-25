@@ -1227,7 +1227,7 @@ def insert_delivery(
         "turn_id": turn_id,
         "turn_role": None,
         "turn_position": None,
-        "room_id": snapshot.get("room_id"),
+        **({"room_id": snapshot["room_id"]} if snapshot.get("room_id") else {}),
         "current_attempt_id": current_attempt_id,
         "current_attempt_kind": current_attempt_kind,
         "current_target_turn_id": current_target_turn_id,

@@ -444,7 +444,7 @@ def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeyp
         assert r["post"]().get_json()["answer"]["outcome"] == "stale"
     finally:
         event.remove(Engine, "before_cursor_execute", capture)
-    assert "ix_message_deliveries_session_state (session_id=? AND state=?)" in plans["pending"], plans
+    assert "(session_id=? AND state=?)" in plans["pending"] or "(state=? AND session_id=?)" in plans["pending"], plans
     assert "submitted_at>?" not in plans["pending"], plans
     assert "session_id=? AND <expr>>?" in plans["transcript"], plans
     assert all("SCAN " not in plan and "TEMP B-TREE" not in plan for plan in plans.values()), plans

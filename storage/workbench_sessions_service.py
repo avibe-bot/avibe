@@ -850,7 +850,6 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
 
         if person := person_of(conn, sid):
             message_deliveries.retire_for_archive(conn, person, room_id=sid)
-        message_deliveries.set_draft(conn, sid, None)
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
 
