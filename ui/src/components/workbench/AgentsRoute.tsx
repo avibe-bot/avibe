@@ -97,18 +97,13 @@ export function AgentsRoute() {
     );
   }
 
-  // Explicit `?tab=definitions` (without a partner target) -> Agent 模板 without partners.
-  if (tabParam === 'definitions') {
-    return <AgentsPage hidePartners />;
+  // The name may be a partner's: until the partners are here, nothing of the templates is drawn or read.
+  if (agentParam && !botsLoaded) {
+    return isDesktop ? <IntelligencePage topSlot={<CapabilityTabs />} /> : <DetailLoadingFallback />;
   }
 
-  // `/agents?agent=<name>` where `<name>` is not a live partner: wait briefly if
-  // bots are still loading so a partner deep-link doesn't flash into templates;
-  // once loaded, open Agent 模板 with that template selected.
-  if (agentParam) {
-    if (!botsLoaded) {
-      return isDesktop ? <IntelligencePage topSlot={<CapabilityTabs />} /> : <DetailLoadingFallback />;
-    }
+  // Agent 模板, without the partners; `?agent=<name>` alone names one of them.
+  if (tabParam === 'definitions' || agentParam) {
     return <AgentsPage hidePartners />;
   }
 

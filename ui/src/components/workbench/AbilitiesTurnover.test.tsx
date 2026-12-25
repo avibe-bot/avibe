@@ -113,7 +113,7 @@ function renderRoutes(
   const botsState: BotsState = {
     enabled: true,
     canManage: auth.capabilities.is_instance_owner,
-    bots: TEAM,
+    bots: opts.botsLoaded === false ? [] : TEAM,
     loaded: opts.botsLoaded ?? true,
     listed: opts.botsLoaded ?? true,
     mainBot: TEAM[0],
@@ -207,6 +207,18 @@ describe('P5 turn-over: /agents routing', () => {
 
     renderRoutes(['/agents?tab=running&from=cso']);
     expect(screen.getByTestId('agents-page').getAttribute('data-search')).toBe('?tab=running&from=cso');
+  });
+
+  it('draws and reads nothing of the templates while it does not know yet whose name is asked for', () => {
+    for (const url of ['/agents?agent=cso', '/agents?tab=definitions&agent=cso']) {
+      const view = renderRoutes([url], { botsLoaded: false });
+      expect(screen.queryByTestId('agents-page'), url).toBeNull();
+      expect(screen.getByTestId('intelligence-page'), url).toBeTruthy();
+      view.unmount();
+    }
+    // The templates themselves wait for nobody.
+    renderRoutes(['/agents?tab=definitions'], { botsLoaded: false });
+    expect(screen.getByTestId('agents-page')).toBeTruthy();
   });
 
   it('keeps a viewer on Intelligence viewer mode even if URL asks for ?tab=definitions, ?tab=running, or ?agent=', () => {

@@ -16,7 +16,6 @@ import {
 } from '../../../context/ApiContext';
 import { useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
-import { useToast } from '../../../context/ToastContext';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { Bot } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
@@ -143,7 +142,6 @@ function WaitsPageContent() {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
-  const { showToast } = useToast();
   const { bots, displayName } = useBots();
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
@@ -178,9 +176,9 @@ function WaitsPageContent() {
   const detailError = activeOpened?.error ?? null;
   const runsError = activeOpened?.runsError ?? null;
 
-  // The one Task or Watch whose change is out (`task:<id>`).
-  const [mutatingKey, setMutatingKey] = useState<string | null>(null);
-  const mutating = mutatingKey !== null;
+  // The Tasks and Watches whose change is out (`task:<id>`). The ref answers a second press in the same moment.
+  const mutatingKeysRef = useRef(new Set<string>());
+  const [mutatingKeys, setMutatingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [rowToDelete, setRowToDelete] = useState<WaitRowViewModel | null>(null);
   // Per-task in-flight run-now keys so switching A -> B -> A keeps A held until A settles.
   const [runningNowKeys, setRunningNowKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -957,21 +955,22 @@ function WaitsPageContent() {
     );
   }, [navigate, setSearchParams]);
 
-  /** Said on the opened one where it is open; for a row alone there is only the toast. */
-  const failWaitAction = useCallback((target: WaitKey, err: unknown) => {
-    const text = errorMessage(err) ?? String(err);
-    const itemKey = waitSelectionKey(target.kind, target.id);
-    if (selectionRef.current?.kind === target.kind && selectionRef.current?.id === target.id) {
-      setActionErrorState({ key: itemKey, value: text });
-    } else {
-      showToast(text, 'error');
-    }
-  }, [selectionRef, showToast]);
+  /** One change at a time for each of them; false when one is out already. */
+  const beginWaitChange = useCallback((itemKey: string): boolean => {
+    if (mutatingKeysRef.current.has(itemKey)) return false;
+    mutatingKeysRef.current.add(itemKey);
+    setMutatingKeys(new Set(mutatingKeysRef.current));
+    setActionErrorState({ key: itemKey, value: null });
+    return true;
+  }, []);
+  const endWaitChange = useCallback((itemKey: string) => {
+    mutatingKeysRef.current.delete(itemKey);
+    setMutatingKeys(new Set(mutatingKeysRef.current));
+  }, []);
 
   const setWaitEnabled = useCallback(async (target: WaitKey, nextEnabled: boolean) => {
     const itemKey = waitSelectionKey(target.kind, target.id);
-    setMutatingKey(itemKey);
-    setActionErrorState({ key: itemKey, value: null });
+    if (!beginWaitChange(itemKey)) return;
     setRunNowFeedbackByKey((prev) => {
       if (!(itemKey in prev)) return prev;
       const next = { ...prev };
@@ -990,14 +989,15 @@ function WaitsPageContent() {
       }
       await Promise.all(refreshes);
     } catch (err) {
-      failWaitAction(target, err);
+      // The request itself has said it in a toast; the opened one keeps the words.
+      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
     } finally {
-      setMutatingKey(null);
+      endWaitChange(itemKey);
     }
-  }, [api, failWaitAction, fetchOpenedRef, selectionRef]);
+  }, [api, beginWaitChange, endWaitChange, fetchOpenedRef, selectionRef]);
 
   const handleTogglePause = useCallback(async () => {
-    if (!openedItem || !openedKind || mutating || !canEdit) return;
+    if (!openedItem || !openedKind || !canEdit) return;
     const currentGroup = openedWaitGroup(openedItem, openedKind);
     if (currentGroup === 'finished') return;
     if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
@@ -1007,7 +1007,7 @@ function WaitsPageContent() {
       (openedKind === 'task' && openedItem.enabled === false) ||
       (currentGroup === 'problem' && openedItem.enabled === false);
     await setWaitEnabled({ kind: openedKind, id: openedItem.id }, isPaused);
-  }, [canEdit, mutating, openedItem, openedKind, setWaitEnabled]);
+  }, [canEdit, openedItem, openedKind, setWaitEnabled]);
 
   const handleRunNow = useCallback(async () => {
     if (!openedItem || openedKind !== 'task' || !canEdit) return;
@@ -1053,8 +1053,7 @@ function WaitsPageContent() {
 
   const deleteWait = useCallback(async (target: WaitKey) => {
     const itemKey = waitSelectionKey(target.kind, target.id);
-    setMutatingKey(itemKey);
-    setActionErrorState({ key: itemKey, value: null });
+    if (!beginWaitChange(itemKey)) return;
     try {
       if (target.kind === 'task') {
         await api.deleteHarnessTask(target.id);
@@ -1062,8 +1061,10 @@ function WaitsPageContent() {
         await api.deleteHarnessWatch(target.id);
       }
       if (selectionRef.current?.kind === target.kind && selectionRef.current?.id === target.id) {
-        if (openedFromListRef.current) {
-          openedFromListRef.current = false;
+        // On the computer the step before may be another one, deleted since: there the column just closes.
+        const oneLevelDown = window.innerWidth < 1024 && openedFromListRef.current;
+        openedFromListRef.current = false;
+        if (oneLevelDown) {
           navigate(-1);
         } else {
           setSearchParams(
@@ -1080,20 +1081,21 @@ function WaitsPageContent() {
       }
       await fetchListRef.current({ background: false, forceApply: true });
     } catch (err) {
-      failWaitAction(target, err);
+      // The request itself has said it in a toast; the opened one keeps the words.
+      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
     } finally {
-      setMutatingKey(null);
+      endWaitChange(itemKey);
     }
-  }, [api, failWaitAction, navigate, selectionRef, setSearchParams]);
+  }, [api, beginWaitChange, endWaitChange, navigate, selectionRef, setSearchParams]);
 
   const handleDelete = useCallback(async () => {
-    if (!openedItem || !openedKind || mutating || !canEdit) return;
+    if (!openedItem || !openedKind || !canEdit) return;
     await deleteWait({ kind: openedKind, id: openedItem.id });
-  }, [canEdit, deleteWait, mutating, openedItem, openedKind]);
+  }, [canEdit, deleteWait, openedItem, openedKind]);
 
   const handleRowPause = useCallback((row: WaitRowViewModel) => {
-    if (!mutating && row.pauseAction) void setWaitEnabled({ kind: row.kind, id: row.id }, row.pauseAction === 'resume');
-  }, [mutating, setWaitEnabled]);
+    if (row.pauseAction) void setWaitEnabled({ kind: row.kind, id: row.id }, row.pauseAction === 'resume');
+  }, [setWaitEnabled]);
 
   const hasLoadedOnce = listData !== null;
   const initialLoading = !firstAttemptSettled && !hasLoadedOnce;
@@ -1112,7 +1114,7 @@ function WaitsPageContent() {
       backMobileOnly
       autoFocusTitle={typeof window !== 'undefined' && window.innerWidth < 1024}
       canEdit={canEdit}
-      mutating={mutating}
+      mutating={selectionKey !== null && mutatingKeys.has(selectionKey)}
       runningNow={runningNow}
       runNowFeedback={runNowFeedback}
       actionError={actionError}
@@ -1146,7 +1148,7 @@ function WaitsPageContent() {
         onSelect={handleSelect}
         onRowPause={canEdit ? handleRowPause : undefined}
         onRowDelete={canEdit ? setRowToDelete : undefined}
-        pendingKey={mutatingKey}
+        pendingKeys={mutatingKeys}
         detail={detailNode}
         onOpenCreate={canCreate ? () => setCreateOpen(true) : undefined}
         runsTo="/harness?tab=runs"

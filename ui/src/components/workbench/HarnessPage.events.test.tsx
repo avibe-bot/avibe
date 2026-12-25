@@ -64,7 +64,7 @@ const makeApi = (): FakeApi => ({
   }),
 });
 
-const renderAsEditor = (api: FakeApi) => {
+const renderAsEditor = (api: FakeApi, address = '/harness') => {
   apiRef.current = api;
   return render(
     <I18nextProvider i18n={i18n}>
@@ -76,7 +76,7 @@ const renderAsEditor = (api: FakeApi) => {
           capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
         }}
       >
-        <MemoryRouter initialEntries={['/harness']}>
+        <MemoryRouter initialEntries={[address]}>
           <HarnessPage />
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
@@ -119,5 +119,14 @@ describe('PERMISSIONS-016 HarnessPage wakes an Editor on the bare runs.updated f
       for (const handler of [...eventHandlers]) handler.onConnected?.();
     });
     await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 3));
+  });
+});
+
+describe('an address that names a run', () => {
+  it('opens the Runs with that run, also without the tab', async () => {
+    const api = makeApi();
+    renderAsEditor({ ...api, getHarnessRun: vi.fn(() => new Promise(() => {})) } as unknown as FakeApi, '/harness?run=run_1');
+    await waitFor(() => expect(api.getHarnessBootstrap).toHaveBeenCalled());
+    expect(api.getHarnessBootstrap.mock.calls.map(([params]) => params.tab)).toEqual(['runs']);
   });
 });

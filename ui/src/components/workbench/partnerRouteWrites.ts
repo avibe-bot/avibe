@@ -16,7 +16,7 @@ type Queue = { inFlight: boolean; reconcileAfter: boolean; pending?: Pending };
 export type PartnerQueueHost = {
   beginMutation: (name: string) => number;
   onCommitted: (name: string, agent: VibeAgentFull) => void;
-  onError: (error: unknown, seq: number) => void;
+  onError: (name: string, error: unknown, seq: number) => void;
   onBurstDone: (name: string, shouldReconcile: boolean) => void;
 };
 
@@ -91,7 +91,7 @@ export function enqueuePartnerRoutePatch(
           for (const waiter of waiters) waiter.resolve(settledAgent);
         } catch (err) {
           hadFailure = true;
-          host?.onError(err, seq);
+          host?.onError(name, err, seq);
           for (const waiter of waiters) waiter.reject(err);
           // A refused model drops any effort/speed chosen against it; a replacement that
           // overwrites the refused fields still runs so the newer choice wins.

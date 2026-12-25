@@ -102,7 +102,7 @@ export function isAbilityRouteDenied(
     return capabilities.can_read_instance !== true && capabilities.is_instance_owner !== true;
   }
   if (matchesPrefix(pathname, '/harness')) {
-    return capabilities.can_chat !== true;
+    return capabilities.can_chat !== true || capabilities.can_use_agents !== true;
   }
   if (matchesPrefix(pathname, '/skills')) {
     return capabilities.can_use_skills !== true;

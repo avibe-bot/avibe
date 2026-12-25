@@ -17,6 +17,7 @@ import { onPageReactivated } from '@/lib/pageActivity';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { isSettingsRoutePath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { useRememberedModelLabels } from '@/lib/modelLabelMemory';
 import { useVisibleNow } from '@/lib/useVisibleNow';
 import { LazyGlobalPromptsDialog } from '@/components/workbench/LazyGlobalPromptsDialog';
 
@@ -659,6 +660,14 @@ export function IntelligencePage({
   const botStatusesReady = canReadModels && modelBotsState.everOk && !modelBotsState.failed;
   const balanceSummary = canReadModels ? balanceState.data : null;
 
+  // Every partner runs on Vibey; its catalog names the models as the settings beside this do.
+  const partnerModels = useMemo(
+    () => bots.map((bot) => botStatuses?.find((status) => status.handle === bot.handle)?.model
+      ?? agents.find((agent) => agent.name === bot.agent_name)?.model),
+    [agents, bots, botStatuses],
+  );
+  const modelLabels = useRememberedModelLabels('vibey', partnerModels);
+
   const partners = useMemo(
     () =>
       derivePartnerRows({
@@ -669,9 +678,10 @@ export function IntelligencePage({
         balanceSummary,
         sourcesReady,
         displayName: botDisplayName,
+        modelLabels,
         now,
       }),
-    [bots, botStatuses, canReadTemplates, agents, sources, balanceSummary, sourcesReady, botDisplayName, now],
+    [bots, botStatuses, canReadTemplates, agents, sources, balanceSummary, sourcesReady, botDisplayName, modelLabels, now],
   );
 
   const quotaReadFailedAtMs =
