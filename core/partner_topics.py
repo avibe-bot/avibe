@@ -293,10 +293,10 @@ def _defer(conn, change, *, retired=None, push=True):
         conn.info[PENDING].append((*change, retired, push))
 
 
-def retire(conn, row):
+def retire(conn, row, *, person_stopped=False):
     if sid := origin(row):
-        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True):
-            _defer(conn, change, retired=row['id'])
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, person_stopped=person_stopped):
+            _defer(conn, change, retired=row['id'], push=not person_stopped)
 
 
 def _said(conn, turn):

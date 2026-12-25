@@ -2,7 +2,7 @@
 import asyncio
 import gc
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import create_engine, select, text
@@ -464,6 +464,29 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
                                evidence={'output_provenance': {'error_kind': 'network', 'turn_id': tid}})
         assert not store.list_queued(conn, wakes[0]['session_id'])
     assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
+
+
+def test_person_stop_retires_unwritten_topic_privately(talk):
+    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from vibe.i18n import t
+
+    engine, owner, wakes = talk
+    sid = create(owner)
+    send(owner, sid)
+    start(engine, wakes)
+    partner_id = wakes[0]['session_id']
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock()
+    assert asyncio.run(manager.cancel(partner_id, person_stop=True))['ok']
+    manager._run.assert_not_awaited()
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, wakes[0]['id'])['state'] == 'retired'
+        assert not store.list_queued(conn, partner_id, include_steering=True)
+    assert status(owner, sid) == 'idle'
+    assert history(engine, sid)[1] == ('error', t('partnerTopic.personStopped', 'en'))
 
 
 @pytest.mark.parametrize('claimed', [False, True])
