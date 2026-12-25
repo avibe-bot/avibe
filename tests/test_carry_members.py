@@ -102,8 +102,9 @@ def test_retiring_one_replayed_member_keeps_only_its_sibling_with_the_response(e
         _fail_turn(conn)
         assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
     [request] = [r.message for r in asyncio.run(transcript.load_for_run(sid)).entries if r.kind == 'input']
-    assert request.content[-1].text.endswith('right request')
-    assert 'left request' not in request.content[-1].text
+    [sibling, note] = request.content
+    assert sibling.text.endswith('right request') and 'left request' not in sibling.text
+    assert note.text == '[A message was here. Its sender withdrew it after the work below had begun.]'
 
 
 def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monkeypatch):

@@ -4262,7 +4262,9 @@ def retire_not_written(
             "current_attempt_opened_at": None,
             **({"snapshot_json": None, "dispatch_text": None} if withdrawn else {}),
         },
-        history_event={"kind": "retire", "reason": reason},
+        history_event={"kind": "retire", "reason": reason, **(
+            {"sender_withdrew": True} if reason == "agent_run_canceled_before_native_write" else {}
+        )},
         inline_return=inline_return,
         stopped_by=stopped_by,
     )

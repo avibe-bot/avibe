@@ -68,7 +68,8 @@ def test_real_replay_keeps_only_requests_before_the_call(callers):
     assert len(plans) == 1 and any('SEARCH messages USING INDEX ix_messages_turn_id' in s for s in plans[0]), plans
 
 
-def test_retirement_masks_the_request_but_not_in_a_preexisting_fork(callers):
+@pytest.mark.parametrize('sender', [True, False])
+def test_retirement_masks_the_request_but_not_in_a_preexisting_fork(callers, sender):
     h = callers
     transcript = asked(h)
     mid = letter(h, transcript, 'sesA')
@@ -80,9 +81,17 @@ def test_retirement_masks_the_request_but_not_in_a_preexisting_fork(callers):
         assert mask == []
         _session(conn, 'branch', None, {'fork_source_session_id': SID, 'fork_source_context_seq': bound,
                                        'fork_source_carry_mask': mask})
-        assert store.retire_for_run_cancellation(conn, SID, mid + '~carry')
+        if sender:
+            assert store.retire_for_run_cancellation(conn, SID, mid + '~carry')
+        else:
+            assert store.retire_not_written(conn, SID, mid + '~carry', reason='invalid_input_before_fifo_claim')
         assert carry_projection.fork_mask(conn, SID, bound) == [mid]
-    assert [r.row_id for r in asyncio.run(transcript.load_for_run(SID)).entries] == ['question', response.row_id]
+    entries = asyncio.run(transcript.load_for_run(SID)).entries
+    if sender:
+        assert [r.row_id for r in entries] == ['question', mid, response.row_id]
+        assert entries[1].message == _user('[A message was here. Its sender withdrew it after the work below had begun.]')
+    else:
+        assert [r.row_id for r in entries] == ['question', response.row_id]
     assert [r.row_id for r in asyncio.run(transcript.load_for_preview('branch')).entries] == [
         'question', mid, response.row_id,
     ]

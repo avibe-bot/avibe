@@ -18,7 +18,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_core.harness.projection import is_reset_payload
 from core.agent_core.harness.store import ContextEntry
-from core.agent_core.messages import UserMessage
+from core.agent_core.messages import TextBlock, UserMessage
 from core.read_attribution import track_read_op
 from storage.context_boundary import Boundary, base_rows, latest
 from storage.models import agent_sessions, message_deliveries, messages, session_turns
@@ -38,6 +38,7 @@ class CarryProjection:
     # Edge identities certify the prefix without decoding compacted-away input bodies.
     occurrences: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
     replacements: dict[str, UserMessage | None] = field(default_factory=dict)
+    withdrawn: set[str] = field(default_factory=set)
     boundary: Boundary | None = None
     chain: tuple = ()
 
@@ -85,7 +86,12 @@ class CarryProjection:
                     row = replace(row, payload={k: v for k, v in row.payload.items() if k != "request"})
             if row.kind == "input" and row.row_id in self.occurrences:
                 if row.row_id not in self.replacements:
-                    self.replacements[row.row_id] = self._survivor(row)
+                    message = self._survivor(row)
+                    if row.row_id in self.withdrawn:
+                        note = TextBlock('[A message was here. Its sender withdrew it after the work below had begun.]')
+                        blocks = message.content if message is not None and message is not row.message else ()
+                        message = UserMessage((*blocks, note))
+                    self.replacements[row.row_id] = message
                 message = self.replacements[row.row_id]
                 if message is None:
                     continue
@@ -136,7 +142,15 @@ class CarryProjection:
 # history adds no rows to this read. A predecessor's
 # id is immediate; original_id in the event refers instead to the root of a chain.
 _CARRY_SQL = """
-    SELECT d.id, d.message_id, m.context_seq, json_extract(e.value,'$.at') AS created
+    SELECT d.id, d.message_id, m.context_seq, json_extract(e.value,'$.at') AS created,
+        CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN (
+            WITH RECURSIVE copies(id,state) AS (
+                SELECT c.id,c.state UNION ALL
+                SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n
+                ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
+            ) SELECT coalesce(json_extract(r.delivery_history_json,'$.events[#-1].sender_withdrew'),0)
+              FROM copies CROSS JOIN message_deliveries AS r ON r.id=copies.id WHERE copies.state='retired'
+        ) END AS withdrawal
     FROM session_turns AS t INDEXED BY ix_session_turns_session_outcome
     CROSS JOIN message_deliveries AS d INDEXED BY ix_message_deliveries_turn ON d.turn_id=t.id AND d.session_id=t.session_id
     CROSS JOIN message_deliveries AS c ON c.id=d.id || '~carry' AND c.session_id=t.session_id
@@ -150,13 +164,7 @@ _CARRY_SQL = """
     -- Only new writes can attest to a later response. Cancellation wins,
     -- even after parking and another replay. Follow this letter's exact
     -- child keys only; neither read the transcript nor infer old markers.
-    AND CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN EXISTS (
-        WITH RECURSIVE copies(id,state) AS (
-            SELECT c.id,c.state UNION ALL
-            SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n
-            ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
-        ) SELECT 1 FROM copies WHERE state='retired'
-    ) ELSE (
+    AND CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN withdrawal IS NOT NULL ELSE (
     -- At most three continuation facts before parking. A replay at any of
     -- these four exact child keys replaces the original, not just the fact.
     -- A letter called off while it waited is no longer open work either.
@@ -174,7 +182,7 @@ _CARRY_SQL = """
 # facts instead of replaying its prompt. Drop the spent facts (not their
 # response, host handoff or tools) on the very same checkpoint/fork boundary.
 _QUOTA_EDGES = """
-    SELECT d.id, d.message_id, m.context_seq, t.terminal_at AS created
+    SELECT d.id, d.message_id, m.context_seq, t.terminal_at AS created, NULL AS withdrawal
     FROM session_turns AS t INDEXED BY ix_session_turns_session_outcome
     CROSS JOIN message_deliveries AS d INDEXED BY ix_message_deliveries_turn ON d.turn_id=t.id AND d.session_id=t.session_id
     CROSS JOIN messages AS m ON m.id=d.message_id AND m.session_id=d.session_id
@@ -224,11 +232,13 @@ def read_projection(conn: Connection, chain) -> CarryProjection:
         removed: dict[str, list[str]] = {}
         seqs = {}
         params = {"member": member, "bound": bound, "floor": projection.floor}
-        for delivery, mid, seq, created in conn.execute(_PROJECTED_EDGES, params):
+        for delivery, mid, seq, created, withdrawal in conn.execute(_PROJECTED_EDGES, params):
             if frozen is not None and delivery not in frozen:
                 continue
             if cutoff and created and _epoch(created) > _epoch(cutoff):
                 continue
+            if withdrawal:
+                projection.withdrawn.add(mid)
             removed.setdefault(mid, []).append(delivery)
             seqs[mid] = seq
         for mid, ids in removed.items():
