@@ -1,0 +1,32 @@
+"""Session advice is independent of both activity status and conversation resets."""
+
+from sqlalchemy.engine import Connection
+
+from config.json_time import utc_now
+from storage.agent_session_rows import reserve_write_lock
+
+
+def set_when(conn: Connection, sid: str, line: str) -> None:
+    if line.strip() and (len(line) > 200 or not line.isprintable()):
+        raise ValueError('invalid_when')
+    reserve_write_lock(conn)
+    if not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=? AND status='active'", (sid,)).first():
+        raise LookupError(sid)
+    if not line.strip():
+        conn.exec_driver_sql('DELETE FROM session_message_when WHERE session_id=?', (sid,))
+        return
+    conn.exec_driver_sql('''
+        INSERT INTO session_message_when(session_id,line,set_at) VALUES (?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET line=excluded.line,set_at=excluded.set_at
+        WHERE line<>excluded.line
+    ''', (sid, line.strip(), utc_now().isoformat()))
+
+
+def message_when(conn: Connection, number: int) -> str | None:
+    """The envelope already owns the writer. Only the first send since the change gets the advice."""
+    return conn.exec_driver_sql('''
+        SELECT w.line FROM agent_messages m JOIN session_message_when w ON w.session_id=m.receiver_session_id
+        WHERE m.number=? AND m.sender_session_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM agent_messages p WHERE p.sender_session_id=m.sender_session_id
+              AND p.receiver_session_id=m.receiver_session_id AND p.created_at>=w.set_at AND p.number<m.number)
+    ''', (number,)).scalar()

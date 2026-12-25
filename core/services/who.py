@@ -142,11 +142,22 @@ class WhoNotFound(ValueError):
     """No visible Bot or Session for this lookup."""
 
 
-def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+def set_when(conn: Connection, session_id: str, line: str) -> None:
+    from storage.message_when import set_when as store_when
+
+    _check_line_owner(conn, session_id)
+    store_when(conn, session_id, line)
+
+
+def _check_line_owner(conn: Connection, session_id: str) -> None:
     if is_partner_topic(session_id):
         raise WhoNotFound(session_id)
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
+
+
+def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    _check_line_owner(conn, session_id)
     if line is not None:
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
@@ -1210,7 +1221,11 @@ class Roster:
                 except (LookupError, PermissionError):
                     raise WhoNotFound(session_id) from None
                 return {"session": dict(self.detail(session_id), partner=topic["partner"])}
-            return {"session": self.detail(session_id)}
+            detail = self.detail(session_id)
+            line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (session_id,)).scalar()
+            if line:
+                detail['when'] = line
+            return {"session": detail}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:

@@ -213,6 +213,22 @@ def test_inbound_membership_requires_an_open_pair_and_excludes_self(db):
         assert all(r["waits_detail"]["sessions"] == ["me"] and r["waits_detail"]["on_caller"] for r in groups["yours"])
 
 
+def test_when_is_only_on_an_explicit_session_detail_and_independent_of_the_own_line(db):
+    # A field placed in every detail would leak into broad roster queries.
+    from core.services.who import set_when
+
+    session(db, 'worker')
+    set_line(db, 'worker', 'working', NOW)
+    set_when(db, 'worker', 'keep it for later')
+    roster = Roster(db, None, NOW)
+    assert roster.snapshot(session_id='worker')['session']['when'] == 'keep it for later'
+    assert 'when' not in roster.detail('worker')
+    set_line(db, 'worker', None, NOW)
+    assert roster.snapshot(session_id='worker')['session']['when'] == 'keep it for later'
+    set_when(db, 'worker', '')
+    assert 'when' not in roster.snapshot(session_id='worker')['session']
+
+
 def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
     session(db, "worker")
     start = NOW - timedelta(hours=4)
