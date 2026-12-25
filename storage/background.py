@@ -41,7 +41,7 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.platform_registry import PLATFORM_REGISTRY
-from storage import task_clock
+from storage import task_clock, task_recovery
 from storage.agent_session_rows import (
     require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
@@ -85,7 +85,7 @@ from storage.session_reclaim import (
     SESSION_SETTINGS_SNAPSHOT_KEY,
 )
 from vibe.message_types import types_with
-from storage.background_definitions import _BackgroundDefinitionsMixin
+from storage.background_definitions import _BackgroundDefinitionsMixin, record_command_failure
 from storage.background_failure_notices import (
     ACK_EVIDENCE_DELIVERY_ONLY as ACK_EVIDENCE_DELIVERY_ONLY,
     ACK_EVIDENCE_RECEIPT as ACK_EVIDENCE_RECEIPT,
@@ -2819,12 +2819,60 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             _defer_run_ids_updated_from_connection(conn, [parent_run_id])
         return str(callback_run_id)
 
+    def resolve_cron_run(self, run_id, facts):
+        # A skipped tick may have extended through_utc since claim. Patch only the count.
+        r = agent_runs.c
+        patch = {name: facts[name] for name in ('notice', 'first_due', 'latest_due', 'missed_count')}
+        with self.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(r.id == run_id, r.status.in_(_status_query_values('running'))).values(
+                metadata_json=func.json_patch(r.metadata_json, _json_dumps({task_clock.CLOCK_KEY: patch})),
+            ))
+
+    def record_cron_miss(self, payload, miss):
+        with run_update_event_transaction(self.engine) as conn:
+            reserve_write_lock(conn)
+            if not conn.scalar(select(agent_runs.c.id).where(agent_runs.c.id == miss['id'])):
+                self._record_command_miss(conn, self._run_values(payload), miss)
+
+    def _record_command_miss(self, conn, values, miss):
+        """A terminal failure, its incident and any report share one writer."""
+        metadata = _json_loads(values["metadata_json"], {})
+        metadata.pop("held_for_restart", None)
+        metadata[task_clock.CLOCK_KEY] = miss['facts']
+        run_id = miss['id']
+        metadata[TASK_FAILURE_OWNER_KEY] = snapshot_task_failure_owner(
+            metadata, values["session_id"], values["session_policy"], run_id,
+        )
+        report = miss.get("report")
+        if miss.get("fingerprint") and not record_command_failure(
+            conn, values["definition_id"], run_id, miss["fingerprint"],
+        ):
+            report = None
+            metadata["quiet_command_run_id"] = run_id
+        if report:
+            metadata["escalation_run_id"] = report["id"]
+        now = values["created_at"]
+        failed = dict(values, id=run_id, status="failed", completed_at=now, updated_at=now,
+                      error=miss["error"], metadata_json=_json_dumps(metadata))
+        _merge_owed_failure_notice(
+            failed, conn=conn, run_id=run_id, run_type="scheduled", status="failed", source_kind="scheduler",
+            parent_run_id=None, row_metadata_json=failed["metadata_json"], now=now,
+        )
+        enqueue_run_in_connection(conn, failed)
+        if report:
+            child = self._run_values(report)
+            _pin_run_to_definition_agent(conn, child, agent_name=values["agent_name"])
+            enqueue_run_in_connection(conn, child)
+
     @track_read_op("scheduler_enqueue")
     def enqueue_definition_run(
         self,
         payload: dict[str, Any],
         *,
         cron_due_at: Optional[str] = None,
+        cron_fire: task_recovery.CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -2855,6 +2903,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if not definition_id:
             raise ValueError("definition id is required")
         cron_due = None
+        fire = None
+        if (cron_fire and cron_due_at and cron_fire.clock.definition_id == definition_id
+                and cron_fire.due == _cron_tick_time(cron_due_at, values["created_at"])
+                and suppress_scheduler_successor and expected_run_at is None
+                and values["source_kind"] == "scheduler" and values["run_type"] == "scheduled"):
+            fire = cron_fire
         with run_update_event_transaction(self.engine) as conn:
             # Cron callbacks carry no one-shot identity. Recheck the current
             # definition below only after obtaining the writer, as before.
@@ -2891,6 +2945,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 .where(run_definitions.c.id == definition_id)
                 .limit(1)
             ).mappings().first()
+            if (fire or paced) and (not definition or definition["deleted_at"] or not definition["enabled"]):
+                return None
             if definition is not None:
                 if definition["deleted_at"] is not None:
                     raise ValueError(f"definition '{definition_id}' not found")
@@ -2939,6 +2995,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 ):
                     return None
 
+                if fire and ((definition["cron"], definition["timezone"]) != (fire.clock.cron, fire.clock.timezone)
+                             or definition["retired_at"] is not None):
+                    return None
                 current_name = str(definition["agent_name"] or "").strip() or None
                 identity = _resolve_agent_identity_by_name(conn, current_name)
                 message = definition["message"] or definition["prompt"]
@@ -2967,6 +3026,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 metadata.pop(TASK_SCHEDULE_CONSUMED_METADATA_KEY, None)
                 metadata.pop("held_for_restart", None)
                 metadata.pop(task_clock.CLOCK_KEY, None)
+                metadata.pop("scheduled_recovery", None)
                 metadata.pop(task_clock.SKIP_KEY, None)
                 if values.get("source_kind") == "scheduler" and (payload.get("metadata") or {}).get("held_for_restart") is True:
                     metadata["held_for_restart"] = True
@@ -2978,6 +3038,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # and a snapshot a caller can forget to pass is a snapshot production
                 # will be missing.
                 snapshot = command_snapshot_from_definition_row(definition)
+                if fire and fire.command != (snapshot is not None):
+                    return None
+                if paced:
+                    if snapshot is not None or not (scheduled_one_shot or (fire and fire.paced)):
+                        return None
+                    metadata["scheduled_recovery"] = True
+                    if scheduled_one_shot:
+                        due = resolve_run_at(expected_run_at, expected_timezone).astimezone(timezone.utc).isoformat()
+                        metadata[task_clock.CLOCK_KEY] = dict(first_due=due, latest_due=due, missed_count=1,
+                                                            timezone=expected_timezone, live_due=None, notice=True)
                 if snapshot is not None:
                     metadata[COMMAND_SNAPSHOT_METADATA_KEY] = snapshot
                 else:
@@ -2985,7 +3055,14 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 if (cron_due_at and suppress_scheduler_successor and values["source_kind"] == "scheduler"
                         and values["run_type"] == definition["definition_type"] == "scheduled"
                         and definition["schedule_type"] == "cron"):
-                    cron_due = _cron_tick_time(cron_due_at, values["created_at"])
+                    cron_due = _cron_tick_time(cron_due_at, values['created_at'])
+                    if conn.scalar(select(agent_runs.c.id).where(agent_runs.c.id == values['id'])):
+                        # A repeated UTC instant may belong to an older generation.
+                        # Repair coverage without admitting a second Run.
+                        task_clock.record_fire(conn, definition, definition_id, cron_due, {})
+                        return None
+                    if fire and conn.execute(task_recovery.clock_row(definition_id)).first() != fire.clock:
+                        return None
                 if (suppress_scheduler_successor and values["source_kind"] == "scheduler"
                         and values["run_type"] == definition["definition_type"] == "scheduled"
                         and definition["schedule_type"] == "cron" and snapshot is None):
@@ -3071,6 +3148,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 blocker = conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none()
                 if blocker is not None:
                     if cron_due:
+                        if snapshot is not None:
+                            logger.info('Cron command interval blocked definition_id=%s due=%s', definition_id, cron_due)
                         task_clock.cover_blocker(
                             conn, definition, definition_id, cron_due, blocker, command=snapshot is not None,
                         )
@@ -3158,8 +3237,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
                             notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
                             values["metadata_json"] = _json_dumps(notice_metadata)
-            if cron_due and task_clock.record_fire(conn, definition, definition_id, cron_due, metadata):
-                values["metadata_json"] = _json_dumps(metadata)
+            if cron_due:
+                facts = task_recovery.admit(conn, definition, definition_id, cron_due, values['created_at'], fire)
+                if facts is None:
+                    return None
+                if fire and fire.command and not facts['live_due']:
+                    if command_miss:
+                        self._record_command_miss(conn, values, command_miss)
+                    return {'metadata': metadata}  # Never enqueue an expired command, even on resolver fault.
+                metadata[task_clock.CLOCK_KEY] = facts
+                values['metadata_json'] = _json_dumps(metadata)
             enqueue_run_in_connection(conn, values)
         return {
             "agent_name": values["agent_name"],

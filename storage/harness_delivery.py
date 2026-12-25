@@ -262,6 +262,13 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
     for metadata, created_at in rows:
         try:
             facts = json.loads(metadata) if scheduled else {}
+            if scheduled:
+                from storage.missed_task_lines import render_agent_missed_line
+
+                missed_line = render_agent_missed_line(facts, now=now, on_time_limit=TASK_IDLE_LIMIT)
+                if missed_line is not None:
+                    result.append(missed_line)
+                    continue
             due = due_time(facts, created_at) if scheduled else _parse_iso_instant(created_at)
             if due is None:
                 continue

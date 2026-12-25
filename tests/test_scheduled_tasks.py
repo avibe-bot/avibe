@@ -1778,9 +1778,13 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
     db = _binding_env(tmp_path, monkeypatch)
     supervisor = RuntimeWorkSupervisor()
     service = ScheduledTaskService(SimpleNamespace(runtime_work_supervisor=supervisor))
+    # An arbitrary next_run_time on a yearly trigger is not a cron firing.
+    # Submit a real minute inside grace, after the generation was armed.
+    due = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    monkeypatch.setattr('storage.task_clock.utc_now_iso', lambda: (due - timedelta(seconds=1)).isoformat())
     tasks = [service.store.add_task(
         session_key="slack::channel::C123" if policy == "existing" else "", session_policy=policy,
-        prompt="digest", schedule_type="cron", cron="0 0 1 1 *", timezone_name="UTC",
+        prompt="digest", schedule_type="cron", cron=f"{due.minute} * * * *", timezone_name="UTC",
     ) for policy in ("existing", "create_per_run")]
     service.reconcile_jobs()
     scheduler = service.scheduler
@@ -1828,7 +1832,6 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
         try:
             with closing(sqlite3.connect(db)) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
-                due = datetime.now(timezone.utc)
                 for task in tasks:
                     scheduler.modify_job(task.id, next_run_time=due)
                 scheduler.resume()
@@ -12325,6 +12328,7 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
             return now.astimezone(tz)
 
     monkeypatch.setattr(executor, "datetime", Clock)
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso', lambda: (run_at - timedelta(hours=1)).isoformat())
     task = store.add_task(
         session_key="",
         prompt="send digest",
@@ -12375,13 +12379,21 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
                 service._on_scheduler_event(event)
             if service._scheduler_event_tasks:
                 await asyncio.gather(*service._scheduler_event_tasks)
+            if late_seconds > 300 and not command:
+                await service._recovery.poll(now)
+                await service._recovery.poll(now)
             current = store.refresh_task(task.id)
             assert current.enabled is False
             rows = requests._sqlite.list_runs()
             assert len(rows) == 1
             owner = rows[0]
             assert owner["definition_id"] == task.id
-            if late_seconds <= 300:
+            if late_seconds <= 300 or not command:
+                if late_seconds > 300:
+                    facts = owner["metadata"]["cron_fire"]
+                    assert facts == dict(first_due=run_at.astimezone(timezone.utc).isoformat(),
+                                         latest_due=run_at.astimezone(timezone.utc).isoformat(), missed_count=1,
+                                         live_due=None, timezone="Asia/Shanghai", notice=True)
                 assert owner["status"] == "queued"
                 assert current.retirement_reason == "schedule_consumed"
                 assert requests._sqlite.owed_failure_notice(owner["id"]) is None
@@ -12478,7 +12490,7 @@ def test_missed_one_shot_retirement_and_notice_are_atomic(tmp_path: Path, monkey
     assert requests._sqlite.owed_failure_notice(current.last_run_id)["state"] == "pending"
 
 
-def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> None:
+def test_one_shot_and_cron_share_grace(tmp_path: Path, monkeypatch) -> None:
     _binding_env(tmp_path, monkeypatch)
     store = ScheduledTaskStore()
     task = store.add_task(
@@ -12494,7 +12506,7 @@ def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> Non
         service.scheduler.start(paused=True)
         try:
             service.reconcile_jobs()
-            assert service.scheduler.get_job(task.id).misfire_grace_time == 1
+            assert service.scheduler.get_job(task.id).misfire_grace_time == 300
         finally:
             service.scheduler.shutdown(wait=False)
             await asyncio.sleep(0)
@@ -12515,6 +12527,8 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     original_instant = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(
         microsecond=0
     )
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso',
+                        lambda: (original_instant - timedelta(hours=1)).isoformat())
     original_run_at = original_instant.isoformat()
     replacement_run_at = original_instant.astimezone(
         timezone(timedelta(hours=8))
@@ -12577,11 +12591,12 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     )
     service.scheduler.remove_job(replacement_job_id)
     asyncio.run(service._handle_scheduler_event(missed_event))
+    asyncio.run(service._recovery.poll(datetime.now(timezone.utc)))
     missed = store.refresh_task(task.id)
     assert missed is not None
     assert missed.enabled is False
     assert missed.retired_at is not None
-    assert missed.retirement_reason == "schedule_missed"
+    assert missed.retirement_reason == "schedule_consumed"
     assert service.scheduler.get_jobs() == []
     assert task.id not in service._job_ids
     runs = [
@@ -12590,12 +12605,10 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
         if row["definition_id"] == task.id
     ]
     assert len(runs) == 1
-    assert runs[0]["status"] == "failed"
-    assert "did not run" in runs[0]["error"]
+    assert runs[0]["status"] == "queued"
+    assert runs[0]["metadata"]["cron_fire"]["timezone"] == "Asia/Shanghai"
     assert runs[0]["started_at"] is None
-    notice = service.request_store._sqlite.owed_failure_notice(runs[0]["id"])
-    assert notice["state"] == "pending"
-    assert notice["schedule_missed"] is True
+    assert service.request_store._sqlite.owed_failure_notice(runs[0]["id"]) is None
     # Replaying the same event cannot create another Run or another notice.
     asyncio.run(service._handle_scheduler_event(missed_event))
     assert len(service.request_store._sqlite.list_runs()) == 1

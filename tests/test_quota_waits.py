@@ -385,6 +385,17 @@ def test_one_shot_does_not_share_the_cron_slot_with_an_older_generation(store):
 def test_registered_cron_records_submitted_time_not_callback_wall_clock(tmp_path, monkeypatch):
     """HFR-161: the enqueue fence alone cannot see the scheduler's intended time."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    # The blocker must belong to this schedule and the callback must follow
+    # its creation, not precede the generation by several months.
+    due = datetime(2026, 10, 4, 11, tzinfo=timezone.utc)
+    monkeypatch.setattr('storage.task_clock.utc_now_iso', lambda: (due - timedelta(days=2)).isoformat())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(seconds=45)).astimezone(tz)
+
+    monkeypatch.setattr('core.scheduled_tasks.datetime', Clock)
     tasks = ScheduledTaskStore()
     task = tasks.add_task(session_key="", prompt="digest", schedule_type="cron", cron="0 11 * * *",
                           timezone_name="UTC", session_policy="create_per_run")
@@ -392,9 +403,9 @@ def test_registered_cron_records_submitted_time_not_callback_wall_clock(tmp_path
     service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=tasks, request_store=requests)
     service.reconcile_jobs()
     job = service.scheduler.get_job(task.id)
-    first = requests.enqueue_task_run(task.id, task=task, source_kind="scheduler", suppress_scheduler_successor=True)
+    first = requests.enqueue_task_run(task.id, task=task, source_kind="scheduler", suppress_scheduler_successor=True,
+                                      cron_due_at=(due - timedelta(days=1)).isoformat())
     assert requests.claim(first.id) and requests.mark_execution_started(first.id)
-    due = datetime(2026, 10, 4, 11, tzinfo=timezone.utc)
     service.scheduler._dispatch_event(JobSubmissionEvent(EVENT_JOB_SUBMITTED, job.id, "default", [due]))
     asyncio.run(job.func(*job.args))
     assert not requests.list_pending()

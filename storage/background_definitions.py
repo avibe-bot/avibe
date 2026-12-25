@@ -106,6 +106,31 @@ def _unreleased_job_watch_rows(conn: Connection, job_ids: list[str] | None = Non
     return read("")
 
 
+def record_command_failure(conn: Connection, definition_id: str, run_id: str, fingerprint: str) -> bool | None:
+    """Decide repeat escalation inside the result writer; None means already stamped."""
+    incident = command_failure_incidents
+    match_task = incident.c.definition_id == definition_id
+    previous = conn.execute(select(incident).where(match_task)).first()
+    if previous is not None and previous.fire_id == run_id:
+        return None
+    # Stop can retract a command after its stamp. Restore the incident it
+    # replaced instead of counting a canceled failure, even a different one.
+    prior_key, prior_reported = None, False
+    if previous is not None:
+        if _background().agent_run_cancellation_won_in_connection(conn, previous.fire_id):
+            prior_key, prior_reported = previous.prior_fingerprint, previous.prior_reported
+        else:
+            prior_key, prior_reported = previous.fingerprint, previous.reported
+    same = prior_key == fingerprint
+    facts = dict(fingerprint=fingerprint, fire_id=run_id, reported=int(same), prior_fingerprint=prior_key,
+                 prior_reported=int(prior_reported), recovery_fire_id=None)
+    if previous is None:
+        conn.execute(insert(incident).values(definition_id=definition_id, **facts))
+    else:
+        conn.execute(update(incident).where(match_task).values(**facts))
+    return same and not prior_reported
+
+
 class _BackgroundDefinitionsMixin:
     def list_scheduled_tasks(
         self, *, include_retired: bool = True, enrich: bool = True, resident_rows: list[tuple] | None = None
@@ -792,31 +817,9 @@ class _BackgroundDefinitionsMixin:
                     conn.execute(update(incident).where(match_task).values(recovery_fire_id=expected_uncanceled_run_id))
                 else:
                     assert expected_uncanceled_run_id
-                    previous = conn.execute(select(incident).where(match_task)).first()
-                    # A replay of the same stamp is not another occurrence; the
-                    # decision and any outbox entry were already committed together.
-                    if previous is not None and previous.fire_id == expected_uncanceled_run_id:
+                    report = record_command_failure(conn, values["id"], expected_uncanceled_run_id, repeat_failure_key)
+                    if report is None:
                         return True
-                    # A stop can retract a fire after its stamp. Ignore it and
-                    # compare against the incident it replaced, even if it was
-                    # a different error. All lookups here are by primary key.
-                    prior_key, prior_reported = None, False
-                    if previous is not None:
-                        if bg.agent_run_cancellation_won_in_connection(conn, previous.fire_id):
-                            prior_key, prior_reported = previous.prior_fingerprint, previous.prior_reported
-                        else:
-                            prior_key, prior_reported = previous.fingerprint, previous.reported
-                    same = prior_key == repeat_failure_key
-                    report = same and not prior_reported
-                    facts = dict(
-                        fingerprint=repeat_failure_key, fire_id=expected_uncanceled_run_id,
-                        reported=int(same), prior_fingerprint=prior_key, prior_reported=int(prior_reported),
-                        recovery_fire_id=None,
-                    )
-                    if previous is None:
-                        conn.execute(insert(incident).values(definition_id=values["id"], **facts))
-                    else:
-                        conn.execute(update(incident).where(match_task).values(**facts))
             if report and run_payload is not None:
                 run_values = self._run_values(run_payload)
                 bg._pin_run_to_definition_agent(conn, run_values, agent_name=values.get("agent_name"))
