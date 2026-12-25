@@ -506,10 +506,39 @@ def test_organization_and_config_errors_precede_caller_and_address_validation(ho
     assert execute_mail(db, "", args)["code"] == "not_offered"
 
 
+@pytest.mark.parametrize("prior", ["waiting", "taken_back", "failed", "attempted", "abandoned", "accepted", "expired"])
+def test_reference_is_not_custody_without_dispatch_evidence(client, prior):
+    db = client.store.engine
+    key = _queue(client)
+    assert client.prepare(key, BOB)
+    parent, = client.store.list_for("alice", sent=True)
+    if prior == "taken_back":
+        assert withdraw(db, 1, ALICE)["ok"]
+    if prior in ("attempted", "abandoned"):
+        assert client.save_seal(key, BOB, b"sealed") and client.attempting(key, b"sealed")
+    if prior in ("accepted", "expired"):
+        client.finish(key)
+    if prior in ("failed", "abandoned", "expired"):
+        client.finish(key, reason="expired" if prior == "expired" else "failed")
+    before = client.status(key)
+    incoming = _receive(client, in_reply_to=parent.message_id, thread_id=parent.message_id, hops=1)
+    assert incoming.row_id
+    if prior in ("waiting", "taken_back", "failed"):
+        assert client.status(key) == before
+        with db.connect() as conn:
+            assert mail_failures.has_unseen(conn, "alice") == (prior == "failed")
+        assert _sent(db, all=True)[0]["state"] != "answered"
+    else:
+        assert client.status(key).state == "taken"
+        assert _sent(db, all=True)[0]["state"] == "answered"
+    assert read(db, sid=ALICE)["items"][0]["text"] == "hello"
+
+
 def test_plain_list_keeps_unseen_and_answers_settle_atomically(client, monkeypatch):
     db = client.store.engine
     first, second = _queue(client, "first"), _queue(client, "second")
     assert client.prepare(second, BOB)
+    client.finish(second)
     second_id = client.status(second).row_id
     original = next(row for row in client.store.list_for("alice", sent=True) if row.id == second_id)
     for key in (first, second):

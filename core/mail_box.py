@@ -143,10 +143,8 @@ _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_re
 
 
 def _state(row, now):
-    if row.answered:
-        return "answered", None
     if row.state == "taken":
-        return "delivered", None
+        return ("answered" if row.answered else "delivered"), None
     if row.state == "waiting" and row.attempted_at:
         return "not_certain", "unconfirmed"
     if row.state == "accepted" and row.accepted_at and row.accepted_at <= (now - timedelta(days=14)).isoformat():

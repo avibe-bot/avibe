@@ -271,8 +271,10 @@ class PeerMailStore:
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
         if parent and parent.route == "outgoing" and parent.from_bot == bot:
-            # An authenticated answer proves arrival, even before the relay's receipt.
-            target = outbox.c.row_id == parent.id
+            # A reference can survive a restored pre-send snapshot. Only a
+            # letter that might have left can be settled by an answer.
+            c = outbox.c
+            target = (c.row_id == parent.id) & (c.attempted_at.is_not(None) | c.accepted_at.is_not(None))
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.entry_id.in_(select(outbox.c.letter_id).where(target))))
             mail.outbox_end(conn, target, None, taken=True, attempted_at=None)

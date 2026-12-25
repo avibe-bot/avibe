@@ -133,6 +133,23 @@ def client(clients):
     return clients(HOME)
 
 
+def test_restored_pre_attempt_sender_retries_same_identity_after_an_answer(clients):
+    first, second = clients(HOME), clients(BOB)
+    sent = first.queue("ses_alice", BOB, "bob", "", "original")
+    data = first.prepare(sent.letter_id, BOB)
+    # The sender has only the pre-attempt snapshot. The recipient already read the letter.
+    received = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=data)
+    second.store.read("bob", [received.row_id], "ses_bob")
+    reply = second.queue("ses_bob", HOME, "alice", "", "answer", reply_to=received.row_id)
+    assert _receive(first, opened=_opened(BOB, reply.letter_id), content=second.prepare(reply.letter_id, HOME)).row_id
+    assert first.pending() == [(sent.letter_id, BOB)]
+    again = first.prepare(sent.letter_id, BOB)
+    assert again == data
+    replay = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=again)
+    assert not replay.arrival and replay.receipt == received.receipt
+    assert [r.id for r in second.store.list_for("bob")] == [received.row_id]
+
+
 def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(clients):
     first, second = clients(HOME), clients(BOB)
     sent = first.queue("ses_alice", BOB, "bob", "界" * 200, "🙂" * 8192)
