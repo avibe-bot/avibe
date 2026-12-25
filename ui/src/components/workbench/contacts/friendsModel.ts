@@ -132,7 +132,27 @@ export function sortFriendsForList(friends: readonly LetterFriend[]): LetterFrie
 }
 
 /**
- * Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
+ * Whole calendar days remaining until a bare `YYYY-MM-DD` expiry date in the reader's local zone,
+ * or `null` when the date cannot be parsed or is already today/past.
+ */
+export function daysUntilLocalDate(dateStr: string | null | undefined, now: number): number | null {
+  if (!dateStr) return null;
+  const match = BARE_DATE_RE.exec(dateStr.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const target = new Date(year, month - 1, day);
+  if (target.getFullYear() !== year || target.getMonth() !== month - 1 || target.getDate() !== day) {
+    return null;
+  }
+  const today = new Date(now);
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const diffDays = Math.round((target.getTime() - startOfToday.getTime()) / 86_400_000);
+  return diffDays > 0 ? diffDays : null;
+}
+
+/** Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
  * A bare calendar date is interpreted as a local calendar day (never UTC midnight).
  * Includes the year when the date is in a different calendar year from `now`.
  */
@@ -356,17 +376,24 @@ export function buildFriendAndSentRows(
   ];
 }
 
-/** Blocked strangers stand under their verified address (`deals@bulk`), never under a self-claimed name. */
+/**
+ * Blocked entries: a blocked stranger (`was !== 'friend'`) stands strictly under its verified address
+ * (`deals@bulk`), never under a self-claimed name; a blocked friend shows its sanitized name or address.
+ */
 export function buildBlockedRows(
   blocked: readonly LetterBlockedEntry[],
   t: TFunction,
 ): BlockedListRowModel[] {
-  return blocked.map((entry) => ({
-    id: entry.id,
-    title: entry.address,
-    mono: true,
-    line: t('contacts.mailFriends.blocked.rowLine'),
-  }));
+  return blocked.map((entry) => {
+    const friendName =
+      entry.was === 'friend' && entry.name ? normalizeSingleLine(sanitizeStrangerName(entry.name)) : '';
+    return {
+      id: entry.id,
+      title: friendName || entry.address,
+      mono: !friendName,
+      line: t('contacts.mailFriends.blocked.rowLine'),
+    };
+  });
 }
 
 /**

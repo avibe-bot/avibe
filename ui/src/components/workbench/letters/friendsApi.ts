@@ -111,12 +111,18 @@ export interface LetterSentRequest {
   state: SentFriendRequestState;
 }
 
+export type BlockedOriginKind = 'friend' | 'request';
+
 export interface LetterBlockedEntry {
   id: string;
   avibe: string;
   address: string;
   name: string | null;
   at: string;
+  /** `"friend"` when blocked from a friend's card; `"request"` when blocked from an incoming request. */
+  was?: BlockedOriginKind;
+  /** Count of silent letters currently kept for this blocked friend (0 for blocked requests). */
+  quiet?: number;
 }
 
 export type FriendFindResult =
@@ -338,12 +344,17 @@ export function parseLetterBlockedEntry(raw: unknown): LetterBlockedEntry | null
   const avibe = nonEmptyStr(raw.avibe);
   const address = nonEmptyStr(raw.address);
   if (!id || !avibe || !address) return null;
+  const was: BlockedOriginKind | undefined =
+    raw.was === 'friend' || raw.was === 'request' ? raw.was : undefined;
+  const quiet = wholeNonNegInt(raw.quiet);
   return {
     id,
     avibe,
     address,
     name: nullableStr(raw.name),
     at: strOrEmpty(raw.at),
+    ...(was !== undefined ? { was } : {}),
+    ...(quiet !== null ? { quiet } : {}),
   };
 }
 
@@ -526,6 +537,9 @@ export function createFriendsClient() {
       postParsed('/api/mail/friends/again', { id, ...(confirmed ? { confirmed: true } : {}) }, parseLetterSentRequest),
     removeFriend: async (id: string) => {
       await postParsed('/api/mail/friends/remove', { id }, (raw) => (isRecord(raw) ? true : null));
+    },
+    blockFriend: async (id: string) => {
+      await postParsed('/api/mail/friends/block', { id }, (raw) => (isRecord(raw) ? true : null));
     },
     unblockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/unblock', { id }, (raw) => (isRecord(raw) ? true : null));

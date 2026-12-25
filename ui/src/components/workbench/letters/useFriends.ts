@@ -228,6 +228,32 @@ export function useFriends() {
       ),
     [actWithTimeout],
   );
+  const blockFriend = useCallback(
+    (id: string) =>
+      actWithTimeout(
+        { dedupeKey: `block:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
+        () => defaultFriendsClient.blockFriend(id),
+        (prev) => {
+          const target = prev.friends.find((f) => f.id === id);
+          if (!target) return prev;
+          const blockedEntry: LetterBlockedEntry = {
+            id: target.id,
+            avibe: target.avibe,
+            address: target.address,
+            name: target.name,
+            at: new Date().toISOString(),
+            was: 'friend',
+            quiet: 0,
+          };
+          return {
+            ...prev,
+            friends: removeById(prev.friends, id),
+            blocked: upsertById(prev.blocked, blockedEntry),
+          };
+        },
+      ),
+    [actWithTimeout],
+  );
   const unblockFriend = useCallback(
     (id: string) =>
       actWithTimeout(
@@ -264,6 +290,7 @@ export function useFriends() {
     withdrawSent,
     againSent,
     removeFriend,
+    blockFriend,
     unblockFriend,
   };
 }

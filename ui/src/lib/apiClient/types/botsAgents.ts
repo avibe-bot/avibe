@@ -293,6 +293,11 @@ export type BotCardWait = {
  *  Carries activity and scoped card facts only (identity fields live on `GET /api/bots`).
  *  Fields omitted by the server (due to viewer permissions or older server versions)
  *  stay `undefined` ("not known"), never fabricated as empty or zero. */
+export type BotCardAddress = {
+  address: string;
+  writes_from: boolean;
+};
+
 export type BotCard = {
   handle: string;
   session_id: string;
@@ -317,4 +322,6 @@ export type BotCard = {
   running_count?: number | null;
   /** Memory directory path (owner only). Absent when not permitted or not known. */
   directory?: string | null;
+  /** Open mailbox addresses of this partner (writer first), visible to every card reader when letters are released. */
+  addresses?: BotCardAddress[];
 };

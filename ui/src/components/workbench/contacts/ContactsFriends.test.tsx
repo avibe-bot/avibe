@@ -311,7 +311,17 @@ describe('ContactsPage Friends slice', () => {
 
     // Full page flow: known -> 打开它, and add with name + note.
     cleanup();
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
     renderContacts({ letters: true });
     await act(async () => {
       await Promise.resolve();
@@ -455,7 +465,17 @@ describe('ContactsPage Friends slice', () => {
     });
     // Count succeeds with 3, but big read `/api/mail/friends` fails with `later`!
     server.setRefusal('list', { error: 'later' });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -548,7 +568,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -630,7 +660,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await waitFor(() => expect(screen.getByText('Harbor QA')).toBeTruthy());
@@ -700,7 +740,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -869,7 +919,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true, isDesktop: true });
     await waitFor(() => expect(screen.getByText('Meadow')).toBeTruthy());
@@ -980,7 +1040,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true, isDesktop: true });
     await waitFor(() => expect(screen.getByText('Friend A')).toBeTruthy());
@@ -1032,7 +1102,14 @@ describe('ContactsPage Friends slice', () => {
     const unpairedServer = createFakeFriendsServer({
       initial: { available: false, reason: 'not_paired' },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await unpairedServer.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await unpairedServer.handleRequest(path, init);
+      if (res) return res;
+      return new Response(JSON.stringify({ available: false, reason: "not_paired", avibe: null, bots: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
     renderContacts({ letters: true });
     expect(await screen.findByText('没有新的事。')).toBeTruthy();
   });
@@ -1119,7 +1196,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
