@@ -4854,6 +4854,41 @@ def test_agent_run_refuses_a_fork_onto_a_vibey_model_its_menu_does_not_offer(
         assert conn.execute("select count(*) from agent_sessions").fetchone() == (1,)
 
 
+@pytest.mark.parametrize(("flags", "pair"), [
+    ([], ("zephyr-1", "high")),
+    (["--model", "zephyr-1"], ("zephyr-1", "high")),
+    (["--model", "zephyr-2"], ("zephyr-2", None)),
+])
+def test_a_fork_keeps_a_level_nobody_states_with_the_model_it_was_chosen_for(
+    tmp_path: Path, capsys, sqlite_schema_db_factory, flags, pair
+) -> None:
+    db_path = sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    agent_store = vibe_agents.VibeAgentStore(db_path)
+    agent_store.create(name="worker", backend="vibey", model="zephyr-2", reasoning_effort="low")
+    request_store = scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
+    menu = {"ok": True, "source": "model_hub", "authoritative": True, "models": [
+        {"value": name, "reasoning_efforts": [], "efforts_unstated": True} for name in ("zephyr-1", "zephyr-2")]}
+
+    with (
+        patch.dict(_CATALOGS, {"vibey": menu}),
+        patch("core.scheduled_tasks.paths.get_sqlite_state_path", return_value=db_path),
+    ):
+        result, payload = _run_on_new_session(
+            tmp_path, capsys, db_path, agent_store, request_store,
+            ["--agent", "worker", "--model", "zephyr-1", "--reasoning-effort", "high", "--message", "source"])
+        assert result == 0, payload
+        source = payload["run"]["session_id"]
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("update agent_sessions set native_session_id = ? where id = ?", (f"vibey:{source}", source))
+        result, payload = _run_on_new_session(
+            tmp_path, capsys, db_path, agent_store, request_store,
+            ["--fork-session", source, *flags, "--message", "branch"])
+        assert result == 0, payload
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("select model, reasoning_effort from agent_sessions where id = ?",
+                            (payload["run"]["session_id"],)).fetchone() == pair
+
+
 def test_agent_run_refuses_a_model_for_an_existing_session_and_says_how_to_change_it(capsys) -> None:
     args = _parse_agent_run(["--session-id", "ses_existing1", "--model", "claude-opus-5-5", "--message", "hi"])
 

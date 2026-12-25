@@ -7,6 +7,7 @@ import uuid
 
 from vibe.cli_send import (
     _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away, refusal_text,
+    way_back,
 )
 
 _HELP = {
@@ -62,7 +63,7 @@ _REFUSED = {
     "no_message": "there is no message {number} in {address}.",
     "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
     "main_topic": "{address} is your main topic. It carries your name and stays where it is.",
-    "topic_archived": "{archived}. `vibe topic restore {address}` brings it back.",
+    "topic_archived": "{archived}.{back}",
     "no_title": "it needs a title.",
     "no_place": "say where: --project NAME, or --no-project for outside of every Project.",
     "no_project": 'there is no Project "{project}". `vibe project list` shows them.',
@@ -121,7 +122,7 @@ def _refusal(verb: str, payload: dict) -> int:
         code = "unsupported_operation"
     slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number")}
     if code in _REFUSED:
-        return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload)))
+        return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload), back=way_back(payload)))
     # What refuses first words refuses any words. The topic they were for does not exist.
     reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
     return _refuse(verb, reason or "the request failed.")

@@ -17,6 +17,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
+from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
 
@@ -62,14 +63,19 @@ def given_title(conn: Connection, topic: str) -> str | None:
 
 
 def put_away(conn: Connection, topics: list[str]) -> list[dict]:
-    """Those of these topics that are archived: by whom and when, as far as it was written down."""
+    """Those of these topics that are archived: by whom and when, as far as it was written down.
+
+    ``restorable``: its partner can bring it back now. In an archived Project it cannot.
+    """
     c = agent_sessions.c
     rows = conn.execute(select(c.id, c.metadata_json).where(
         c.id.in_(topics), c.visibility == "topic", c.status == "archived")).all() if topics else []
     facts = {sid: (sessions._load_metadata(raw), sessions._load_metadata(raw).get("archived") or {}) for sid, raw in rows}
     handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta, _ in facts.values()})
+    projects = {sid: access.get_session_project_id(conn, sid) for sid in facts}
     return [{"address": sid, "at": fact.get("at"),
-             "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by")}
+             "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by"),
+             "restorable": not projects[sid] or access.is_active_project(conn, projects[sid])}
             for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
 
 
@@ -78,12 +84,13 @@ def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
     return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
 
 
-def named_put_away(conn: Connection, context, text: str) -> list[dict]:
+def named_put_away(conn: Connection, context, sender: str | None, text: str) -> list[dict]:
     """The archived topics a message links to. He may have put one away since its partner last looked."""
     from core.mention_resolution import extract_mention_candidates
 
     named = extract_mention_candidates(text, include_bare_sessions=False)[0]
-    return put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])
+    return [{**topic, "restorable": topic["restorable"] and bool(sender) and person_of(conn, topic["address"]) == sender}
+            for topic in put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])]
 
 
 def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> bool:

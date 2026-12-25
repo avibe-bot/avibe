@@ -435,6 +435,19 @@ describe('placeVaultProvisionRequests', () => {
     expect(placeVaultProvisionRequests([...later, word], [asked]).byMessageId.get('agent-3')).toEqual([asked]);
   });
 
+  it('keeps the form of a turn that said nothing in sight when he goes on writing', () => {
+    const said = [message('user-1', '2026-07-30T10:00:00Z', 'user')];
+    const later = [...said, message('user-2', '2026-07-30T10:00:05Z', 'user'), message('agent-2', '2026-07-30T10:00:06Z')];
+    for (const requester of [{ message_id: 'user-1', turn_id: 'turn-1' }, { message_id: 'user-1' }, { turn_id: 'turn-1' }]) {
+      const asked = request('silent', 'provision', '2026-07-30T10:00:01Z', null, requester);
+      for (const messages of [said, later]) {
+        const placed = placeVaultProvisionRequests(messages, [asked]);
+        expect(placed.awaitingReply).toEqual([asked]);
+        expect(placed.byMessageId.size).toBe(0);
+      }
+    }
+  });
+
   it('shows a running turn request at the tail until its reply lands', () => {
     const source = message('source-user', '2026-07-30T10:00:00Z', 'user');
     const interim = { ...message('agent-interim', '2026-07-30T10:01:30Z'), type: 'interim' };

@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 import yaml
 from sqlalchemy import select
@@ -10742,6 +10742,7 @@ def agent_model_options(
                     "reasoning_efforts": (
                         [] if model.supports_reasoning is False else list(model.reasoning_efforts)
                     ),
+                    **_efforts_unstated(model.supports_reasoning, model.reasoning_efforts),
                 }
                 for model in supply.models
             ],
@@ -10798,6 +10799,11 @@ def agent_model_options(
     return result
 
 
+def _efforts_unstated(supports_reasoning: Optional[bool], efforts: Sequence[str]) -> dict:
+    """Marks a menu entry whose empty effort list means that nobody states the levels, not that the model takes none."""
+    return {"efforts_unstated": True} if supports_reasoning is not False and not efforts else {}
+
+
 def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
     """The Web route picker's menu from Model Hub's Agent payload, or None when Hub does not serve the backend.
 
@@ -10820,10 +10826,9 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         seen.add(model_id)
         menu = row.get("effort_menu") or {}
         omitted = set(menu.get("omitted") or [])
+        declared = row.get("family_efforts", row.get("reasoning_efforts")) or []
         efforts = (
-            []
-            if row.get("supports_reasoning") is False
-            else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
+            [] if row.get("supports_reasoning") is False else [effort for effort in declared if effort not in omitted]
         )
         # Only selectable equivalences are valid for existing routes. Never restore a refused effort.
         aliases = {alias: target for alias, target in (menu.get("aliases") or {}).items()
@@ -10832,6 +10837,8 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
                        "reasoning_efforts": [effort for effort in efforts if effort not in aliases]}
         if aliases:
             entry["effort_aliases"] = aliases
+        if hub_agent.get("backend") == "vibey":
+            entry.update(_efforts_unstated(row.get("supports_reasoning"), declared))
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
