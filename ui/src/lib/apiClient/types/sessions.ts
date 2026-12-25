@@ -269,6 +269,8 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** His message to a partner whose work ended without an answer to it, until one comes; then absent. */
   unanswered?: boolean;
+  /** When that work ended; the same on every message it left without an answer. */
+  unanswered_at?: string | null;
   scope_id: string | null;
   session_id: string | null;
   platform: string;

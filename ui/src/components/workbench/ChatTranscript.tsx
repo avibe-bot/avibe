@@ -26,6 +26,7 @@ import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, 
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
+import { UnansweredLine } from './UnansweredLine';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -802,6 +803,12 @@ export const Transcript = memo(function Transcript({
     for (const message of messages) map.set(message.id, message);
     return map;
   }, [messages]);
+  // Work that ended without an answer says so once, behind the last message it left open.
+  const unansweredEnds = useMemo(() => {
+    const lastByEnd = new Map<string, string>();
+    for (const message of messages) if (message.unanswered) lastByEnd.set(message.unanswered_at ?? message.id, message.id);
+    return new Set(lastByEnd.values());
+  }, [messages]);
   const removedFallback = t('common.removedAssistant');
   const rowAuthorMetaById = useMemo(() => {
     const map = new Map<string, { agentDisplayName: string | null; agentBackend: string | null; sourceBotName: string | null }>();
@@ -1030,6 +1037,7 @@ export const Transcript = memo(function Transcript({
           followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
+        {unansweredEnds.has(message.id) && <UnansweredLine at={message.unanswered_at} />}
       </>
     );
   };

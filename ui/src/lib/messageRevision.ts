@@ -168,9 +168,10 @@ export function patchReadProvenance(
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
   const received = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
-  const existing = received.unanswered === false || Boolean(received.unanswered) === Boolean(incoming.unanswered)
+  const existing = received.unanswered === false
+    || (Boolean(received.unanswered) === Boolean(incoming.unanswered) && (received.unanswered_at ?? null) === (incoming.unanswered_at ?? null))
     ? received
-    : { ...received, unanswered: incoming.unanswered ? true : undefined };
+    : { ...received, unanswered: incoming.unanswered ? true : undefined, unanswered_at: incoming.unanswered ? incoming.unanswered_at : undefined };
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||

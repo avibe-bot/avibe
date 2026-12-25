@@ -436,6 +436,16 @@ describe('a topic with a partner', () => {
     expect(mark()).toBeNull();
   });
 
+  it('draws one line, with its time, behind the last of the messages the same end left open', async () => {
+    const asked = (id: string, at: string) => message(id, TOPIC, { author: 'user', type: 'user', source: 'user', text: id, unanswered: true, unanswered_at: at });
+    mount(topic, [asked('first', '2026-12-25T01:00:00Z'), asked('second', '2026-12-25T01:00:00Z'), asked('third', '2026-12-25T02:00:00Z')]);
+    await screen.findByText('third');
+    const lines = [...document.querySelectorAll('[data-unanswered]')];
+    expect(lines.map((line) => line.querySelector('time')?.dateTime)).toEqual(['2026-12-25T01:00:00Z', '2026-12-25T02:00:00Z']);
+    expect(screen.getByText('second').compareDocumentPosition(lines[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText('third').compareDocumentPosition(lines[0]!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+  });
+
   it('offers no mention, which a partner could not be sent', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
