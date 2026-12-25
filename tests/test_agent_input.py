@@ -411,7 +411,7 @@ def test_unread_senders_count_line_and_provenance_order():
     assert lines[3] == "[2 unread that can wait: product 1, sesr3l8q5w2n7 1. `vibe inbox read` prints them.]"
     assert lines[4] == "body"
 
-    # Human Turn start keeps [Now: ...] and [Source: ...] above the count line.
+    # Human Turn start keeps [Now: ...] and [Source: ...] above the count line (1 sender).
     human_meta = AgentInputMetadata(
         workbench_owner=True,
         source="web",
@@ -422,3 +422,25 @@ def test_unread_senders_count_line_and_provenance_order():
     assert human_lines[1] == "[Source: web]"
     assert human_lines[2] == "[3 unread that can wait: product 3. `vibe inbox read` prints them.]"
     assert human_lines[3] == "hi"
+
+    # Exactly 5 senders (no others).
+    five = (("product", 9), ("sesr3l8q5w2n7", 4), ("main", 2), ("sesk4", 1), ("sesq7", 1))
+    assert (
+        unread_count_line(five)
+        == "[17 unread that can wait: product 9, sesr3l8q5w2n7 4, main 2, sesk4 1, sesq7 1. `vibe inbox read` prints them.]"
+    )
+
+    # 5 newest senders plus unread_others (backend-capped query shape).
+    capped_meta = AgentInputMetadata(workbench_owner=True, unread_senders=five, unread_others=6)
+    assert capped_meta.render("hi", cfg, now=now).splitlines()[1] == (
+        "[23 unread that can wait: product 9, sesr3l8q5w2n7 4, main 2, sesk4 1, sesq7 1, others 6. "
+        "`vibe inbox read` prints them.]"
+    )
+
+    # 30 senders passed directly: renderer still caps to 5 named + others with the full total.
+    thirty = tuple((f"ses{i:02d}", 1 if i > 5 else 2) for i in range(1, 31))
+    thirty_meta = AgentInputMetadata(workbench_owner=True, unread_senders=thirty)
+    assert thirty_meta.render("hi", cfg, now=now).splitlines()[1] == (
+        "[35 unread that can wait: ses01 2, ses02 2, ses03 2, ses04 2, ses05 2, others 25. "
+        "`vibe inbox read` prints them.]"
+    )

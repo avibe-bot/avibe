@@ -81,20 +81,30 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
-#: Turn-start unread kept-message count line (``SEND/words2.md``, THE COUNT).
+#: Turn-start unread kept-message count line.
 UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
+#: At most this many newest senders are named individually; the rest fold into ``others N``.
+UNREAD_NAMED_LIMIT = 5
 
 
-def unread_count_line(unread_senders: Sequence[tuple[str, int]]) -> str | None:
+def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int = 0) -> str | None:
     """Format the Turn-start unread-count line, or ``None`` when no positive counts exist."""
     parts: list[str] = []
     total = 0
+    extra = others if type(others) is int and others > 0 else 0
     for sender, count in unread_senders:
         if type(count) is not int or count <= 0:
             continue
-        label = _token(sender) if isinstance(sender, str) and sender.strip() else "(the CLI)"
-        parts.append(f"{label} {count}")
+        if len(parts) < UNREAD_NAMED_LIMIT:
+            label = _token(sender) if isinstance(sender, str) and sender.strip() else "(the CLI)"
+            parts.append(f"{label} {count}")
+        else:
+            extra += count
         total += count
+    if others > 0 and type(others) is int:
+        total += others
+    if extra > 0:
+        parts.append(f"others {extra}")
     if not parts:
         return None
     return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
@@ -457,6 +467,8 @@ class AgentInputMetadata:
     room_ref: str | None = None
     #: Unread kept-message counts ``(sender, count)`` attached only to new Turn starts (never steers).
     unread_senders: tuple[tuple[str, int], ...] = ()
+    #: Total unread kept messages from additional senders beyond ``unread_senders``.
+    unread_others: int = 0
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
@@ -492,6 +504,8 @@ class AgentInputMetadata:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:
             lines.append(f"[Source: {self.source}]")
-        if self.unread_senders and (unread_line := unread_count_line(self.unread_senders)):
+        if (self.unread_senders or self.unread_others) and (
+            unread_line := unread_count_line(self.unread_senders, others=self.unread_others)
+        ):
             lines.append(unread_line)
         return "\n".join([*lines, text]) if lines else text
