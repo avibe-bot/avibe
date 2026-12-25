@@ -1345,3 +1345,61 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
         assert status == 200 and resp["exit_code"] == 1 and resp["stderr"] == 'No Bot or Session "nosuch".\n'
         status, resp = asyncio.run(handle_fast_cli_dispatch(warm_controller, {**base_req, "argv": ["who", "nosuch", "--json"]}))
         assert status == 200 and resp["exit_code"] == 1 and json.loads(resp["stderr"])["error"] == 'No Bot or Session "nosuch".'
+
+
+def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+    from core.bots import BotService
+    from core.services import who as who_service
+    from vibe import cli
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    parser = cli.build_parser()
+
+    # Without caller Session: plain refusal.
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "now if urgent"])) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == "This needs a Session: run it from inside one.\n"
+
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Product", handle="product", role="Product partner")
+        saved: list[tuple[str, str]] = []
+        set_line_calls: list[object] = []
+        bot_events: list[object] = []
+
+        def fake_set_when(_conn, sid, line):
+            if len(line) > 200 or (line.strip() and not line.isprintable()):
+                raise ValueError("invalid_when")
+            saved.append((sid, line))
+
+        monkeypatch.setattr(who_service, "set_when", fake_set_when, raising=False)
+        monkeypatch.setattr(who_service, "set_line", lambda *a: set_line_calls.append(a))
+        monkeypatch.setattr("core.inbox_events.publish_bots_changed", bot_events.append)
+        monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+
+        # Stdin `-` reads the line and calls set_when without touching set_line or bots_changed.
+        monkeypatch.setattr(sys, "stdin", io.StringIO("now if something is broken, else later\n"))
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "-"])) == 0
+        capsys.readouterr()
+        assert saved == [(bot.session_id, "now if something is broken, else later")]
+        assert set_line_calls == [] and bot_events == []
+
+        # Empty removes it.
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", ""])) == 0
+        capsys.readouterr()
+        assert saved[-1] == (bot.session_id, "")
+
+        # Over 200 chars rejected cleanly.
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "x" * 201])) == 1
+        assert "at most 200 characters" in capsys.readouterr().err
+
+    # Single-Session detail renders `when:` line verbatim when present.
+    row = dict(
+        ref="@<bot:product>", title="Product", state="idle", state_age_seconds=60,
+        **{"from": None}, own_line=None, doing="Check", last=None, when="now if something is broken, else later",
+        project=None, started_at=None, last_active_at=None, waits=[],
+    )
+    rendered = render({"session": row})
+    assert "  when: now if something is broken, else later\n" in rendered + "\n"

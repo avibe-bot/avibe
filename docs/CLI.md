@@ -153,6 +153,9 @@ vibe who set - <<'MSG_END'                         # the same line, read from st
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # when others should wake or leave a message for this Session (<= 200 chars; empty removes it)
+now if something is broken, else later
+MSG_END
 ```
 
 A Session's `doing:` is its own line when it has set one recently. Otherwise it
@@ -1213,7 +1216,9 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   wanted.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
-  50414` when answering). If older messages from your Session are still waiting
+  50414` when answering). If the receiver has set a `--when` card (shown once
+  per pair and again after a change), the next line prints
+  `product's when: ...`. If older messages from your Session are still waiting
   at that receiver, a second line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
   `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain

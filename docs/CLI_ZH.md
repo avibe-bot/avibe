@@ -124,6 +124,9 @@ vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读�
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # 告诉别人何时唤醒或暂存发给本 Session 的消息（最多 200 字，空文本清除）
+now if something is broken, else later
+MSG_END
 ```
 
 `doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
@@ -813,7 +816,8 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 - `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出最新的
+  `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
+  下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出最新的
   5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe outbox withdraw NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。

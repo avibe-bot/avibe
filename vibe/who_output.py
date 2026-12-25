@@ -81,6 +81,8 @@ def _session(row, *, full=False, show_waits=True):
             lines.append(f"  last: {_quote(row['last'])}")
         if own:
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
+    if full and isinstance(row.get("when"), str) and row["when"].strip():
+        lines.append(f"  when: {_clean(row['when'], 200)}")
     if show_waits and (full or row["waits"]):
         lines.append("  waits: " + (" · ".join(row["waits"]) or "—"))
     if full:
