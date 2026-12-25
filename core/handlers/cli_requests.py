@@ -131,10 +131,10 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
         elif isinstance(action, argparse._StoreAction) and action.nargs == argparse.REMAINDER:
             if value is None or _is_strings(value):
                 return value
-        elif isinstance(action, argparse._StoreAction) and action.nargs is None:
+        elif isinstance(action, argparse._StoreAction) and action.nargs in (None, argparse.OPTIONAL):
             if value is None and getattr(action, "required", False):
                 raise ValueError(f"Missing required argument: {dest}")
-            if value is None and action.option_strings and action.default is None:
+            if value is None and action.default is None and (action.option_strings or action.nargs == argparse.OPTIONAL):
                 return value
             if action.type is None and isinstance(value, str):
                 if not action.choices or value in action.choices:

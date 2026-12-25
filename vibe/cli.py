@@ -1538,9 +1538,37 @@ def _control_command(operation: str, args) -> int:
 
         if render_response(args, response["payload"]):
             return response["exit_code"]
+    if operation == "bot.speaking":
+        return _print_bot_speaking(args, response)
     stream = sys.stdout if response["exit_code"] == 0 else sys.stderr
     print(_json_text(response["payload"], stream=stream), file=stream)
     return response["exit_code"]
+
+
+_BOT_SPEAKING_REFUSALS = {
+    "owner_only": "Refused: only the instance owner can see or change this setting.",
+    "partner_caller": "Refused: a partner cannot change this setting.",
+    "not_found": 'Refused: there is no partner "{handle}".',
+    "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
+    "legacy_topics_enabled": "Refused: turn off experimental.topics before enabling this for {handle}.",
+    "not_ready": "Refused: this Avibe cannot do it yet.",
+    "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
+    "service_unavailable": "Refused: the Avibe service is not running.",
+}
+
+
+def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
+    payload, handle = response["payload"], args.handle
+    uncertain = f"Not certain: no clear answer came from the service. `vibe bot speaking {handle}` shows how it stands."
+    if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
+        msg = None if response["execution"] == "execution_unknown" else _BOT_SPEAKING_REFUSALS.get(payload.get("code", ""))
+        print(msg.format(handle=handle, backend=payload.get("backend") or "another backend") if msg else uncertain, file=sys.stderr)
+        return 1
+    word = "on" if payload.get("enabled") else "off"
+    state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
+    note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
+    print(f"{handle}: speaking by vibe send is {state}{word}{note}.")
+    return 0
 
 
 def _parse_cli_time_filter(value: str | None, *, field_name: str, help_command: str) -> str | None:
@@ -17296,6 +17324,10 @@ def build_parser(*, account_browser: bool = False):
     )
     bot_remove_parser.add_argument("handle", help="Bot handle")
     _add_json_noop(bot_remove_parser)
+    bot_speaking_parser = bot_subparsers.add_parser("speaking", add_help=False)
+    bot_speaking_parser.add_argument("handle")
+    bot_speaking_parser.add_argument("value", nargs="?", choices=("on", "off"), default=None)
+    _hide_subcommands(bot_subparsers, "speaking")
 
     runs_parser = subparsers.add_parser(
         "runs",
@@ -19358,6 +19390,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("bot", "set"): "owner",
     ("bot", "update"): "owner",
     ("bot", "remove"): "owner",
+    ("bot", "speaking"): None,
     # Harness: one instance-wide Member floor for reads and ordinary control.
     ("runs", "list"): "member",
     ("runs", "show"): "member",
@@ -19589,10 +19622,57 @@ def _room_operation(args, invocation: _ServiceInvocation):
     return room_operation(args, invocation)
 
 
+def _bot_speaking_operation(args, invocation: _ServiceInvocation):
+    from core.bots import bot_session_id
+    from storage import agent_session_rows as sessions, message_deliveries, rooms_setting, turn_speech
+    from storage.models import agent_sessions, agents
+    from storage.project_access_service import partner_topic_owner
+    from vibe.authorization import current_invocation_authority, instance_owner_context
+
+    authority = current_invocation_authority() or instance_owner_context()
+    if not partner_topic_owner(authority):
+        return dict(ok=False, code='owner_only')
+    caller = caller_context_from_env(invocation.caller_env)
+    if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
+        return dict(ok=False, code='partner_caller')
+    sid = bot_session_id(args.handle)
+    with invocation.stores.session_engine.begin() as conn:
+        if args.value is not None:
+            sessions.reserve_write_lock(conn)
+        else:
+            conn.exec_driver_sql('BEGIN')  # Read the setting and the live Turn from one snapshot.
+        if args.value == 'on':
+            target = sessions._visible_bot_sessions(include_other_backends=True).where(agent_sessions.c.id == sid)
+            row = conn.execute(target.add_columns(agents.c.backend, agent_sessions.c.agent_backend)).first()
+            if not row:
+                return dict(ok=False, code='not_found')
+            for backend in (row.backend, row.agent_backend):
+                if backend != 'vibey':
+                    return dict(ok=False, code='wrong_backend', backend=backend)
+        elif not sessions.is_bot_session(conn, sid):
+            return dict(ok=False, code='not_found')
+        elif args.value is None and not turn_speech._ready():
+            return dict(ok=False, code='not_ready')
+        old = bool(turn_speech.enabled_switches(conn, {turn_speech._SWITCH + sid}))
+        enabled = old if args.value is None else args.value == 'on'
+        if args.value is not None:
+            try:
+                turn_speech.set_enabled(conn, sid, enabled)
+            except ValueError:
+                return dict(ok=False, code='legacy_topics_enabled' if rooms_setting.topics_enabled(conn) else 'not_ready')
+        turn = message_deliveries.active_turn(conn, sid)
+        deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled
+    if args.value is not None:
+        who = caller.session_id if caller else 'no caller Session'
+        logger.info('bot.speaking partner=%s value=%s who=%r', args.handle, args.value, who)
+    return dict(ok=True, enabled=enabled, changed=enabled != old, running=deferred)
+
+
 #: Each named mutation's existing semantics, run by the warm service for one
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
+    "bot.speaking": _bot_speaking_operation,
     **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
@@ -19892,6 +19972,7 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             "set": cmd_bot_set,
             "update": cmd_bot_update,
             "remove": cmd_bot_remove,
+            "speaking": lambda a: _control_command("bot.speaking", a),
         }
         command = commands.get(args.bot_command)
         if command is None:
