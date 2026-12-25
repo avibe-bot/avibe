@@ -2,10 +2,11 @@
 from datetime import datetime, timedelta
 import json
 
-from sqlalchemy import case, literal_column, select, text
+from sqlalchemy import case, func, literal_column, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from core import mail, mail_failures, mail_names
+from storage.agent_mailbox import LIST_LIMIT
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
 from config.v2_config import V2Config
@@ -163,19 +164,29 @@ def _state(row, now):
     return "not_certain", reason if reason in mail.UNCERTAIN else "unknown"
 
 
+def _newest(result, rows):
+    # A message below its store's cut cannot make the combined page either.
+    if len(rows) > LIST_LIMIT:
+        result["remaining"] += len(rows) - LIST_LIMIT
+        rows.sort(key=lambda item: item["number"])
+        del rows[:-LIST_LIMIT]
+
+
 def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, owed):
     c, o = letters.c, outbox.c
     words = (q or "").casefold().split()
     history = all_rows or bool(words)
     query = _source(bot, incoming, address, number, live=not history)
     if incoming and not history:
-        groups = {}
-        for row in conn.execute(query.where(mail._unread()).order_by(c.date, numbers.c.number)):
-            name = row.address.removesuffix(mail._SUFFIX)
-            group = groups.setdefault(name, dict(address=name, count=0, since=row.date))
-            group["count"] += 1
-            result["unread"] += 1
-        result["senders"].extend(groups.values())
+        groups = query.where(mail._unread()).with_only_columns(
+            c.from_addr, func.max(numbers.c.number), func.count(), func.min(c.date)).group_by(c.from_addr)
+        senders = result["senders"]
+        for sender, latest, count, since in conn.execute(groups):
+            senders.append(dict(number=latest, address=sender.removesuffix(mail._SUFFIX), count=count, since=since))
+            result["unread"] += count
+        _newest(result, senders)
+        for item in senders:
+            del item["number"]
         return result
     if history:
         query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
@@ -194,9 +205,12 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
                             unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
     query = query.add_columns(_answered(incoming))
     if incoming:
-        query = query.add_columns(c.read_at, c.quiet, case((c.read_at.is_not(None), c.body)).label("body"))
+        query = query.add_columns(c.read_at, c.quiet)
     else:
-        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, numbers.c.ended_at, c.body)
+        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, numbers.c.ended_at)
+    if words:
+        query = query.add_columns(case((c.read_at.is_not(None), c.body)).label("body") if incoming else c.body)
+    debts = {}
     for row in conn.execute(query):
         reason = None
         if incoming:
@@ -219,10 +233,18 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if reason:
             item["reason"] = reason
         if not incoming and notice:
-            owed.append((row.id, row.reason, row.ended_at))
-        if row.body:
-            item["text"] = next((line.strip()[:80] for line in row.body.splitlines() if line.strip()), "")
+            debts[row.number] = (row.id, row.reason, row.ended_at)
         result["items"].append(item)
+    _newest(result, result["items"])
+    shown = {i["number"]: i for i in result["items"] if i.get("letter") and i["state"] not in ("unread", "blocked")}
+    owed.extend(debts[n] for n in shown if n in debts)
+    if shown:
+        bodies = select(numbers.c.number, c.body).join_from(numbers, letters, c.id == numbers.c.row_id)
+        if incoming:
+            bodies = bodies.where(c.read_at.is_not(None))
+        for n, body in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
+            if body:
+                shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
     return _ordered(result)
 
 
@@ -285,9 +307,9 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     return _ordered(result)
 
 
-def withdraw(conn, bot, number):
+def withdraw(conn, bot, number, *, address=None):
     o = outbox.c
-    owned = _source(bot, False, number=number)
+    owned = _source(bot, False, address=address, number=number)
     row = conn.execute(owned.add_columns(o.state, o.reason, o.attempted_at)).first()
     if not row:
         return None

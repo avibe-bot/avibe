@@ -15,6 +15,7 @@ from storage.delivery_states import policy_for
 from storage.message_deliveries import _utc_instant
 
 READ_BUDGET = 16 * 1024
+LIST_LIMIT = 50
 _MONTH = timedelta(days=30)
 _WEEK = timedelta(days=7)
 
@@ -213,7 +214,7 @@ _Candidate = namedtuple('Candidate', '''number run_id sender_session_id held_sta
     start_attempt_id current_attempt_id start_receipt_outcome content''')
 
 
-def _page(conn, query, match, *, summary=False, limit=50):
+def _page(conn, query, match, *, summary=False, limit=LIST_LIMIT):
     # Filter before LIMIT, including native attempt evidence and Python's Unicode casefold.
     # Materialize only keys; newest = highest admission number, not a client's clock.
     sql, params = query
@@ -246,7 +247,7 @@ def _selected(conn, sid, incoming, keys, now):
                          number=json.dumps(list(keys)), body=not incoming)
 
 
-def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int) -> tuple[dict, int]:
+def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int, rank_senders=False) -> tuple[dict, int]:
     """Lists cost no body bytes; only reading consumes the shared budget."""
     words = (q or '').casefold().split()
     search = incoming and bool(words)
@@ -285,6 +286,8 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now, budget: int) -> 
         if summary:
             count, since = keys[row.number]
             items.append(dict(address=name, count=count, since=since))
+            if rank_senders:  # Only for merging pages; not part of the summary wire format.
+                items[-1]['number'] = row.number
             continue
         content = content_of(row)
         state = _state(row, now, incoming=incoming)
