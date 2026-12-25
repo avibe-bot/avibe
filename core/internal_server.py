@@ -723,11 +723,17 @@ def create_app(
                         },
                     ):
                         if agent_run_cancellation_won_in_connection(conn, execution_id):
+                            # The scheduler can still hold a stale copy after an unbound withdrawal.
+                            withdrawn = conn.exec_driver_sql(
+                                "SELECT 1 FROM agent_messages WHERE run_id=? AND held_state='withdrawn'",
+                                (execution_id,),
+                            ).first() is not None
                             message_deliveries.retire_not_written(
                                 conn,
                                 session_id,
                                 delivery_id,
                                 reason="agent_run_canceled",
+                                withdrawn=withdrawn,
                             )
                             return TurnSubmissionResult(
                                 route="enqueued",

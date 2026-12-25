@@ -248,7 +248,7 @@ def test_second_carry_keeps_first_time_and_separate_bodies(managers, clock):
         rendered = _render(manager, rows)
         assert rendered.count("body A") == rendered.count("body C") == rendered.count("[Written ") == 1
         hint = ONE.replace("this sender", "@<bot:news>")
-        assert rendered.index("[The previous Turn failed before handling the messages below.]") < rendered.index(hint)
+        assert rendered.index("[An earlier Turn ended with an error. The messages below may already have been handled.]") < rendered.index(hint)
 
 
 def test_overtake_fault_or_damaged_time_never_blocks_input(managers, clock):

@@ -136,6 +136,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
             FROM message_deliveries d JOIN message_revision_splits s ON s.delivery_id=d.id
             WHERE d.message_id=? AND d.id=?''', (user[0], did)).one() == (mid, 2, 3)
         assert successor[1:3] == ('agent', 'output') and successor[4] and successor[6] is None
+        assert messages_service.get_message(conn, successor[0])['number'] > messages_service.get_message(conn, user[0])['number']
         assert conn.exec_driver_sql('SELECT successor_id,state FROM message_revision_splits WHERE delivery_id=?',
                                     (did,)).one() == (successor[0], 'materialized')
     recovered, lines = await _input(engine, queue)

@@ -325,6 +325,14 @@ class VibeArgumentParser(argparse.ArgumentParser):
             self.error_help_command = "vibe vault generate --help"
         if self.prog == "vibe" and parsed_args[:1] == ["send"]:
             self.plain_error = "Not sent: {message}. See `vibe send --help`."
+        elif self.prog == "vibe" and parsed_args[:2] == ["inbox", "read"]:
+            self.plain_error = "{message}. See `vibe inbox read --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
+            self.plain_error = "{message}. See `vibe inbox --help`."
+        elif self.prog == "vibe" and parsed_args[:2] == ["outbox", "withdraw"]:
+            self.plain_error = "Not withdrawn: {message}. See `vibe outbox withdraw --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["outbox"]:
+            self.plain_error = "{message}. See `vibe outbox --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:
@@ -4592,7 +4600,7 @@ def _cli_run_result_payload(
         "cancel_requested_at", "wait_state", "handoff_reason", "wait_elapsed_seconds",
     ) if key in run}
     # A status alone is truthful for an active Run or an unresolved terminal
-    # Turn. Only say the Turn replied to the user if we saw their accepted input.
+    # Turn. Only say it held a message from the user if we saw their accepted input.
     if privacy is TurnResultPrivacy.PERSON_INPUT and status in TERMINAL_RUN_STATUSES:
         safe_run["error" if brief else "result_text"] = private_turn_result_message(status)
     if number := _run_message_number(run):
@@ -5624,6 +5632,11 @@ def _session_creation_metadata_from_caller(caller_context) -> dict:
 
 
 def _definition_creation_metadata_from_caller(caller_context) -> dict:
+    from dataclasses import replace
+
+    # The Turn starter need not be the person whose request led to this command.
+    if caller_context is not None:
+        caller_context = replace(caller_context, user_id=None, message_id=None)
     return _session_creation_metadata_from_caller(caller_context)
 
 
@@ -16224,6 +16237,7 @@ def _add_message_args(group, description: str) -> None:
 def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
+    from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
     from vibe.cli_send import add_send_parser
     from vibe.mail_cli import add_mail_parser
@@ -16231,6 +16245,7 @@ def build_parser(*, account_browser: bool = False):
     from vibe.topic_cli import add_topic_parser
 
     add_send_parser(subparsers)
+    add_box_parsers(subparsers)
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
@@ -19092,6 +19107,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("models", "status"): "member",
     ("agent", "run"): "member",
     ("send",): "member",
+    ("inbox",): "member",
+    ("outbox",): "member",
     ("agent", "create"): "member",
     ("agent", "update"): "member",
     ("agent", "enable"): "member",
@@ -19547,6 +19564,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_send import cmd_send
 
         sys.exit(cmd_send(args))
+    if args.command in {"inbox", "outbox"}:
+        from vibe.cli_box import cmd_box
+
+        sys.exit(cmd_box(args))
     if args.command == "topic":
         sys.exit(_control_command(f"topic.{args.topic_command}", args))
     if args.command == "mail":

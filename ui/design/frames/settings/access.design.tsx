@@ -63,7 +63,7 @@ const projectFixtures = settingsFixtures({
         project_id: 'proj_site',
         organization_id: null,
         display_name: 'Website',
-        access: { mode: 'restricted', revision: 1, bindings: [] },
+        access: { mode: 'restricted', revision: 1, bindings: [{ principal_kind: 'email', principal_value: 'marc@acme.dev', access_role: 'viewer' }] },
         sync: { status: 'in_sync', desired_access_revision: 1, applied_access_revision: 1, last_synced_at: null },
       }],
     },
