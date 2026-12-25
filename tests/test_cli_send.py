@@ -40,7 +40,7 @@ def invoke(monkeypatch, capsys):
 def test_stdin_materialized_with_only_send_fields(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"id": "other", "number": 50415}})
-    assert run("product/50414", "--when", "next", "--no-reply") == (0, "Sent to product as 50415, answering 50414.\n")
+    assert run("product/50414", "--when", "next", "--no-reply") == (0, "Sent as product/50415, answering 50414.\n")
     submit.assert_called_once()
     request = submit.call_args.args[0]
     assert request["operation"] == "message.send"
@@ -52,7 +52,7 @@ def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
     path = tmp_path / "brief"
     path.write_text("  café\n", encoding="utf-8")
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
-    assert run("product", "--text-file", str(path)) == (0, "Sent to product as 50415.\n")
+    assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
 
@@ -61,7 +61,7 @@ def test_dash_reads_stdin_as_utf8_verbatim(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
     raw = io.TextIOWrapper(io.BytesIO("  café\n".encode("utf-8")), encoding="ascii")
-    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent to product as 50415.\n")
+    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
 
@@ -244,7 +244,7 @@ def test_send_push_prints_waiting_snapshot_when_present(invoke):
     submit.return_value = result({"ok": True, "run": {"number": 50416}, "waiting": [{"number": 50415, "at": t1}]})
     assert run("product", "--when", "next") == (
         0,
-        f"Sent to product as 50416.\nStill waiting there: 50415 ({_hhmm(t1)}). Take one back: vibe outbox withdraw NUMBER\n",
+        f"Sent as product/50416.\nStill waiting there: 50415 ({_hhmm(t1)}). Take one back: vibe outbox withdraw NUMBER\n",
     )
     submit.assert_called_once()
 
@@ -542,8 +542,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     captured.append(("help", capsys.readouterr().out.rstrip("\n")))
 
     expected = dict(captured)
-    assert expected["sent"] == "Sent to product as 50415."
-    assert expected["answering"] == "Sent to product as 50415, answering 50414."
+    assert expected["sent"] == "Sent as product/50415."
+    assert expected["answering"] == "Sent as product/50415, answering 50414."
     assert expected["unknown_with_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. The Bots are main, money, product, woodpecker; a Session goes by its id.'
     assert expected["unknown_no_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. A Session goes by its id.'
     assert expected["archived"] == "Not sent: sesr3l8q5w2n7 is archived."

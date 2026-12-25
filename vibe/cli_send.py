@@ -24,6 +24,14 @@ example:
 """
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
+#: Single shared confirmation echo for every ``vibe send`` (Session and partner room alike).
+SENT_ECHO = "Sent as {address}/{number}{answering}."
+
+
+def format_sent_echo(address: str, number: int, *, answers: int | None = None) -> str:
+    """Format the ``vibe send`` confirmation line (with optional answered message number)."""
+    answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
+    return SENT_ECHO.format(address=str(address or "").strip(), number=number, answering=answering)
 
 
 def add_send_parser(subparsers: Any) -> None:
@@ -162,7 +170,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         return _uncertain(later=later)
     answering = f", answering {address.answers}" if address.answers is not None else ""
     print(f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
-          if later else f"Sent to {address.name} as {number}{answering}.")
+          if later else format_sent_echo(address.name, number, answers=address.answers))
     if line := _waiting_line(payload.get("waiting")):
         print(line)
     return 0

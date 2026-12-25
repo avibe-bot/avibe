@@ -1203,7 +1203,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   answering an unread message).
 - `--no-reply` marks informational messages: no answer and no read receipt are
   wanted.
-- On success, stdout prints `Sent to product as 50415.` (or `Kept for product
+- On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If older messages from your Session are still waiting
   at that receiver, a second line lists them and points to

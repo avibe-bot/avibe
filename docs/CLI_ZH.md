@@ -806,7 +806,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   Turn 之后；`--when later` 暂存消息直到对方读取收件箱，不唤醒对方（需要在 Agent Session
   内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
 - `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
-- 成功时标准输出打印 `Sent to product as 50415.`（`--when later` 为
+- 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
   `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出它们并
   提示 `vibe outbox withdraw NUMBER`。拒绝（`Not sent: ...`）与结果不明确
