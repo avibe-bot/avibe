@@ -45,9 +45,9 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
 
   const [activeSheet, setActiveSheet] = useState<ActiveSheet | null>(null);
   const [reopening, setReopening] = useState(false);
-  const [reopenError, setReopenError] = useState<{ message: string; uncertain: boolean } | null>(null);
+  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string } | null>(null);
   const [restoringName, setRestoringName] = useState<string | null>(null);
-  const [restoreError, setRestoreError] = useState<{ message: string; uncertain: boolean } | null>(null);
+  const [restoreError, setRestoreError] = useState<{ message: string; fallback?: string } | null>(null);
 
   const addressNodeRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const headingRef = useRef<HTMLDivElement | null>(null);
@@ -123,10 +123,16 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     [copyFeedback, isMobile],
   );
 
-  const visibleReopenError =
-    reopenError && (!reopenError.uncertain || mailbox.uncertainPending) ? reopenError.message : null;
-  const visibleRestoreError =
-    restoreError && (!restoreError.uncertain || mailbox.uncertainPending) ? restoreError.message : null;
+  const visibleReopenError = reopenError
+    ? reopenError.fallback && !mailbox.uncertainPending
+      ? reopenError.fallback
+      : reopenError.message
+    : null;
+  const visibleRestoreError = restoreError
+    ? restoreError.fallback && !mailbox.uncertainPending
+      ? restoreError.fallback
+      : restoreError.message
+    : null;
 
   const handleReopen = useCallback(async () => {
     if (reopening) return;
@@ -138,22 +144,25 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     if (result.ok) {
       focusSectionHeading();
     } else if (result.timedOut) {
-      setReopenError({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+      setReopenError({
+        message: t('contacts.mailFriends.refusal.timedOut'),
+        fallback: t('letters.mailbox.closed.reopenFailed'),
+      });
     } else if (
       result.refusal.error === 'changed' ||
       (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
     ) {
-      setReopenError({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+      setReopenError({ message: t('contacts.mailFriends.refusal.changed') });
     } else if (result.refusal.error === 'allow') {
-      setReopenError({ message: t('letters.mailbox.open.allowKeychain'), uncertain: false });
+      setReopenError({ message: t('letters.mailbox.open.allowKeychain') });
     } else if (result.refusal.error === 'not_paired') {
-      setReopenError({ message: t('letters.mailbox.open.unpaired'), uncertain: false });
+      setReopenError({ message: t('letters.mailbox.open.unpaired') });
     } else if (result.refusal.error === 'pair_again') {
-      setReopenError({ message: t('letters.mailbox.open.pairAgain'), uncertain: false });
+      setReopenError({ message: t('letters.mailbox.open.pairAgain') });
     } else if (result.refusal.error === 'not_offered') {
-      setReopenError({ message: t('letters.mailbox.open.notOffered'), uncertain: false });
+      setReopenError({ message: t('letters.mailbox.open.notOffered') });
     } else {
-      setReopenError({ message: t('letters.mailbox.closed.reopenFailed'), uncertain: false });
+      setReopenError({ message: t('letters.mailbox.closed.reopenFailed') });
     }
   }, [bot, focusSectionHeading, mailbox, mountedRef, reopening, t]);
 
@@ -168,14 +177,17 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       if (result.ok) {
         focusSectionHeading();
       } else if (result.timedOut) {
-        setRestoreError({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+        setRestoreError({
+          message: t('contacts.mailFriends.refusal.timedOut'),
+          fallback: t('letters.mailbox.card.restoreFailed'),
+        });
       } else if (
         result.refusal.error === 'changed' ||
         (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
       ) {
-        setRestoreError({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+        setRestoreError({ message: t('contacts.mailFriends.refusal.changed') });
       } else {
-        setRestoreError({ message: t('letters.mailbox.card.restoreFailed'), uncertain: false });
+        setRestoreError({ message: t('letters.mailbox.card.restoreFailed') });
       }
     },
     [bot, focusSectionHeading, mailbox, mountedRef, restoringName, t],

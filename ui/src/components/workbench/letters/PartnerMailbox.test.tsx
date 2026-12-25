@@ -1487,9 +1487,26 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
-    // AddNameSheet: apply on server + 502 + hold GET -> shows uncertain -> release GET -> AddNameSheet closes automatically!
+    // AddNameSheet (Codex P2): editing the note while a post-502 read is pending invalidates auto-close
+    // so the newly edited note is NOT silently discarded when GET confirms the name!
     fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
-    const addDlg = await screen.findByRole('dialog');
+    let addDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(addDlg).getByLabelText('名字'), { target: { value: 'support' } });
+    hSwitch.setHoldGets(true);
+    const addNoteEditRead = hSwitch.waitNextGet();
+    hSwitch.arm502AfterApply();
+    fireEvent.click(within(addDlg).getByRole('button', { name: '加上' }));
+    await addNoteEditRead;
+    fireEvent.change(within(addDlg).getByLabelText('备注（可以不写）'), { target: { value: 'Unsaved draft' } });
+    await hSwitch.releaseAllGets();
+    expect(within(addDlg).getByDisplayValue('Unsaved draft')).toBeTruthy();
+    fireEvent.click(within(addDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('support@studio');
+
+    // AddNameSheet (SHOULD 3): apply on server + 502 + hold GET (no further edit) -> shows uncertain -> release GET -> closes automatically!
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    addDlg = await screen.findByRole('dialog');
     fireEvent.change(within(addDlg).getByLabelText('名字'), { target: { value: 'press' } });
     hSwitch.setHoldGets(true);
     const addReadEntered = hSwitch.waitNextGet();
@@ -1579,7 +1596,8 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const openDlg = await screen.findByRole('dialog');
     fireEvent.change(within(openDlg).getByLabelText('它的名字'), { target: { value: 'helper' } });
 
-    // SHOULD 3: 502 without apply -> shows uncertain while read is held -> read answers unchanged -> sentence clears!
+    // SHOULD 3 + reader follow-up: 502 without apply -> shows uncertain while read is held ->
+    // read answers confirming it is still undone -> swaps to action's own 「没有开通，再试一次。」!
     hOpen.setHoldGets(true);
     const noApplyRead = hOpen.waitNextGet();
     hOpen.arm502NoApply();
@@ -1589,7 +1607,9 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
       expect(within(openDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
     );
     await hOpen.releaseAllGets();
-    await waitFor(() => expect(within(openDlg).queryByRole('alert')).toBeNull());
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('没有开通，再试一次。'),
+    );
 
     // MUST 1: 502 AFTER apply -> read held -> second press -> 「这条记录刚刚变了。」 (NOT 「没有开通…」) -> release read -> closes sheet!
     hOpen.setHoldGets(true);

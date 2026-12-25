@@ -229,7 +229,7 @@ function OpenMailboxSheetBody({
     validateMailboxName(name, snapshot, bot) ?? (!selfChanged && isNameRefusal(effective) ? effective : null);
   const errorText =
     refusalRec?.timedOut
-      ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : null)
+      ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : t('letters.mailbox.open.failed'))
       : selfChanged
         ? t('contacts.mailFriends.refusal.changed')
         : effective?.error === 'allow'
@@ -363,10 +363,14 @@ function CloseMailboxSheetBody({
   const listId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [errorState, setErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
+  const [errorState, setErrorState] = useState<{ message: string; fallback?: string } | null>(null);
   const mountedRef = useMountedRef();
 
-  const errorText = errorState && (!errorState.uncertain || uncertainPending) ? errorState.message : null;
+  const errorText = errorState
+    ? errorState.fallback && !uncertainPending
+      ? errorState.fallback
+      : errorState.message
+    : null;
 
   const handleClose = async () => {
     if (submitting) return;
@@ -384,11 +388,14 @@ function CloseMailboxSheetBody({
     if (!mountedRef.current) return;
     setSubmitting(false);
     if (result.timedOut) {
-      setErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+      setErrorState({
+        message: t('contacts.mailFriends.refusal.timedOut'),
+        fallback: t('letters.mailbox.close.failed'),
+      });
     } else if (result.refusal.error === 'changed') {
-      setErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+      setErrorState({ message: t('contacts.mailFriends.refusal.changed') });
     } else {
-      setErrorState({ message: t('letters.mailbox.close.failed'), uncertain: false });
+      setErrorState({ message: t('letters.mailbox.close.failed') });
     }
   };
 
@@ -467,7 +474,7 @@ function AddNameSheetBody({
   const activeNameRefusal =
     validateMailboxName(name, snapshot, bot) ?? (!selfChanged && isNameRefusal(serverRefusal) ? serverRefusal : null);
   const submitErrorText = serverError?.timedOut
-    ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : null)
+    ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : t('letters.mailbox.addName.failed'))
     : selfChanged
       ? t('contacts.mailFriends.refusal.changed')
       : serverRefusal && !isNameRefusal(serverRefusal)
@@ -514,7 +521,7 @@ function AddNameSheetBody({
             <Input
               id={noteInputId}
               value={note}
-              onChange={(e) => { setNote(e.target.value); if (submitErrorText) setServerError(null); }}
+              onChange={(e) => { setNote(e.target.value); setSubmittedName(null); if (submitErrorText) setServerError(null); }}
               onKeyDown={preventComposingEnter}
               placeholder={t('letters.mailbox.addName.notePlaceholder')}
               maxLength={MAILBOX_NOTE_MAX_LENGTH}
@@ -575,10 +582,10 @@ function NameDetailSheetBody({
   const [savingNote, setSavingNote] = useState(false);
   const [savingWritesFrom, setSavingWritesFrom] = useState(false);
   const [writesFromHint, setWritesFromHint] = useState<string | null>(null);
-  const [changeErrorState, setChangeErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
+  const [changeErrorState, setChangeErrorState] = useState<{ message: string; fallback?: string } | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [deleteErrorState, setDeleteErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
+  const [deleteErrorState, setDeleteErrorState] = useState<{ message: string; fallback?: string } | null>(null);
 
   const [prevWritesFrom, setPrevWritesFrom] = useState(item.writes_from);
   if (prevWritesFrom !== item.writes_from) {
@@ -592,10 +599,16 @@ function NameDetailSheetBody({
     if (changeErrorState !== null) setChangeErrorState(null);
   }
 
-  const changeError =
-    changeErrorState && (!changeErrorState.uncertain || uncertainPending) ? changeErrorState.message : null;
-  const deleteError =
-    deleteErrorState && (!deleteErrorState.uncertain || uncertainPending) ? deleteErrorState.message : null;
+  const changeError = changeErrorState
+    ? changeErrorState.fallback && !uncertainPending
+      ? changeErrorState.fallback
+      : changeErrorState.message
+    : null;
+  const deleteError = deleteErrorState
+    ? deleteErrorState.fallback && !uncertainPending
+      ? deleteErrorState.fallback
+      : deleteErrorState.message
+    : null;
 
   useEffect(() => {
     if (!confirmDeleteOpen) return;
@@ -628,7 +641,10 @@ function NameDetailSheetBody({
         setSubmittedNote(null);
       } else {
         setSubmittedNote({ value: trimmed, item: itemRef.current });
-        setChangeErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+        setChangeErrorState({
+          message: t('contacts.mailFriends.refusal.timedOut'),
+          fallback: t('letters.mailbox.nameDetail.changeFailed'),
+        });
       }
     } else if (result.refusal.error === 'changed') {
       if (itemRef.current !== targetItem && itemRef.current.note === trimmed) {
@@ -636,10 +652,10 @@ function NameDetailSheetBody({
         setSubmittedNote(null);
       } else {
         setSubmittedNote({ value: trimmed, item: itemRef.current });
-        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed') });
       }
     } else {
-      setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed'), uncertain: false });
+      setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed') });
     }
   };
 
@@ -654,13 +670,16 @@ function NameDetailSheetBody({
     setSavingWritesFrom(false);
     if (!result.ok) {
       if (result.timedOut) {
-        setChangeErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+        setChangeErrorState({
+          message: t('contacts.mailFriends.refusal.timedOut'),
+          fallback: t('letters.mailbox.nameDetail.changeFailed'),
+        });
       } else if (result.refusal.error === 'changed') {
-        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed') });
       } else if (result.refusal.error === 'last_name') {
         setWritesFromHint(writesGuard());
       } else {
-        setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed'), uncertain: false });
+        setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed') });
       }
     }
   };
@@ -681,15 +700,18 @@ function NameDetailSheetBody({
     if (!mountedRef.current) return;
     setDeleting(false);
     if (result.timedOut) {
-      setDeleteErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+      setDeleteErrorState({
+        message: t('contacts.mailFriends.refusal.timedOut'),
+        fallback: t('letters.mailbox.nameDetail.deleteFailed'),
+      });
     } else if (result.refusal.error === 'changed') {
-      setDeleteErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+      setDeleteErrorState({ message: t('contacts.mailFriends.refusal.changed') });
     } else if (result.refusal.error === 'writes_from') {
-      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'), uncertain: false });
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmMustSwitch') });
     } else if (result.refusal.error === 'last_name') {
-      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmLastName'), uncertain: false });
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmLastName') });
     } else {
-      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteFailed'), uncertain: false });
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteFailed') });
     }
   };
 
