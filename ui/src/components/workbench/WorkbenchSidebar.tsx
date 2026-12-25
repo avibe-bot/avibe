@@ -59,6 +59,7 @@ import { LazyNewProjectDialog } from './LazyNewProjectDialog';
 
 /** Start fetching the new-project dialog ahead of the press that opens it. */
 const preloadNewProjectDialog = () => { void LazyNewProjectDialog.preload().catch(() => {}); };
+import { ArchivedChatsRow } from './ArchivedChatsRow';
 const LazyProjectSettingsDialog = lazyPage(() =>
   import('./ProjectSettingsDialog').then((module) => module.ProjectSettingsDialog),
 );
@@ -1570,6 +1571,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
               )}
             </div>
           )}
+          {projectsOpen && <ArchivedChatsRow variant="sidebar" />}
         </div>
       </div>
       )}

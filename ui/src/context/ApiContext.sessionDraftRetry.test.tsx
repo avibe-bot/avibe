@@ -13,6 +13,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+import { setArchiveRestoreUiEnabledForTests } from '../components/workbench/sessionArchived';
 import { SessionDraftLocalCache } from '../lib/sessionDraftLocalCache';
 import { ApiProvider, useApi } from './ApiContext';
 
@@ -38,6 +39,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setArchiveRestoreUiEnabledForTests(null);
   cleanup();
   vi.useRealTimers();
   window.localStorage.clear();
@@ -292,9 +294,9 @@ describe('ApiProvider session draft reconnect', () => {
     });
   });
 
-  it('clears and announces an archived session reported by a raw request path', () => {
+  it('clears the cached draft as master does when ARCHIVE_RESTORE_UI_ENABLED is false', () => {
     render(<ApiProvider><CaptureApi /></ApiProvider>);
-    capturedApi!.cacheSessionDraft('session-a', 'must be reclaimed');
+    capturedApi!.cacheSessionDraft('session-a', 'dropped while held back');
     const archived = vi.fn();
     capturedApi!.onSessionArchived(archived);
 
@@ -303,5 +305,108 @@ describe('ApiProvider session draft reconnect', () => {
     expect(archived).toHaveBeenCalledWith('session-a');
     expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toBeNull();
     expect(capturedApi!.getCachedSessionDraft('session-a')).toBeNull();
+  });
+
+  it('preserves unsent draft text locally (rebased to null) when ARCHIVE_RESTORE_UI_ENABLED is true', () => {
+    setArchiveRestoreUiEnabledForTests(true);
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    capturedApi!.cacheSessionDraft('session-a', 'kept across archive');
+    const archived = vi.fn();
+    capturedApi!.onSessionArchived(archived);
+
+    act(() => capturedApi!.convergeSessionArchived('session-a'));
+
+    expect(archived).toHaveBeenCalledWith('session-a');
+    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toMatchObject({
+      text: 'kept across archive',
+      serverUpdatedAt: null,
+      dirty: true,
+    });
+    expect(capturedApi!.getCachedSessionDraft('session-a')).toBe('kept across archive');
+  });
+
+  it('Finding A: keeps unsent local draft dirty when PUT /draft on an archived chat answers 200 with blank draft through retryAll', async () => {
+    setArchiveRestoreUiEnabledForTests(true);
+    const cache = new SessionDraftLocalCache(window.localStorage);
+    cache.writeDirty('session-arch', 'unsent words across archive', null);
+
+    // First sync (while archived): server answers 200 { ok: true, draft: { text: '', updated_at: null } }.
+    // Second sync (after Bring back): server accepts and returns the saved text.
+    apiFetch
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: '', updated_at: null } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: 'unsent words across archive', updated_at: 'rev-restored' } }),
+      );
+
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+
+    // Initial mount runs retryAll -> receives archived blank 200 -> MUST keep dirty local text!
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(cache.read('session-arch')).toMatchObject({
+      text: 'unsent words across archive',
+      dirty: true,
+    });
+    expect(capturedApi!.getCachedSessionDraft('session-arch')).toBe('unsent words across archive');
+
+    // After Bring back, next online retryAll syncs the kept words cleanly.
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(cache.read('session-arch')).toMatchObject({
+        text: 'unsent words across archive',
+        dirty: false,
+        serverUpdatedAt: 'rev-restored',
+      }),
+    );
+  });
+
+  it('Item 5: keeps unsent partner-topic draft dirty when PUT /draft answers 200 with a different non-blank server draft', async () => {
+    setArchiveRestoreUiEnabledForTests(true);
+    const cache = new SessionDraftLocalCache(window.localStorage);
+    cache.writeDirty('top1234567890', 'first half and second half', null);
+
+    // Archiving a partner topic leaves its old server draft intact: PUT /draft
+    // answers 200 with the old non-blank text ('first half'), not what we sent.
+    apiFetch
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: 'first half', updated_at: 'rev-old' } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: 'first half and second half', updated_at: 'rev-2' } }),
+      );
+
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+
+    // Initial mount runs retryAll -> receives mismatched non-blank 200 -> MUST keep full local text dirty!
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(cache.read('top1234567890')).toMatchObject({
+      text: 'first half and second half',
+      dirty: true,
+    });
+    expect(capturedApi!.getCachedSessionDraft('top1234567890')).toBe('first half and second half');
+
+    // After Bring back, retryAll receives matching text -> cleanly synced!
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(cache.read('top1234567890')).toMatchObject({
+        text: 'first half and second half',
+        dirty: false,
+        serverUpdatedAt: 'rev-2',
+      }),
+    );
   });
 });

@@ -684,7 +684,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -2417,7 +2417,7 @@
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
-      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchived": "This topic is archived.",
       "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
       "sessionFork": {
         "agentUnavailable": {

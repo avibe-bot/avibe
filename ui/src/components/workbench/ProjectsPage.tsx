@@ -58,6 +58,7 @@ import { SessionActionMenuContent, SessionActionsTrigger } from './sessionAction
 import { useSessionActions } from './useSessionActions';
 import { SessionPinIndicator } from './SessionPinIndicator';
 import { SESSION_STATUS_DOT_MOTION_CLASS } from './sessionRowLayout';
+import { ArchivedChatsRow } from './ArchivedChatsRow';
 import { SortableProjectList, type ProjectDragHandle } from './SortableProjectList';
 import { MobileProjectCardsSkeleton, MobileSessionRowsSkeleton, SkeletonHandoverRows } from './listSkeletons';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
@@ -839,6 +840,8 @@ const LegacyProjectsPage: React.FC = () => {
           </div>
         );
       })()}
+
+      <ArchivedChatsRow variant="phone" onOpen={captureListForChatReturn} />
 
       {showNewProject && canCreateProject && (
         <NewProjectDialog

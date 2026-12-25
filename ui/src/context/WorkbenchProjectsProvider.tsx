@@ -210,6 +210,7 @@ function removeSessionRow(
 // why an event that fires on agent output can drive a reconcile at all.
 const REORDER_ACTIVITY_EVENTS = new Set([
   'created',
+  'restored',
   'user_message',
   'show_event',
   'agent_activity',
@@ -1671,6 +1672,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         }
         const projectId =
           projectsRef.current?.find((project) => project.scope_id === data.scope_id)?.id ??
+          (typeof data.project_id === 'string' && data.project_id ? data.project_id : null) ??
           projectIdForSession(data.session_id);
         unscoped.onActivity(data);
         if (projectId) sessionProjectRef.current.set(data.session_id, projectId);
@@ -1729,7 +1731,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         }
         const loaded = sessionsRef.current[projectId]?.sessions?.length ?? 0;
         const minCount =
-          data.event === 'created' ? createdReconcileMinCount(!!data.restored, loaded) : 0;
+          data.event === 'created' || data.event === 'restored'
+            ? createdReconcileMinCount(data.event === 'restored' || !!data.restored, loaded)
+            : 0;
         void reconcileSessions(projectId, { minCount });
       },
       onSessionStatus: ({ session_id, agent_status }) => {
