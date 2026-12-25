@@ -10578,6 +10578,114 @@
       "partnerGone": "This Bot is no longer here. Go back and choose again."
     }
   },
+  "intelligence": {
+    "title": "Intelligence",
+    "add": "Add",
+    "sections": {
+      "partners": "Bots",
+      "quota": "Quota",
+      "balance": "Balance"
+    },
+    "subtitle": {
+      "viewerEmpty": "No Bots to talk to yet.",
+      "viewerUnread": "Cannot read Bots now.",
+      "viewerCount_one": "{{count}} Bot.",
+      "viewerCount_other": "{{count}} Bots.",
+      "noSourcesSingle": "No model source yet: {{name}} cannot answer now.",
+      "noSourcesAll": "No model source yet: your Bots cannot answer now.",
+      "unknown": "Cannot read model status now.",
+      "stopped_one": "{{name}} has no model available now.",
+      "stopped_other": "{{names}} have no model available now.",
+      "stoppedUntil_one": "{{name}} has no model available now, back at {{time}}.",
+      "stoppedUntil_other": "{{names}} have no model available now, back at {{time}}.",
+      "stoppedUntilDay_one": "{{name}} has no model available now, back {{time}}.",
+      "stoppedUntilDay_other": "{{names}} have no model available now, back {{time}}.",
+      "stoppedCause_one": "{{name}} has no model available now: {{cause}}.",
+      "stoppedCause_other": "{{names}} have no model available now: {{cause}}.",
+      "noModel_one": "{{name}} has no model yet.",
+      "noModel_other": "{{names}} have no model yet.",
+      "okSingle": "{{name}} has a model.",
+      "okAll_one": "All {{count}} Bot has a model.",
+      "okAll_other": "All {{count}} Bots have a model.",
+      "quotaEmptyOne": "The {{name}} subscription is used up.",
+      "quotaEmptyOneUntil": "The {{name}} subscription is used up, back at {{time}}.",
+      "quotaEmptyOneUntilDay": "The {{name}} subscription is used up, back {{time}}.",
+      "quotaEmptyMany": "{{count}} subscriptions are used up.",
+      "quotaEmptyManyUntil": "{{count}} subscriptions are used up, earliest back at {{time}}.",
+      "quotaEmptyManyUntilDay": "{{count}} subscriptions are used up, earliest back {{time}}.",
+      "quotaNamedAccount": "{{name}} ({{account}})",
+      "balanceLowRelay_one": "The relay's balance lasts about {{count}} more day.",
+      "balanceLowRelay_other": "The relay's balance lasts about {{count}} more days.",
+      "balanceLowDirect_one": "{{name}}'s balance lasts about {{count}} more day.",
+      "balanceLowDirect_other": "{{name}}'s balance lasts about {{count}} more days.",
+      "balanceTodayRelay": "The relay's balance runs out today.",
+      "balanceTodayDirect": "{{name}}'s balance runs out today."
+    },
+    "partner": {
+      "noModel": "No model yet",
+      "modelEffort": "{{model}} · {{effort}}",
+      "nowVia": "now via {{source}}",
+      "withVia": "{{base}} · now via {{source}}",
+      "stopped": "No model now",
+      "stoppedUntil": "No model now · back at {{time}}",
+      "stoppedUntilDay": "No model now · back {{time}}",
+      "stoppedCause": "No model now · {{cause}}",
+      "cause": {
+        "credentialExpiredNamed": "{{source}} needs sign-in",
+        "credentialExpired": "Sign-in required",
+        "balanceExhaustedNamed": "{{source}} is out of balance",
+        "balanceExhaustedRelay": "Relay balance is empty",
+        "balanceExhausted": "Out of balance",
+        "noModel": "No model selected",
+        "noSource": "No model source",
+        "hubDisabled": "Model gateway is off"
+      }
+    },
+    "quota": {
+      "usedUp": "Used up",
+      "leftPct": "{{pct}}% left",
+      "resets": "resets {{time}}",
+      "backAt": "back {{time}}",
+      "tomorrow": "tomorrow {{time}}",
+      "accountFallback": "Account {{index}}",
+      "reauthAged": "Sign-in expired · data from {{age}}",
+      "staleAged": "Cannot be read now · data from {{age}}",
+      "sectionUnread": "Cannot read quota now.",
+      "resetCards": "Reset cards ×{{count}}",
+      "window": {
+        "session": "5-hour",
+        "weekly": "Weekly",
+        "monthly": "Monthly",
+        "modelSession": "{{model}} 5-hour",
+        "modelWeekly": "{{model}} weekly",
+        "primary": "Primary",
+        "secondary": "Secondary"
+      }
+    },
+    "balance": {
+      "relay": "Relay",
+      "daysLeft_one": "about {{count}} day",
+      "daysLeft_other": "about {{count}} days",
+      "runsOutToday": "runs out today",
+      "staleFigure": "figure from {{age}}",
+      "sectionUnread": "Cannot read balance now."
+    },
+    "doors": {
+      "gateway": "Model gateway",
+      "modelCount_one": "{{count}} model",
+      "modelCount_other": "{{count}} models",
+      "sourceCount_one": "{{count}} source",
+      "sourceCount_other": "{{count}} sources",
+      "gatewayOk": "{{models}} · {{sources}} OK",
+      "gatewayFailing_one": "{{count}} source fails",
+      "gatewayFailing_other": "{{count}} sources fail",
+      "gatewayEmpty": "No source yet",
+      "gatewayUnread": "Cannot be read now",
+      "running": "Running",
+      "templates": "Agent templates",
+      "unread": "Cannot be read now"
+    }
+  },
   "letters": {
     "mailbox": {
       "sectionTitle": "Mailbox",
