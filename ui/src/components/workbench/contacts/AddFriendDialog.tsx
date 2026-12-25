@@ -272,7 +272,12 @@ export function AddFriendDialog({
   } else if (findState.status === 'email' && findState.query === trimmedAddress) {
     findLine = { text: t('contacts.mailFriends.add.findEmailUnsupported'), tone: 'plain' };
   } else if (currentFind?.result === 'found') {
-    if (currentFind.same_owner === true) {
+    if (currentFind.former) {
+      findLine = {
+        text: t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: currentFind.avibe }),
+        tone: 'plain',
+      };
+    } else if (currentFind.same_owner === true) {
       // Scene add-own: plain text (not green).
       findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
     } else {
@@ -425,7 +430,7 @@ export function AddFriendDialog({
               className="flex flex-col gap-2.5 rounded-xl border border-gold/40 bg-field px-3.5 py-3"
             >
               <p className="text-xs leading-relaxed text-gold-ink">
-                {t('contacts.mailFriends.add.confirmKeyChanged')}
+                {formatFriendsRefusal(refusal, t, { context: 'add' })}
               </p>
               <div className="flex items-center gap-2">
                 <Button

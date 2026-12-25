@@ -10985,6 +10985,7 @@
         "claimedName": "自称「{{name}}」",
         "wantsPartner": "想加{{partner}}",
         "sameOwnerClaim": "avibe.bot 说这是你的另一台。你刚才在那台上加的吗？不是就别点。",
+        "warningFormerAvibe": "这不是你以前认识的 {{avibe}}，是另一台现在用这个名字的 Avibe。",
         "warningOtherAvibe": "这不是你的好友 {{avibe}}，是另一台现在用这个名字的 Avibe。",
         "keyChangedOn": "它的钥匙和你以前认识的不一样了。先用别的办法问问它的主人。",
         "agree": "同意",

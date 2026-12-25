@@ -68,6 +68,13 @@ def _owner(conn, scope, label):
     return conn.scalar(select(addresses.c.instance_id).filter_by(**scope, label=label))
 
 
+def another(conn, scope, label, instance) -> bool:
+    """The name meant another Avibe when it was last a friend here, or asked to
+    be one. That memory outlives the friendship: a name can go to somebody else."""
+    known = _owner(conn, scope, label)
+    return known is not None and known != instance
+
+
 def display_peer(conn: Connection, binding: Binding, label: str, peer: Peer, friend) -> Peer:
     """A directory rename must not redirect another friend's address or alias."""
     if peer.label == friend.label:
@@ -230,6 +237,8 @@ class Friends:
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
         if not incoming and not confirmed and pin and pin.keys() != peer.keys():
             raise MailError("confirm", key_changed_on=now.date().isoformat())
+        if claim and not confirmed and another(conn, self.scope, peer.label, peer.instance_id):
+            raise MailError("confirm", other_avibe=peer.label)
         request = incoming["request"] if incoming else str(uuid4())
         peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
