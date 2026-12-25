@@ -386,6 +386,11 @@ def _parse_queue_timestamp(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _answers_elsewhere(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
+    """A Turn from before topics came on answers with its end, in the main chat. A topic's words wait for the next."""
+    return delivery["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(conn, str(turn["id"]))
+
+
 def _scheduled_provenance(row: dict[str, Any]) -> Optional[dict[str, Any]]:
     return delivery_store.scheduled_delivery_provenance(row)
 
@@ -3976,6 +3981,9 @@ class SessionTurnManager:
             raise RuntimeError("a durable Turn has no initial Delivery batch")
         first = self._hydrate_delivery_context(context, deliveries[0])
         payloads = [delivery_store.delivery_payload(row) for row in deliveries]
+        if topic_of(deliveries[0]):
+            # Before topics took the main chat's road, their words came in a chat app's envelope. They are a person's.
+            first, *payloads = ({**payload, "source": "user"} for payload in (first, *payloads))
         # One merged user input can own several independent witnesses. Supply
         # them before native dispatch; the accepted Message keeps the same order.
         from storage import revision_replies
@@ -4004,9 +4012,6 @@ class SessionTurnManager:
         harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
             first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
         )
-        if topic_of(deliveries[0]):
-            # Before topics took the main chat's road, their words came in a chat app's envelope. They are a person's.
-            harness_sources = []
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         room_input = None
@@ -5081,7 +5086,19 @@ class SessionTurnManager:
                             and identity is not None
                             and identity[0] == observed_id
                         )
-                        if same_active:
+                        if current is not None and _answers_elsewhere(conn, tx_delivery, current):
+                            waits = delivery_store.cas_delivery(
+                                conn,
+                                str(tx_delivery["id"]),
+                                expected_version=int(tx_delivery["version"]),
+                                expected_states=("reserved",),
+                                values={"priority": "p3", "state": "queued"},
+                                history_event={"kind": "admission", "turn_id": str(current["id"]), "outcome": "waits_for_next_turn"},
+                            )
+                            if waits is None:
+                                raise RuntimeError("Topic input lost after writer reservation")
+                            tx_delivery = waits
+                        elif same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
                             inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
@@ -5613,10 +5630,7 @@ class SessionTurnManager:
                             else:
                                 tx_claimed_rows = claimed["deliveries"]
                                 claimed_new_turn = True
-                        elif delivery_rows[0]["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(
-                            conn, str(current_turn["id"]),
-                        ):
-                            # This Turn answers with its end, in the main chat. A topic's words wait for the next.
+                        elif _answers_elsewhere(conn, delivery_rows[0], current_turn):
                             return (
                                 DeliveryResult(delivery_id, None, "refused", reason="ordering_fence"),
                                 [],

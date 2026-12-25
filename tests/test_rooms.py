@@ -5,6 +5,7 @@ partner's (``storage.rooms``). Tests that take ``here`` hold in both.
 """
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -268,30 +269,70 @@ def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(
     spec = context.platform_specific
     assert spec['speaks_by_send'] and spec['room_input'].address == sid
     assert not spec['bot_im_origins'] and row['dispatch_text'].endswith('See this')
+    # What the partner reads names the topic it can answer in, not a chat app's room.
+    from core.handlers.message_handler import MessageHandler
+    from core.session_turns import SOURCE_SCHEDULED
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, 'turn_old')
+    context = _context('avibe', PERSON, turn_id='turn_old', delivery_id=old['id'])
+    source, body = SessionTurnManager()._prepare_turn_dispatch(context, turn, [row])
+    facts = asyncio.run(MessageHandler.prepare_input_metadata(SimpleNamespace(_input_user_name=AsyncMock(return_value=None)), context, human=source != SOURCE_SCHEDULED))
+    read = facts.render(body, SimpleNamespace(include_time_info=False, include_user_info=False))
+    assert source != SOURCE_SCHEDULED and 'Harness' not in read and sid in read and read.endswith('See this')
 
 
-def test_send_now_leaves_a_topics_words_out_of_a_turn_that_ends_in_the_main_chat(talk):  # noqa: F811
+def test_the_partner_may_answer_words_from_before_topics_took_this_road(talk):  # noqa: F811
+    from core import topics
+    from storage import rooms
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        old = topics.admit_owner_input(conn, PERSON, sid, f'avibe::channel::{sid}', 'Files', topics.room_message_id(), 'See this')
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    start(engine, [old], 'turn_old')
+    with engine.connect() as conn:
+        assert rooms.topics_of_turn(conn, 'turn_old') == [sid]
+
+
+@pytest.mark.parametrize('door', ['send_now', 'recovered'])
+def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door):  # noqa: F811
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
 
     engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    if door == 'recovered':  # Its wake was lost, topics went off, and it comes back while a Turn runs that began meanwhile.
+        send(owner, sid, 'Private words')
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [main_delivery(engine)], 'turn_before')
     with run_update_event_transaction(engine) as conn:
         assert accept(conn, tid)
         topic_list_setting.update_settings(conn, {'enabled': True})
-    sid = create(owner, 'main')
-    send(owner, sid, 'Private words')
-    with run_update_event_transaction(engine) as conn:
-        row = store.get_delivery(conn, wakes[-1]['id'])
-        assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
-                                  values={'state': 'queued'})
+    if door == 'send_now':
+        send(owner, sid, 'Private words')
     manager = SessionTurnManager(_Controller(), build_context=_context)
     manager._engine = engine
     manager._active_identity = lambda *_: (tid, 'native')
-    result = asyncio.run(manager.send_now(PERSON, expected_delivery_id=row['id']))
-    assert (result['ok'], result['code']) == (False, 'ordering_fence')
+    manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        if door == 'send_now':
+            assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                      values={'state': 'queued'})
+    if door == 'send_now':
+        result = asyncio.run(manager.send_now(PERSON, expected_delivery_id=row['id']))
+        assert (result['ok'], result['code']) == (False, 'ordering_fence')
+    else:
+        result = asyncio.run(manager.deliver(manager._request_from_delivery(row), context=_context()))
+        assert (result.state, result.turn_id) == ('queued', None)
     assert waiting(owner, sid) == [row['id'].removeprefix('topic:')]
+    # They open the next one.
+    assert asyncio.run(manager.terminalize_turn(tid))
+    with engine.connect() as conn:
+        after = store.get_delivery(conn, row['id'])
+    assert after['turn_id'] not in (None, tid)
 
 
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
@@ -581,6 +622,97 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
     answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
     assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}
+
+
+@pytest.mark.asyncio
+async def test_a_return_tells_the_topics_that_have_words_after_the_point(talk, monkeypatch, published):  # noqa: F811
+    from core.handlers import restore_points as handler
+    from storage import restore_points
+
+    engine, owner, wakes = talk
+    spoken, quiet = create(owner, 'main'), create(owner, 'main')
+    send(owner, quiet, 'Before the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_before'), text='ok')
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+        at = conn.exec_driver_sql('SELECT created_at FROM restore_points WHERE id=?', (point,)).scalar()
+    send(owner, spoken, 'After the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_after'), text='ok')
+
+    async def fenced(manager, adapter, sid, operation, **_):
+        return operation()
+
+    monkeypatch.setattr(handler, '_fenced', fenced)
+    manager = SimpleNamespace(_sqlite_engine=lambda: engine, controller=None)
+
+    def lines(sid):
+        return [row for row in page(owner, sid)['messages'] if row['metadata'].get('event') == 'context_returned']
+
+    def asked(pid):
+        with engine.connect() as conn:
+            read = handler._read(conn, PERSON, pid, None)
+        return read['messages_removed'], read['topics_forgotten']
+
+    async def back_to(pid, **settings):
+        return await handler._return_to_point(manager, PERSON, pid, **settings)
+
+    def save():
+        with engine.begin() as conn:
+            return restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+
+    # Nothing leaves the main chat, where nothing was said. One topic has words after the point.
+    assert asked(point) == (0, 1)
+    with engine.connect() as conn:
+        inbox = messages_service.list_inbox_sessions(conn, topics=True)['sessions']
+    result = await back_to(point, save_present=True, language='zh')
+    assert 'topic_events' not in result
+    line, = lines(spoken)
+    assert line['metadata']['point_at'] == at and '的存档点，这之后在这里聊的，它不记得了。' in line['text']
+    assert [row['id'] for kind, row in published if kind == 'message.new' and row['type'] == 'notify'] == [line['id']]
+    assert not lines(quiet) and not lines(PERSON)
+    assert shown(owner, spoken)[0] == ('user', 'After the point')
+    with engine.connect() as conn:  # The line is no word of the partner: the Inbox stays as it was.
+        assert messages_service.list_inbox_sessions(conn, topics=True)['sessions'] == inbox
+    await back_to(point, save_present=False)
+    assert len(lines(spoken)) == 1  # Said once, however often he goes back.
+
+    # A line goes when the partner remembers again, and comes back with a memory that lacks the words.
+    send(owner, spoken, 'After the return')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_then'), text='ok')
+    [forgot] = lines(spoken)
+    with engine.begin() as conn:  # A line from before it had an id of its own kind is found as well.
+        conn.exec_driver_sql("UPDATE messages SET id=? WHERE id=?", ('msg_older_line', forgot['id']))
+    forgot['id'] = 'msg_older_line'
+    later = save()
+    published.clear()
+    await back_to(result['saved_point_id'], save_present=False)
+    [now] = lines(spoken)
+    assert now['id'] != forgot['id'] and now['metadata']['point_at'] > at
+    assert [(kind, row['id'], row.get('removed')) for kind, row in published if row.get('type') == 'notify'] == [
+        ('message.updated', forgot['id'], True), ('message.new', now['id'], None)]
+    await back_to(later, save_present=False)
+    assert [row['id'] for row in lines(spoken)] == [forgot['id']]
+    assert not lines(quiet) and not lines(PERSON)
+
+
+@pytest.mark.asyncio
+async def test_a_return_bears_a_message_taken_back_in_an_earlier_version(talk):  # noqa: F811
+    from core.handlers import restore_points as handler
+    from storage import context_return, restore_points
+
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+    send(owner, sid, 'After the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_after'), text='ok')
+    with engine.begin() as conn:
+        gone = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user', message_type='user', text='Gone')
+        conn.exec_driver_sql("UPDATE messages SET type='topic_removed' WHERE id=?", (gone['id'],))
+    context_return.switch(engine, PERSON, point, save_present=False)
+    assert [row['metadata'].get('event') for row in page(owner, sid)['messages']] == [None, 'context_returned']
 
 
 @pytest.mark.asyncio

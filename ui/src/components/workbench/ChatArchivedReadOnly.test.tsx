@@ -178,8 +178,8 @@ describe('read-only transcript withdraws session writes', () => {
       quote: true,
       askInNew: false,
     });
-    // A Bot's conversation is never forked from the Web (docs/plans/bots.md D5).
-    expect(transcriptSelectionActions(session({ id: 'ses_cso' }), false)).toEqual({ quote: true, askInNew: false });
+    // With a partner a new topic begins instead of a fork, so it needs no bound native.
+    expect(transcriptSelectionActions(session({ id: 'ses_cso', native_session_id: null }), false)).toEqual({ quote: true, askInNew: true });
     // Archived: Quote would land in a disabled composer, and the fork endpoint
     // refuses an archived source outright (archive is terminal — no fork out).
     expect(transcriptSelectionActions(session({ status: 'archived' }), true)).toEqual({

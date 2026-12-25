@@ -215,8 +215,10 @@ vi.mock('./ChatTranscript', async (importOriginal) => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const BOT_SESSION = 'ses_pm';
+let room = testRoom('main', 'ses_pm');
+let BOT_SESSION = room.id;
 
 const idleTurnState: SessionRuntimeState = {
   in_flight: false,
@@ -253,6 +255,7 @@ function makeSession(id = BOT_SESSION): WorkbenchSession {
     updated_at: '2026-12-22T07:00:00Z',
     last_active_at: '2026-12-22T07:00:00Z',
     metadata: { kind: 'bot' },
+    ...room.fields,
   };
 }
 
@@ -439,30 +442,34 @@ describe('mergeById & fenceWindowAgainstHeld when held rows lack revision fields
   });
 });
 
-describe('ChatPage in-place turnover when revise_latest changes', () => {
-  function mountChat(initialEntry = `/chat/${BOT_SESSION}`) {
-    const view = render(
-      <MemoryRouter initialEntries={[initialEntry]}>
-        <Routes>
-          <Route path="/chat/:sessionId" element={<ChatPage />} />
-        </Routes>
-      </MemoryRouter>,
-    );
-    return {
-      ...view,
-      setReviseLatest(next: boolean) {
-        mocks.reviseLatest = next;
-        view.rerender(
-          <MemoryRouter initialEntries={[initialEntry]}>
-            <Routes>
-              <Route path="/chat/:sessionId" element={<ChatPage />} />
-            </Routes>
-          </MemoryRouter>,
-        );
-      },
-    };
-  }
+function mountChat(initialEntry = `/chat/${BOT_SESSION}`) {
+  const view = render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <Routes>
+        <Route path="/chat/:sessionId" element={<ChatPage />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  return {
+    ...view,
+    setReviseLatest(next: boolean) {
+      mocks.reviseLatest = next;
+      view.rerender(
+        <MemoryRouter initialEntries={[initialEntry]}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    },
+  };
+}
 
+// From a partner's room the same button begins a new topic (ChatPage.partnerTopic.test.tsx).
+describeInRooms('asking about a passage in a new Session', ['ordinary'], 'ses_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, () => {
   it.each([
     ['opens the fork while this browser holds the quote the server did not store', '> quoted ', true],
     ['stays when the quote was kept nowhere', null, false],
@@ -477,7 +484,12 @@ describe('ChatPage in-place turnover when revise_latest changes', () => {
     await waitFor(() => expect(mocks.api.setSessionDraft).toHaveBeenCalledWith('ses_fork', expect.stringContaining('quoted')));
     expect(mocks.api.getSessionBootstrap.mock.calls.some(([id]) => id === 'ses_fork')).toBe(opens);
   });
+});
 
+describeInRooms('ChatPage in-place turnover when revise_latest changes', ['main', 'topic'], 'ses_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, () => {
   it('makes zero extra listSessionMessages calls on first mount whether switch starts off or on', async () => {
     mocks.reviseLatest = false;
     mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([makeMsg('m1')]));
