@@ -215,6 +215,20 @@ def test_on_screen_only_holds_the_readers_own_unread_reply(monkeypatch, tmp_path
     with engine.connect() as conn:
         records = select(runtime_records.c.id).where(runtime_records.c.record_type == 'on_screen')
         assert not conn.execute(records).all()
+    # A Turn can commit while the access snapshot is open. Upgrading that stale
+    # snapshot would immediately lose the hint; sequential reports miss this race.
+    from core.services import sessions
+
+    get_session = sessions.get_session
+
+    def commit_after_access(*args, **kwargs):
+        result = get_session(*args, **kwargs)
+        with engine.begin() as writer:
+            writer.execute(agent_sessions.update().where(agent_sessions.c.id == a).values(
+                title=agent_sessions.c.title + 'x'))
+        return result
+
+    monkeypatch.setattr(sessions, 'get_session', commit_after_access)
     for _window in range(2):
         assert report(a, [replies[a], replies[b]]).get_json()['updated'] == 0
     owner = 'remote:user-viewer-alice@example.com'

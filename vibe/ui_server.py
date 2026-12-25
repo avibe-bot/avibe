@@ -16056,6 +16056,8 @@ def sessions_mark_read(session_id: str):
                     authorization_context.subject and user_key == f'remote:{authorization_context.subject}'
                 ):
                     try:
+                        conn.rollback()  # A concurrent Turn commit can invalidate the access snapshot for writes.
+                        conn.exec_driver_sql('BEGIN IMMEDIATE')
                         web_push_notifications.record_on_screen(conn, session_id, user_key, payload['on_screen'])
                         conn.commit()
                     except Exception:
