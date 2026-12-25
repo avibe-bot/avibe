@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
-from storage.models import agent_sessions, message_deliveries
+from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
 
@@ -76,16 +76,22 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
 def where_he_spoke(conn: Connection, person: str | None) -> str | None:
     """The topic a person spoke in last during this partner's running Turn, so where he waits for a card nobody placed.
 
-    None is the main chat, also when nobody spoke in this Turn, or none is running.
+    None is the main chat, also when nobody spoke in this Turn, or none is running. A mark on a Show Page is speaking too.
     """
-    from storage.message_deliveries import active_turn, person_input
+    from core.show_session_events import SHOW_TRIGGER_KIND
+    from storage.message_deliveries import active_turn
 
     turn = active_turn(conn, person) if is_bot_session_id(person) else None
     if not turn:
         return None
-    d = message_deliveries.c
-    rows = conn.execute(select(message_deliveries).where(d.turn_id == turn["id"]).order_by(d.turn_position.desc())).mappings()
-    return next((topic_of(row) for row in map(dict, rows) if person_input(conn, row)), None)
+    d, m = message_deliveries.c, messages.c
+    row = conn.execute(
+        select(d.id, d.room_id, d.dedupe_key).join(messages, m.id == d.message_id)
+        .where(d.turn_id == turn["id"], d.state == "accepted",
+               (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
+        .order_by(d.turn_position.desc()).limit(1)
+    ).mappings().first()
+    return topic_of(row) if row else None
 
 
 def card_stands_in(conn: Connection, reader, person: str | None, topic: object) -> str | None:

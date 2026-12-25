@@ -3550,12 +3550,14 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
         }
 
 
-@pytest.mark.parametrize("role", ["owner", "member"])
-def test_a_handover_is_shown_in_the_topic_its_partner_named(account_socket, monkeypatch, role):
+@pytest.mark.parametrize("role,named", [("owner", True), ("owner", False), ("member", False)])
+def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(account_socket, monkeypatch, role, named):
     from core.bots import BotService
     from core.vibe_agents import VibeAgentStore
-    from storage import topic_list_setting
+    from storage import message_deliveries as deliveries, topic_list_setting
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, metadata_with_resource_user_context
+    from tests.test_partner_topic_talk import accept
+    from tests.two_rooms import wait_here
     from vibe.authorization import AuthorizationContext
 
     state = account_socket
@@ -3604,10 +3606,17 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named(account_socket, monk
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
         # A topic that is not there, one of another partner, and for who may not see it also this one: one answer.
-        for named in ("top0000000000", foreign, *([topic] if role == "member" else [])):
+        for wrong in ("top0000000000", foreign, *([topic] if role == "member" else [])):
             with pytest.raises(MobileError, match="room_not_found"):
-                ask(named)
-        ask(topic if role == "owner" else None)
+                ask(wrong)
+        if not named:  # The partner says no topic. The Turn took its words from one.
+            with settings_writer() as db:
+                spoken = wait_here(db, topic, "Log in for me")
+                deliveries.claim_start_batch(db, turn_id="turn_said", session_id="ses_main", backend="vibey",
+                                             deliveries=[spoken], dispatch_text="Log in for me")
+                assert accept(db, "turn_said")
+        asked = ask(topic if named else None)
+        assert asked.get("stands_in") == (topic if role == "owner" else None)
         offer = client.receive()
         assert (offer.get("chat_title") == "Private matter") == (role == "owner")
         hold_id = _click_offer(client, offer)["hold_id"]

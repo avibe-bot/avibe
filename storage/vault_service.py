@@ -40,7 +40,6 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage import vault_crypto, vault_webauthn
-from storage.agent_session_rows import is_bot_session_id
 from storage import (
     rooms,
     vault_bitcoin,
@@ -54,6 +53,7 @@ from storage import (
     vault_standard_reveal,
     vault_standard_upgrade,
 )
+from storage.agent_session_rows import is_bot_session_id
 from storage.lock import LockHolderState, MigrationFileLock, probe_lock_holder, remove_unheld_lock
 from storage.models import (
     agent_sessions,

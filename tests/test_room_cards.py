@@ -1,4 +1,4 @@
-"""A card stands in the room its partner named, else in its main chat. What it asks for stays the partner's own."""
+"""A card stands in the room its partner named, else where the user spoke last. What it asks for stays the partner's own."""
 import json
 
 import pytest
@@ -75,19 +75,95 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
     said = send(owner, here, 'Do this')
     tid = await begin(engine, wakes[0])
     monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', wakes[0]['id'])
-    assert ask('HERE_KEY', '--topic', here) == 0 and ask('OTHER_KEY', '--topic', other) == 0 and ask('MAIN_KEY') == 0
+    assert ask('HERE_KEY', '--topic', here) == 0 and ask('OTHER_KEY', '--topic', other) == 0 and ask('UNNAMED_KEY') == 0
     monkeypatch.delenv('AVIBE_CALLER_MESSAGE_ID')  # Some backends do not say it. The Turn does.
     assert ask('HERE_TOO_KEY', '--topic', here) == 0 and ask('OTHER_TOO_KEY', '--topic', other) == 0
     found = cards(owner)
     assert {name: row.get('from_elsewhere') for name, row in found.items()} == {
-        'HERE_KEY': False, 'HERE_TOO_KEY': False, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'MAIN_KEY': None}
+        'HERE_KEY': False, 'HERE_TOO_KEY': False, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'UNNAMED_KEY': False}
     assert found['HERE_KEY']['requester']['message_id'] == said['id'] and found['HERE_TOO_KEY']['requester']['turn_id'] == tid
     # For who may not read the topic, and once it is put away, the card stands in the main chat, and nothing there began it.
-    away = {'HERE_KEY': True, 'HERE_TOO_KEY': True, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'MAIN_KEY': None}
+    away = {'HERE_KEY': True, 'HERE_TOO_KEY': True, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'UNNAMED_KEY': True}
     assert {name: row.get('from_elsewhere') for name, row in cards(management_http('member'), PERSON).items()} == away
     assert end(engine, tid) and owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
-    assert {name: row['from_elsewhere'] for name, row in cards(owner, PERSON).items() if name != 'MAIN_KEY'} == {
-        'HERE_KEY': True, 'HERE_TOO_KEY': True}
+    assert {name: row['from_elsewhere'] for name, row in cards(owner, PERSON).items()} == {
+        'HERE_KEY': True, 'HERE_TOO_KEY': True, 'UNNAMED_KEY': True}
+
+
+@pytest.mark.asyncio
+async def test_a_card_nobody_placed_stands_where_he_spoke_last_in_this_turn(talk, ask, management_http, capsys):  # noqa: F811
+    """He waits where he spoke. The command says where that is, and ``--topic`` always wins (owner's rule 6, 2026-12-26)."""
+    from tests.two_rooms import begin, hear
+
+    engine, owner, wakes = talk
+    here, other = create(owner, 'main'), create(owner, 'main')
+
+    def told(name, *options):
+        capsys.readouterr()
+        assert ask(name, *options) == 0
+        return json.loads(capsys.readouterr().out)['message'].rpartition(' The card stands in ')[2]
+
+    async def says(room, text):
+        send(owner, room, text, key=text)
+        await hear(engine, tid, wakes[-1])
+
+    assert told('IDLE_KEY') == 'main.'
+    send(owner, here, 'Do this')
+    tid = await begin(engine, wakes[0])
+    assert told('HERE_KEY') == f'{here}.' and told('NAMED_KEY', '--topic', other) == f'{other}.'
+    await says(PERSON, 'And one more thing')
+    assert told('MAIN_KEY') == 'main.'
+    await says(other, 'Look here')
+    assert told('OTHER_KEY') == f'{other}.'
+    assert set(cards(owner, here)) == {'HERE_KEY'} and set(cards(owner, other)) == {'NAMED_KEY', 'OTHER_KEY'}
+    # The Turn began in a topic, so no message of the main chat began this form there: it waits at the end of the chat.
+    assert {name: row.get('from_elsewhere') for name, row in cards(owner, PERSON).items()} == {'IDLE_KEY': None, 'MAIN_KEY': True}
+    # What a waiting command says when the card is put up.
+    cli._print_vault_approval_wait_notice(cards(owner)['OTHER_KEY']['id'], timeout=5, operation='vault run')
+    assert capsys.readouterr().err.endswith(f'... The card stands in {other}.\n')
+    # Put away, that topic takes no card.
+    assert owner('DELETE', f'/api/sessions/{other}').get_json()['status'] == 'archived'
+    assert told('AWAY_KEY') == 'main.' and 'AWAY_KEY' in cards(owner, PERSON)
+    assert end(engine, tid) and told('AFTER_KEY') == 'main.'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'topics off', 'an ordinary chat', 'his own form'])
+async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(talk, ask, capsys, monkeypatch, why):  # noqa: F811
+    from storage import message_deliveries as store
+    from tests.two_rooms import begin
+    from vibe.authorization import AuthorizationContext, instance_owner_context, invocation_authority
+
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    who = instance_owner_context()
+    if why == 'nobody spoke':
+        with engine.begin() as conn:
+            wakes.append(store.insert_delivery(
+                conn, delivery_id=store.new_delivery_id(), session_id=PERSON, priority='p1', state='queued', dispatch_text='nightly',
+                snapshot=store.message_snapshot(scope_id=None, session_id=PERSON, platform='avibe', author='harness',
+                                                source='harness', message_type='harness', text='nightly')))
+    else:
+        send(owner, here, 'Do this')
+    await begin(engine, wakes[0])
+    if why == 'a member':
+        who = AuthorizationContext(instance_role='member', subject='remote-user', instance_id='inst', is_remote=True,
+                                   instance_access_source='email')
+    elif why == 'topics off':
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+    elif why == 'an ordinary chat':
+        monkeypatch.setenv('AVIBE_SESSION_ID', 'ses01J8XK5M8T')
+    if why == 'his own form':  # From the page, not from an Agent: it stands where he opened it.
+        with engine.begin() as conn:
+            vault_service.create_provision_request(conn, 'A_KEY', requester={'session_id': PERSON})
+        assert cards(owner)['A_KEY']['session']['id'] == PERSON
+        return
+    with invocation_authority(who):
+        assert ask('A_KEY') == 0
+    said = json.loads(capsys.readouterr().out)['message']
+    assert ('The card stands in main.' in said) == (why == 'nobody spoke') and here not in said
+    assert 'A_KEY' in cards(owner) and not cards(owner, here)
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])
