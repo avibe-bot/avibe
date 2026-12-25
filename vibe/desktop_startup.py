@@ -8,7 +8,7 @@ from typing import Literal, TypedDict
 
 DESKTOP_START_RECEIPT_PREFIX = "@avibe-desktop-start:"
 DESKTOP_START_RECEIPT_SCHEMA_VERSION: Literal[1] = 1
-DESKTOP_START_RECEIPT_MAX_SCHEMA_VERSION: Literal[3] = 3
+DESKTOP_START_RECEIPT_MAX_SCHEMA_VERSION: Literal[4] = 4
 DESKTOP_START_RECEIPT_MAX_BYTES = 4096
 
 V1_RECEIPT_REASONS: frozenset[str] = frozenset(
@@ -40,7 +40,7 @@ V2_RECEIPT_REASONS: frozenset[str] = frozenset(
 
 
 class DesktopStartReceipt(TypedDict, total=False):
-    schema_version: Literal[1, 2, 3]
+    schema_version: Literal[1, 2, 3, 4]
     outcome: Literal["ready", "failed"]
     origin: str
     reason: str
@@ -56,7 +56,7 @@ def desktop_start_receipt_line(
     origin: str,
     outcome: Literal["ready", "failed"],
     reason: str | None = None,
-    schema_version: Literal[1, 2, 3] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
+    schema_version: Literal[1, 2, 3, 4] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
     pid: int | None = None,
     label: str | None = None,
     path: str | None = None,
@@ -64,7 +64,16 @@ def desktop_start_receipt_line(
 ) -> str:
     """Build one bounded receipt frame for the bundled desktop shell."""
 
-    if schema_version == 3:
+    if schema_version == 4:
+        from vibe.device_start_messages import valid_path
+
+        if outcome != "failed" or reason != "interrupted_first_start":
+            raise ValueError("v4 is only used for interrupted first start")
+        checked_path = valid_path(path)
+        if not checked_path:
+            # Never put an unsafe path on the shell, or leave it waiting for a receipt.
+            return desktop_start_receipt_line(origin=origin, outcome="failed", reason="runtime_not_ready")
+    elif schema_version == 3:
         from vibe.device_start_messages import valid_path
 
         if outcome != "failed" or reason != "insufficient_disk_space" or not startup_refusal:
@@ -98,7 +107,9 @@ def desktop_start_receipt_line(
         "outcome": outcome,
         "origin": origin,
     }
-    if schema_version == 3:
+    if schema_version == 4:
+        payload.update(reason="interrupted_first_start", path=checked_path)
+    elif schema_version == 3:
         payload.update(reason="insufficient_disk_space", path=checked_path, need_bytes=need, nothing_changed=unchanged)
     elif reason is not None:
         if schema_version == 2 and reason in V2_RECEIPT_REASONS:
@@ -125,7 +136,7 @@ def desktop_start_receipt_line(
     encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     frame = DESKTOP_START_RECEIPT_PREFIX.encode("ascii") + encoded + b"\n"
     if len(frame) > DESKTOP_START_RECEIPT_MAX_BYTES:
-        if schema_version == 3:
+        if schema_version in (3, 4):
             return desktop_start_receipt_line(origin=origin, outcome="failed", reason="runtime_not_ready")
         raise ValueError("desktop startup receipt exceeds its byte limit")
     return frame.decode("utf-8")
@@ -136,7 +147,7 @@ def emit_desktop_start_receipt(
     origin: str,
     outcome: Literal["ready", "failed"],
     reason: str | None = None,
-    schema_version: Literal[1, 2, 3] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
+    schema_version: Literal[1, 2, 3, 4] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
     pid: int | None = None,
     label: str | None = None,
     path: str | None = None,

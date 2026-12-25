@@ -14,7 +14,7 @@ use crate::bootstrap_log::BootstrapLog;
 
 pub const START_RECEIPT_PREFIX: &str = "@avibe-desktop-start:";
 pub const START_RECEIPT_MAX_BYTES: usize = 4096;
-pub const MAX_RECEIPT_SCHEMA_VERSION: u32 = 3;
+pub const MAX_RECEIPT_SCHEMA_VERSION: u32 = 4;
 pub const MAX_RECEIPT_PATH_BYTES: usize = 1024;
 
 /// Closed vocabulary of namable blocker process labels emitted by
@@ -50,6 +50,8 @@ pub enum StartupReceiptReason {
     RuntimeClaimRefused,
     RuntimeNotReady,
     InsufficientDiskSpace,
+    /// An empty database left by an interrupted first start (v4).
+    InterruptedFirstStart,
     /// The database update ran out of disk and rolled back (verified).
     DatabaseDiskFull,
     /// The database update ran out of disk; the rollback could not be verified.
@@ -307,6 +309,17 @@ fn parse_frame(frame: &[u8]) -> Result<StartupReceipt, ()> {
     }
     let payload = &frame[START_RECEIPT_PREFIX.len()..frame.len() - 1];
     let mut receipt: StartupReceipt = serde_json::from_slice(payload).map_err(|_| ())?;
+    if receipt.schema_version == 4 {
+        return (receipt.outcome == StartupReceiptOutcome::Failed
+            && receipt.reason == Some(StartupReceiptReason::InterruptedFirstStart)
+            && receipt.pid.is_none()
+            && receipt.label.is_none()
+            && receipt.need_bytes.is_none()
+            && receipt.nothing_changed.is_none()
+            && receipt.path.as_deref().is_some_and(is_valid_receipt_path))
+        .then_some(receipt)
+        .ok_or(());
+    }
     if receipt.schema_version == 3 {
         return (receipt.outcome == StartupReceiptOutcome::Failed
             && receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
@@ -320,7 +333,10 @@ fn parse_frame(frame: &[u8]) -> Result<StartupReceipt, ()> {
     }
     if receipt.need_bytes.is_some()
         || receipt.nothing_changed.is_some()
-        || receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
+        || matches!(
+            receipt.reason,
+            Some(StartupReceiptReason::InsufficientDiskSpace | StartupReceiptReason::InterruptedFirstStart)
+        )
     {
         return Err(());
     }
@@ -650,6 +666,69 @@ mod tests {
             invalid[key] = bad;
             assert!(parse(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn v4_interrupted_first_start_reaches_notice_and_older_runtime_receipts_stay_unchanged() {
+        let parse = |v: &serde_json::Value| parse_frame(format!("{START_RECEIPT_PREFIX}{v}\n").as_bytes());
+        for valid_path in [
+            "/Users/alex/.avibe/state/vibe.sqlite",
+            "C:\\Users\\alex\\.avibe\\state\\vibe.sqlite",
+        ] {
+            let payload = serde_json::json!({
+                "schema_version": 4,
+                "outcome": "failed",
+                "origin": "http://127.0.0.1:5123",
+                "reason": "interrupted_first_start",
+                "path": valid_path,
+            });
+            let receipt = parse(&payload).expect("valid v4 frame");
+            let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&receipt);
+            assert_eq!(
+                serde_json::to_value(notice).unwrap(),
+                serde_json::json!({
+                    "code": "interrupted_first_start",
+                    "path": valid_path,
+                })
+            );
+        }
+
+        let base = serde_json::json!({
+            "schema_version": 4,
+            "outcome": "failed",
+            "origin": "http://127.0.0.1:5123",
+            "reason": "interrupted_first_start",
+            "path": "/Users/alex/.avibe/state/vibe.sqlite",
+        });
+        for (key, bad) in [
+            ("path", serde_json::json!("relative/vibe.sqlite")),
+            ("path", serde_json::json!("/tmp/bad\npath")),
+            ("path", serde_json::Value::Null),
+            ("schema_version", serde_json::json!(3)),
+            ("schema_version", serde_json::json!(2)),
+            ("schema_version", serde_json::json!(1)),
+            ("outcome", serde_json::json!("ready")),
+            ("reason", serde_json::json!("runtime_not_ready")),
+            ("need_bytes", serde_json::json!(1)),
+            ("pid", serde_json::json!(123)),
+        ] {
+            let mut invalid = base.clone();
+            invalid[key] = bad;
+            assert!(parse(&invalid).is_err(), "must reject {key}={:?}", invalid[key]);
+        }
+
+        // New App receiving an older runtime's v1 fallback receipt still renders today's card.
+        let older_runtime = parse(&serde_json::json!({
+            "schema_version": 1,
+            "outcome": "failed",
+            "origin": "http://127.0.0.1:5123",
+            "reason": "runtime_not_ready",
+        }))
+        .expect("older runtime v1 frame");
+        assert_eq!(
+            crate::bootstrap::receipt_failure_notice_from_receipt(&older_runtime),
+            crate::status::BootstrapNotice::new(crate::status::BootstrapNoticeCode::RuntimeDiscoveryFailed)
+        );
     }
 
     #[test]
