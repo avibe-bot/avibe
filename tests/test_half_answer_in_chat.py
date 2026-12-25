@@ -113,7 +113,8 @@ async def test_a_stop_in_the_middle_of_an_answer_leaves_no_half(
     await asyncio.wait_for(writing.wait(), 5)
     assert await harness.agent.handle_stop(request)
     await asyncio.wait_for(running, 5)
-    assert _shown(harness) == ([], [half]) and harness.controller.terminals[0]["settled_by"] == "stopped"
+    # The loop hands over no answer that a Stop cut, so the steps hold none either.
+    assert _shown(harness) == ([], []) and harness.controller.terminals[0]["settled_by"] == "stopped"
 
 
 @pytest.mark.parametrize("half", ["Half.", LONG], ids=["short", "long"])

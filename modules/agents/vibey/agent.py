@@ -2491,7 +2491,7 @@ class VibeyAgent(BaseAgent):
         """An answer that broke off is part of the chat only if the Turn ended on it, and nobody stopped it.
 
         An automatic new try writes the answer again. The beginning it replaces stays process log, and so
-        does whatever a Stop cut, long or short.
+        does one whose Turn was stopped before the new try.
         """
         row_id, run.half = run.half, None
         ended = ended and not run.stop_requested
