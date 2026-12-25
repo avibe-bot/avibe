@@ -1750,6 +1750,12 @@ async def test_reasoning_effort_must_be_declared_by_the_route():
 
 
 _REJECTED = ProviderError("invalid_request", "this model does not support thinking", False)
+_TOO_LONG = ProviderError("overflow", "max_tokens 17408 exceeds this model's context length", False)
+_SEARCHED = replace(_REJECTED, partial=replace(assistant(), hosted_summary=HostedSummary(), content=(HostedToolBlock(
+    id="ws_1", tool="web_search", action=HostedAction(type="search", queries=("avibe",)),
+    record=HostedRecord(status="completed", sources=(HostedSource(url="https://avibe.bot"),)),
+    native=HostedNative(source_id="src_testsrc1", payload=({"type": "provider_item"},)),
+),)))
 _CALL = Done(assistant(calls=[ToolCallBlock("a", "echo")]))
 
 
@@ -1760,6 +1766,10 @@ _CALL = Done(assistant(calls=[ToolCallBlock("a", "echo")]))
     (ModelCapabilities(supports_reasoning=True), [_REJECTED, Done(assistant())], ["high", None], "completed"),
     # A rejection for another reason still ends the Turn, with that reason.
     (ModelCapabilities(), [_REJECTED, _REJECTED], ["high", None], "error"),
+    # A level can ask for more output than a small model has, which reads as too long a request.
+    (ModelCapabilities(), [_TOO_LONG, Done(assistant())], ["high", None], "completed"),
+    # A search that ran is not run again.
+    (ModelCapabilities(), [_SEARCHED], ["high"], "error"),
     # A stated model is taken at its word.
     (ModelCapabilities(supports_reasoning=False), [Done(assistant())], [None], "completed"),
     (ModelCapabilities(supports_reasoning=True, reasoning_efforts=("high",)), [_REJECTED], ["high"], "error"),
@@ -1771,6 +1781,17 @@ async def test_a_level_nobody_states_is_sent_until_the_source_rejects_it(capabil
     events = await collect(agent)
     assert [request.reasoning_effort for request in provider.requests] == sent
     assert events[-1].reason == reason
+
+
+async def test_a_level_nobody_states_is_dropped_once_even_if_a_hook_restores_it():
+    class Restore(Hooks):
+        async def before_model(self, request, ctx):
+            return replace(request, reasoning_effort="high")
+
+    provider = ScriptedProvider([[_REJECTED]] * 4)
+    agent = make_agent(provider, hooks=[Restore()], reasoning_effort="high")
+    assert (await collect(agent))[-1].reason == "error"
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.parametrize("stop_reason", ["stop", "length", "refusal", "safety"])
@@ -2674,7 +2695,8 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     assert events2[-1].reason == "completed"
 
 
-async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch):
+@pytest.mark.parametrize("answer", ["refusal", "effort"])
+async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch, answer):
     """A refusal arriving after a transient retry resets retry_error instead of expiring into the old error."""
     from types import SimpleNamespace
 
@@ -2688,12 +2710,13 @@ async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monk
         # Advance past RetryPolicy.max_elapsed_s before the refusal is returned so a stale
         # retry_error from the earlier server error would trip the deadline guard if not reset.
         now[0] = 200.0
-        yield Done(refusal)
+        yield Done(refusal) if answer == "refusal" else _REJECTED
 
     provider = ScriptedProvider(
         [[ProviderError("server", "upstream 500", True)], refuse_after_elapsed, [Done(assistant("recovered"))]]
     )
-    agent = make_agent(provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0))
+    agent = make_agent(
+        provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0), reasoning_effort="high")
 
     events = await collect(agent)
 

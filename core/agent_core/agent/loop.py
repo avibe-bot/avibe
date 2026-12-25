@@ -1278,16 +1278,19 @@ class Agent:
                         else None
                     )
                     # The level may be what the Source rejects, and nobody said it takes one: the request goes out once
-                    # more without it, so an unknown level never costs the Turn.
+                    # more without it, so an unknown level never costs the Turn. An overflow counts, before the history
+                    # is shrunk for it: a level can raise ``max_tokens`` past what a small model has.
                     drop_effort = (
                         isinstance(terminal, ProviderError)
-                        and terminal.kind == "invalid_request"
-                        and not relieve
+                        and terminal.kind in {"invalid_request", "overflow"}
                         and rerender is None
                         and not streamed
+                        and (terminal.partial is None or not terminal.partial.content)
                         and request.reasoning_effort is not None
                         and not route.capabilities.reasoning_efforts
+                        and _hop(route.endpoint) not in self._refuses_effort
                     )
+                    relieve = relieve and not drop_effort
                     # Only a refusal that would end the Turn as a failure: no text shown and no pending input that
                     # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
                     # tool calls are never run before admission, so nothing of this request has reached the user.
@@ -1364,6 +1367,7 @@ class Agent:
                         "session=%s model=%s effort=%s detail=%s",
                         self.session_id, route.endpoint.model_id, request.reasoning_effort, terminal.message,
                     )
+                    retries, started, retry_error = 0, time.monotonic(), None
                     selected = route
                     continue
                 if rerender is not None:

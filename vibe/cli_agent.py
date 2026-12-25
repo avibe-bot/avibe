@@ -127,7 +127,8 @@ def _agent_models_current(agent, options: dict) -> dict:
     model_known: bool | None = (resolved in by_value) if model else None
     effort_valid: bool | None = None
     if effort and model and model_known:
-        effort_valid = effort in _accepted_efforts(by_value[resolved])
+        entry = by_value[resolved]
+        effort_valid = None if entry.get("efforts_unstated") else effort in _accepted_efforts(entry)
     valid = not (model_known is False or effort_valid is False)
     return {
         "model": model,
@@ -296,6 +297,7 @@ def _new_session_model_overrides(
     reasoning_effort: Optional[str],
     help_command: str,
     inherited_reasoning_effort: Optional[str] = None,
+    inherited_model: Optional[str] = None,
     speed: Optional[str] = None,
     hub_agent_reader=None,
 ) -> tuple[dict, dict]:
@@ -303,8 +305,8 @@ def _new_session_model_overrides(
 
     Return Session writes and response fields. ``model`` and ``reasoning_effort`` are the effective pair, except
     when a model override inherits an effort: pass that default as ``inherited_reasoning_effort`` so the same
-    model-change rule as ``session update`` can clear it. With a Model Hub reader the menu is the Web route picker's; without
-    one, the Agent's catalog: where it is authoritative (Vibey's Model Hub menu), a pair it does not offer is refused
+    model-change rule as ``session update`` can clear it, with the ``inherited_model`` it was chosen for. With a
+    Model Hub reader the menu is the Web route picker's; without one, the Agent's catalog: where it is authoritative (Vibey's Model Hub menu), a pair it does not offer is refused
     and its reservation released; elsewhere a mismatch is a warning on the run, as ``vibe agent create/update`` gives.
     """
     from vibe import cli
@@ -314,7 +316,7 @@ def _new_session_model_overrides(
         writes, notes = cli._check_session_route(
             menu,
             backend=backend,
-            current={"model": None, "reasoning_effort": inherited_reasoning_effort, "speed": "standard"},
+            current={"model": inherited_model, "reasoning_effort": inherited_reasoning_effort, "speed": "standard"},
             model=model,
             reasoning_effort=reasoning_effort,
             speed=speed,
@@ -1276,6 +1278,7 @@ def _enqueue_agent_run(
                 model=effective_model,
                 reasoning_effort=None if inherited_effort else effective_effort,
                 inherited_reasoning_effort=inherited_effort,
+                inherited_model=agent.model if inherited_effort and not fork_result else None,
                 speed=speed_override,
                 hub_agent_reader=hub_agent_reader,
                 help_command="vibe agent run --help",

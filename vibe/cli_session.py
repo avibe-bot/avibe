@@ -711,7 +711,11 @@ def _check_session_route(
                 )
             notes.append(message)
         writes["reasoning_effort"] = reasoning_effort
-    elif model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted:
+    elif (
+        model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted
+        # Naming the same model again changes nothing about a level chosen for it.
+        and not (model == current.get("model") and entry.get("efforts_unstated"))
+    ):
         writes["reasoning_effort"] = None
         notes.append(
             f"reasoning effort '{current['reasoning_effort']}' is not offered for '{model}', so it was cleared and the "

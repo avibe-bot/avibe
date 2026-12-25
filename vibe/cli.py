@@ -5219,6 +5219,7 @@ def _new_session_model_overrides(
     reasoning_effort: Optional[str],
     help_command: str,
     inherited_reasoning_effort: Optional[str] = None,
+    inherited_model: Optional[str] = None,
     speed: Optional[str] = None,
     hub_agent_reader=None,
 ) -> tuple[dict, dict]:
@@ -5231,6 +5232,7 @@ def _new_session_model_overrides(
         reasoning_effort=reasoning_effort,
         help_command=help_command,
         inherited_reasoning_effort=inherited_reasoning_effort,
+        inherited_model=inherited_model,
         speed=speed,
         hub_agent_reader=hub_agent_reader,
     )
