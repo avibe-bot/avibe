@@ -30,8 +30,8 @@ const half = botMessage(
   'm_half',
   'agent',
   pick(
-    '这周要发的有三项。第一项是试用登录，安全审查过了就能发；第二项是新的发布清单模板，还在',
-    'Three things ship this week. First, trial sign-in, as soon as the security review passes. Second, the new checklist template, which is still',
+    '这周要发的有三项。第一项是试用登录，安全审查过了就能发；第二项是新的发布清单模板，产品经理还在改，周三之前能',
+    'Three things ship this week. First, trial sign-in, as soon as the security review passes. Second, the new checklist template, which the product manager is still',
   ),
   2,
 );
@@ -46,15 +46,18 @@ const stopped = {
 
 const turnId = 'turn_broken_demo';
 const broken = {
-  ...botMessage('ses_main', 'm_broken', 'agent', pick('和模型的连接断了。', 'The connection to the model was lost.'), 1),
+  ...botMessage('ses_main', 'm_broken', 'agent', pick('和模型的连接断了。', 'Connection to the model lost.'), 1),
   author: 'agent' as const,
   source: 'agent' as const,
   type: 'notify',
   metadata: { event: 'backend_failure', backend: 'vibey', failure_id: `turn:${turnId}`, turn_id: turnId },
 };
 
+// Nothing else on the page asks for the eye: no partner is working, nothing is unread.
 const conversation = (transcript: ReturnType<typeof botMessage>[]) => ({
   ...teamFixtures,
+  botStatus: {},
+  unreadBySession: {},
   api: { ...agentsApi, ...botConversationApi(main, team, transcript) },
 });
 
