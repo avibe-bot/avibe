@@ -9107,17 +9107,15 @@ class SessionTurnManager:
                                     "unknown start recovery lost a Delivery batch CAS"
                                 )
                     elif outcome == "not_written":
+                        # An existing control owns the Stop, not a later caller joining it.
+                        stop = evidence or {}
+                        origin = delivery_store.person_stop_origin(turn) if turn.get("control_mode") else stop
+                        person_stop = origin.get("origin") == "person_stop"
                         if (initial_batch and delivery_store.is_quota_row(initial_batch[0])
                                 and settled_by == SETTLED_BY_STOPPED):
                             from storage.quota_callers import PERSON, stop_outcomes
 
-                            # A control already on the Turn owns the stop, whoever ends
-                            # it; otherwise only this stop's own record names someone.
-                            stop = evidence or {}
-                            if turn.get("control_mode"):
-                                actor = PERSON if delivery_store.person_stop_origin(turn) else None
-                            else:
-                                actor = PERSON if stop.get("origin") == "person_stop" else stop.get("stopped_by")
+                            actor = PERSON if person_stop else origin.get("stopped_by")
                             stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
@@ -9130,13 +9128,13 @@ class SessionTurnManager:
                                 # Batch membership does not transfer one input's
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
-                            # Stop ends the Turn, not a person's unwritten input.
-                            # Keep the batch's immediate successor wake below.
+                            # Only a person's Stop takes their proven unwritten input out of automatic replay.
                             stopped_person = (
                                 settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
                                 and delivery_store.person_input(conn, initial)
                             )
-                            retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
+                            unsent = person_stop and stopped_person and session_status == "active"
+                            retire_unwritten = unsent or (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
                                 settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
@@ -9176,17 +9174,15 @@ class SessionTurnManager:
                             next_state = "queued"
                             if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted:
                                 next_state = "retired"
+                            attempt_outcome = "canceled" if unsent else retire_unwritten_attempt_outcome
                             definitive = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
-                                user_canceled=retire_unwritten and retire_unwritten_attempt_outcome == "canceled",
+                                user_canceled=retire_unwritten and attempt_outcome == "canceled",
+                                person_stopped=unsent,
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                outcome=(
-                                    retire_unwritten_attempt_outcome
-                                    if retire_unwritten
-                                    else "not_written"
-                                ),
+                                outcome=attempt_outcome if retire_unwritten else "not_written",
                                 next_state=next_state,
                                 next_priority="p1" if stopped_person else "p3",
                                 receipt=receipt,
@@ -9197,7 +9193,7 @@ class SessionTurnManager:
                                 )
                             if next_state == "retired" and initial.get("dedupe_key") == f"quota:{session_id}":
                                 retired_quota_owner = initial["id"]
-                            requeued_input = requeued_input or next_state == "queued"
+                            requeued_input = requeued_input or unsent or next_state == "queued"
                     else:
                         accepted = delivery_store.materialize_start_acceptance(
                             conn,
