@@ -3516,6 +3516,13 @@ def enforce_project_role_capabilities():
                 if request.method == 'POST' and request.path.endswith('/messages'):
                     return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
+        if not project_access_service.partner_topic_owner(context):
+            suffix = request.path.split('/', 4)[4:]
+            if resource[0] == 'session' and request.method in {'GET', 'HEAD'} and (not suffix or suffix[0] in {
+                'bootstrap', 'messages', 'messages/find', 'activity', 'turn-state',
+            }):
+                return None
+            return jsonify({'code': 'not_found'}), 404
         if resource[0] == "show_page":
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
         if _is_cli_session_activity_request():
@@ -13188,6 +13195,8 @@ async def sessions_bootstrap(session_id: str):
             except asyncio.CancelledError:
                 continue
         raise
+    if payload is None:
+        return jsonify({'code': 'not_found'}), 404
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
@@ -13254,6 +13263,11 @@ def _read_session_bootstrap(session_id, authorization_context, session):
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            from storage.project_access_service import can_read_partner_history
+            conn.exec_driver_sql('BEGIN')
+            if not can_read_partner_history(conn, authorization_context, session_id):
+                return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
         shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
@@ -14237,6 +14251,8 @@ def sessions_messages_list(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14297,6 +14313,8 @@ def sessions_messages_find(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14343,6 +14361,8 @@ def sessions_activity(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14399,8 +14419,10 @@ def search_messages_list():
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")  # Project grants and search hits must share a snapshot.
         result = messages_service.search_messages(
             conn,
+            authorization_context=g.authorization_context,
             query=query,
             limit=limit,
             include_archived=include_archived,
@@ -16450,7 +16472,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             return False
     if is_partner_topic(session_id):
         return event_type in {'session.activity', 'session.status', 'message.new', 'message.updated', 'inbox.session.updated',
-                              'inbox.unread.changed'} and _partner_topic_event_allowed(context)
+                              'inbox.unread.changed'} and _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16745,11 +16767,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
-def _partner_topic_event_allowed(context):
+def _partner_topic_event_allowed(context, sid):
     from storage import project_access_service
 
     with _projects_engine().connect() as conn:
-        return project_access_service.can_read_partner_topic(conn, context)
+        if sid is None:
+            return project_access_service.can_read_partner_topic(conn, context)
+        return project_access_service.can_read_partner_history(conn, context, sid)
 
 
 @track_read_op("ui_sse_enrichment")
@@ -16772,13 +16796,19 @@ def _workbench_payload_for_delivery(context, event_type, payload):
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
                 return None
-            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
-                return None
+            topic = is_partner_topic(data["session_id"])
+            owner = project_access_service.partner_topic_owner(context) if topic else context.can_manage_instance
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
+                if topic and not topic_list_setting.enabled(conn):
+                    return None
                 for key in ("previous_project_id", "project_id"):
                     pid = data.get(key)
-                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                    if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
+                        continue
+                    if topic and not owner and key == 'project_id' and pid != project_access_service.get_session_project_id(conn, data['session_id']):
+                        continue
+                    if owner or (pid and project_access_service.can_read_project(conn, context, pid)):
                         moved[key] = pid
             if len(moved) == 2:
                 return None
