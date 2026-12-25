@@ -57,7 +57,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     get_enabled_agents_for_prompt,
 )
-from vibe import backend_model_catalog
 
 from .base import BaseHandler
 
@@ -1498,17 +1497,16 @@ class SessionHandler(BaseHandler):
         runtime_model = model_hub_launch.runtime_model or launch_model
         cached_subagent_model = self._cached_claude_subagent_model(explicit_model, model_hub_launch)
         from modules.agents.opencode.utils import normalize_claude_reasoning_effort
+        from vibe.api import direct_reasoning_efforts
 
         # Reasoning is a process-creation option, unlike set_model. Resolve it
         # once for both reuse and creation, including the in-flight create path.
         catalog_efforts = (
             model_hub_launch.reasoning_efforts
             if model_hub_launch.channel in {"hub", "native_cli"}
-            else backend_model_catalog.catalog_reasoning_efforts_for_model("claude", launch_model)
+            else await asyncio.to_thread(direct_reasoning_efforts, "claude", launch_model)
         )
-        effective_effort = normalize_claude_reasoning_effort(
-            launch_model, explicit_effort, catalog_efforts,
-        )
+        effective_effort = normalize_claude_reasoning_effort(explicit_effort, catalog_efforts)
 
         if not effective_agent:
             # Claude SDK model changes are control requests; only send one when

@@ -193,7 +193,7 @@ def test_sealed_gemini_account_menu_uses_the_generation_actually_opened(custody,
                                       auth_fingerprint=auth_config_fingerprint(config))
         with monkeypatch.context() as patch:
             patch.setattr(secrets.SystemSecretStore, "resolve", lambda *a, **kw: pytest.fail("custody in passive read"))
-            assert account_cache_identity(config) == api._direct_menu_identity("antigravity")
+            assert account_cache_identity(config) == api._direct_menu_scope("antigravity").identity
             assert read_antigravity_live_models() == [{"id": model}]
             assert api.antigravity_models(schedule_refresh=False)["models"] == [model]
             assert [r["value"] for r in api.agent_model_options("antigravity", cached_only=True)["models"]] == [model]

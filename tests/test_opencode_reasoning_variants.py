@@ -204,7 +204,7 @@ def test_family_default_suggestions_omit_client_specific_efforts() -> None:
     codex_options = opencode_utils.build_codex_reasoning_options()
     assert "ultra" not in {option["value"] for option in codex_options}
 
-    claude_options = opencode_utils.build_claude_reasoning_options("claude-opus-5")
+    claude_options = opencode_utils.build_claude_reasoning_options()
     assert "ultra" not in {option["value"] for option in claude_options}
 
 

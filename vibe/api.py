@@ -221,11 +221,13 @@ def _native_auth_write(
     from functools import wraps
 
     def decorate(function):
-        def acquire(args, kwargs):
+        def requested(args, kwargs):
             target = str(backend or kwargs.get("backend") or (args[0] if args else "")).strip().lower()
             if target not in NATIVE_CLI_BACKENDS:
                 raise NativeMigrationBlockedError("unsupported_backend", ())
-            lease = NativeCredentialLease((target,)).acquire()
+            return target, NativeCredentialLease((target,))
+
+        def admit(target, lease):
             try:
                 if authentication:
                     lease.assert_auth_custody(target)
@@ -238,7 +240,8 @@ def _native_auth_write(
             @wraps(function)
             async def asynchronous(*args, **kwargs):
                 try:
-                    lease = acquire(args, kwargs)
+                    target, lease = requested(args, kwargs)
+                    admit(target, await lease.claim())
                 except NativeMigrationBlockedError as error:
                     return _native_write_blocked(error)
                 try:
@@ -252,7 +255,8 @@ def _native_auth_write(
         @wraps(function)
         def synchronous(*args, **kwargs):
             try:
-                lease = acquire(args, kwargs)
+                target, lease = requested(args, kwargs)
+                admit(target, lease.claim_blocking())
             except NativeMigrationBlockedError as error:
                 return _native_write_blocked(error)
             try:
@@ -10308,12 +10312,12 @@ def _direct_menu_ids(backend: str, ids, *, removed: bool = False) -> list[str]:
     return [row.id for row in menu.models]
 
 
-def _direct_menu_identity(backend: str) -> Optional[str]:
+def _direct_menu_scope(backend: str) -> Optional[Any]:
     """The current account scope a Claude, Codex or Antigravity Direct menu reads, or None when unproven."""
-    from core.handlers.direct_inventory_identity import inventory_identity
+    from core.handlers.direct_inventory_identity import inventory_scope
 
     try:
-        return inventory_identity(backend, V2Config.load())
+        return inventory_scope(backend, V2Config.load())
     except Exception:
         logger.debug("Direct menu identity unavailable for %s", backend, exc_info=True)
         return None
@@ -10333,6 +10337,7 @@ def direct_model_menu(
     restore list instead. An inventory row's label and efforts come from the backend's answer, falling back
     to the catalog's. Reads only stored state: it never asks the CLI. Storage IO: call off the event loop.
     """
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION
     from core.handlers.direct_model_menu import read_menu
 
     snapshot = snapshot or backend_model_catalog.backend_model_snapshot(
@@ -10348,11 +10353,13 @@ def direct_model_menu(
 
         unavailable = unavailable_public_models()
         fallback = [mid for mid in fallback if mid not in unavailable]
+    scope = _direct_menu_scope(backend)
     menu = read_menu(
         backend,
-        _direct_menu_identity(backend),
+        scope.identity if scope else None,
         fallback=_direct_menu_rows(fallback),
         removed=removed,
+        recommends=scope is not None and scope.mode == SUBSCRIPTION,
     )
     models: list[str] = []
     model_labels: dict[str, str] = {}
@@ -10374,6 +10381,21 @@ def direct_model_menu(
         "reasoning_options": reasoning_options,
         **({"source": "native (last answer)", "sources": ["native"], "observed_at": menu.observed_at} if observed else {}),
     }
+
+
+def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
+    """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
+    our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
+    from core.handlers.direct_model_menu import read_inventory, stated_efforts
+
+    if not model:
+        return None
+    scope = _direct_menu_scope(backend)
+    stated = stated_efforts(read_inventory(backend, scope.identity).models) if scope else {}
+    if model not in stated:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
+        stated = snapshot.get("stated_efforts") or {}
+    return list(stated[model]) if model in stated else None
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
@@ -15958,10 +15980,17 @@ def _hub_backend_connection_auth(config: V2Config, backend: str) -> str:
 
 def _assert_direct_claude_custody() -> None:
     """Admit Direct Claude only under the takeover exclusion; read no credential."""
-    with NativeCredentialLease(("claude",)) as lease:
-        # The caller's config may predate an await or a completed takeover.
-        # acquire() checks pending recovery; custody must be reread under lease.
-        lease.assert_auth_custody("claude")
+    lease = NativeCredentialLease(("claude",))
+    try:
+        with lease:
+            # The caller's config may predate an await or a completed takeover.
+            # acquire() checks pending recovery; custody must be reread under lease.
+            lease.assert_auth_custody("claude")
+    except NativeMigrationBlockedError as error:
+        if error.reason != "native_auth_in_progress" or not lease.held_by_listing():
+            raise
+        # A read neither ends a listing nor reports it as a sign-in. No takeover starts while the listing has the lease.
+        lease.assert_custody("claude")
 
 
 async def get_backend_connection(name: str) -> dict:
