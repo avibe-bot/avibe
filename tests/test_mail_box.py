@@ -95,7 +95,7 @@ def test_only_numbered_incoming_letters_can_owe_or_keep_a_notice(client, monkeyp
     assert client.store.purge(1) == 3 and not client.store.log()
 
 
-def test_unblocking_an_unnumbered_letter_does_not_rearm_for_another_unread(client):
+def test_unblocking_gives_an_unnumbered_letter_a_number_and_rearms(client):
     db = client.store.engine
     fresh = _receive(client).row_id
     old = _receive(client).row_id
@@ -106,8 +106,11 @@ def test_unblocking_an_unnumbered_letter_does_not_rearm_for_another_unread(clien
             record_type=mail.NOTICE_DELIVERED))
         row = conn.execute(select(models.mail_letters).filter_by(id=old)).one()
         mail_quiet._release(conn, [row], NOW)
-        assert mail_notice._next_notice(conn, "alice") is None
-        assert mail_notice._latest_unread_letter(conn, "alice")["id"] == fresh
+        assert mail_notice._next_notice(conn, "alice") == mail._notice_id("alice")
+        assert mail._unread_count(conn, "alice") == 2
+        assert conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=fresh)) == 1
+        assert conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=old)) == 3
+    assert [r["number"] for r in read(db, sid=ALICE)["items"]] == [1, 3]
 
 
 def test_only_numbered_failures_owe_a_notice_even_across_a_delivered_marker(client):
@@ -226,7 +229,10 @@ def test_two_outbox_cuts_add_their_counts_and_only_acknowledge_visible_failures(
     assert bodies.count("?") == 50  # only the visible letters
     with db.connect() as conn:
         assert mail_failures.count(conn, "alice") == 1
-    assert _sent(db, q="first")[0]["number"] == 1
+    second = _sent(db)
+    letters = [i for i in second if i.get("letter")]
+    assert [i["number"] for i in letters] == [1, *range(54, 103)]
+    assert letters[0]["text"] == "first"
     with db.connect() as conn:
         assert not mail_failures.has_unseen(conn, "alice")
 

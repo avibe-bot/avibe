@@ -232,7 +232,8 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             item["reason"] = reason
         if not incoming and notice:
             debts[row.number] = (row.id, row.reason, row.ended_at)
-        ranked.append((not incoming or not row.quiet, row.number, item))
+        priority = not row.quiet if incoming else not history and notice
+        ranked.append((priority, row.number, item))
     page = _newest(result, ranked)
     result["items"].extend(page)
     shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked")}

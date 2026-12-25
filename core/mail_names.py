@@ -84,14 +84,6 @@ def recipient(conn: Connection, name: str) -> str | None:
     return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
 
 
-def local_recipient(conn: Connection, name: str) -> str | None:
-    # Only a never-claimed name falls back to the old local handle syntax.
-    row = conn.execute(select(names.c.bot, names.c.closed_at).filter_by(name=name)).first()
-    if row is None:
-        return name
-    return row.bot if row.closed_at is None else None
-
-
 def _until(closed: str) -> str:
     return (datetime.fromisoformat(closed) + _KEEP).isoformat()
 

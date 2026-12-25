@@ -26,6 +26,13 @@ from core.mail import (
 # Headroom above _SUBMIT_BUDGET so an exchange send plus IPC response finishes inside the CLI timeout.
 _REMOTE_SEND_MARGIN_SECONDS = 10.0
 
+# Known refusals before storage. Never forward a new code as a lost receipt.
+_UNQUEUED = frozenset({
+    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "not_a_friend", "asked", "no_text",
+    "too_large", "reply_name_closed", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
+    "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden",
+})
+
 
 def _remote_queue_budget() -> float:
     from core.control_requests import EXECUTION_SECONDS, OPERATION_WAIT_SECONDS
@@ -117,11 +124,15 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, *, queued
             # The exchange may have committed. Never turn a lost receipt into a refusal.
             return dict(ok=True, outcome="unknown", **fields)
         fields["number"] = number
+    elif code == "mailbox_disabled":
+        return _error_response(MailError("not_offered"))
+    elif answer and code in ("not_found", "reply_address"):
+        return dict(ok=False, code="wrong_answer", address=address, number=answer)
+    elif code not in _UNQUEUED:
+        code = "no_exchange"
     if code not in ("accepted", "taken", "waiting", "not_confirmed", "unknown"):
         if answer and code == "unread_answer":
             return dict(ok=False, code=code, address=address, number=answer)
-        if answer and code in ("not_found", "reply_address"):
-            return dict(ok=False, code="wrong_answer", address=address, number=answer)
         for key in ("hops", "max_hops", "retry_after", "name"):
             if key in reply:
                 fields[key] = reply[key]

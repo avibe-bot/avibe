@@ -135,7 +135,7 @@ async def test_failure_notice_is_sender_only_once_until_a_list_shows_a_failure(m
     assert again["dispatch_text"] == mail_failure_notice_text(3)
 
 
-async def test_day_fourteen_failure_below_the_cut_stays_owed_until_shown(mailbox, monkeypatch):
+async def test_day_fourteen_failure_precedes_fifty_newer_waiting_letters(mailbox, monkeypatch):
     store, handler = mailbox
     client = PeerMailStore(store, BINDING, HOME.label)
     _at(monkeypatch)
@@ -158,9 +158,11 @@ async def test_day_fourteen_failure_below_the_cut_stays_owed_until_shown(mailbox
         assert await manager.terminalize_turn(notice["turn_id"])
         if not address:
             rows = _outbox(store)
-            assert len(rows) == 50 and all(row["address"] == "carol@there" for row in rows)
+            assert len(rows) == 50 and rows[0]["reason"] == "expired"
+            assert rows[0]["address"] == "bob@there" and all(row["address"] == "carol@there" for row in rows[1:])
+            assert [row["number"] for row in rows] == [1, *range(3, 52)]
             assert not _items(handler)
-            assert _outbox(store, address="bob@there")[0]["reason"] == "expired"
+            assert all(row["address"] == "carol@there" for row in _outbox(store))
             assert not _items(handler)
             _failed(client)
         else:

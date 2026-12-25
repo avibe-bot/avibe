@@ -223,6 +223,10 @@ def test_hand_over_is_atomic_only_for_the_named_partner_and_only_once(homes, mon
     _block(homes)
     row, other = _letter(homes), _letter(homes, "carol")
     _read_letters(book.store, "bob", row.id)
+    numbers = models.mail_numbers
+    with book.store.engine.begin() as conn:
+        conn.execute(numbers.delete().filter_by(row_id=row.id))  # Quiet history from before numbering.
+        other_number = conn.scalar(select(numbers.c.number).filter_by(row_id=other.id))
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
             raise RuntimeError("notice failed")
@@ -231,8 +235,13 @@ def test_hand_over_is_atomic_only_for_the_named_partner_and_only_once(homes, mon
         with pytest.raises(RuntimeError, match="notice failed"):
             _api(homes, "Two", "hand_over", id=row.id)
     assert _api(homes, "Two", "quiet")["count"] == 2 and not _unread(book.store, "bob")
+    with book.store.engine.connect() as conn:
+        assert not conn.scalar(select(numbers.c.number).filter_by(row_id=row.id))
     assert _api(homes, "Two", "hand_over", id=row.id) == {}
     assert _unread(book.store, "bob") == 1 and _only(book).blocked_at
+    with book.store.engine.connect() as conn:
+        assert conn.scalar(select(numbers.c.number).filter_by(row_id=other.id)) == other_number
+        assert conn.scalar(select(numbers.c.number).filter_by(row_id=row.id)) == other_number + 1
     assert _api(homes, "Two", "hand_over", 409, id=row.id) == {"error": "changed"}
     assert _api(homes, "Two", "letter", 409, id=row.id) == {"error": "changed"}
     with book.store.engine.begin() as conn:
