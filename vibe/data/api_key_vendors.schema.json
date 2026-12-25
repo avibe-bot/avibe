@@ -32,6 +32,7 @@
       "protocol": {"enum": ["anthropic", "openai_responses", "openai_chat", "google", "search"]},
       "source_id": {"type": "string", "pattern": "^src_[a-z0-9]+$"},
       "built_in": {"type": "boolean"},
+      "chat_tool_reasoning_required": {"type": "boolean"},
       "models_dev_provider": {"type": ["string", "null"]},
       "search": {
         "type": ["object", "null"],

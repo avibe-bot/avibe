@@ -167,6 +167,7 @@ class APIKeyVendorCatalogEntry:
     # The models.dev provider whose entries describe what this vendor's
     # official endpoint accepts; ``None`` when no mapping has been verified.
     models_dev_provider: str | None = None
+    chat_tool_reasoning_required: bool = False
     # Built-ins are catalog rows, not addable API-key vendors.
     built_in: bool = False
     source_id: str | None = None
@@ -336,8 +337,11 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
         protocol = item.get("protocol")
         official_base_url = normalize_model_hub_base_url(item.get("official_base_url"))
         models_dev_provider = item.get("models_dev_provider")
+        chat_required = item.get("chat_tool_reasoning_required", False)
         if (
-            vendor_id == "custom"
+            not isinstance(chat_required, bool)
+            or (chat_required and protocol != "openai_chat")
+            or vendor_id == "custom"
             or vendor_id in seen_ids
             or not isinstance(label, str)
             or not label.strip()
@@ -376,6 +380,7 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
                 label=label.strip(),
                 official_base_url=official_base_url,
                 protocol=protocol,
+                chat_tool_reasoning_required=chat_required,
                 models_dev_provider=models_dev_provider.strip() if models_dev_provider else None,
                 search=search,
                 built_in=built_in,

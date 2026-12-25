@@ -64,6 +64,10 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    for the fresh hop, whose identity drops the old payloads. A Gemini `functionCall` part whose signature is removed
    gets Google's documented stand-in `skip_thought_signature_validator` instead, since Gemini 3+ refuses a
    current-turn call without one (`../vibey-gemini-native.md`).
+   For Vibey Chat → Chat on official DeepSeek and Kimi keys, finalize history per admitted attempt, not at launch.
+   Remove another account's Chat reasoning fields. With an active `reasoning_effort`, fill missing or blank
+   `reasoning_content` on assistant tool-call rows with one space, as the engine does for Claude compatibility.
+   Keep genuine same-origin reasoning. Never write the stand-in to the transcript or to a later retry's input.
    The identity stays in memory: it is never in the served-hop report or persisted provenance. Known limit:
    the next request targets the primary origin again, so payloads returned by a fallback origin are not replayed if a
    later request fails over to that same fallback; a provider that then rejects the call surfaces as a provider error.

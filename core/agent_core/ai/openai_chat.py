@@ -731,6 +731,37 @@ def build_chat_payload(
     return payload
 
 
+def tool_reasoning_history(payload: Mapping[str, Any], *, other_account: bool) -> list[Any] | None:
+    """Finalize Chat history for an admitted vendor requiring a reasoning field on tool calls.
+
+    Match the engine's Claude-to-Chat compatibility value, never another model's thinking.
+    Copy only changed rows: the original body may be retried on a different Source.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None
+    effort = payload.get("reasoning_effort")
+    active = isinstance(effort, str) and effort.strip().lower() not in {"", "none", "off", "disabled", "0", "false"}
+    history = None
+    for index, row in enumerate(messages):
+        if not isinstance(row, dict) or row.get("role") != "assistant":
+            continue
+        item = row
+        if other_account:
+            item = dict(row)
+            for key in ("reasoning_content", "reasoning", "reasoning_text", "reasoning_details"):
+                item.pop(key, None)
+        calls = item.get("tool_calls")
+        text = item.get("reasoning_content")
+        if active and isinstance(calls, list) and calls and not (isinstance(text, str) and text.strip()):
+            item = {**item, "reasoning_content": " "}
+        if item is not row:
+            if history is None:
+                history = list(messages)
+            history[index] = item
+    return history
+
+
 def wire_request(
     request: ModelRequest,
     messages: tuple[Any, ...],
