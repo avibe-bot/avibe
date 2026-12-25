@@ -416,22 +416,21 @@ class SQLiteTranscriptStore:
             active_model = model
             alt_models = [model]
             if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
-                from core.agent_input import has_unnumbered_topic_header, stamp_main_room_number
+                from core.agent_input import stamp_room_number
+                from core.bots import bot_handle_for_session_id
+                from storage import room_numbers
+                from storage.rooms import room_of, shown_id
 
-                if has_unnumbered_topic_header(active_message, session_id):
-                    try:
-                        from storage import room_numbers
+                try:
+                    room = room_of(delivery_store.get_delivery(conn, message_id) or {"session_id": session_id})
+                    number = room_numbers.number_for(conn, room, shown_id(message_id))
+                except Exception:
+                    import logging
 
-                        number = room_numbers.number_for(conn, session_id, message_id)
-                    except Exception:
-                        import logging
-
-                        logging.getLogger(__name__).warning(
-                            "Could not read room number for %s", message_id, exc_info=True
-                        )
-                        number = None
-                    if type(number) is int and number > 0:
-                        active_message = stamp_main_room_number(active_message, session_id, number)
+                    logging.getLogger(__name__).warning("Could not read room number for %s", message_id, exc_info=True)
+                else:
+                    active_message = stamp_room_number(message, bot_handle_for_session_id(room) or room, number)
+                    if active_message is not message:
                         active_model = _canonical(
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                         )
@@ -582,12 +581,6 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
-        earlier_media = None
-        if superseded and 'file://' in display_text.casefold():
-            from core.workbench_media import prepare_reply_media
-
-            earlier_media = await asyncio.to_thread(prepare_reply_media, display_text)
-
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
@@ -605,10 +598,6 @@ class SQLiteTranscriptStore:
 
             hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
             kind = 'assistant' if private or hidden else resolved_type
-            if private and superseded and not hidden and kind != resolved_type:
-                if earlier_media is not None:
-                    row_metadata_for_write['topic_media'] = earlier_media
-                row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,

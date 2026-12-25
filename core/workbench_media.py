@@ -505,20 +505,9 @@ def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> lis
     """The executor reads the files; only their originating history owns them."""
     if not attachments:
         return []
-    from storage import message_deliveries as store
+    from storage.rooms import room_of
 
-    if not delivery['id'].startswith(store.TOPIC_INPUT):
-        return resolve_attachment_specs(conn, session_id=delivery['session_id'], attachments=attachments)
-    from core.partner_topics import origin
-
-    # Accepted inputs may have one merged content array and no snapshots.
-    # Authorize only the origins bound to this exact accepted Message.
-    owners = {origin(delivery)}
-    if delivery.get('message_id') and delivery.get('turn_id'):
-        owners = {origin(row) for row in store.deliveries_for_turn(conn, delivery['turn_id'])
-                  if row['message_id'] == delivery['message_id'] and row['state'] == 'accepted'}
-    owners.discard(None)
-    return _resolve_attachment_specs(conn, owners, attachments, topic=True)
+    return resolve_attachment_specs(conn, session_id=room_of(delivery), attachments=attachments)
 
 
 def _attachment_rows(conn, owners, attachments):

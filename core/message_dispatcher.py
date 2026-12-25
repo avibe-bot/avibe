@@ -145,6 +145,8 @@ _PRESENTED_TYPES = frozenset({"result", "output", "notify", "system", "assistant
 # Harness prompt echo (``emit_harness_prompt``). The echo is context for the reply
 # that follows, not the payload, so a long generated prompt is cut rather than split
 # across messages the way a result is.
+#: What a Turn does on the way to its end, shown under 「steps」 and never sent anywhere.
+_STEP_TYPES = frozenset({"assistant", "toolcall"})
 HARNESS_PROMPT_ECHO_MAX_CHARS = 800
 # Bounded per-process memory of already-echoed Harness deliveries, so an in-process
 # re-dispatch of one delivery cannot read as the task having fired twice.
@@ -3074,16 +3076,12 @@ class ConsolidatedMessageDispatcher:
         while len(self._harness_prompt_echo_order) > HARNESS_PROMPT_ECHO_MEMORY:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
-    def _topic_private(self, context, output, *, failure=False):
+    def _topic_private(self, context, output):
+        """Whether this Turn has heard only topics, so that nothing of it belongs in the main chat."""
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
         spec = context.platform_specific or {}
-        if failure and not output.detached:
-            from core.backend_failure import private_diagnostic
-
-            if private_diagnostic(context, output.metadata.get('turn_id')):
-                return True
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
         if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
@@ -3216,12 +3214,11 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        failure = is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure')
-        topic_private = not speech_end and self._topic_private(context, output_semantics, failure=failure and not marked)
+        topic_private = not speech_end and self._topic_private(context, output_semantics)
         if speech_end:
             text, citations, result_footer = '', None, None
-        if topic_private and not mutates_turn_lifecycle:
-            return None
+        if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
+            return None  # A step goes on: the mirror addresses it to the Turn's topics alone.
 
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It
@@ -3317,10 +3314,6 @@ class ConsolidatedMessageDispatcher:
                         }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
-                if topic_private:
-                    from core.backend_failure import _controller_language
-
-                    quota_evidence['notice_language'] = _controller_language(self.controller)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata,
@@ -3363,14 +3356,6 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
-            if enhanced and enhanced.files and context.platform == 'avibe':
-                from storage.agent_session_rows import is_bot_session_id
-
-                # A topic may also have joined a direct Bot Turn by steer.
-                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
-                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
-            if enhanced and enhanced.buttons:
-                quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 manager.on_terminal_result(

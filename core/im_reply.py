@@ -268,12 +268,13 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
             write = write.where(previous.is_(None))
         if conn.execute(write).rowcount == 1:
             if is_partner_topic(topic_id):
-                from core import partner_topics
-                word = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to, prepared=prepared)
-                if word:
-                    # Keep the native id on the room row, but replay the same public number after recovery.
-                    receipt['message_id'] = word.ref
-                    conn.execute(write.values(metadata_json=func.json_set(meta, path, json.dumps(receipt))))
+                # The old way to speak in a topic, kept for a partner that still remembers it. Same road as `vibe send`.
+                from core.speech import speak
+
+                key = 'reply:' + json.dumps([call.response_id, call.tool_call_id], separators=(',', ':'))
+                receipt['message_id'] = speak(conn, call, topic_id, None, room_text, key, prepared=prepared).ref
+                receipt['reply_to_applied'] = False
+                conn.execute(write.values(metadata_json=func.json_set(meta, path, json.dumps(receipt))))
             elif topic_id and receipt.get('message_id'):
                 from core.topics import record_bot_reply
 

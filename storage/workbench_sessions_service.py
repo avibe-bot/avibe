@@ -154,17 +154,17 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
         agents.c.id.in_(ids))).all())
 
 
-def partner_working(conn, handle):
-    from storage import message_deliveries, turn_speech
-
-    if handle:
-        sid = 'ses_' + handle
-        turn = message_deliveries.active_turn(conn, sid)
-        if turn and _load_metadata(turn['terminal_evidence_json']).get('speaks_by_send'):
-            return True
-        if not turn and turn_speech.snapshot(conn, sid, 'vibey') != '{}':
-            return False
-    return None  # Legacy topic projection.
+def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
+    """What a topic says about the partner who answers in it, read from its permanent Session."""
+    sid = f"ses_{handle}"
+    c = agent_sessions.c
+    row = conn.execute(select(c.agent_id, c.agent_name, c.agent_backend, c.agent_variant, c.model, c.reasoning_effort,
+                              c.agent_status, c.native_session_id, c.metadata_json).where(c.id == sid)).mappings().first()
+    if not handle or not row or visible_bot_session_agent_id(conn, sid) != agent_id:
+        return {"person_id": None, "agent_status": "idle"}
+    facts = dict(row)
+    speed = session_speed(_load_metadata(facts.pop("metadata_json")))
+    return {**facts, "speed": speed, "agent_status": facts["agent_status"] or "idle", "person_id": sid}
 
 
 def _session_payloads(conn, rows, *, include_local_details, context):
@@ -175,14 +175,14 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     topics = [(p, p["metadata"] or _load_metadata(row.get("metadata_json")))
               for p, row in zip(payloads, rows) if p["visibility"] == "topic"]
     handles = partner_handles(conn, {metadata.get("partner_agent_id") for _, metadata in topics})
-    working = {}
+    people = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
-        if handle := topic['partner']:
-            if handle not in working:
-                working[handle] = partner_working(conn, handle)
-            if working[handle] is not None:
-                topic['agent_status'] = 'running' if working[handle] else 'idle'
+        # A topic is a room: model, work and status are those of the partner who answers in it.
+        agent_id = metadata.get("partner_agent_id")
+        if agent_id not in people:
+            people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
+        topic.update(people[agent_id])
         if not project_access_service.partner_topic_owner(context):
             topic.update(metadata={}, workdir=None)
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
@@ -206,7 +206,7 @@ def _row_to_payload(
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
     metadata.pop("archive_anchor", None)
-    metadata.pop("pending_inputs", None)
+    metadata.pop("pending_inputs", None)  # Written by versions before the topic took the main chat's road.
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
@@ -841,6 +841,13 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
             raise RestoreError("project_archived")
     conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid, agent_sessions.c.visibility == "topic").values(
         status="archived" if archived else "active", updated_at=_utc_now_iso()))
+    if archived:
+        from storage import message_deliveries
+        from storage.rooms import person_of
+
+        if person := person_of(conn, sid):
+            message_deliveries.retire_for_archive(conn, person, room_id=sid)
+        message_deliveries.set_draft(conn, sid, None)
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
 

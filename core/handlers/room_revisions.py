@@ -148,7 +148,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
                 and (json.loads(content).get('quick_replies') or []) == display.get('quick_replies', [])):
             replay = dict(ok=True, changed=False, replayed=True, ref=ref, withdrawn=withdrawn)
             return {**replay, 'speaks_by_send': True} if marked else replay
-    if head.freeze_delivery_id or (sid == bot_sid and revisions.pending_person(conn, sid, target.displayed_at)):
+    if head.freeze_delivery_id or revisions.pending_person(
+            conn, bot_sid, sid if sid != bot_sid else None, target.displayed_at):
         return _refused('frozen', marked=marked)
     if head.state != 'live':
         return _refused('superseded', ref=ref, marked=marked)

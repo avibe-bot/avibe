@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, column, delete, func, literal, or_, select, text, union_all, update, values
+from sqlalchemy import and_, bindparam, case, column, delete, func, literal, literal_column, or_, select, text, union_all, update, values
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -44,6 +44,7 @@ from core.notification_categories import (
 from storage import assistant_history, context_visibility, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
+    MESSAGE_TURN_ID_SQL,
     agent_runs,
     agent_sessions,
     agents,
@@ -1729,11 +1730,24 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     return rows[:limit]
 
 
-def activity_tail(conn, session_id, types, limit, authorization_context, mask):
+def topic_activity_rows(conn, topic, person, turns, types, limit, projection=select):
+    """What stands in the topic, and the steps of the Turns that took words from it. Each half by its own index."""
+    c = messages.c
+    hidden = [kind for kind in types if kind not in TRANSCRIPT_TYPES]
+    newest = (transcript_order_value().desc(), c.id.desc())
+    shown = projection(messages).where(c.session_id == topic, c.type.in_(types)).order_by(*newest).limit(limit)
+    steps = projection(messages).where(literal_column(MESSAGE_TURN_ID_SQL).in_(turns), c.session_id == person,
+                                       c.type.in_(hidden), c.id.not_like('stop:%')).order_by(*newest).limit(limit)
+    rows = [*conn.execute(shown).mappings().all(), *(conn.execute(steps).mappings().all() if turns else ())]
+    return sorted(rows, key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
+
+
+def activity_tail(conn, session_id, types, limit, authorization_context, mask, topic_turns=None):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
     limit = min(max(int(limit), 1), 500)
-    records = activity_rows(conn, session_id, types, limit + 1, mask)
+    records = activity_rows(conn, session_id, types, limit + 1, mask) if topic_turns is None else (
+        topic_activity_rows(conn, session_id, *topic_turns, types, limit + 1))
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 

@@ -2368,9 +2368,7 @@ class VibeyAgent(BaseAgent):
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
-        unnumbered_room = bool(
-            metadata and len(metadata.room_entries) == 1 and metadata.room_entries[0].number is None
-        )
+        unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
         if outcomes or unnumbered_room or (metadata and (metadata.harness_source or handoff or quotes_body)):
             from core.agent_input import quote_forged_headers
             from storage.carry_members import RenderedInput
@@ -3018,17 +3016,6 @@ class VibeyAgent(BaseAgent):
             origin = provenance["platform_specific"].get("im_origin") if provenance else None
             if not origin:
                 return str(rows[0]["id"]), False
-            if origin.get("platform") == "avibe":
-                from storage.agent_session_rows import is_partner_topic
-
-                if is_partner_topic(origin.get("channel_id")) and turn_id:
-                    try:
-                        from storage import turn_speech
-
-                        if turn_speech.marked(conn, turn_id):
-                            return str(rows[0]["id"]), False
-                    except Exception:
-                        logger.warning("Could not read speaks_by_send mark for steer Turn=%s", turn_id, exc_info=True)
             return str(rows[0]["id"]), True
 
     def _consumed(self, message_id: str) -> bool:

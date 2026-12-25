@@ -130,8 +130,7 @@ def _retained_messages(conn, session_id: str, ids: tuple[str, ...]):
 
 def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> list[dict]:
     """Project exactly the caller's retained message window (one response live)."""
-    from storage.message_deliveries import TOPIC_INPUT
-    ids = tuple(mid for mid in response_ids if not mid.startswith(TOPIC_INPUT))
+    ids = tuple(response_ids)
     if not ids:
         return []
     rows = [dict(row) for row in _retained_messages(conn, session_id, ids).mappings()]

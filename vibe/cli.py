@@ -19647,13 +19647,13 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
             return dict(ok=False, code='not_found')
         elif args.value is None and not turn_speech._ready():
             return dict(ok=False, code='not_ready')
-        old = bool(turn_speech.enabled_switches(conn, {turn_speech._SWITCH + sid}))
-        enabled = old if args.value is None else args.value == 'on'
+        old = enabled = turn_speech.speaks(conn, sid)
         if args.value is not None:
             try:
-                turn_speech.set_enabled(conn, sid, enabled)
+                turn_speech.set_enabled(conn, sid, args.value == 'on')
             except ValueError:
                 return dict(ok=False, code='legacy_topics_enabled' if rooms_setting.topics_enabled(conn) else 'not_ready')
+            enabled = turn_speech.speaks(conn, sid)  # Topics keep it on, whatever this partner's own switch says.
         turn = message_deliveries.active_turn(conn, sid)
         deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled
     if args.value is not None:
