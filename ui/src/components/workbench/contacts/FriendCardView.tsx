@@ -1,8 +1,8 @@
 // Outside friend card (`spec-contacts.md`: friend 1-7, 9-10 without labels/block;
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronLeft, Copy } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -25,6 +25,7 @@ import {
   monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
+  sanitizeDisplayText,
   sanitizeStrangerName,
 } from './friendsModel';
 
@@ -51,6 +52,7 @@ export interface FriendCardViewProps {
     remark?: string;
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
+  onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   onBack?: () => void;
 }
 
@@ -65,14 +67,33 @@ export function FriendCardView({
   onSelectPartner,
   onEditFriend,
   onRemoveFriend,
+  onBlockFriend,
   onBack,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
+  const blockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelBlockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mountedRef = useRef(true);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [blockingId, setBlockingId] = useState<string | null>(null);
+  const [confirmBlockForId, setConfirmBlockForId] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const askingBlockForCurrent = Boolean(friend && confirmBlockForId === friend.id);
+  useEffect(() => {
+    if (!askingBlockForCurrent) return;
+    cancelBlockBtnRef.current?.focus();
+  }, [askingBlockForCurrent]);
 
   if (!friend) {
     return (
@@ -92,9 +113,11 @@ export function FriendCardView({
   }
 
   const cleanName = friend.name
-    ? (friend.named ? friend.name : sanitizeStrangerName(friend.name)).trim()
+    ? (friend.named ? sanitizeDisplayText(friend.name) : sanitizeStrangerName(friend.name)).trim()
     : '';
   const displayName = cleanName || friend.address;
+  // Never let a name stand alone in the block confirmation without the verified address beside it.
+  const blockConfirmTarget = cleanName ? `${cleanName} (${friend.address})` : friend.address;
   const monoTitle = !cleanName;
   const isOwnOtherAvibe = friend.same_owner === true;
 
@@ -139,18 +162,24 @@ export function FriendCardView({
   }
 
   const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
+  const canBlockFriend = !isOwnOtherAvibe && Boolean(onBlockFriend);
   const isCopied = copyFeedback.copiedKey === friend.id;
   const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
   const editOpen = editOpenForId === friend.id;
   const isRemoving = removingId === friend.id;
+  const isBlocking = blockingId === friend.id;
+  const askingBlock = confirmBlockForId === friend.id;
+  const busy = pending || isRemoving || isBlocking;
 
   const handleRemove = async () => {
-    if (!onRemoveFriend || pending || isRemoving) return;
+    if (!onRemoveFriend || busy) return;
     const targetId = friend.id;
     setActionErrorState(null);
+    setConfirmBlockForId(null);
     setRemovingId(targetId);
     try {
       const res = await onRemoveFriend(targetId);
+      if (!mountedRef.current) return;
       if (!res.ok) {
         setActionErrorState({
           id: targetId,
@@ -161,7 +190,31 @@ export function FriendCardView({
         });
       }
     } finally {
-      setRemovingId((cur) => (cur === targetId ? null : cur));
+      if (mountedRef.current) setRemovingId((cur) => (cur === targetId ? null : cur));
+    }
+  };
+
+  const handleBlock = async () => {
+    if (!onBlockFriend || busy) return;
+    const targetId = friend.id;
+    setActionErrorState(null);
+    setBlockingId(targetId);
+    try {
+      const res = await onBlockFriend(targetId);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setConfirmBlockForId((cur) => (cur === targetId ? null : cur));
+        return;
+      }
+      setActionErrorState({
+        id: targetId,
+        message: formatFriendsRefusal(res.refusal, t, {
+          context: 'block',
+          timedOut: res.timedOut,
+        }),
+      });
+    } finally {
+      if (mountedRef.current) setBlockingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -320,14 +373,55 @@ export function FriendCardView({
         </p>
       ) : null}
 
-      {onEditFriend || (onRemoveFriend && canRemoveFriend) ? (
-        <div className="flex flex-wrap gap-2">
+      {askingBlock ? (
+        <div
+          role="region"
+          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              setConfirmBlockForId(null);
+              requestAnimationFrame(() => blockBtnRef.current?.focus());
+            }
+          }}
+          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
+        >
+          <p className="text-xs leading-relaxed text-foreground">
+            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="xs"
+              disabled={busy}
+              onClick={() => void handleBlock()}
+            >
+              {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
+            </Button>
+            <Button
+              ref={cancelBlockBtnRef}
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => {
+                setConfirmBlockForId(null);
+                requestAnimationFrame(() => blockBtnRef.current?.focus());
+              }}
+            >
+              {t('common.cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : onEditFriend || (onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+        <div className="flex flex-wrap items-center gap-2">
           {onEditFriend ? (
             <Button
               type="button"
               variant="secondary"
               size="sm"
-              disabled={pending || isRemoving}
+              disabled={busy}
               onClick={() => setEditOpenForId(friend.id)}
             >
               {t('contacts.mailFriends.card.edit')}
@@ -338,10 +432,27 @@ export function FriendCardView({
               type="button"
               variant="secondary"
               size="sm"
-              disabled={pending || isRemoving}
+              disabled={busy}
               onClick={() => void handleRemove()}
             >
               {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+            </Button>
+          ) : null}
+          {canBlockFriend ? (
+            <Button
+              ref={blockBtnRef}
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-destructive-ink"
+              disabled={busy}
+              onClick={() => {
+                setActionErrorState(null);
+                setConfirmBlockForId(friend.id);
+              }}
+            >
+              <Ban aria-hidden="true" className="size-4" />
+              {t('contacts.mailFriends.card.block')}
             </Button>
           ) : null}
         </div>
@@ -358,7 +469,7 @@ export function FriendCardView({
           open={editOpen}
           onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}
           friend={friend}
-          saving={pending && !isRemoving}
+          saving={pending && !isRemoving && !isBlocking}
           onSave={onEditFriend}
         />
       ) : null}
