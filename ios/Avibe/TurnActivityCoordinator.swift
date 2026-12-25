@@ -96,13 +96,27 @@ final class TurnActivityCoordinator {
         let id: String
         let content: TurnActivityAttributes.ContentState
     }
+    private enum LookupState: Equatable {
+        case none
+        case pending(Date)
+        case finished(TurnCardRecord.Lookup, Int)
+    }
+    private enum StartDecision {
+        case start(PrefetchedTurn, String)
+        case skip(TurnCardRecord.Outcome)
+    }
     typealias BackgroundTask = @MainActor (@escaping @MainActor () -> Void) -> (@MainActor () -> Void)
     private var observation: Observation?
     private var prefetched: PrefetchedTurn?
+    private var runningSince: Date?
+    private var lookupState: LookupState = .none
+    private var dryRunShownTurns: [String: Int] = [:]
+    private static let dryRunShownLimit = 128
     private var observationRevision = 0
     private var departureTask: Task<Void, Never>?
     private let beginBackgroundTask: BackgroundTask
     private let isActive: @MainActor () -> Bool
+    private let pathUse: DirectPathUse
     private static let settingKey = "avibe.liveActivities.enabled"
     /// Lock Screen and Dynamic Island progress is switched off again (11-28)
     /// for the public build, until the owner approves the card on his phone
@@ -113,7 +127,8 @@ final class TurnActivityCoordinator {
     /// adding `lockScreenProgress: 1` to NativeShellMetadata.capabilities.
     static let shipsLockScreenProgress = false
     private let available: Bool
-    var deviceEnabled: Bool { available && defaults.bool(forKey: Self.settingKey) }
+    private var storedEnabled: Bool { defaults.bool(forKey: Self.settingKey) }
+    var deviceEnabled: Bool { available && storedEnabled }
 
     typealias Request = @MainActor (Target, String, String, [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response
     typealias Create = @MainActor (TurnActivityAttributes, TurnActivityAttributes.ContentState) throws -> any TurnActivityHandle
@@ -156,9 +171,11 @@ final class TurnActivityCoordinator {
          beginBackgroundTask: @escaping BackgroundTask = { expiration in
              let lease = TurnActivityBackgroundLease(expiration: expiration)
              return { lease.end() }
-         }) {
+         },
+         pathUse: DirectPathUse = .shared) {
         self.isActive = isActive
         self.beginBackgroundTask = beginBackgroundTask
+        self.pathUse = pathUse
         self.defaults = defaults
         self.available = available
         // Switched off, the stored setting is left as the user set it:
@@ -203,55 +220,219 @@ final class TurnActivityCoordinator {
     }
 
     func observe(_ value: Observation?) async {
-        // Switched off: no observation, so no prefetch request and nothing to start.
-        guard available else { return }
         guard value?.target == selectedTarget || value == nil else { return }
         guard observation != value else { return }
+        let previous = observation
         observation = value
+        if let value, value.running {
+            if previous?.running != true
+                || previous?.sessionID != value.sessionID
+                || previous?.target != value.target {
+                runningSince = now()
+            }
+        } else {
+            runningSince = nil
+        }
+        // Switched off with the stored setting off/unset: keep the observation
+        // only so a departure can record `setting_off`, and make no request.
+        guard available || storedEnabled else {
+            observationRevision += 1
+            prefetched = nil
+            lookupState = .none
+            return
+        }
         await refreshObservation()
     }
 
     private func clearObservation() {
         observation = nil
         prefetched = nil
+        runningSince = nil
+        lookupState = .none
         observationRevision += 1
+    }
+
+    private func elapsedMs(from start: Date, to end: Date) -> Int {
+        let delta = end.timeIntervalSince(start)
+        guard delta.isFinite, delta > 0 else { return 0 }
+        let maxSeconds = Double(TurnCardRecord.maxMilliseconds) / 1000.0
+        if delta >= maxSeconds { return TurnCardRecord.maxMilliseconds }
+        return TurnCardRecord.clampMs(Int((delta * 1000.0).rounded(.down)))
     }
 
     private func refreshObservation() async {
         observationRevision += 1
         let revision = observationRevision
         prefetched = nil
+        lookupState = .none
         guard let observation, observation.running, observation.target == selectedTarget else { return }
+        let startedAt = now()
+        lookupState = .pending(startedAt)
         var query = URLComponents()
         query.queryItems = [URLQueryItem(name: "session_id", value: observation.sessionID)]
         do {
             let response = try await request(observation.target, "GET", Self.base + "/turn?" + (query.percentEncodedQuery ?? ""), nil)
-            guard revision == observationRevision, response.status == 200, !response.redirected,
-                  let turn = response.json?["turn"] as? [String: Any],
-                  let id = turn["turn_id"] as? String, !id.isEmpty,
-                  let content = Self.content(turn), content.phase.isRunning else { return }
-            prefetched = PrefetchedTurn(id: id, content: content)
-        } catch { /* A failed prefetch cannot authorize a departure start. */ }
+            guard revision == observationRevision else { return }
+            let durationMs = elapsedMs(from: startedAt, to: now())
+            if response.redirected {
+                lookupState = .finished(.refused, durationMs)
+                return
+            }
+            if response.status == 200 {
+                if let turn = response.json?["turn"] as? [String: Any],
+                   let id = turn["turn_id"] as? String, !id.isEmpty,
+                   let content = Self.content(turn), content.phase.isRunning {
+                    prefetched = PrefetchedTurn(id: id, content: content)
+                    lookupState = .finished(.ok, durationMs)
+                } else {
+                    lookupState = .finished(.badAnswer, durationMs)
+                }
+                return
+            }
+            if response.status == 409, response.errorCode == "no_active_turn" {
+                lookupState = .finished(.noActiveTurn, durationMs)
+                return
+            }
+            if response.status == 0
+                || response.status == 502
+                || response.status == 503
+                || response.status == 504
+                || (520...599).contains(response.status) {
+                lookupState = .finished(.noAnswer, durationMs)
+                return
+            }
+            if (400..<500).contains(response.status) {
+                lookupState = .finished(.refused, durationMs)
+                return
+            }
+            lookupState = .finished(.badAnswer, durationMs)
+        } catch {
+            // A failed prefetch cannot authorize a departure start.
+            guard revision == observationRevision else { return }
+            let durationMs = elapsedMs(from: startedAt, to: now())
+            let result: TurnCardRecord.Lookup
+            if error is NativePushError {
+                result = .refused
+            } else if case VoiceCaptureInstanceClient.Failure.signIn = error {
+                result = .refused
+            } else if case VoiceCaptureInstanceClient.Failure.forbidden = error {
+                result = .refused
+            } else {
+                result = .noAnswer
+            }
+            lookupState = .finished(result, durationMs)
+        }
     }
 
     func foreground(target: Target?) async {
         // Switched off: a card still showing (an earlier build's) ends here.
-        guard available else { await endAll(reason: "disabled"); return }
+        guard available else {
+            await endAll(reason: "disabled")
+            guard storedEnabled, target == selectedTarget else { return }
+            await refreshObservation()
+            return
+        }
         guard target == selectedTarget else { return }
         await refreshObservation()
         await reconcile(target: target)
     }
 
+    /// Shared start-condition check for both the real start and the switched-off
+    /// dry run so their conditions cannot drift apart. Synchronous, no I/O.
+    private func evaluateStart(
+        observation: Observation,
+        registrationID: String?,
+        target: Target?
+    ) -> StartDecision {
+        let settingOn = available ? deviceEnabled : storedEnabled
+        guard settingOn else { return .skip(.settingOff) }
+        guard enabled() else { return .skip(.systemOff) }
+        guard isActive() else { return .skip(.notActive) }
+        guard observation.running else { return .skip(.notRunning) }
+        guard observation.target == selectedTarget,
+              target == nil || observation.target == target else {
+            return .skip(.otherInstance)
+        }
+        guard mayRequest(observation.target) else { return .skip(.notConfirmed) }
+        let timestamp = now().timeIntervalSince1970
+        if available {
+            ledger.shownTurns = ledger.shownTurns.filter { timestamp - Double($0.value) < 30 * 86400 }
+        } else {
+            dryRunShownTurns = dryRunShownTurns.filter { timestamp - Double($0.value) < 30 * 86400 }
+        }
+        guard let turn = prefetched else { return .skip(.noTurn) }
+        let shownInLedger = ledger.shownTurns[turn.id].map { timestamp - Double($0) < 30 * 86400 } == true
+        let alreadyShown = available ? shownInLedger : (shownInLedger || dryRunShownTurns[turn.id] != nil)
+        guard !alreadyShown else { return .skip(.alreadyShown) }
+        guard let registrationID else { return .skip(.noPushRegistration) }
+        return .start(turn, registrationID)
+    }
+
+    private func recordDryRunShownTurn(_ turnID: String) {
+        dryRunShownTurns[turnID] = Int(now().timeIntervalSince1970)
+        if dryRunShownTurns.count > Self.dryRunShownLimit,
+           let oldest = dryRunShownTurns.min(by: { $0.value < $1.value })?.key {
+            dryRunShownTurns.removeValue(forKey: oldest)
+        }
+    }
+
+    private func recordDryRun(outcome: TurnCardRecord.Outcome, observation: Observation, target: Target?) {
+        let timestamp = now()
+        let lookup: TurnCardRecord.Lookup
+        let lookupMs: Int
+        switch lookupState {
+        case .none:
+            lookup = .none
+            lookupMs = -1
+        case .pending(let startedAt):
+            lookup = .pending
+            lookupMs = elapsedMs(from: startedAt, to: timestamp)
+        case .finished(let result, let durationMs):
+            lookup = result
+            lookupMs = durationMs
+        }
+        let runningMs: Int
+        if observation.running, let runningSince {
+            runningMs = elapsedMs(from: runningSince, to: timestamp)
+        } else {
+            runningMs = -1
+        }
+        let scopeTarget: Target
+        if let target, target.accountID == observation.target.accountID {
+            scopeTarget = target
+        } else if let selectedTarget, selectedTarget.accountID == observation.target.accountID {
+            scopeTarget = selectedTarget
+        } else {
+            scopeTarget = observation.target
+        }
+        guard let url = URL(string: scopeTarget.instanceOrigin),
+              let authority = DirectAuthority(instanceURL: url) else { return }
+        let scope = DirectPathUse.Scope(store: scopeTarget.storeID, host: authority.host)
+        pathUse.recordTurnCard(
+            TurnCardRecord(outcome: outcome, lookup: lookup, lookupMs: lookupMs, runningMs: runningMs),
+            scope: scope
+        )
+    }
+
     /// Called synchronously by UIScene.willDeactivateNotification. There is no
     /// suspension before Activity.request: UIKit may leave active on return.
     @discardableResult
-    func willDeactivate(registrationID: String?) -> Task<Void, Never>? {
-        guard !starting, isActive(), deviceEnabled, enabled() else { return nil }
-        guard let observation, observation.running, observation.target == selectedTarget,
-              mayRequest(observation.target) else { return nil }
-        ledger.shownTurns = ledger.shownTurns.filter { now().timeIntervalSince1970 - Double($0.value) < 30 * 86400 }
-        guard let turn = prefetched, ledger.shownTurns[turn.id] == nil else { return nil }
-        guard let registrationID else { return nil }
+    func willDeactivate(registrationID: String?, target: Target? = nil) -> Task<Void, Never>? {
+        guard !starting, let observation else { return nil }
+        let decision = evaluateStart(observation: observation, registrationID: registrationID, target: target)
+        guard available else {
+            let outcome: TurnCardRecord.Outcome
+            switch decision {
+            case .start(let turn, _):
+                outcome = .wouldStart
+                recordDryRunShownTurn(turn.id)
+            case .skip(let reason):
+                outcome = reason
+            }
+            recordDryRun(outcome: outcome, observation: observation, target: target)
+            return nil
+        }
+        guard case .start(let turn, let registrationID) = decision else { return nil }
         starting = true
         let generation = epoch
         let displaced = activities()
@@ -425,6 +606,7 @@ final class TurnActivityCoordinator {
     func invalidateRequests() -> [WebsiteDataStoreReleaseBarrier] {
         selectedTarget = nil
         clearObservation()
+        dryRunShownTurns.removeAll()
         departureTask?.cancel()
         epoch += 1
         tokenTasks.values.forEach { $0.cancel() }

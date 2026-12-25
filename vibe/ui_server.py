@@ -9806,6 +9806,11 @@ def direct_rendezvous():
             rendezvous_state.log_returns(payload["returns"])
         except Exception:
             pass  # A failed diagnostic must not cost the client its offer.
+    if "turn_card" in payload:
+        try:
+            rendezvous_state.log_turn_card(payload["turn_card"])
+        except Exception:
+            pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store"
     return response
