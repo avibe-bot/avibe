@@ -314,7 +314,8 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
             or turn["terminal_outcome"] != "failed" or turn["start_receipt_outcome"] != "accepted"
             or turn["settled_by"] in {"stopped", "canceled", "replaced"}):
         return None
-    cut = store._json_object(turn["terminal_evidence_json"]).get("ending")
+    facts = store._json_object(turn["terminal_evidence_json"])
+    cut = facts.get("ending")
     if (not isinstance(cut, dict) or cut.get("cause") != "quota_cut" or cut.get("turn_id") != turn["id"]
             or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest["at"]
             or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
@@ -333,8 +334,9 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
             ELSE 0 END) FROM session_turns AS cut
         CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE cut.id=:tid AND cut.session_id=:sid AND later.rowid > cut.rowid AND later.session_id=:sid
-        AND later.initial_delivery_id NOT LIKE :topic AND (:claim OR later.terminal_outcome IS NOT NULL)
-    """), {"tid": anchor, "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%"})
+        AND (:marked OR later.initial_delivery_id NOT LIKE :topic) AND (:claim OR later.terminal_outcome IS NOT NULL)
+    """), {"tid": anchor, "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%",
+           "marked": facts.get("speaks_by_send") is True})
     if later == 2:
         return None
     return turn, {**cut, "intervening_work": later == 1}

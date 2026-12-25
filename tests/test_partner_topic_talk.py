@@ -958,8 +958,8 @@ async def _start_topic(gate, engine, sid, delivery):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('marked', [False, True])
-async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http, marked):
+@pytest.mark.parametrize('marked,later', [(False, None), (True, None), (True, 'work'), (True, 'stop')])
+async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http, marked, later):
     from storage import quota_continuations as quota, turn_speech
     from tests.test_quota_episode import _manager, _fail, _accept
 
@@ -982,12 +982,29 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
         assert got.status_code == 200 and not got.get_json()["messages"]
         assert status(owner, sid) == "idle" and history(engine, sid)[1][0] == "error"
         return
+    if later:
+        send(owner, create(owner, 'main'), 'OtherTopic', 'two')
+        _, other = await _start_topic(gate, engine, main, wakes[-1])
+        if later == 'stop':
+            gate._terminalize_durable_turn(other, 'canceled', settled_by='stopped', evidence_kind='runtime_gone',
+                                           evidence={'origin': 'person_stop'})
+            with run_update_event_transaction(engine) as conn:
+                assert quota.current_ending(conn, wait) is None
+                assert quota.render(conn, wait, 'en') is None
+                assert quota.pending(conn, main) is None
+            return
+        gate._terminalize_durable_turn(other, 'completed', settled_by='result', evidence_kind='terminal_result')
     from storage.agent_transcript import SQLiteTranscriptStore
     context, trial = await _accept(gate, main)
     with engine.connect() as conn:
         assert turn_speech.private_retry(conn, trial)
-        assert 'If that work is done by now, send nothing.' in store.get_turn(conn, trial)['dispatch_text']
-    await SQLiteTranscriptStore(engine).append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
+        turn = store.get_turn(conn, trial)
+        note = turn['dispatch_text']
+        assert note.startswith('Your earlier Turn was cut at ' if later else 'Your last Turn was cut at ')
+        assert 'If that work is done by now, send nothing.' in note
+    transcript = SQLiteTranscriptStore(engine)
+    await transcript.consume_input(main, turn['initial_delivery_id'], user(note))
+    await transcript.append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
     gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
                                    evidence={"result_text": "PrivateAnswer to your question"})
     got = management_http("member")("GET", "/api/sessions/ses_main/messages")
