@@ -60,6 +60,7 @@ const designFrames = frames([
   phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的申请方', <BlockedCardScene variant="request" />),
   phoneFrame('quiet-box', '通讯录 · 不提醒的信', <QuietBoxScene />),
   phoneFrame('quiet-letter', '通讯录 · 不提醒的信（其中一封）', <QuietLetterScene />),
+  phoneFrame('quiet-letter-no-subject', '通讯录 · 不提醒的信（无标题）', <QuietLetterScene withSubject={false} />),
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),
   {
     name: 'desktop-friends',

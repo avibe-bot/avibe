@@ -60,7 +60,7 @@ import { SentRequestCardView } from './SentRequestCardView';
 type FriendsDetailSelection =
   | { kind: 'requests' }
   | { kind: 'quiet'; senderId: string | null }
-  | { kind: 'letter'; id: string; senderId: string | null }
+  | { kind: 'letter'; id: string; senderId: string | null; fromOlder?: boolean }
   | { kind: 'friend'; id: string }
   | { kind: 'sent'; id: string }
   | { kind: 'blocked'; id: string };
@@ -76,7 +76,7 @@ function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | n
   const letterId = params.get('letter');
   if (letterId) {
     const sender = params.get('sender');
-    return { kind: 'letter', id: letterId, senderId: sender || null };
+    return { kind: 'letter', id: letterId, senderId: sender || null, fromOlder: params.get('fromOlder') === '1' };
   }
   const friendId = params.get('friend');
   if (friendId) return { kind: 'friend', id: friendId };
@@ -104,9 +104,10 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
       : '/contacts?view=quiet';
   }
   if (selection.kind === 'letter') {
-    return selection.senderId
-      ? `/contacts?letter=${encodeURIComponent(selection.id)}&sender=${encodeURIComponent(selection.senderId)}`
-      : `/contacts?letter=${encodeURIComponent(selection.id)}`;
+    const qs = new URLSearchParams({ letter: selection.id });
+    if (selection.senderId) qs.set('sender', selection.senderId);
+    if (selection.fromOlder) qs.set('fromOlder', '1');
+    return `/contacts?${qs.toString()}`;
   }
   return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
 }
@@ -126,11 +127,21 @@ function isBotNotFoundError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.code === 'bot_not_found');
 }
 
-function focusBySelector(root: HTMLElement | null, selector: string): void {
-  if (!root || !selector) return;
-  const target = root.querySelector<HTMLElement>(selector);
-  const focusable = target?.closest<HTMLElement>('button, a, [tabindex]') ?? target;
-  focusable?.focus();
+function focusBySelectorOrFallback(
+  root: HTMLElement | null,
+  selector: string | null,
+  fallbackSelector: string,
+): void {
+  if (!root) return;
+  if (selector) {
+    const target = root.querySelector<HTMLElement>(selector);
+    const focusable = target?.closest<HTMLElement>('button, a, [tabindex]') ?? target;
+    if (focusable) {
+      focusable.focus();
+      return;
+    }
+  }
+  root.querySelector<HTMLElement>(fallbackSelector)?.focus();
 }
 
 // Per-history-entry phone list scroll position so Back from a card restores the exact spot.
@@ -175,6 +186,8 @@ export function ContactsPage({
   const openMailboxState = useHasOpenMailbox();
 
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  // Preserves the expanded 「加载更多」 row count in QuietBox across opening a letter and returning via Back.
+  const [quietShownLimit, setQuietShownLimit] = useState(20);
   // Holds just-created sent entries so opening one while the big list read is still unread
   // displays the real entry instead of claiming it is gone.
   const [recentlyCreatedSent, setRecentlyCreatedSent] = useState<Record<string, LetterSentRequest>>({});
@@ -204,24 +217,39 @@ export function ContactsPage({
   const [pointerHeld, setPointerHeld] = useState(false);
   useEffect(() => (pointerHeld ? holdOrder() : undefined), [pointerHeld, holdOrder]);
 
-  // Return focus to the triggering row/door when navigating back from a card or quiet letter.
+  // Return focus to the triggering row/door when navigating back (including phone system Back),
+  // falling back to the section title when that row is no longer present.
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const pendingFocusSelectorRef = useRef<string | null>(null);
   const listTriggerSelectorRef = useRef<string | null>(null);
   const quietTriggerSelectorRef = useRef<string | null>(null);
+  const prevNavRef = useRef<{ detailOpen: boolean; kind: FriendsDetailSelection['kind'] | null }>({
+    detailOpen,
+    kind: activeFriendsDetail?.kind ?? null,
+  });
 
   useEffect(() => {
-    const selector = pendingFocusSelectorRef.current;
-    if (!selector) return;
-    const isList = !detailOpen;
-    const isQuietBox = activeFriendsDetail?.kind === 'quiet';
-    if (!isList && !isQuietBox) return;
-    pendingFocusSelectorRef.current = null;
-    const frame = requestAnimationFrame(() => focusBySelector(rootRef.current, selector));
+    const prev = prevNavRef.current;
+    const nextKind = activeFriendsDetail?.kind ?? null;
+    prevNavRef.current = { detailOpen, kind: nextKind };
+
+    let selector: string | null = null;
+    let fallback: string | null = null;
+    if (prev.kind === 'letter' && nextKind === 'quiet') {
+      selector = quietTriggerSelectorRef.current;
+      fallback = '[data-quiet-title]';
+    } else if (prev.detailOpen && !detailOpen) {
+      selector = listTriggerSelectorRef.current;
+      fallback = '[data-contacts-title]';
+    }
+    if (!fallback) return;
+    const targetFallback = fallback;
+    const frame = requestAnimationFrame(() =>
+      focusBySelectorOrFallback(rootRef.current, selector, targetFallback),
+    );
     return () => cancelAnimationFrame(frame);
   }, [detailOpen, activeFriendsDetail]);
 
-  // Manage phone scroll: detail opens at top (0), Back restores the list's previous position.
+  // Manage phone scroll: detail opens at top (0), Back restores the list/quiet-box previous position.
   const savePhoneScroll = useCallback(() => {
     const owner = scrollOwner(rootRef.current);
     if (!owner) return;
@@ -236,17 +264,19 @@ export function ContactsPage({
     if (isDesktop) return;
     const owner = scrollOwner(rootRef.current);
     if (!owner) return;
+    const saved = savedPhoneListScrollByKey.get(location.key);
+    if (saved !== undefined) {
+      savedPhoneListScrollByKey.delete(location.key);
+      writeAppShellScrollTop(owner, saved);
+      const frame = requestAnimationFrame(() => writeAppShellScrollTop(owner, saved));
+      return () => cancelAnimationFrame(frame);
+    }
     if (detailOpen) {
       writeAppShellScrollTop(owner, 0);
       const frame = requestAnimationFrame(() => writeAppShellScrollTop(owner, 0));
       return () => cancelAnimationFrame(frame);
     }
-    const saved = savedPhoneListScrollByKey.get(location.key);
-    if (saved === undefined) return;
-    savedPhoneListScrollByKey.delete(location.key);
-    writeAppShellScrollTop(owner, saved);
-    const frame = requestAnimationFrame(() => writeAppShellScrollTop(owner, saved));
-    return () => cancelAnimationFrame(frame);
+    return undefined;
   }, [isDesktop, detailOpen, location.key, bots.length]);
 
   const botsRef = useRef(bots);
@@ -581,9 +611,10 @@ export function ContactsPage({
   const handleOpenQuietLetter = useCallback(
     (sender: QuietSender) => {
       quietTriggerSelectorRef.current = `[data-quiet-open-sender="${sender.id}"]`;
+      if (!isDesktop) savePhoneScroll();
       openFriendsDetail({ kind: 'letter', id: sender.newest, senderId: sender.id });
     },
-    [openFriendsDetail],
+    [isDesktop, openFriendsDetail, savePhoneScroll],
   );
 
   const handleOpenKnown = useCallback(
@@ -601,9 +632,6 @@ export function ContactsPage({
   );
 
   const handleBackToList = useCallback(() => {
-    if (listTriggerSelectorRef.current) {
-      pendingFocusSelectorRef.current = listTriggerSelectorRef.current;
-    }
     if (currentListDepth > 0) {
       navigate(-currentListDepth);
       return;
@@ -612,9 +640,6 @@ export function ContactsPage({
   }, [currentListDepth, navigate]);
 
   const handleBackFromLetter = useCallback(() => {
-    if (quietTriggerSelectorRef.current) {
-      pendingFocusSelectorRef.current = quietTriggerSelectorRef.current;
-    }
     if (currentListDepth > 1) {
       navigate(-1);
       return;
@@ -824,9 +849,6 @@ export function ContactsPage({
         (cur.kind === 'friend' || cur.kind === 'sent' || cur.kind === 'blocked') &&
         cur.id === id
       ) {
-        if (listTriggerSelectorRef.current) {
-          pendingFocusSelectorRef.current = listTriggerSelectorRef.current;
-        }
         const depth = currentListDepthRef.current;
         if (!isDesktopRef.current && depth > 0) {
           navigate(-depth);
@@ -937,9 +959,13 @@ export function ContactsPage({
       <QuietBoxView
         senders={quietState.senders}
         filterSenderId={activeFriendsDetail.senderId}
+        shownLimit={quietShownLimit}
+        onShowMore={() => setQuietShownLimit((prev) => prev + 20)}
+        unavailableReason={quietState.loaded && !quietState.available ? quietState.reason : null}
         loaded={quietState.loaded}
         loading={quietState.loading && !quietState.loaded}
         error={quietState.loadError ? t('contacts.mailFriends.quiet.loadFailed') : null}
+        refreshError={quietState.refreshError}
         now={now}
         resolveBotName={resolveBotName}
         isUnblocking={friendsState.isPending}
@@ -961,12 +987,29 @@ export function ContactsPage({
       <QuietLetterView
         key={activeFriendsDetail.id}
         letterId={activeFriendsDetail.id}
+        redirectToListOnGone={activeFriendsDetail.fromOlder === true}
         now={now}
         botsListed={botsListed}
         isPartnerActive={(handle) => Boolean(botForHandle(handle))}
         resolveBotName={resolveBotName}
         onLoadLetter={quietState.getLetter}
         onHandOver={quietState.handOver}
+        onOpenOlderLetter={(olderId) => {
+          // Replace in-place keeping the same list depth so `< 不提醒的信` and phone Back
+          // still return directly to the quiet list.
+          navigate(
+            friendsDetailPath({
+              kind: 'letter',
+              id: olderId,
+              senderId: letterSenderId,
+              fromOlder: true,
+            }),
+            {
+              replace: true,
+              ...(currentListDepth > 0 ? { state: { contactsListDepth: currentListDepth } } : {}),
+            },
+          );
+        }}
         onOpenSender={(address) => {
           const matchedBlocked =
             (letterSenderId ? friendsState.blocked.find((b) => b.id === letterSenderId) : null) ??
@@ -1063,6 +1106,7 @@ export function ContactsPage({
               : undefined
           }
           pending={friendsState.isPending(targetId)}
+          restoring={friendsState.isRestoringBlocked(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
           now={now}

@@ -1,6 +1,6 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { LettersApiError } from './lettersWire';
 
@@ -69,6 +69,27 @@ export function useFriends() {
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
+  // Blocked friends (`was === 'friend'`) stay in `blocked` with a restoring mark after unblock
+  // until the follow-up `GET /api/mail/friends` replaces the snapshot, avoiding a "not found" flash.
+  const [restoringBlockedIds, setRestoringBlockedIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const live = snapshot?.available === true ? snapshot : null;
+  const activeRestoringBlockedIds = enabled ? restoringBlockedIds : new Set<string>();
+  const blockedList = live ? live.blocked : EMPTY_BLOCKED;
+
+  useEffect(() => {
+    if (restoringBlockedIds.size === 0) return;
+    const stillBlocked = new Set(blockedList.map((b) => b.id));
+    let changed = false;
+    const next = new Set<string>();
+    for (const id of restoringBlockedIds) {
+      if (stillBlocked.has(id)) next.add(id);
+      else changed = true;
+    }
+    if (changed) {
+      queueMicrotask(() => setRestoringBlockedIds(next));
+    }
+  }, [blockedList, restoringBlockedIds]);
 
   const actWithTimeout = useCallback(
     async <TData,>(
@@ -83,8 +104,9 @@ export function useFriends() {
           try {
             return await task();
           } catch (err) {
-            // Any failure without a server refusal (timeout, network drop, offline) leaves outcome unknown.
-            if (!(err instanceof LettersApiError)) noServerAnswer = true;
+            // Any failure without a structured server refusal (timeout, network drop, 502 HTML,
+            // bare 503, 200 broken body) leaves outcome unknown.
+            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
             throw err;
           }
         },
@@ -106,7 +128,9 @@ export function useFriends() {
         return { ok: true, data };
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (err instanceof FriendsApiError) return { ok: false, refusal: err.refusal };
+        if (err instanceof FriendsApiError && !err.noServerAnswer) {
+          return { ok: false, refusal: err.refusal };
+        }
         return { ok: false, refusal: { error: 'later' }, timedOut: true };
       }
     },
@@ -255,17 +279,42 @@ export function useFriends() {
     [actWithTimeout],
   );
   const unblockFriend = useCallback(
-    (id: string) =>
-      actWithTimeout(
+    async (id: string) => {
+      let wasFriend = false;
+      const res = await actWithTimeout(
         { dedupeKey: `unblock:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
         () => defaultFriendsClient.unblockFriend(id),
-        (prev) => ({ ...prev, blocked: removeById(prev.blocked, id) }),
-      ),
+        (prev) => {
+          const target = prev.blocked.find((b) => b.id === id);
+          if (target?.was === 'friend') {
+            wasFriend = true;
+            // Keep the blocked friend in place while the post-unblock GET replaces it with the friend entry.
+            return prev;
+          }
+          return { ...prev, blocked: removeById(prev.blocked, id) };
+        },
+      );
+      if (res.ok && wasFriend) {
+        setRestoringBlockedIds((prev) => {
+          if (prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.add(id);
+          return next;
+        });
+      }
+      return res;
+    },
     [actWithTimeout],
   );
-  const isPending = useCallback((id: string): boolean => pendingMarks.has(idMark(id)), [pendingMarks]);
+  const isRestoringBlocked = useCallback(
+    (id: string): boolean => activeRestoringBlockedIds.has(id),
+    [activeRestoringBlockedIds],
+  );
+  const isPending = useCallback(
+    (id: string): boolean => pendingMarks.has(idMark(id)) || activeRestoringBlockedIds.has(id),
+    [activeRestoringBlockedIds, pendingMarks],
+  );
 
-  const live = snapshot?.available === true ? snapshot : null;
   return {
     enabled,
     available: resource.available,
@@ -275,12 +324,14 @@ export function useFriends() {
     requests: live ? live.requests : EMPTY_REQUESTS,
     proposals: live ? live.proposals : EMPTY_PROPOSALS,
     sent: live ? live.sent : EMPTY_SENT,
-    blocked: live ? live.blocked : EMPTY_BLOCKED,
+    blocked: blockedList,
     loaded: resource.loaded,
     loading: resource.loading,
     loadError: resource.loadError,
+    refreshError: resource.refreshError,
     adding: enabled && pendingMarks.has(ADD_MARK),
     isPending,
+    isRestoringBlocked,
     refresh: resource.refresh,
     findFriend,
     addFriend,

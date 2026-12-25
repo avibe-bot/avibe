@@ -11025,7 +11025,6 @@
           "factsBlockedFirstVerified": "A friend you blocked · First letter · Address verified.",
           "factsBlockedUnverified": "A friend you blocked · Address not verified.",
           "factsBlockedFirstUnverified": "A friend you blocked · First letter · Address not verified.",
-          "noSubject": "(No subject)",
           "more_one": "{{count}} more from this address.",
           "more_other": "{{count}} more from this address.",
           "handOver": "Hand over to {{partner}}",
@@ -11038,7 +11037,9 @@
           "loadFailed": "This letter cannot be opened.",
           "autoDeleteDays_one": "Do nothing: deleted automatically in {{count}} day.",
           "autoDeleteDays_other": "Do nothing: deleted automatically in {{count}} days.",
-          "autoDeleteDate": "Do nothing: deleted automatically on {{date}}."
+          "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
+          "notHandedOverYet": "Not handed over to {{partner}} yet.",
+          "goneFromQuiet": "This letter is no longer in Quiet mail."
         }
       }
     }

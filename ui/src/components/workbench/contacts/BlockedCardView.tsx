@@ -20,6 +20,8 @@ export interface BlockedCardViewProps {
   /** Live quiet letter count for this blocked friend (overrides stale `entry.quiet` when available). */
   quietCount?: number;
   pending?: boolean;
+  /** True while a blocked friend is being restored and waiting for the refreshed list. */
+  restoring?: boolean;
   /** True while the first friends read is still in flight. */
   loading?: boolean;
   /** True when the friends list has never loaded and failed to read (never claim "not found"). */
@@ -34,6 +36,7 @@ export function BlockedCardView({
   entry,
   quietCount,
   pending = false,
+  restoring = false,
   loading = false,
   unreadError = false,
   now,
@@ -82,7 +85,7 @@ export function BlockedCardView({
     : t('contacts.mailFriends.blocked.subtitlePlain');
 
   const actionError = actionErrorState?.id === entry.id ? actionErrorState.message : null;
-  const isUnblocking = unblockingId === entry.id;
+  const isUnblocking = unblockingId === entry.id || restoring;
   const busy = pending || isUnblocking;
 
   const handleUnblock = async () => {
@@ -119,14 +122,19 @@ export function BlockedCardView({
           <Ban className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2
-            className={cn(
-              'truncate font-bold leading-tight text-muted',
-              monoHeading ? 'font-mono text-lg' : 'text-xl',
-            )}
-          >
-            {headingTitle}
-          </h2>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h2
+              className={cn(
+                'min-w-0 shrink truncate font-bold leading-tight text-muted',
+                monoHeading ? 'font-mono text-lg' : 'text-xl',
+              )}
+            >
+              {headingTitle}
+            </h2>
+            {friendName ? (
+              <span className="max-w-[45%] shrink truncate text-xs text-muted">{entry.avibe}</span>
+            ) : null}
+          </div>
           <span className="truncate text-sm text-muted">{subtitle}</span>
         </div>
       </div>

@@ -46,7 +46,9 @@ export function useQuietMail() {
         return { ok: true, data };
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (err instanceof QuietMailApiError) return { ok: false, refusal: err.refusal };
+        if (err instanceof QuietMailApiError && !err.noServerAnswer) {
+          return { ok: false, refusal: err.refusal };
+        }
         return { ok: false, refusal: { error: 'later' }, timedOut: true };
       }
     },
@@ -54,7 +56,7 @@ export function useQuietMail() {
   );
 
   const handOver = useCallback(
-    async (id: string): Promise<QuietActionResult<void>> => {
+    async (id: string, nextOlderId?: string | null): Promise<QuietActionResult<void>> => {
       let noServerAnswer = false;
       const res = await act(
         { dedupeKey: `hand_over:${JSON.stringify({ id })}`, mark: letterMark(id), serialize: true },
@@ -62,7 +64,7 @@ export function useQuietMail() {
           try {
             await defaultQuietMailClient.handOver(id);
           } catch (err) {
-            if (!(err instanceof LettersApiError)) noServerAnswer = true;
+            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
             throw err;
           }
         },
@@ -70,10 +72,15 @@ export function useQuietMail() {
           const target = prev.senders.find((s) => s.newest === id);
           if (!target) return prev;
           const nextCount = Math.max(0, prev.count - 1);
+          // Never leave `target.newest` pointing at the letter just handed over.
           const nextSenders =
-            target.letters <= 1
+            target.letters <= 1 || !nextOlderId
               ? prev.senders.filter((s) => s.id !== target.id)
-              : prev.senders.map((s) => (s.id === target.id ? { ...s, letters: s.letters - 1 } : s));
+              : prev.senders.map((s) =>
+                  s.id === target.id
+                    ? { ...s, letters: target.letters - 1, newest: nextOlderId }
+                    : s,
+                );
           return { ...prev, count: nextCount, senders: nextSenders };
         },
       );
@@ -97,6 +104,7 @@ export function useQuietMail() {
     loaded: resource.loaded,
     loading: resource.loading,
     loadError: resource.loadError,
+    refreshError: resource.refreshError,
     isHandingOver,
     refresh: resource.refresh,
     getLetter,

@@ -62,6 +62,7 @@ export interface FakeQuietLetter {
   first?: boolean;
   subject: string;
   text: string;
+  gone_at?: string;
   gone_on: string;
 }
 
@@ -595,7 +596,11 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     const letters = state.quietLetters ?? [];
     const target = letters.find((l) => l.id === id);
     if (!target) throw makeQuietError(409, { error: 'changed' });
-    const more = letters.filter((l) => l.senderId === target.senderId && l.id !== id).length;
+    const senderSorted = letters
+      .filter((l) => l.senderId === target.senderId)
+      .sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1));
+    const idx = senderSorted.findIndex((l) => l.id === id);
+    const olderLetters = idx === -1 ? [] : senderSorted.slice(idx + 1);
     return {
       id: target.id,
       address: target.address,
@@ -606,7 +611,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       first: target.first === true,
       subject: target.subject,
       text: target.text,
-      more,
+      more: olderLetters.length,
+      older: olderLetters[0]?.id ?? null,
+      gone_at: target.gone_at ?? `${target.gone_on}T00:00:00Z`,
       gone_on: target.gone_on,
     };
   };

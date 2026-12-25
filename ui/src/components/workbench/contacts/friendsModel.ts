@@ -38,6 +38,7 @@ export type BlockedListRowModel = {
   id: string;
   title: string;
   mono: boolean;
+  aside?: string;
   line: string;
 };
 
@@ -62,8 +63,9 @@ export type FriendsRefusalContext =
   | 'withdraw'
   | 'remove';
 
-// Strip Unicode bidi overrides/isolates/marks and zero-width characters from untrusted display strings.
-const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Strip Unicode bidi overrides/isolates/marks, zero-width characters, and visually empty filler
+// characters (such as Hangul Filler U+3164 or Braille Blank U+2800) so blank-looking names count as none.
+const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\u2800\u3164\uFEFF\uFFA0]/g;
 // Strip quotation marks from stranger-provided names so they cannot close surrounding 「…」 / “…” frames.
 const STRANGER_NAME_QUOTES_RE = /[「」『』“”„"]/g;
 const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -129,6 +131,29 @@ export function sortFriendsForList(friends: readonly LetterFriend[]): LetterFrie
     if (lastDiff !== 0) return lastDiff;
     return compareEpochDesc(a.since, b.since);
   });
+}
+
+/**
+ * Whole local calendar days remaining until a kept letter's deletion moment.
+ * Prefers the exact UTC ISO `gone_at` (converted to the reader's local calendar day) and
+ * falls back to bare calendar date `gone_on`.
+ */
+export function daysUntilExpiry(
+  goneAt: string | null | undefined,
+  goneOn: string | null | undefined,
+  now: number,
+): number | null {
+  if (goneAt) {
+    const parsed = new Date(goneAt.trim());
+    if (!Number.isNaN(parsed.getTime())) {
+      const targetDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      const today = new Date(now);
+      const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+      const diffDays = Math.round((targetDay.getTime() - startOfToday.getTime()) / 86_400_000);
+      return diffDays > 0 ? diffDays : null;
+    }
+  }
+  return daysUntilLocalDate(goneOn, now);
 }
 
 /**
@@ -391,6 +416,7 @@ export function buildBlockedRows(
       id: entry.id,
       title: friendName || entry.address,
       mono: !friendName,
+      aside: friendName ? entry.avibe : undefined,
       line: t('contacts.mailFriends.blocked.rowLine'),
     };
   });

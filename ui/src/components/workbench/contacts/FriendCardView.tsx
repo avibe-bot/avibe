@@ -25,6 +25,7 @@ import {
   monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
+  sanitizeDisplayText,
   sanitizeStrangerName,
 } from './friendsModel';
 
@@ -73,6 +74,7 @@ export function FriendCardView({
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const blockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelBlockBtnRef = useRef<HTMLButtonElement | null>(null);
   const mountedRef = useRef(true);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
@@ -86,6 +88,12 @@ export function FriendCardView({
       mountedRef.current = false;
     };
   }, []);
+
+  const askingBlockForCurrent = Boolean(friend && confirmBlockForId === friend.id);
+  useEffect(() => {
+    if (!askingBlockForCurrent) return;
+    cancelBlockBtnRef.current?.focus();
+  }, [askingBlockForCurrent]);
 
   if (!friend) {
     return (
@@ -105,9 +113,11 @@ export function FriendCardView({
   }
 
   const cleanName = friend.name
-    ? (friend.named ? friend.name : sanitizeStrangerName(friend.name)).trim()
+    ? (friend.named ? sanitizeDisplayText(friend.name) : sanitizeStrangerName(friend.name)).trim()
     : '';
   const displayName = cleanName || friend.address;
+  // Never let a name stand alone in the block confirmation without the verified address beside it.
+  const blockConfirmTarget = cleanName ? `${cleanName} (${friend.address})` : friend.address;
   const monoTitle = !cleanName;
   const isOwnOtherAvibe = friend.same_owner === true;
 
@@ -366,6 +376,7 @@ export function FriendCardView({
       {askingBlock ? (
         <div
           role="region"
+          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation();
@@ -376,7 +387,7 @@ export function FriendCardView({
           className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
         >
           <p className="text-xs leading-relaxed text-foreground">
-            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: displayName })}
+            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
           </p>
           <div className="flex items-center gap-2">
             <Button
@@ -389,6 +400,7 @@ export function FriendCardView({
               {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
             </Button>
             <Button
+              ref={cancelBlockBtnRef}
               type="button"
               variant="secondary"
               size="xs"

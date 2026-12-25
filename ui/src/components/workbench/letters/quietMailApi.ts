@@ -57,6 +57,10 @@ export interface QuietLetter {
   subject: string;
   text: string;
   more: number;
+  /** Next older kept letter from the same sender (by `(date, id)`), or `null` at the last one. */
+  older: string | null;
+  /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
+  gone_at: string | null;
   gone_on: string;
 }
 
@@ -72,15 +76,21 @@ const QUIET_SIMPLE_SET: ReadonlySet<string> = new Set(QUIET_SIMPLE_REFUSAL_CODES
 export type QuietRefusal = SimpleRefusal<QuietSimpleRefusalCode | 'forbidden' | 'unknown'>;
 
 export class QuietMailApiError extends LettersApiError<QuietRefusal> {
-  constructor(status: number, refusal: QuietRefusal, message?: string) {
-    super(status, refusal, message ?? `Quiet mail request refused: ${refusal.error} (${status})`, 'QuietMailApiError');
+  constructor(status: number, refusal: QuietRefusal, message?: string, noServerAnswer = false) {
+    super(
+      status,
+      refusal,
+      message ?? `Quiet mail request refused: ${refusal.error} (${status})`,
+      'QuietMailApiError',
+      noServerAnswer,
+    );
   }
 }
 
 export type QuietMailClient = ReturnType<typeof createQuietMailClient>;
 
-const makeError = (status: number, refusal: QuietRefusal, message?: string) =>
-  new QuietMailApiError(status, refusal, message);
+const makeError = (status: number, refusal: QuietRefusal, message?: string, noServerAnswer = false) =>
+  new QuietMailApiError(status, refusal, message, noServerAnswer);
 
 export function parseQuietPartnerRef(raw: unknown): QuietPartnerRef | null {
   if (typeof raw === 'string') {
@@ -160,6 +170,8 @@ export function parseQuietLetter(raw: unknown): QuietLetter | null {
     subject: strOrEmpty(raw.subject),
     text: strOrEmpty(raw.text),
     more,
+    older: nullableStr(raw.older),
+    gone_at: nullableStr(raw.gone_at),
     gone_on: goneOn,
   };
 }
@@ -171,7 +183,7 @@ export function parseQuietRefusal(status: number, body: unknown): QuietRefusal {
 async function getParsed<T>(path: string, parse: (raw: unknown) => T | null, signal?: AbortSignal): Promise<T> {
   const { status, body } = await fetchLettersJson(path, signal ? { signal } : undefined, makeError, parseQuietRefusal);
   const parsed = parse(body);
-  if (!parsed) throw makeError(status, { error: 'later' }, `Invalid response from ${path}`);
+  if (!parsed) throw makeError(status, { error: 'later' }, `Invalid response from ${path}`, true);
   return parsed;
 }
 
@@ -183,7 +195,7 @@ async function postParsed<T>(
 ): Promise<T> {
   const { status, body } = await postLettersJson(path, payload, makeError, parseQuietRefusal, signal);
   const parsed = parse(body);
-  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`);
+  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`, true);
   return parsed;
 }
 

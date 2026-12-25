@@ -182,26 +182,28 @@ function buildRequests(en: boolean): { requests: LetterIncomingRequest[]; propos
   };
 }
 
-const BLOCKED_ENTRIES: LetterBlockedEntry[] = [
-  {
-    id: 'blk_bulk',
-    avibe: 'bulk',
-    address: 'deals@bulk',
-    name: null,
-    at: '2026-12-20T10:00:00Z',
-    was: 'request',
-    quiet: 0,
-  },
-  {
-    id: 'fr_blocked_cedar',
-    avibe: 'cedar',
-    address: 'ops@cedar',
-    name: 'Cedar Ops',
-    at: '2026-12-22T10:00:00Z',
-    was: 'friend',
-    quiet: 2,
-  },
-];
+function buildBlockedEntries(en: boolean): LetterBlockedEntry[] {
+  return [
+    {
+      id: 'blk_bulk',
+      avibe: 'bulk',
+      address: 'deals@bulk',
+      name: null,
+      at: '2026-12-20T10:00:00Z',
+      was: 'request',
+      quiet: 0,
+    },
+    {
+      id: 'fr_blocked_cedar',
+      avibe: 'cedar',
+      address: 'ops@cedar',
+      name: en ? 'Cedar Ops' : 'Cedar 运维',
+      at: '2026-12-22T10:00:00Z',
+      was: 'friend',
+      quiet: 2,
+    },
+  ];
+}
 
 function buildQuietSenders(en: boolean): QuietSender[] {
   return [
@@ -219,20 +221,22 @@ function buildQuietSenders(en: boolean): QuietSender[] {
   ];
 }
 
-function buildQuietLetter(en: boolean): QuietLetter {
+function buildQuietLetter(en: boolean, withSubject = true): QuietLetter {
   return {
-    id: 'ql_1',
+    id: withSubject ? 'ql_1' : 'ql_2',
     address: 'ops@cedar',
     name: en ? 'Cedar Ops' : 'Cedar 运维',
     to: { bot: 'release', name: en ? 'Release lead' : '发布负责人' },
     at: '2026-12-24T14:40:00Z',
     verified: true,
     first: false,
-    subject: en ? 'Build verification notes for Friday' : '周五发版核对记录',
+    subject: withSubject ? (en ? 'Build verification notes for Friday' : '周五发版核对记录') : '',
     text: en
       ? 'Here is the plain-text note from Cedar Ops. Links such as https://example.com stay plain text and are not clickable.'
       : '这里是 Cedar 运维发来的纯文本说明。像 https://example.com 这样的网址不会变成可点的链接。',
-    more: 1,
+    more: withSubject ? 1 : 0,
+    older: withSubject ? 'ql_0' : null,
+    gone_at: '2027-01-23T14:40:00Z',
     gone_on: '2027-01-23',
   };
 }
@@ -248,7 +252,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
 
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
   const outsideFriends = buildFriendAndSentRows(friends, sent, t, NOW, resolveBotName);
-  const blocked = buildBlockedRows(BLOCKED_ENTRIES, t);
+  const blocked = buildBlockedRows(buildBlockedEntries(en), t);
   const headerState = resolveContactsHeaderStateWithFriends({
     waitsCounts: { waiting: 8, problem: 2 },
     canReadWaits: true,
@@ -365,7 +369,10 @@ export function SentRequestCardScene() {
 }
 
 export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 'request' }) {
-  const entry = variant === 'friend' ? BLOCKED_ENTRIES[1] : BLOCKED_ENTRIES[0];
+  const { i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const entries = buildBlockedEntries(en);
+  const entry = variant === 'friend' ? entries[1] : entries[0];
   return (
     <div className="px-4 py-3">
       <BlockedCardView
@@ -399,11 +406,11 @@ export function QuietBoxScene() {
   );
 }
 
-export function QuietLetterScene() {
+export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
-  const letter = buildQuietLetter(en);
+  const letter = buildQuietLetter(en, withSubject);
   return (
     <div className="px-4 py-3">
       <QuietLetterView

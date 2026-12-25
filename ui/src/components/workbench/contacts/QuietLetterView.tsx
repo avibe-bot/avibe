@@ -1,9 +1,11 @@
 // 「不提醒的信：其中一封」 (One quiet letter, read-only) (`spec-contacts.md`: quiet-letter 1-5, 8;
 // `kit/abilities.tsx` QuietLetter adapted to M2c blocked-friend letters).
-// Security: letter subject and body are rendered strictly as plain text inside a framed `<article>`
-// labeled with the sender's address—never Markdown, never clickable links, never images loaded.
-// Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`)
-// and preserves loaded content on a failed retry.
+// Security: letter subject (optional—subjectless is normal) and body are rendered strictly as
+// plain text inside a framed `<article>` labeled with the sender's address—never Markdown,
+// never clickable links, never images loaded.
+// Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`),
+// preserves loaded content on a failed retry, and re-reads the letter after `changed` or no answer
+// on 「交给」 to report truthfully whether it is still waiting or already gone.
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
@@ -15,7 +17,7 @@ import type { QuietActionResult, QuietLetterResult } from '@/components/workbenc
 import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import {
-  daysUntilLocalDate,
+  daysUntilExpiry,
   formatShortLocalDate,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
@@ -25,14 +27,17 @@ export interface QuietLetterViewProps {
   letterId: string;
   /** Optional already-loaded letter (used by design frames; bypasses live fetch when provided). */
   initialLetter?: QuietLetter | null;
+  /** True when opened by tapping 「同一个地址还有 N 封」: if the older letter is gone, return to the list cleanly. */
+  redirectToListOnGone?: boolean;
   now: number;
   /** Whether the local partner roster has loaded (used to pre-disable removed recipients). */
   botsListed: boolean;
   isPartnerActive: (handle: string) => boolean;
   resolveBotName: (handle: string) => string;
   onLoadLetter?: (id: string, signal?: AbortSignal) => Promise<QuietLetterResult>;
-  onHandOver?: (id: string) => Promise<QuietActionResult<void>>;
+  onHandOver?: (id: string, nextOlderId?: string | null) => Promise<QuietActionResult<void>>;
   onOpenSender?: (address: string) => void;
+  onOpenOlderLetter?: (olderId: string) => void;
   onOpenQuietBox?: () => void;
   onBack?: () => void;
 }
@@ -46,6 +51,7 @@ type LetterFetchState = {
 export function QuietLetterView({
   letterId,
   initialLetter,
+  redirectToListOnGone = false,
   now,
   botsListed,
   isPartnerActive,
@@ -53,6 +59,7 @@ export function QuietLetterView({
   onLoadLetter,
   onHandOver,
   onOpenSender,
+  onOpenOlderLetter,
   onOpenQuietBox,
   onBack,
 }: QuietLetterViewProps) {
@@ -65,15 +72,20 @@ export function QuietLetterView({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [handingOverId, setHandingOverId] = useState<string | null>(null);
   const [handedOverId, setHandedOverId] = useState<string | null>(null);
+  const [letterGoneId, setLetterGoneId] = useState<string | null>(null);
   const [noPartnerId, setNoPartnerId] = useState<string | null>(null);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
 
   const reqSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onLoadRef = useRef(onLoadLetter);
+  const onOpenQuietBoxRef = useRef(onOpenQuietBox);
+  const redirectOnGoneRef = useRef(redirectToListOnGone);
   useEffect(() => {
     onLoadRef.current = onLoadLetter;
-  }, [onLoadLetter]);
+    onOpenQuietBoxRef.current = onOpenQuietBox;
+    redirectOnGoneRef.current = redirectToListOnGone;
+  }, [onLoadLetter, onOpenQuietBox, redirectToListOnGone]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -106,6 +118,10 @@ export function QuietLetterView({
             return;
           }
           if (res.refusal.error === 'changed') {
+            if (redirectOnGoneRef.current && onOpenQuietBoxRef.current) {
+              onOpenQuietBoxRef.current();
+              return;
+            }
             setState({ id: letterId, letter: null, status: 'gone' });
             return;
           }
@@ -190,6 +206,7 @@ export function QuietLetterView({
   const partnerRemoved = (botsListed && !isPartnerActive(letter.to.bot)) || noPartnerId === letter.id;
   const isHandingOver = handingOverId === letter.id;
   const isHandedOver = handedOverId === letter.id;
+  const isLetterGone = letterGoneId === letter.id;
   const actionError = actionErrorState?.id === letter.id ? actionErrorState.message : null;
 
   const factsLine = letter.verified
@@ -202,20 +219,59 @@ export function QuietLetterView({
 
   const cleanSubject = sanitizeDisplayText(letter.subject).trim();
   const cleanBody = sanitizeDisplayText(letter.text);
-  const daysLeft = daysUntilLocalDate(letter.gone_on, now);
-  const goneDate = formatShortLocalDate(letter.gone_on, i18n.language, now) ?? letter.gone_on;
+  const daysLeft = daysUntilExpiry(letter.gone_at, letter.gone_on, now);
+  const goneDate = formatShortLocalDate(letter.gone_at ?? letter.gone_on, i18n.language, now) ?? letter.gone_on;
   const autoDeleteLine =
     daysLeft !== null
       ? t('contacts.mailFriends.quiet.letter.autoDeleteDays', { count: daysLeft })
       : t('contacts.mailFriends.quiet.letter.autoDeleteDate', { date: goneDate });
 
+  const recheckAfterUncertainHandOver = async (targetId: string) => {
+    const loader = onLoadRef.current;
+    if (!loader) {
+      setActionErrorState({
+        id: targetId,
+        message: t('contacts.mailFriends.quiet.letter.handOverUncertain', { partner: partnerLabel }),
+      });
+      return;
+    }
+    const checkSeq = reqSeqRef.current;
+    try {
+      const checkRes = await loader(targetId);
+      if (!mountedRef.current || checkSeq !== reqSeqRef.current) return;
+      if (checkRes.ok) {
+        setState({ id: targetId, letter: checkRes.data, status: 'ready' });
+        setActionErrorState({
+          id: targetId,
+          message: t('contacts.mailFriends.quiet.letter.notHandedOverYet', { partner: partnerLabel }),
+        });
+        return;
+      }
+      if (checkRes.refusal.error === 'changed') {
+        setLetterGoneId(targetId);
+        setActionErrorState({
+          id: targetId,
+          message: t('contacts.mailFriends.quiet.letter.goneFromQuiet'),
+        });
+        return;
+      }
+    } catch {
+      if (!mountedRef.current || checkSeq !== reqSeqRef.current) return;
+    }
+    setActionErrorState({
+      id: targetId,
+      message: t('contacts.mailFriends.quiet.letter.handOverUncertain', { partner: partnerLabel }),
+    });
+  };
+
   const handleHandOver = async () => {
-    if (!onHandOver || isHandingOver || isHandedOver || partnerRemoved) return;
+    if (!onHandOver || isHandingOver || isHandedOver || partnerRemoved || isLetterGone) return;
     const targetId = letter.id;
+    const nextOlderId = letter.older;
     setActionErrorState(null);
     setHandingOverId(targetId);
     try {
-      const res = await onHandOver(targetId);
+      const res = await onHandOver(targetId, nextOlderId);
       if (!mountedRef.current) return;
       if (res.ok) {
         setHandedOverId(targetId);
@@ -225,18 +281,8 @@ export function QuietLetterView({
         setNoPartnerId(targetId);
         return;
       }
-      if (res.refusal.error === 'changed') {
-        setActionErrorState({
-          id: targetId,
-          message: t('contacts.mailFriends.quiet.letter.notFound'),
-        });
-        return;
-      }
-      if (res.timedOut) {
-        setActionErrorState({
-          id: targetId,
-          message: t('contacts.mailFriends.quiet.letter.handOverUncertain', { partner: partnerLabel }),
-        });
+      if (res.refusal.error === 'changed' || res.timedOut) {
+        await recheckAfterUncertainHandOver(targetId);
         return;
       }
       setActionErrorState({
@@ -288,9 +334,11 @@ export function QuietLetterView({
         <span className="text-xs text-muted">
           {t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address: letter.address })}
         </span>
-        <h3 className="break-words text-base font-semibold leading-snug text-foreground">
-          <bdi>{cleanSubject || t('contacts.mailFriends.quiet.letter.noSubject')}</bdi>
-        </h3>
+        {cleanSubject ? (
+          <h3 className="break-words text-base font-semibold leading-snug text-foreground">
+            <bdi>{cleanSubject}</bdi>
+          </h3>
+        ) : null}
         <div
           data-quiet-letter-body=""
           className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground"
@@ -300,7 +348,15 @@ export function QuietLetterView({
       </article>
 
       {letter.more > 0 ? (
-        onOpenQuietBox ? (
+        letter.older && onOpenOlderLetter ? (
+          <button
+            type="button"
+            onClick={() => onOpenOlderLetter(letter.older!)}
+            className="self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline"
+          >
+            {t('contacts.mailFriends.quiet.letter.more', { count: letter.more })}
+          </button>
+        ) : onOpenQuietBox ? (
           <button
             type="button"
             onClick={onOpenQuietBox}
@@ -333,7 +389,7 @@ export function QuietLetterView({
             type="button"
             variant="secondary"
             className="w-full"
-            disabled={isHandingOver || partnerRemoved}
+            disabled={isHandingOver || partnerRemoved || isLetterGone}
             onClick={() => void handleHandOver()}
           >
             {isHandingOver

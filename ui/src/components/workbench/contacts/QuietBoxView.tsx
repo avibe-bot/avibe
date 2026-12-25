@@ -1,11 +1,13 @@
 // 「不提醒的信」 (Quiet mail) sender list (`spec-contacts.md`: quiet-box 1-4; `kit/abilities.tsx` QuietBox).
-// Progressive 「加载更多」 slicing (never numbered pages), truthful unread/error states (never draws
-// unknown as empty), failed retries retain loaded rows, and inline 「取消拉黑」 per sender.
+// Progressive 「加载更多」 slicing (never numbered pages, preserved across letter round-trips),
+// truthful unread/unavailable/stale states (never draws unknown or unavailable as empty),
+// failed retries retain loaded rows with a stale-list notice, and inline 「取消拉黑」 per sender.
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import type { LettersUnavailableReason } from '@/components/workbench/letters/lettersWire';
 import type { QuietSender } from '@/components/workbench/letters/quietMailApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import { cn } from '@/lib/utils';
@@ -24,9 +26,16 @@ export interface QuietBoxViewProps {
   senders: readonly QuietSender[];
   /** Optional blocked-friend entry ID filter (when opened from a blocked friend's card). */
   filterSenderId?: string | null;
+  /** Controlled visible row count (preserved across letter round-trips on phone system Back). */
+  shownLimit?: number;
+  onShowMore?: () => void;
+  /** When `available: false` with a known non-transient reason, explain why instead of saying empty. */
+  unavailableReason?: Exclude<LettersUnavailableReason, 'later'> | null;
   loaded?: boolean;
   loading?: boolean;
   error?: string | null;
+  /** True when a refresh failed after an earlier snapshot loaded (the shown list is stale). */
+  refreshError?: boolean;
   now: number;
   resolveBotName: (handle: string) => string;
   isUnblocking?: (senderId: string) => boolean;
@@ -40,9 +49,13 @@ export interface QuietBoxViewProps {
 export function QuietBoxView({
   senders,
   filterSenderId = null,
+  shownLimit: controlledShownLimit,
+  onShowMore,
+  unavailableReason = null,
   loaded = true,
   loading = false,
   error = null,
+  refreshError = false,
   now,
   resolveBotName,
   isUnblocking,
@@ -53,7 +66,8 @@ export function QuietBoxView({
   onBack,
 }: QuietBoxViewProps) {
   const { t } = useTranslation();
-  const [shownLimit, setShownLimit] = useState(QUIET_BOX_PAGE_SIZE);
+  const [localShownLimit, setLocalShownLimit] = useState(QUIET_BOX_PAGE_SIZE);
+  const shownLimit = controlledShownLimit ?? localShownLimit;
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [senderError, setSenderError] = useState<Record<string, string | null>>({});
   const mountedRef = useRef(true);
@@ -65,12 +79,28 @@ export function QuietBoxView({
     };
   }, []);
 
+  const handleLoadMore = () => {
+    if (onShowMore) {
+      onShowMore();
+    } else {
+      setLocalShownLimit((prev) => prev + QUIET_BOX_PAGE_SIZE);
+    }
+  };
+
   const filteredSenders = filterSenderId
     ? senders.filter((sender) => sender.id === filterSenderId)
     : senders;
   const visibleSenders = filteredSenders.slice(0, shownLimit);
   const hasMore = filteredSenders.length > visibleSenders.length;
   const unreadFailure = !loaded && Boolean(error);
+  const unavailableMessage =
+    unavailableReason === 'not_paired'
+      ? t('letters.mailbox.open.unpaired')
+      : unavailableReason === 'pair_again'
+        ? t('letters.mailbox.open.pairAgain')
+        : unavailableReason === 'not_offered'
+          ? t('letters.mailbox.open.notOffered')
+          : null;
 
   const handleUnblock = async (senderId: string) => {
     if (!onUnblockSender || unblockingId === senderId || isUnblocking?.(senderId)) return;
@@ -110,7 +140,11 @@ export function QuietBoxView({
 
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xl font-bold leading-tight text-foreground">
+          <h2
+            data-quiet-title=""
+            tabIndex={-1}
+            className="rounded text-xl font-bold leading-tight text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
             {t('contacts.mailFriends.quiet.title')}
           </h2>
           {filterSenderId && onClearFilter ? (
@@ -123,6 +157,20 @@ export function QuietBoxView({
           {t('contacts.mailFriends.quiet.subtitle')}
         </p>
       </div>
+
+      {loaded && refreshError ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3 py-2 text-xs text-muted"
+        >
+          <span>{t('waits.loadError')}</span>
+          {onRetry ? (
+            <Button type="button" variant="ghost" size="xs" onClick={onRetry}>
+              {t('contacts.mailFriends.quiet.retry')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       {loading && !loaded ? (
         <ContactsListSkeleton rows={3} label={t('common.loading')} />
@@ -137,6 +185,13 @@ export function QuietBoxView({
               {t('contacts.mailFriends.quiet.retry')}
             </Button>
           ) : null}
+        </div>
+      ) : unavailableMessage ? (
+        <div
+          role="status"
+          className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
+        >
+          {unavailableMessage}
         </div>
       ) : visibleSenders.length === 0 ? (
         <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
@@ -198,13 +253,20 @@ export function QuietBoxView({
                     <Ban className="size-5" />
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span
-                      className={cn(
-                        'min-w-0 truncate font-semibold text-foreground',
-                        mono ? 'font-mono text-sm' : 'text-base',
-                      )}
-                    >
-                      {title}
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={cn(
+                          'min-w-0 shrink truncate font-semibold text-foreground',
+                          mono ? 'font-mono text-sm' : 'text-base',
+                        )}
+                      >
+                        {title}
+                      </span>
+                      {cleanName ? (
+                        <span className="ml-0.5 max-w-[45%] shrink truncate text-xs text-muted">
+                          {sender.avibe}
+                        </span>
+                      ) : null}
                     </span>
                     <span className="truncate text-xs text-muted">{line}</span>
                   </span>
@@ -243,7 +305,7 @@ export function QuietBoxView({
           {hasMore ? (
             <button
               type="button"
-              onClick={() => setShownLimit((n) => n + QUIET_BOX_PAGE_SIZE)}
+              onClick={handleLoadMore}
               className="flex min-h-11 w-full items-center justify-center px-3.5 py-2.5 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
             >
               {t('contacts.mailFriends.quiet.loadMore')}
@@ -251,17 +313,6 @@ export function QuietBoxView({
           ) : null}
         </ContactsGroup>
       )}
-
-      {loaded && error ? (
-        <div role="status" className="flex items-center justify-between gap-2 px-1 text-xs text-muted">
-          <span>{error}</span>
-          {onRetry ? (
-            <Button type="button" variant="ghost" size="xs" onClick={onRetry}>
-              {t('contacts.mailFriends.quiet.retry')}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
     </div>
   );
 }

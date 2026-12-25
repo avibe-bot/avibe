@@ -152,13 +152,15 @@ export function ContactsPageView({
             detailOpen && 'max-md:hidden',
           )}
         >
-          <WorkbenchPageHeader
-            icon={<BookUser className="size-5" />}
-            title={t('contacts.title')}
-            subtitle={headerState}
-            accent="mint"
-            actions={headerActions}
-          />
+          <div data-contacts-title="" tabIndex={-1} className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            <WorkbenchPageHeader
+              icon={<BookUser className="size-5" />}
+              title={t('contacts.title')}
+              subtitle={headerState}
+              accent="mint"
+              actions={headerActions}
+            />
+          </div>
 
           {requestsRow && requestsRow.count > 0 ? (
             <ContactsGroup>
@@ -283,6 +285,7 @@ export function ContactsPageView({
                         </span>
                       }
                       title={row.title}
+                      aside={row.aside}
                       mono={row.mono}
                       dim
                       line={row.line}

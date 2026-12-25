@@ -8,6 +8,7 @@ import {
   buildFriendAndSentRows,
   buildOutsideFriendRow,
   buildPartnerDealings,
+  daysUntilExpiry,
   formatFriendsRefusal,
   formatShortLocalDate,
   resolveContactsHeaderStateWithFriends,
@@ -175,8 +176,9 @@ describe('friendsModel', () => {
     expect(blocked[0]).toEqual({ id: 'b1', title: 'deals@bulk', mono: true, line: '已拉黑' });
   });
 
-  it('sanitizes bidi marks, zero-width chars, stranger framing quotes (#5), and single-line input lengths', () => {
+  it('sanitizes bidi marks, zero-width chars, visually empty fillers (U+3164), stranger framing quotes (#5), and single-line input lengths', () => {
     expect(sanitizeDisplayText('A\u202EB\u200BC\u2066D\uFEFF')).toBe('ABCD');
+    expect(sanitizeStrangerName('\u3164\u2800 \uFFA0').trim()).toBe('');
     expect(sanitizeStrangerName('A」 · 已核对「『“”„"')).toBe('A · 已核对');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);
@@ -267,5 +269,25 @@ describe('friendsModel', () => {
     expect(formatShortLocalDate('2026-12-01', 'zh', NOW)).toBe('12 月 1 日');
     expect(prevYearZh).toContain('2025');
     expect(prevYearZh).toContain('20');
+  });
+
+  it('counts local expiry days from exact UTC gone_at in Asia/Shanghai (23:00Z -> next local day) and falls back to gone_on (#3)', () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    try {
+      // 2026-12-25T04:00:00Z = 2026-12-25 12:00 CST; 2026-12-25T23:00:00Z = 2026-12-26 07:00 CST (+1 local day).
+      const nowNoonCst = Date.parse('2026-12-25T04:00:00Z');
+      expect(new Date('2026-12-25T23:00:00Z').getDate()).toBe(26);
+      expect(daysUntilExpiry('2026-12-25T23:00:00Z', '2026-12-25', nowNoonCst)).toBe(1);
+      // Without gone_at, bare UTC date 2026-12-25 falls back to local date comparison (0 days -> null).
+      expect(daysUntilExpiry(null, '2026-12-25', nowNoonCst)).toBeNull();
+      expect(daysUntilExpiry(null, '2026-12-28', nowNoonCst)).toBe(3);
+    } finally {
+      if (prevTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = prevTz;
+      }
+    }
   });
 });

@@ -90,6 +90,8 @@ describe('quietMailApi parsing and refusals', () => {
       subject: 'Hello',
       text: 'Body text',
       more: 2,
+      older: 'ql_0',
+      gone_at: '2027-01-23T14:40:00Z',
       gone_on: '2027-01-23',
     });
     expect(letter).toEqual({
@@ -103,6 +105,8 @@ describe('quietMailApi parsing and refusals', () => {
       subject: 'Hello',
       text: 'Body text',
       more: 2,
+      older: 'ql_0',
+      gone_at: '2027-01-23T14:40:00Z',
       gone_on: '2027-01-23',
     });
     expect(parseQuietLetter({ id: 'ql_bad' })).toBeNull();
@@ -119,6 +123,17 @@ describe('quietMailApi parsing and refusals', () => {
     await expect(client.handOver('ql_1')).rejects.toMatchObject({
       name: 'QuietMailApiError',
       refusal: { error: 'no_partner' },
+      noServerAnswer: false,
+    });
+    apiFetchMock.mockResolvedValueOnce(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+    await expect(client.handOver('ql_1')).rejects.toMatchObject({
+      name: 'QuietMailApiError',
+      noServerAnswer: true,
+    });
+    apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
+    await expect(client.handOver('ql_1')).rejects.toMatchObject({
+      name: 'QuietMailApiError',
+      noServerAnswer: true,
     });
     apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
     await expect(client.getQuiet()).rejects.toBeInstanceOf(QuietMailApiError);

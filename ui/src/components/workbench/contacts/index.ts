@@ -26,6 +26,7 @@ export {
   buildOutsideFriendRow,
   buildPartnerDealings,
   buildSentRequestRow,
+  daysUntilExpiry,
   daysUntilLocalDate,
   extractAvibeFromAddress,
   formatFriendsRefusal,

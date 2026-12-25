@@ -11025,7 +11025,6 @@
           "factsBlockedFirstVerified": "你拉黑的好友 · 第一封信 · 地址经过验证。",
           "factsBlockedUnverified": "你拉黑的好友 · 地址未经验证。",
           "factsBlockedFirstUnverified": "你拉黑的好友 · 第一封信 · 地址未经验证。",
-          "noSubject": "（没有标题）",
           "more_one": "同一个地址还有 {{count}} 封。",
           "more_other": "同一个地址还有 {{count}} 封。",
           "handOver": "交给{{partner}}",
@@ -11038,7 +11037,9 @@
           "loadFailed": "这封信打不开。",
           "autoDeleteDays_one": "什么都不做：{{count}} 天后自动删除。",
           "autoDeleteDays_other": "什么都不做：{{count}} 天后自动删除。",
-          "autoDeleteDate": "什么都不做：{{date}} 自动删除。"
+          "autoDeleteDate": "什么都不做：{{date}} 自动删除。",
+          "notHandedOverYet": "还没有交给{{partner}}。",
+          "goneFromQuiet": "这封信已经不在不提醒的信里了。"
         }
       }
     }
