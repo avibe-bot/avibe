@@ -345,6 +345,8 @@ class Friends:
         friend = _friend(conn, self.scope, instance)
         if _current(friend, now):
             return friend.state in ("asked", "friend") and peer.keys() == _peer(friend).keys()
+        if mail_names.reserved(value.from_name):
+            return False  # A changed client. No Avibe lets a partner claim such a name.
         prior = _entry(conn, self.scope, "incoming", instance)
         pending = select(func.count()).select_from(work).filter_by(**self.scope, kind="incoming")
         return (not prior or prior.due_at <= now.isoformat()) and conn.scalar(pending.where(work.c.due_at > now.isoformat())) < 100
