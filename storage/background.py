@@ -2736,11 +2736,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_backend"] = identity["backend"]
             if values['source_kind'] == 'agent' and values.get('source_actor') and values['run_type'] == 'agent_run':
                 # Sample envelope time after any concurrent change of the receiver's card.
-                from config.json_time import utc_now
                 from storage.message_when import message_when
 
                 reserve_write_lock(conn)
-                number = enqueue_message_run(conn, values, admitted_at=utc_now().isoformat())
+                number = enqueue_message_run(conn, values, admitted_at=_utc_now_iso())
                 if number and advice is not None and (line := message_when(conn, number)):
                     advice['when'] = line
                 return number

@@ -225,7 +225,7 @@ def test_card_advice_is_shared_by_the_two_spellings_but_not_persisted(home, monk
     engine = scheduled_tasks.TaskExecutionStore().sqlite_backend.engine
 
     def submit(op, **fields):
-        request = new_request(op, dict(message='hello', no_reply=True, **fields))
+        request = new_request(op, dict(message='hello', no_reply=not fields.get('sync_run'), **fields))
         return control_request_sync(request.to_payload())['payload']
 
     with engine.begin() as conn:
@@ -235,6 +235,14 @@ def test_card_advice_is_shared_by_the_two_spellings_but_not_persisted(home, monk
     with engine.begin() as conn:
         set_when(conn, 'ses_receiver', 'card changed')
     assert submit('agent.run', bot='receiver', queue=True)['run']['when'] == 'card changed'
+    assert 'when' not in submit('message.send', address='receiver', queue=True)
+    # Sync reserves a Run id, then reloads the row. Neither that reload nor
+    # the terminal result has the admission-only advice to give back.
+    with engine.begin() as conn:
+        set_when(conn, 'ses_receiver', 'card sync')
+    with patch('vibe.cli._wait_for_run_result', return_value={'id': 'done', 'status': 'succeeded'}):
+        sync = submit('agent.run', bot='receiver', sync_run=True, queue=True)['run']
+    assert sync['status'] == 'succeeded' and sync['when'] == 'card sync'
     assert 'when' not in submit('message.send', address='receiver', queue=True)
     with engine.connect() as conn:
         assert 'card ' not in str(conn.exec_driver_sql('SELECT * FROM agent_runs').all())

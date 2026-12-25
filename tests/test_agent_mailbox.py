@@ -771,6 +771,16 @@ def test_card_belongs_to_the_session_not_its_activity_line(db, clock, monkeypatc
         assert not conn.exec_driver_sql('SELECT 1 FROM session_message_when').first()
 
 
+def test_unreadable_card_does_not_undo_a_held_message(db):
+    # A healthy card lookup never exercises the savepoint after a SQLite error.
+    with db.begin() as conn:
+        conn.exec_driver_sql('ALTER TABLE session_message_when RENAME TO unavailable_cards')
+    kept = keep(db, 'still here')
+    assert kept['kept'] and 'when' not in kept
+    item, = read(db)['items']
+    assert item['number'] == kept['number'] and item['text'] == 'still here'
+
+
 def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
     statements, plans = [], []
 
