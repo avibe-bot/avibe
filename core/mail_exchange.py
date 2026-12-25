@@ -611,8 +611,8 @@ class _Round:
         self.target, self.author, self.stranger = self.commit(
             self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
 
-    def unqueued(self, outcome: Outcome) -> Result:
-        return Result(outcome, to_addr=str(self.target) if self.target else None, stranger=self.stranger)
+    def unqueued(self, outcome: Outcome, *, stranger: bool = False) -> Result:
+        return Result(outcome, to_addr=str(self.target) if self.target else None, stranger=self.stranger or stranger)
 
     def enqueue(self, session_id, peer, subject, body, reply_to, *, from_pin=False) -> Result:
         if self.author and peer.instance_id != self.author:
@@ -658,7 +658,7 @@ class _Round:
             if len(misses) > 512:
                 misses.pop(next(iter(misses)))
             if isinstance(exc, MailError) and exc.code in ("blocked", "key_changed"):
-                return self.unqueued(Outcome(exc.code))
+                return self.unqueued(Outcome(exc.code), stranger=exc.details.get("stranger") is True)
             raise
         if result.outcome == Outcome.WAITING and self.relay.available("strangers/send" if self.stranger else "send"):
             self.work("send", self.attempt, result.letter_id, peer, item=result.letter_id)
@@ -1112,7 +1112,7 @@ class MailExchange:
             return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
         except MailError as exc:
             if exc.code in ("blocked", "key_changed"):
-                return Result(Outcome(exc.code), to_addr=destination)
+                return Result(Outcome(exc.code), to_addr=destination, stranger=exc.details.get("stranger") is True)
             if exc.code != "directory_unusable":
                 raise
         except LookupError:

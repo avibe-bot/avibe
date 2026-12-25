@@ -239,6 +239,31 @@ def test_an_answer_goes_to_whoever_wrote_and_to_no_later_key(homes, shell):  # n
     assert shell("Two", "send", "alice@one", text="who are you?")[0] == 0 and len(homes.relay.strangers) == 1
 
 
+def test_an_answer_to_the_stranger_he_was_does_not_go_to_the_friend_he_is(homes, shell):  # noqa: F811
+    """He wrote under one key and became a friend under another. The old letter keeps its own."""
+    homes.start()
+    _open(homes)
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.delete())
+    with homes.services["One"].engine.begin() as conn:
+        kept = conn.execute(select(models.mail_friends)).first()
+        conn.execute(models.mail_friends.delete())
+    _send(homes)
+    _pull(homes)
+    letter = _rows(homes, "Two")[-1]
+    assert letter.stranger == "avibe" and shell("Two", "inbox", "read")[0] == 0
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_peer_refs.update().filter_by(row_id=letter.id).values(peer_instance_id="One#" + "A" * 43))
+        number = conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=letter.id))
+        peer = _peer(homes, "One")
+        conn.execute(models.mail_friends.insert().values(**kept._asdict() | dict(
+            local_instance_id="Two", instance_id="One", label="one", seal_key=peer.seal_key, sign_key=peer.sign_key, key_id=peer.key_id)))
+    before = len(homes.relay.rows)
+    code, said = shell("Two", "send", f"alice@one/{number}", text="only for him")
+    assert code == 1 and "Not sent: one has a new key now, so somebody else may read there." in said
+    assert len(homes.relay.rows) == before and not homes.relay.strangers
+
+
 def test_without_the_directory_nothing_is_opened(homes):  # noqa: F811
     _open(homes)
     for n in range(4):
