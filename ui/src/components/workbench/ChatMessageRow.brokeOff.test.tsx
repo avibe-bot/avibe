@@ -54,6 +54,7 @@ describe('the first word of a notice about failed work', () => {
     ['a task in the background', { ...failed, detached: true }, {}],
     ['a used-up quota, which may go on by itself', failed, { quota_notice: { source: 'openai', waiting: true, reset_at: null } }],
     ['another Session', failed, { failure_source: { session_id: 'ses_other' } }],
+    ['a message in a topic that never started', { event: 'backend_failure', failure_id: 'turn:t1' }, {}],
     ['no failure', {}, {}],
   ])('stays a notice for %s', (_name, metadata, content) => {
     expect(label(metadata, content)).toBe('通知');

@@ -799,10 +799,12 @@ const MessageRowInner = memo(function MessageRowInner({
       : onFailureRetry;
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
     const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
-    // This chat's own work, ended by an error. The others stay
-    // notices: a used-up quota may go on by itself, a restart says in its own words what became of the
-    // work, and a notice from another Session or a task in the background is not about this work.
+    // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
+    // itself, a restart says in its own words what became of the work, a notice from another Session or
+    // a task in the background is not about this work, and one that names no Turn is about a message
+    // in a topic that never started.
     const brokeOff = isBackendFailureNotice(message)
+      && typeof message.metadata?.turn_id === 'string'
       && message.metadata?.replayed !== true
       && message.metadata?.detached !== true
       && !failureSource && !continuationPending && quotaBody === null;
