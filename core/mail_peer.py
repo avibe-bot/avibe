@@ -485,6 +485,8 @@ class PeerMailStore:
             friend = self._friend(conn, peer.instance_id)
             self._require_friend(friend, peer.label)
             peer = mail_friends.display_peer(conn, self.binding, self.local_label, peer, friend)
+            if reply_to and self._under_another_key(conn, reply_to, peer):
+                raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
                 conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id,
             )
@@ -507,8 +509,8 @@ class PeerMailStore:
             if not self._stranger(conn, friend):
                 self._require_friend(friend, peer.label)
                 raise MailError("changed")
-            if reply_to and not self._wrote(conn, reply_to, peer):
-                raise MailError("key_changed")
+            if reply_to and (self._under_another_key(conn, reply_to, peer) or self._was_friend_under_another(conn, reply_to, peer)):
+                raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
                 conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id)
             queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
@@ -517,14 +519,16 @@ class PeerMailStore:
                              key_id=peer.key_id, since=envelope.date), where=known.c.key_id != peer.key_id))
             return queued
 
-    def _wrote(self, conn: Connection, row_id: str, peer: Peer) -> bool:
-        """An answer is for whoever wrote, not for whoever has his Avibe and another key by now."""
-        scope = asdict(self.binding)
-        who = conn.scalar(select(refs.c.peer_instance_id).filter_by(**scope, row_id=row_id))
-        if who and "#" in who:
-            return who == stranger_scope(peer)
-        pin = _pin(conn, self.binding, peer.instance_id)  # He was a friend then.
-        return not pin or pin.keys() == peer.keys()
+    # An answer is for whoever wrote, not for whoever has that Avibe and another key by now.
+    def _under_another_key(self, conn: Connection, row_id: str, peer: Peer) -> bool:
+        """The letter came from a stranger, also if the Avibe has become a friend since."""
+        who = conn.scalar(select(refs.c.peer_instance_id).filter_by(**asdict(self.binding), row_id=row_id))
+        return bool(who and "#" in who and who != stranger_scope(peer))
+
+    def _was_friend_under_another(self, conn: Connection, row_id: str, peer: Peer) -> bool:
+        who = conn.scalar(select(refs.c.peer_instance_id).filter_by(**asdict(self.binding), row_id=row_id))
+        pin = _pin(conn, self.binding, peer.instance_id)
+        return bool(who and "#" not in who and pin and pin.keys() != peer.keys())
 
     def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body) -> Queued:
         # Freeze wire references so purging the parent cannot change a retry.
