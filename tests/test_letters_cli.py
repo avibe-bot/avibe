@@ -1471,43 +1471,146 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
     import ast
     from pathlib import Path
 
+    from core.handlers.mail import _send_numbered
+    from core.mail import Address, MailError
+
     root = Path(__file__).parents[1]
-    sources = {
-        "core/handlers/mail.py": {"_numbered", "_send_numbered", "_submit"},
+
+    def _str_values(expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if isinstance(expr, ast.IfExp):
+            return _str_values(expr.body) | _str_values(expr.orelse)
+        if isinstance(expr, ast.Attribute) and expr.attr == "BLOCKED":
+            return {"blocked"}
+        return set()
+
+    def _extract(sources: dict[str, set[str]]) -> set[str]:
+        found: set[str] = set()
+        for rel, fn_names in sources.items():
+            tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.FunctionDef) or node.name not in fn_names:
+                    continue
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        fn = sub.func.attr if isinstance(sub.func, ast.Attribute) else getattr(sub.func, "id", "")
+                        if fn in {"MailError", "Refused"} and sub.args:
+                            found.update(_str_values(sub.args[0]))
+                        if fn == "dict":
+                            kw = {k.arg: k.value for k in sub.keywords if k.arg}
+                            if "code" in kw:
+                                found.update(_str_values(kw["code"]))
+                    if isinstance(sub, ast.Dict):
+                        for k, v in zip(sub.keys, sub.values):
+                            if isinstance(k, ast.Constant) and k.value == "code":
+                                found.update(_str_values(v))
+                    if node.name == "availability" and isinstance(sub, ast.Return) and sub.value is not None:
+                        found.update(_str_values(sub.value))
+        return found
+
+    # 1. Pre-flight codes before the mail-send worker starts (_numbered / mail_box / availability).
+    preflight_codes = _extract({
+        "core/handlers/mail.py": {"_numbered", "_submit"},
         "core/mail_box.py": {"parse", "parent", "owner"},
         "vibe/mailboxes.py": {"availability"},
-    }
-    codes: set[str] = set()
-    for rel, fn_names in sources.items():
-        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef) or node.name not in fn_names:
-                continue
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    fn = sub.func.attr if isinstance(sub.func, ast.Attribute) else getattr(sub.func, "id", "")
-                    if fn in {"MailError", "Refused"} and sub.args and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
-                        codes.add(sub.args[0].value)
-                    if fn == "dict":
-                        kw = {k.arg: k.value for k in sub.keywords if k.arg}
-                        if isinstance(kw.get("code"), ast.Constant) and isinstance(kw["code"].value, str):
-                            codes.add(kw["code"].value)
-                if isinstance(sub, ast.Dict):
-                    for k, v in zip(sub.keys, sub.values):
-                        if isinstance(k, ast.Constant) and k.value == "code" and isinstance(v, ast.Constant) and isinstance(v.value, str):
-                            codes.add(v.value)
-                if node.name == "availability" and isinstance(sub, ast.Return) and isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, str):
-                    codes.add(sub.value.value)
-    assert {"not_paired", "pair_again", "later", "this_avibe", "invalid_address", "wrong_answer", "unread_answer"} <= codes
+    })
+    assert {"not_paired", "pair_again", "later", "this_avibe", "invalid_address", "wrong_answer", "unread_answer"} <= preflight_codes
 
     run, submit, _ = send_invoke
-    for code in sorted(codes):
+    for code in sorted(preflight_codes):
         submit.reset_mock()
         submit.return_value = result({"ok": False, "code": code, "address": "qa@harbor", "number": 50414})
         rc, text = run("qa@harbor/50414")
         assert rc == 1, (code, rc, text)
         assert not text.startswith("Not certain"), (code, text)
         assert text.startswith("Not sent: "), (code, text)
+
+    # 2. Every pre-storage code that exchange.send, preflight, and PeerMailStore.queue can raise
+    #    on the worker, exercised through the real _send_numbered boundary -> cmd_send renderer.
+    worker_codes = _extract({
+        "core/handlers/mail.py": {"_send_numbered"},
+        "core/mail_exchange.py": {"send", "preflight", "from_pin", "queue", "_cycle"},
+        "core/mail_peer.py": {"preflight", "_require_friend", "_draft", "queue"},
+        "core/mail.py": {"require_writer", "caller", "_sender", "_check_rates", "_connection"},
+        "core/mail_pins.py": {"validate_peer", "ensure_current"},
+    })
+    assert {
+        "mailbox_disabled",
+        "not_this_instance",
+        "not_found",
+        "asked",
+        "not_a_friend",
+        "blocked",
+        "key_changed",
+        "hop_limit",
+        "rate_limited",
+        "too_large",
+        "no_text",
+        "no_own_mailbox",
+        "not_a_bot",
+        "reply_name_closed",
+        "unread_answer",
+        "reply_address",
+        "directory_unusable",
+    } <= worker_codes
+
+    class _FailingExchange:
+        def __init__(self, exc: Exception):
+            self.exc = exc
+
+        def send(self, session_id, address, subject, body, *, reply_to=None):
+            raise self.exc
+
+    target = Address("qa", "harbor")
+    extra_details: dict[str, dict[str, object]] = {
+        "hop_limit": {"hops": 7},
+        "rate_limited": {"retry_after": 60},
+        "reply_name_closed": {"name": "jobs@alex"},
+        "not_a_friend": {"avibe": "harbor"},
+        "asked": {"avibe": "harbor"},
+    }
+    no_exchange_line = (
+        "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
+        "It is not sent again by itself.\n"
+    )
+    off_line = 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "qa@harbor" is neither.\n'
+
+    failures: list[tuple[str, Exception]] = [
+        *((code, MailError(code, **extra_details.get(code, {}))) for code in sorted(worker_codes)),
+        ("LookupError", LookupError("missing")),
+        ("future_pre_storage_code", MailError("future_pre_storage_code")),
+    ]
+    for label, exc in failures:
+        for parent, answer, raw_addr in ((None, None, "qa@harbor"), ("01JPARENT", 50414, "qa@harbor/50414")):
+            service_reply = _send_numbered(_FailingExchange(exc), None, "ses_alice", target, "hello\n", parent, answer)
+            assert service_reply.get("ok") is False, (label, answer, service_reply)
+            submit.reset_mock()
+            submit.return_value = result(service_reply)
+            rc, text = run(raw_addr)
+            assert rc == 1, (label, answer, service_reply, rc, text)
+            assert not text.startswith("Not certain"), (label, answer, service_reply, text)
+            assert text.startswith("Not sent: "), (label, answer, service_reply, text)
+            if label == "mailbox_disabled":
+                assert service_reply["code"] == "not_offered"
+                if answer is None:
+                    assert text == off_line
+            elif label in {"not_this_instance", "future_pre_storage_code"} or (
+                label in {"not_found", "LookupError", "reply_address"} and answer is None
+            ):
+                assert service_reply["code"] == "no_exchange" and text == no_exchange_line
+            elif label in {"not_found", "LookupError", "reply_address"} and answer is not None:
+                assert service_reply["code"] == "wrong_answer"
+                assert text == (
+                    "Not sent: 50414 is not a message from qa@harbor to you. "
+                    "The header of a message shows the address to answer.\n"
+                )
+            elif label in {
+                "asked", "blocked", "hop_limit", "key_changed", "no_own_mailbox",
+                "no_text", "not_a_bot", "not_a_friend", "rate_limited", "reply_name_closed",
+                "too_large", "unread_answer",
+            }:
+                assert service_reply["code"] == label and text != no_exchange_line
 
 
 @pytest.mark.parametrize("letter_code", ["not_offered", "instance_access_forbidden"])
