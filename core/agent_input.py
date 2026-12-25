@@ -126,8 +126,10 @@ def mail_notice_text(count: int, *, outside: int = 0, unproven: int = 0) -> str:
         origin = "other Avibes" if not outside else "ordinary mail addresses" if outside >= count else "other Avibes and ordinary mail addresses"
         text = MAIL_NOTICE_TEXT.format(count=count, noun="letters", origin=origin, pronoun="them")
     if unproven:
-        which = "Its domain offers" if count == 1 else "One of the domains offers" if unproven == 1 else f"The domains of {unproven} offer"
-        text += f" {which} no proof of who sent it." if unproven == 1 else f" {which} no proof of who sent them."
+        which = "It comes from a domain" if count == 1 else "One of them comes from a domain" if unproven == 1 else (
+            f"{'All' if unproven >= count else unproven} of them come from domains")
+        verb, who = ("offers", "it") if unproven == 1 else ("offer", "them")
+        text += f" {which} that {verb} no proof of who sent {who}."
     return text
 
 
