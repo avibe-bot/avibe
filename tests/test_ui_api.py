@@ -1779,7 +1779,7 @@ def test_routing_save_roundtrips_exact_hub_model_effort(
         ModelHubBackendModelConfig(id="other-model", reasoning_efforts=["none"]),
     ]
     monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: config))
-    monkeypatch.setattr(backend_model_catalog, "catalog_reasoning_efforts_for_model", lambda *_args: ["low", "medium"])
+    monkeypatch.setattr(api, "direct_reasoning_efforts", lambda *_args: ["low", "medium"])
     SettingsStore.reset_instance()
     agent_store = VibeAgentStore()
     try:
@@ -1858,15 +1858,13 @@ def test_routing_normalization_retains_native_fallback_without_cross_model_leaks
     )
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0" if mode == "disabled" else "1")
     monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: config))
-    monkeypatch.setattr(backend_model_catalog, "catalog_reasoning_efforts_for_model", lambda *_args: efforts)
+    monkeypatch.setattr(api, "direct_reasoning_efforts", lambda *_args: efforts)
     result = scope_settings.normalize_scope_routing({
         "agent_name": "claude", "model": "native-model", "reasoning_effort": requested,
     })
-    allowed = (
-        efforts if mode in {"direct", "disabled"} and efforts is not None
-        else ["low", "medium", "high"]
-    )
-    expected = requested if requested in allowed else None
+    stated = efforts if mode in {"direct", "disabled"} else None
+    # Nobody states what the model takes: the choice stays as made. Off alone is never a guess.
+    expected = requested if (requested != "none" if stated is None else requested in stated) else None
     assert result["reasoning_effort"] == expected
     assert result["model"] == "native-model"
 

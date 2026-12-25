@@ -4,10 +4,15 @@ import json
 import re
 
 THREAD_UNSUPPORTED = "thread_unsupported_request"
+THREAD_FIELDS_DIFFER = "thread_fields_differ"
 THREAD_RECOVERY_HEADER = "x-avibe-plain-thread-recovery"
 _RESEND_PLAIN = re.compile(
     r"(?:thread:\s*)?no account in this group can serve message threads\.\s*"
     r"send the full conversation without thread\.?",
+    re.IGNORECASE,
+)
+_FIELDS_DIFFER = re.compile(
+    r"(?:thread:\s*)?these fields differ from the request that created the thread(?:[:\s]|$)",
     re.IGNORECASE,
 )
 
@@ -18,6 +23,7 @@ _CODES = frozenset(
         "thread_already_continued",
         "thread_continue_in_flight",
         THREAD_UNSUPPORTED,
+        THREAD_FIELDS_DIFFER,
     }
 )
 _TYPES = frozenset(
@@ -64,4 +70,6 @@ def thread_error_fields(
             text = body.decode(errors="replace") if isinstance(body, bytes) else body
         if error.get("code") == THREAD_UNSUPPORTED or _RESEND_PLAIN.fullmatch(text.strip()):
             fields["error_code"] = THREAD_UNSUPPORTED
+        elif _FIELDS_DIFFER.search(text):
+            fields["error_code"] = THREAD_FIELDS_DIFFER
     return fields

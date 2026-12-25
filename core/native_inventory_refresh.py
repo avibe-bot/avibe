@@ -14,8 +14,8 @@ import time
 from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
-from core.handlers.direct_inventory_identity import SOURCE_SIGN_IN, NativeScope, inventory_scope
-from core.handlers.direct_model_menu import publish_inventory
+from core.handlers.direct_inventory_identity import SUBSCRIPTION, NativeScope, inventory_scope
+from core.handlers.direct_model_menu import concrete_name, publish_inventory, stated_efforts
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
 
@@ -62,7 +62,7 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
     async def answer():
         # A sign-in reports success a moment before it lets go of the credential and its backend is back.
         await controller.agent_service.wait_backend_ready(backend)
-        lease = NativeCredentialLease((backend,))
+        lease = NativeCredentialLease((backend,), listing=True)
         while True:
             try:
                 lease.acquire()
@@ -77,17 +77,20 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
             binary = await asyncio.to_thread(_binary, config, backend)
             if binary is None:
                 raise InventoryNotReady(backend)
-            scope = NativeScope(source_id, source_id, SOURCE_SIGN_IN)
-            return await discover(backend, getattr(config.agents, backend), binary, "", scope, controller)
+            scope = NativeScope(source_id, source_id, SUBSCRIPTION)
+            rows = await lease.run_listing(
+                backend, discover(backend, getattr(config.agents, backend), binary, "", scope, controller))
+            if rows is None:
+                raise InventoryNotReady(backend)
+            return rows
         finally:
             lease.release()
 
     rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
-    if backend != "claude":
-        return {row.id: row.reasoning_efforts for row in rows}
-    # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
-    return {(row.resolved_model or row.id).removesuffix("[1m]"): row.reasoning_efforts for row in rows
-            if row.resolved_model or row.id != "default"}
+    stated = stated_efforts(rows)
+    # Claude Code's "default" is a choice of its own, not a model, when it does not say which one it stands for.
+    names = [name for name in map(concrete_name, rows) if backend != "claude" or name != "default"]
+    return {name: stated.get(name) for name in names}
 
 
 def _source(config, backend, directory):
@@ -163,18 +166,19 @@ class NativeInventoryRefresh:
         if last and last.revision == source.trigger and last.retry_at > now:
             return
         failures = last.failures if last and last.revision == source.trigger else 0
-        try:
-            service = self.controller.agent_service
-            if not service.is_backend_ready(backend):
-                return
+        service = self.controller.agent_service
+
+        async def answer():
             # Cross-process, nonblocking lease. Auth cutover, native takeover
             # and CLI replacement own the same lease. Never start a probe if
-            # they have admission, and never release it before cleanup ends.
-            with NativeCredentialLease((backend,)) as lease:
+            # they have admission, and never release it before cleanup ends:
+            # it is held in here, for whoever waits for this may stop waiting.
+            with NativeCredentialLease((backend,), listing=True) as lease:
                 await asyncio.to_thread(lease.assert_auth_custody, backend)
                 if not service.is_backend_ready(backend):
-                    return
-                rows = await asyncio.wait_for(
+                    raise InventoryNotReady(backend)
+                rows = await lease.run_listing(
+                    backend,
                     discover(
                         backend,
                         getattr(config.agents, backend),
@@ -183,8 +187,9 @@ class NativeInventoryRefresh:
                         source.scope,
                         self.controller,
                     ),
-                    timeout=_ANSWER_TIMEOUT,
                 )
+                if rows is None:
+                    raise InventoryNotReady(backend)
                 # Follow withdrawals too, but never replace a working Codex menu
                 # with a reply that has no visible, eligible models.
                 if backend == "codex" and not rows:
@@ -196,9 +201,14 @@ class NativeInventoryRefresh:
                     publish_inventory(backend, source.scope.identity, rows)
                     return True
 
-                if not await finish_native_operation(asyncio.to_thread(commit_if_current)):
-                    self.attempts.pop(slot, None)
-                    return
+                return await finish_native_operation(asyncio.to_thread(commit_if_current))
+
+        try:
+            if not service.is_backend_ready(backend):
+                return
+            if not await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT):
+                self.attempts.pop(slot, None)
+                return
         except InventoryNotReady:
             # No native read occurred. An ordinary turn may warm this cwd before the next poll.
             self.attempts.pop(slot, None)

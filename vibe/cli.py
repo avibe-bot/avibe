@@ -13656,6 +13656,12 @@ def cmd_start(
                     emit_receipt("failed", "runtime_claim_refused")
                 elif failure and desktop_receipt_version >= 3 and (refusal := failure.get("startup_refusal")):
                     emit_receipt("failed", refusal["kind"], schema_version=3, startup_refusal=refusal)
+                elif (
+                    failure
+                    and desktop_receipt_version >= 4
+                    and failure.get("code") == runtime.SERVICE_START_FAILURE_INTERRUPTED_FIRST_START
+                ):
+                    emit_receipt("failed", failure["code"], schema_version=4, path=failure.get("path"))
                 elif failure is not None:
                     # Older hosts get a reason they understand.
                     emit_receipt("failed", failure["receipt_reason"])
@@ -13683,7 +13689,10 @@ def cmd_start(
                 file=sys.stderr,
             )
             return 1
-        if not startup_committed and failure and failure.get("startup_refusal"):
+        if not startup_committed and failure and (
+            failure.get("startup_refusal")
+            or failure.get("code") == runtime.SERVICE_START_FAILURE_INTERRUPTED_FIRST_START
+        ):
             print(failure["detail"], file=sys.stderr)
             return 1
         raise
