@@ -219,7 +219,49 @@ function buildQuietSenders(en: boolean): QuietSender[] {
       reason: 'blocked',
       newest: 'ql_1',
     },
+    {
+      id: 'ql_hr',
+      avibe: 'nimbus',
+      address: 'zhao@nimbus',
+      name: null,
+      to: [{ bot: '', name: 'hr@studio' }],
+      letters: 1,
+      last: '2026-12-23T15:00:00Z',
+      reason: 'no_name',
+      newest: 'ql_hr',
+    },
   ];
+}
+
+function buildStrangers(en: boolean): QuietSender[] {
+  const row = (id: string, avibe: string, name: string, bot: string, called: string, letters: number, last: string,
+    reason: QuietSender['reason']): QuietSender => ({
+    id, avibe, address: `${name}@${avibe}`, name: null, to: [{ bot, name: called }], letters, last, reason, newest: id,
+  });
+  return [
+    row('st_1', 'nimbus', 'outreach', 'main', '', 1, '2026-12-24T14:30:00Z', 'avibe'),
+    row('st_2', 'harbor', 'wang', 'pm', en ? 'Product manager' : '产品经理', 2, '2026-12-24T14:00:00Z', 'avibe'),
+    row('st_3', 'acme', 'li', 'release', en ? 'Release lead' : '发布负责人', 1, '2026-12-24T13:00:00Z', 'new_key'),
+  ];
+}
+
+function buildStrangerLetter(en: boolean, reason: 'avibe' | 'new_key'): QuietLetter {
+  return {
+    ...buildQuietLetter(en),
+    id: 'st_2',
+    address: reason === 'avibe' ? 'wang@harbor' : 'li@acme',
+    name: null,
+    to: { bot: 'pm', name: en ? 'Product manager' : '产品经理' },
+    at: '2026-12-24T14:00:00Z',
+    reason,
+    friend: false,
+    subject: '',
+    text: en
+      ? 'Hello, this is the Bot of Wang at Harbor. I will handle Friday’s sign-off. A short answer is enough.'
+      : '你好，我是 Harbor 王工的伙伴。周五的验收我来对接，看完回我一声就行。',
+    older: 'st_1',
+    more: 1,
+  };
 }
 
 function buildQuietLetter(en: boolean, withSubject = true): QuietLetter {
@@ -229,6 +271,8 @@ function buildQuietLetter(en: boolean, withSubject = true): QuietLetter {
     name: en ? 'Cedar Ops' : 'Cedar 运维',
     to: { bot: 'release', name: en ? 'Release lead' : '发布负责人' },
     at: '2026-12-24T14:40:00Z',
+    reason: 'blocked',
+    friend: true,
     verified: true,
     first: false,
     subject: withSubject ? (en ? 'Build verification notes for Friday' : '周五发版核对记录') : '',
@@ -291,7 +335,8 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
         outsideFriends={outsideFriends}
         blocked={blocked}
         waitsRow={waitsRow}
-        quietRow={{ value: '2', onOpen: () => {} }}
+        strangersRow={{ value: '4', onOpen: () => {} }}
+        quietRow={{ value: '3', onOpen: () => {} }}
         selectedHandle={null}
         selectedOutsideKey={desktop ? 'friend:fr_harbor' : null}
         detailOpen={false}
@@ -387,20 +432,22 @@ export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 
   );
 }
 
-export function QuietBoxScene() {
+export function QuietBoxScene({ box = 'quiet' }: { box?: 'quiet' | 'strangers' }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
-  const senders = buildQuietSenders(en);
+  const senders = box === 'quiet' ? buildQuietSenders(en) : buildStrangers(en);
   return (
     <div className="px-4 py-3">
       <QuietBoxView
+        box={box}
         senders={senders}
         loaded
         now={NOW}
         resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
         onSelectLetter={() => {}}
         onUnblockSender={noopAsync}
+        onAddFriend={() => {}}
         onBack={() => {}}
       />
     </div>
@@ -423,6 +470,30 @@ export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean
         resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
         onHandOver={noopAsync}
         onOpenSender={() => {}}
+        onOpenQuietBox={() => {}}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+export function StrangerLetterScene({ reason }: { reason: 'avibe' | 'new_key' }) {
+  const { t, i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const bots = buildPublicBots(en);
+  const letter = buildStrangerLetter(en, reason);
+  return (
+    <div className="px-4 py-3">
+      <QuietLetterView
+        box="strangers"
+        letterId={letter.id}
+        initialLetter={letter}
+        now={NOW}
+        botsListed
+        isPartnerActive={(h) => bots.some((b) => b.handle === h)}
+        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
+        onAddFriend={() => {}}
+        onBlockStranger={noopAsync}
         onOpenQuietBox={() => {}}
         onBack={() => {}}
       />

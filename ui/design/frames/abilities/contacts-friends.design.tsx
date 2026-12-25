@@ -18,6 +18,7 @@ import {
   QuietBoxScene,
   QuietLetterScene,
   SentRequestCardScene,
+  StrangerLetterScene,
 } from './contactsFriendsFixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
@@ -88,6 +89,9 @@ const designFrames = frames([
   phoneFrame('quiet-box', '通讯录 · 垃圾箱', <QuietBoxScene />),
   phoneFrame('quiet-letter', '通讯录 · 垃圾箱（其中一封）', <QuietLetterScene />),
   phoneFrame('quiet-letter-no-subject', '通讯录 · 垃圾箱（无标题）', <QuietLetterScene withSubject={false} />),
+  phoneFrame('strangers-box', '通讯录 · 陌生人的来信', <QuietBoxScene box="strangers" />),
+  phoneFrame('strangers-letter', '通讯录 · 陌生人的来信（其中一封）', <StrangerLetterScene reason="avibe" />),
+  phoneFrame('strangers-letter-new-key', '通讯录 · 写过信，但钥匙换了', <StrangerLetterScene reason="new_key" />),
   phoneFrame('letter-from-friend', '通讯录 · 好友写来的一封信', <ExchangedLetterScene />),
   phoneFrame('letter-to-friend', '通讯录 · 伙伴写给好友的一封信', <ExchangedLetterScene at="xl_2" />),
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),

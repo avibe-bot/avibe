@@ -846,4 +846,67 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.queryByText('邮箱')).toBeNull();
     expect(apiFetchMock).not.toHaveBeenCalled();
   });
+
+  const MAILBOX = {
+    available: true,
+    avibe: 'studio',
+    bots: [{ bot: 'main', open: true, names: [{ name: 'main', note: '', writes_from: true, since: '2026-12-01T00:00:00Z', closed_at: null, back_until: null, returns: true }] }],
+  };
+  const stranger = (id: string, over: Partial<FakeQuietLetter> = {}): FakeQuietLetter => ({
+    id, senderId: 'st_wang', avibe: 'harbor', address: 'wang@harbor', name: null, to: { bot: 'release', name: 'release' },
+    at: `2026-12-24T14:0${id.slice(-1)}:00Z`, reason: 'avibe', subject: '', text: `body of ${id}`, gone_on: '2027-01-23', ...over,
+  });
+
+  it('lists strangers apart, offers 加为好友 with the address filled in, and 拉黑 moves the sender to 垃圾箱', async () => {
+    const friendsServer = createFakeFriendsServer({
+      initial: {
+        strangerLetters: [stranger('st_1'), stranger('st_2'), stranger('st_3', {
+          senderId: 'st_li', avibe: 'acme', address: 'li@acme', reason: 'new_key' })],
+        quietLetters: [stranger('ql_1', { senderId: 'ql_1', reason: 'no_name', to: { bot: '', name: 'hr@studio' } })],
+      },
+    });
+    wireServers(friendsServer, createFakePartnerMailboxServer(MAILBOX));
+    renderContacts({ isDesktop: false });
+    fireEvent.click(await screen.findByRole('button', { name: /陌生人的来信\s*3/ }));
+    expect(await screen.findByText('来的时候不叫醒伙伴，它有空会看。')).toBeTruthy();
+    expect(screen.getByText('另一台 Avibe 上的，还不是好友')).toBeTruthy();
+    expect(screen.getByText('伙伴给它写过信，但它的钥匙换了').className).toContain('text-gold-ink');
+    expect(screen.queryByRole('button', { name: '取消拉黑' })).toBeNull();
+
+    fireEvent.click(screen.getAllByRole('button', { name: '加为好友' })[1]!);
+    expect(await screen.findByDisplayValue('wang@harbor')).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(document.querySelector('[data-quiet-open-sender="st_wang"]')!);
+    expect(await screen.findByText('body of st_2')).toBeTruthy();
+    expect(screen.getByText('还不是好友，没有叫醒发布负责人。确实是 harbor 这台 Avibe 发出的；是谁写的，没有人担保。')).toBeTruthy();
+    expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?stranger=st_2&sender=st_wang');
+    expect(screen.queryByText(/交给/)).toBeNull();
+
+    friendsServer.queueRefusal('block', { error: 'later' });
+    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText('body of st_2')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+    await waitFor(() => expect(screen.queryByText('body of st_2')).toBeNull());
+    expect(await screen.findByText('li@acme')).toBeTruthy();
+    await waitFor(() => expect(document.querySelector('[data-quiet-sender-id="st_wang"]')).toBeNull());
+
+    cleanup();
+    renderContacts({ isDesktop: false, initialEntry: '/contacts?view=quiet' });
+    expect(await screen.findByText('没有 hr 这个地址，可能写错了')).toBeTruthy();
+    expect(screen.getByText(/写给 hr@studio · 1 封/)).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: '取消拉黑' })).toHaveLength(1);
+    fireEvent.click(document.querySelector('[data-quiet-open-sender="ql_1"]')!);
+    expect(await screen.findByText('没有 hr 这个地址，所以没有告诉任何伙伴，可能写错了。')).toBeTruthy();
+    expect(screen.queryByText(/交给/)).toBeNull();
+  });
+
+  it('has no door for strangers where this Avibe takes none', async () => {
+    wireServers(createFakeFriendsServer(), createFakePartnerMailboxServer(MAILBOX));
+    renderContacts({ isDesktop: false });
+    expect(await screen.findByRole('button', { name: /垃圾箱/ })).toBeTruthy();
+    expect(screen.queryByText('陌生人的来信')).toBeNull();
+  });
 });

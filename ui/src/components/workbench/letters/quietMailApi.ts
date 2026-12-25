@@ -108,7 +108,7 @@ export function parseQuietPartnerRef(raw: unknown): QuietPartnerRef | null {
   if (!isRecord(raw)) return null;
   const bot = nonEmptyStr(raw.bot);
   const name = nonEmptyStr(raw.name);
-  if (raw.bot === null && name) return { bot: '', name };
+  if ((raw.bot === null || raw.bot === '') && name) return { bot: '', name };
   return bot ? { bot, name: name ?? bot } : null;
 }
 
