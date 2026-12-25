@@ -69,14 +69,17 @@ def put_away(conn: Connection, topics: list[str]) -> list[dict]:
             for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
 
 
+def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
+    """The same, told only to a Turn of the owner, and only while topics are on: nobody else can bring one back."""
+    return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
+
+
 def named_put_away(conn: Connection, context, text: str) -> list[dict]:
     """The archived topics a message links to. He may have put one away since its partner last looked."""
     from core.mention_resolution import extract_mention_candidates
 
-    if "#<top" not in text or not access.can_read_partner_topic(conn, context):
-        return []
-    named = [sid for sid in extract_mention_candidates(text, include_bare_sessions=False)[0] if is_partner_topic(sid)]
-    return put_away(conn, named[:20])
+    named = extract_mention_candidates(text, include_bare_sessions=False)[0]
+    return put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])
 
 
 def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> None:

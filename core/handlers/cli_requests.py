@@ -471,7 +471,7 @@ async def handle_control_request(
         response = await _command(controller, request, path, run_sync)
     text = request.arguments.get(_TEXT_OF.get(request.operation))
     if response["exit_code"] == 0 and isinstance(text, str) and "#<top" in text:
-        response["payload"]["put_away"] = await run_sync(lambda: _put_away(controller, request, text))
+        response["payload"]["put_away"] = await _put_away(controller, request, text, run_sync)
     return response
 
 
@@ -479,15 +479,18 @@ async def handle_control_request(
 _TEXT_OF = {"message.send": "message", "room.rewrite": "text", "topic.new": "message"}
 
 
-def _put_away(controller, request, text) -> list:
+async def _put_away(controller, request, text, run_sync) -> list:
     """What the sender should know of the topics it named. The words are sent: nothing here may say otherwise."""
     from storage.topic_list import named_put_away
     from vibe import cli
     from vibe.authorization import instance_owner_context
 
-    try:
+    def look():
         with _warm_stores(controller).session_engine.connect() as conn:
             return named_put_away(conn, cli._cli_invocation_authority(request.caller_env) or instance_owner_context(), text)
+
+    try:
+        return await run_sync(look)
     except Exception:
         logger.warning("Could not look up the topics a message names", exc_info=True)
         return []

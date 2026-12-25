@@ -140,9 +140,15 @@ def _name(topic: dict, *, own: bool) -> str:
         title = f'no title yet, begins "{title}"' if title else "no title yet"
     else:
         title = f'"{title}"' + (" (named by the user)" if topic["title_by"] == "user" else "")
-    put_away = archived_fact({**topic["archived"], "address": ""}).strip() if topic.get("archived") else ""
-    return (f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
-            + (f", {put_away}" if put_away else ""))
+    return f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
+
+
+def _archived(topic: dict, *, own: bool) -> str:
+    fact = topic.get("archived") or {}
+    if not fact.get("by") or not fact.get("at"):
+        return "archived"
+    who = "the user" if fact["by"] == "user" else "you" if own else _safe(fact["by"])
+    return f"archived by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
 
 
 def _list(payload: dict, args: Any) -> str:
@@ -154,6 +160,8 @@ def _list(payload: dict, args: Any) -> str:
             line += f": {topic['who']}, {_time(topic['at'])}"
         if topic["unseen"]:
             line += f", {topic['unseen']} not seen yet"
+        if topic.get("archived"):
+            line += f"; {_archived(topic, own=own)}"
         lines.append(line)
     if not lines:
         return "No archived topics."
@@ -167,7 +175,8 @@ def _list(payload: dict, args: Any) -> str:
 def _read(payload: dict, args: Any) -> str:
     from core.agent_input import quote_forged_headers
 
-    address, blocks = payload["address"], [_name(payload, own=payload["own"])]
+    address, own = payload["address"], payload["own"]
+    blocks = [_name(payload, own=own) + (f"; {_archived(payload, own=own)}" if payload.get("archived") else "")]
     for word in payload["messages"]:
         ref = f"{address}/{word['number']}" if word["number"] else address
         head = [ref, _local_dt(word["at"]).strftime("%m-%d %H:%M"), word["who"]]

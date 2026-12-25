@@ -47,7 +47,8 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{archived}. `vibe topic restore {address}` brings it back.",
+    "room_archived": "{archived}.",
+    "room_archived_restorable": "{archived}. `vibe topic restore {address}` brings it back.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
     "room_too_long": "the message is too long; the limit is {limit} characters.",
     "room_too_long_generic": "the message is too long.",
@@ -190,7 +191,9 @@ def _room_refusal_text(
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":
-        return ROOM_REFUSALS["room_archived"].format(archived=archived_fact({**data, "address": addr}), address=addr)
+        # The service adds by whom only for a caller that can bring the topic back.
+        return ROOM_REFUSALS["room_archived_restorable" if "by" in data else "room_archived"].format(
+            archived=archived_fact({**data, "address": addr}), address=addr)
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:
