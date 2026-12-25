@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import event, select
 
-from core import mail, mail_friends, mail_key_notices
+from core import mail, mail_friends, mail_key_notices, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_exchange import MailExchange
 from core.mail_exchange_work import ExchangeWork
@@ -51,9 +51,16 @@ def test_the_debt_is_written_with_the_stop_and_goes_with_its_reason(client):
     Friends(client).remove(BOB.instance_id, friend.request)
     assert mail_key_notices.owed(engine, client.binding) is None
 
+    changed = mail_friends.replace(OTHER, seal_key="x9", sign_key="a9", key_id="k9")
+    _observe(client, changed)
+    assert mail_key_notices.owed(engine, client.binding)
     with engine.begin() as conn:
-        conn.execute(models.mail_friends.update().filter_by(instance_id=OTHER.instance_id).values(blocked_at=NOW.isoformat()))
-    _observe(client, mail_friends.replace(OTHER, seal_key="x9", sign_key="a9", key_id="k9"))
+        conn.execute(models.mail_friends.update().filter_by(instance_id=OTHER.instance_id).values(entry_id="other"))
+        mail_quiet.change(conn, Friends(client), "block", "other")
+    assert mail_key_notices.owed(engine, client.binding) is None  # Blocked before the notice went out.
+    with engine.begin() as conn:
+        conn.execute(models.mail_friends.update().filter_by(instance_id=OTHER.instance_id).values(state="friend"))
+    _observe(client, changed)
     assert mail_key_notices.owed(engine, client.binding) is None
 
 
