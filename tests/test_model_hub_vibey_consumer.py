@@ -478,9 +478,12 @@ async def test_native_history_is_filtered_without_opaque_provenance(tmp_path, ba
             ],
         }
     elif protocol == "openai_responses":
+        # Native Codex retains its existing readable-history conversion; only Vibey
+        # knows the content-only item is private to the primary it rendered for.
         expected = {
             "input": [
                 {"role": "assistant", "content": [{"type": "output_text", "text": "Visible reasoning"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "private"}]},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Answer", "signature": "opaque-text"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "verify", "arguments": '{"signature":"user-data"}', "signature": "opaque-call"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"},

@@ -128,9 +128,9 @@ def _plain_metadata(value: Any) -> Any:
     return value
 
 
-def _plain_history(value: Any) -> Any:
+def _plain_history(value: Any, *, vibey_input: bool = False) -> Any:
     if isinstance(value, list):
-        return [plain for item in value if (plain := _plain_history(item)) is not None]
+        return [plain for item in value if (plain := _plain_history(item, vibey_input=vibey_input)) is not None]
     if not isinstance(value, dict):
         return value
     kind = value.get("type")
@@ -140,6 +140,9 @@ def _plain_history(value: Any) -> Any:
         text = value.get("thinking", value.get("text"))
         return {"type": "text", "text": text} if isinstance(text, str) and text else None
     if kind == "reasoning":
+        # Vibey renders a content-only item for its primary, never as a fallback's assistant text.
+        if vibey_input and set(value) == {"type", "content"}:
+            return None
         # Responses summaries (and visible reasoning content) are readable
         # history, not portable reasoning items. Never replay their item ids.
         texts = [
@@ -179,13 +182,9 @@ def without_opaque_history(request: Mapping[str, Any]) -> Mapping[str, Any]:
     payload = dict(request)
     for field in ("messages", "input", "contents"):
         if field in payload:
-            history = payload[field]
-            if field == "input" and isinstance(request, ModelHubRequest) and isinstance(history, list):
-                # Vibey renders private plaintext for its primary only, never as a fallback's assistant text.
-                history = [item for item in history if not (
-                    isinstance(item, dict) and item.get("type") == "reasoning" and set(item) == {"type", "content"}
-                )]
-            payload[field] = _plain_history(history)
+            payload[field] = _plain_history(
+                payload[field], vibey_input=field == "input" and isinstance(request, ModelHubRequest),
+            )
     if isinstance(request, ModelHubRequest):
         return request.with_payload(payload)
     return payload
