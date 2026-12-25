@@ -1793,6 +1793,7 @@ def test_patch_rejects_backend_switch_for_pending_fork(isolated_state, tmp_path)
 
 @in_every_room
 def test_chat_bootstrap_returns_first_screen_payload(isolated_state, tmp_path):
+    """MESSAGE-DELIVERY-345: the first screen is the same in an ordinary chat, a main chat and a topic."""
     from storage import messages_service
     from storage.db import create_sqlite_engine
     from vibe.ui_server import app
@@ -2520,8 +2521,8 @@ def test_turn_state_route_preserves_orthogonal_runtime_axes(isolated_state, tmp_
     body = response.get_json()
     assert body["foreground"] == "idle"
     assert body["in_flight"] is False
-    # What waits is counted for the room: the two the controller knows of were said in another.
-    assert body["pending_input_count"] == (0 if conversation == "topic" else 2)
+    # With a partner, what waits is counted for the room: the two the controller knows of may stand in another.
+    assert body["pending_input_count"] == (2 if conversation == "chat" else 0)
     assert body["pending_activity_output_count"] == 1
     assert [item["id"] for item in body["background_activities"]] == ["task-1"]
     assert body["connection"] == "reconnecting"

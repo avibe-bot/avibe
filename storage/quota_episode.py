@@ -327,6 +327,33 @@ def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
     return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
 
 
+def failed_topic_start(conn, turn, delivery, reason, lang):
+    """One main-chat notice, with a private push address but no Retry or diagnostic."""
+    from modules.agents.catalog import display_name_for_backend
+    from storage import messages_service
+    from storage.rooms import shown_id
+    from vibe.i18n import t
+
+    try:
+        with optional_step(conn):
+            key = {'model_hub_disabled': 'errors.modelHubDisabled', 'agent_unavailable': 'errors.assistantRecoveryPending',
+                   'agent_unavailable_no_alternative': 'errors.assistantRecoveryPending'}.get(reason)
+            text = t('partnerTopic.startFailed', lang)
+            if key:
+                text = t(key, lang, backend=display_name_for_backend(turn['backend'])) + ' ' + t('partnerTopic.notSent', lang)
+            supply = reason in ('model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted')
+            meta = {'failure_next_step': 'models'} if supply else {}
+            asked = shown_id(delivery['id'])  # Address the push to who asked, never to an earlier main-chat author.
+            row = messages_service.append(
+                conn, scope_id=None, session_id=turn['session_id'], platform='avibe', author='agent', source='agent',
+                message_type='notify', text=text, metadata={
+                    'event': 'backend_failure', 'failure_id': f"turn:{turn['id']}", '_web_push_topic_input': asked, **meta})
+            _first(conn, turn['session_id'], row['id'], turn['terminal_at'])
+            return _record_effect(conn, turn, {'notice': row['id'], 'push': True})
+    except StepFailed:
+        logger.warning('Could not announce partner start failure for Turn=%s', turn['id'])
+
+
 def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str | None:
     from storage import messages_service
     from storage.agent_session_rows import is_bot_session

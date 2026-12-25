@@ -201,7 +201,9 @@ class DefaultAdmissionPolicy:
                 "source:show_annotation",
             )
         if source == "web_composer" and envelope.sender.kind == "user":
-            if envelope.to_bot and not envelope.next_turn:
+            if envelope.next_turn:
+                return self._decision("queue", f"source:{source}")
+            if envelope.to_bot:
                 # The user talks to a Bot as to a person: their message reaches it at
                 # once, steering the Turn it is working on (docs/plans/bots.md D4).
                 return self._decision("steer", "bot_conversation")

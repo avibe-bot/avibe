@@ -39,13 +39,20 @@ def place(conn: Connection, address: str) -> Place:
     return Place(address, person_of(conn, address) if is_partner_topic(address) else address)
 
 
-def person_of(conn: Connection, topic: str) -> str | None:
-    """The permanent Session of the partner who answers here, under its present handle."""
+def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None:
+    """The permanent Session of the partner who answers here, under its present handle. ``gone``: also when removed."""
     row = conn.exec_driver_sql(
         """SELECT a.id, 'ses_' || json_extract(a.metadata_json, '$.bot.handle') FROM agent_sessions t
            JOIN agents a ON a.id = json_extract(t.metadata_json, '$.partner_agent_id')
            WHERE t.id = ? AND t.visibility = 'topic'""", (topic,)).first()
-    return row[1] if row and row[1] and visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+    if not row or not row[1]:
+        return None
+    return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+
+
+def queue_of(conn: Connection, room: str) -> str | None:
+    """The Session whose queue holds what was said here. A removed partner's still does, so the words stay to read."""
+    return person_of(conn, room, gone=True) if is_partner_topic(room) else room
 
 
 def topics_of(conn: Connection, person: str) -> list[str]:
@@ -75,11 +82,12 @@ def room_of(delivery) -> str:
     return delivery.get("room_id") or delivery["session_id"]
 
 
-def topic_of(conn: Connection, delivery) -> str | None:
-    """The topic of an input, also of one accepted before Deliveries named it: its shown row knows."""
+def topic_of(delivery) -> str | None:
+    """The topic of an input, also of one taken in before Deliveries named it: then its key does."""
     if delivery.get("room_id") or not delivery["id"].startswith(TOPIC_INPUT):
         return delivery.get("room_id")
-    return conn.exec_driver_sql("SELECT session_id FROM messages WHERE id = ?", (shown_id(delivery["id"]),)).scalar()
+    topic = (delivery.get("dedupe_key") or "").partition(":avibe::channel::")[2].partition(":")[0]
+    return topic if is_partner_topic(topic) else None
 
 
 def shown_id(message_id: str) -> str:

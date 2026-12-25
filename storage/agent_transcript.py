@@ -1298,10 +1298,11 @@ def _divider(conn: Connection, room: str, notice: str) -> dict[str, Any]:
 
 def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
     """The dividing line of each of the partner's topics, and whether it is new: nothing said since needs no second."""
-    from storage import rooms
+    from storage import message_revisions, rooms
 
     lines = []
     for topic in rooms.topics_of(conn, session_id):
+        message_revisions.clear_head(conn, topic)  # Forgotten words are not the partner's to change any more.
         last = conn.execute(select(messages.c.id).where(messages.c.session_id == topic).order_by(
             messages.c.created_at.desc(), messages.c.id.desc()).limit(1)).scalar_one_or_none()
         line = messages_service.get_message(conn, last, session_id=topic) if last else None

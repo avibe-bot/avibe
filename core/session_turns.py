@@ -5610,6 +5610,20 @@ class SessionTurnManager:
                             else:
                                 tx_claimed_rows = claimed["deliveries"]
                                 claimed_new_turn = True
+                        elif delivery_rows[0]["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(
+                            conn, str(current_turn["id"]),
+                        ):
+                            # This Turn answers with its end, in the main chat. A topic's words wait for the next.
+                            return (
+                                DeliveryResult(delivery_id, None, "refused", reason="ordering_fence"),
+                                [],
+                                None,
+                                None,
+                                None,
+                                tx_steer_backend,
+                                False,
+                                _NO_START_COMPENSATION,
+                            )
                         elif (
                             observed_turn_id
                             and str(current_turn["id"]) == observed_turn_id
@@ -8954,6 +8968,7 @@ class SessionTurnManager:
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
                 ).scalar_one_or_none()
                 initial_batch = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                failed_topic = None
                 if evidence_kind in {
                     "agent_run_terminal_before_native_dispatch", "terminal_run_before_native_dispatch", "restart_unknown_start",
                 }:
@@ -9218,15 +9233,23 @@ class SessionTurnManager:
                                 run_ids and receipt.get("requires_explicit_retry")
                                 and any(_is_watch_report_row(row) for row in run_rows)
                             )
+                            # The partner has one queue. A held message would stop its other rooms, where nobody
+                            # sees it, so a topic's goes back to him unsent, and the main chat says so.
+                            topic_exhausted = (receipt.get("requires_explicit_retry") is True
+                                               and initial["id"].startswith(delivery_store.TOPIC_INPUT))
+                            if (topic_exhausted and evidence_kind == "definitive_prewrite_failure"
+                                    and settled_by != SETTLED_BY_STOPPED and not person_stop and not retire_unwritten
+                                    and session_status == "active"):
+                                failed_topic = initial
                             next_state = "queued"
-                            if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted:
+                            if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted or topic_exhausted:
                                 next_state = "retired"
                             attempt_outcome = "canceled" if unsent else retire_unwritten_attempt_outcome
                             definitive = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
                                 user_canceled=retire_unwritten and attempt_outcome == "canceled",
-                                person_stopped=unsent,
+                                unsent=unsent or topic_exhausted,
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
                                 outcome=attempt_outcome if retire_unwritten else "not_written",
@@ -9262,6 +9285,11 @@ class SessionTurnManager:
                     evidence=evidence,
                 )
                 if settled.get("changed"):
+                    if failed_topic:
+                        from storage import quota_episode
+
+                        settled["quota_effect"] = quota_episode.failed_topic_start(
+                            conn, settled["turn"], failed_topic, (evidence or {}).get("reason"), self._controller_language())
                     self._record_turn_carry_notices(conn, session_id, turn_id, settled)
                     if outcome == "completed" and settled.get("outage_trial"):
                         self._close_recovered_outage(conn, settled["outage_trial"])
@@ -15913,15 +15941,16 @@ class SessionTurnManager:
             from core.inbox_events import bus
 
             message = result["message"]
-            for line, new in ((message, result["changed"]), *result["topics"]):
+            lines = result.get("topics", ())
+            for line, new in ((message, result["changed"]), *lines):
                 if new:
                     bus.publish("message.new", line)
 
-            def receipt(line):
-                return {"session_id": line["session_id"], "message_id": line["id"], "reset_at": line["created_at"]}
+            def receipt(room, line):
+                return {"session_id": room, "message_id": line["id"], "reset_at": line["created_at"]}
 
-            topics = {line["session_id"]: receipt(line) for line, _ in result["topics"]}
-            return {"ok": True, **receipt(message), **({"topics": topics} if topics else {})}
+            topics = {line["session_id"]: receipt(line["session_id"], line) for line, _ in lines}
+            return {"ok": True, **receipt(session_id, message), **({"topics": topics} if topics else {})}
         finally:
             self._resetting_conversations.remove(session_id)
             # Even an idempotent Reset may have briefly fenced a concurrent send.

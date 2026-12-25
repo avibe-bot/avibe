@@ -26,7 +26,7 @@ ASKS = {
 
 
 def test_no_new_file_asks_whether_a_chat_is_a_topic():
-    """A topic is the main chat in another room. Let ``rooms.place`` resolve it at the door instead.
+    """MESSAGE-DELIVERY-345: a topic is the main chat in another room. Let ``rooms.place`` resolve it at the door instead.
 
     A file that no longer asks leaves the list, so it cannot come back unseen.
     """

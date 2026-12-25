@@ -1168,7 +1168,8 @@ def insert_turn(
         "terminal_outcome": None,
         "settled_by": None,
         "terminal_evidence_kind": None,
-        "terminal_evidence_json": turn_speech.snapshot(conn, session_id, backend) if has_started else "{}",
+        "terminal_evidence_json": turn_speech.snapshot(
+            conn, session_id, backend, topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1398,7 +1399,7 @@ def cas_delivery(
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
     stopped_by: str | None = None,
-    person_stopped: bool = False,
+    unsent: bool = False,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1418,8 +1419,8 @@ def cas_delivery(
         next_values["priority"] = "p1"
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
-            # A person's Stop of a proven unwritten start leaves an unsent input;
-            # archive, removal and old refusals do not.
+            # A person's Stop of a proven unwritten start leaves an unsent input, and so does
+            # a topic's that cannot start; archive, removal and old refusals do not.
             # The original POST handles its own refusal unless another request
             # already acknowledged this same reservation while the wake ran.
             refused = history_event.get("reason") in {
@@ -1428,7 +1429,7 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
-            if (person_stopped or refused or replayed) and is_web_composer_input(current):
+            if (unsent or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -1595,7 +1596,8 @@ def activate_waiting_successor(
             "start_attempt_id": attempt_id,
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
-            "terminal_evidence_json": turn_speech.snapshot(conn, turn['session_id'], turn['backend']),
+            "terminal_evidence_json": turn_speech.snapshot(
+                conn, turn['session_id'], turn['backend'], topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },
@@ -2562,7 +2564,7 @@ def record_definitive_attempt(
     next_priority: str | None = None,
     next_turn_id: str | None = None,
     receipt: dict[str, Any] | None = None,
-    person_stopped: bool = False,
+    unsent: bool = False,
 ) -> dict[str, Any] | None:
     delivery = get_delivery(conn, delivery_id)
     if delivery is None:
@@ -2597,7 +2599,7 @@ def record_definitive_attempt(
         expected_version=expected_version,
         expected_states=expected_states,
         values=values,
-        person_stopped=person_stopped,
+        unsent=unsent,
         history_event={
             "kind": history_kind,
             "attempt_id": delivery.get("current_attempt_id"),

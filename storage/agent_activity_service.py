@@ -1465,7 +1465,7 @@ def _build_groups(items: list[dict[str, Any]], *, include_rows: bool) -> list[di
 def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None) -> dict[str, Any]:
     """Summary of every activity group in the recent window: one entry per turn
     that produced ≥1 activity row, without the (potentially large) row text."""
-    if is_partner_topic(session_id) and private_steps(conn, session_id, authorization_context, ()):
+    if private_steps(conn, session_id, authorization_context, ()):
         return {"groups": []}
     groups = _build_groups(_timeline(conn, session_id, include_text=False), include_rows=False)
     return {"groups": groups}
@@ -1498,7 +1498,7 @@ def get_turn_group(
     """One group's full rows (interim assistant text + tool-call text), for the
     lazy expand. ``group_id`` is the group's first-activity-row id (from the
     summary). Returns ``None`` when no group matches."""
-    if is_partner_topic(session_id) and private_steps(conn, session_id, authorization_context, ()):
+    if private_steps(conn, session_id, authorization_context, ()):
         return None
     items = _timeline(conn, session_id, include_text=True, authorization_context=authorization_context)
     for group in _build_groups(items, include_rows=True):

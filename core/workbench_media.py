@@ -518,7 +518,7 @@ def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> lis
         return []
     from storage.rooms import topic_of
 
-    topic = topic_of(conn, delivery)
+    topic = topic_of(delivery)
     return resolve_attachment_specs(conn, session_id=topic or delivery["session_id"], attachments=attachments, topic=topic)
 
 

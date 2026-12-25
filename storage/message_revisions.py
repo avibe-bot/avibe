@@ -100,7 +100,7 @@ def guard_replay(conn: Connection, sid: str) -> bool:
 
 def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
     """Forget edit authority, not history. Lifecycle cuts survive a disabled switch."""
-    if not is_bot_session_id(sid):
+    if not (is_bot_session_id(sid) or is_partner_topic(sid)):
         return
     with optional(conn, invalidate=sid):
         if not notice or writer_generation(conn):

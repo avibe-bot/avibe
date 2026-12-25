@@ -5,7 +5,7 @@ partner's (``storage.rooms``). Tests that take ``here`` hold in both.
 """
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -39,6 +39,7 @@ def waiting(owner, sid):
 
 @pytest.mark.asyncio
 async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, here, management_http, published):  # noqa: F811
+    """MESSAGE-DELIVERY-345: one road, whichever room the words were said in."""
     engine, owner, wakes = talk
     other = create(owner, 'main')
     question = send(owner, here, 'Zebrafink question')
@@ -76,6 +77,7 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
 
 @pytest.mark.asyncio
 async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # noqa: F811
+    """MESSAGE-DELIVERY-345."""
     from core.session_turns import _collect_delivery_segment
 
     engine, owner, wakes = talk
@@ -104,6 +106,7 @@ async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # n
 
 @pytest.mark.asyncio
 async def test_other_readers_of_a_project_see_the_words_not_the_steps(talk, management_http, tmp_path):  # noqa: F811
+    """MESSAGE-DELIVERY-345."""
     from storage import projects_service
     from vibe.authorization import AuthorizationContext
     from vibe.ui_server import _workbench_payload_for_delivery
@@ -180,6 +183,132 @@ def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published)
     one, two = [send_page('POST', url, payload=body).get_json() for send_page in (owner, owner)]
     assert original['id'] != one['id'] == two['id'] and one['session_id'] == here
     assert len(waiting(owner, here)) == 2
+
+
+@pytest.mark.parametrize('case', ['exhausted', 'model_hub_disabled', 'model_supply_refusal'])
+def test_a_topics_message_that_cannot_start_comes_back_and_the_main_chat_says_so(talk, published, monkeypatch, management_http, case):  # noqa: F811
+    """The partner has one queue: a message held in one topic would stop its work for every other room."""
+    from core import web_push_notifications
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
+    sid = create(owner, 'main')
+    question = send(owner, sid, 'A private question')
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    behind = main_delivery(engine)
+    tid = start(engine, wakes)
+    if case == 'exhausted':
+        for attempt in range(3):
+            manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
+            if attempt < 2:
+                assert not push.called and not shown(owner, PERSON)
+                with engine.connect() as conn:
+                    again = store.get_delivery(conn, wakes[0]['id'])
+                assert again['state'] == 'queued'
+                tid = start(engine, [again], tid=f'retry_{attempt}')
+    else:
+        manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', failure_evidence={
+            'requires_explicit_retry': True, 'reason': case, 'terminal_error': 'private detail'})
+    item, = page(owner, sid, 'queue')['queued']
+    assert item['id'] == question['id'] and item['unsent'] and item['text'] == 'A private question'
+    with engine.connect() as conn:
+        assert store.ordering_head(conn, PERSON)['id'] == behind['id']  # What waited behind it goes on.
+    line, = management_http('member')('GET', f'/api/sessions/{PERSON}/messages').get_json()['messages']
+    assert line['type'] == 'notify' and line['metadata']['event'] == 'backend_failure'
+    assert all(secret not in str(line) for secret in (sid, question['id'], 'private'))
+    assert line['metadata'].get('failure_next_step') == ('models' if case == 'model_supply_refusal' else None)
+    assert line['text'].endswith('A message in a topic was not sent.')
+    assert [call.args[0]['id'] for call in push.call_args_list] == [line['id']]
+    with engine.connect() as conn:  # To the person who asked, although his words never reached a transcript.
+        assert web_push_notifications._web_push_user_keys_for_message(conn, line['id'])
+
+
+@pytest.mark.asyncio
+async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switched_off(talk):  # noqa: F811
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid, 'Asked before the switch')
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    tid = await begin(engine, wakes[0])
+    with engine.connect() as conn:
+        assert turn_speech.marked(conn, tid)
+    await step(engine, tid, 'answer', address=sid, words='Answered after it')
+    assert end(engine, tid)
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+    assert shown(owner, sid) == [('user', 'Asked before the switch'), ('result', 'Answered after it')]
+    assert shown(owner, PERSON) == []
+
+
+def test_a_file_given_before_deliveries_named_their_topic_still_reaches_the_partner(talk):  # noqa: F811
+    from core import topics
+    from core.workbench_media import resolve_delivery_attachments
+    from tests.test_partner_topic_media import upload
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    card = upload(owner, sid)
+    with engine.begin() as conn:
+        old = topics.admit_owner_input(conn, PERSON, sid, f'avibe::channel::{sid}', 'Files', topics.room_message_id(), 'See this')
+        assert old['id'].startswith('topic:') and not old.get('room_id')
+        spec, = resolve_delivery_attachments(conn, old, [card])
+        assert spec['token'] == card['token'] and spec['topic_id'] == sid
+
+
+def test_send_now_leaves_a_topics_words_out_of_a_turn_that_ends_in_the_main_chat(talk):  # noqa: F811
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    tid = start(engine, [main_delivery(engine)], 'turn_before')
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+        topic_list_setting.update_settings(conn, {'enabled': True})
+    sid = create(owner, 'main')
+    send(owner, sid, 'Private words')
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                  values={'state': 'queued'})
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: (tid, 'native')
+    result = asyncio.run(manager.send_now(PERSON, expected_delivery_id=row['id']))
+    assert (result['ok'], result['code']) == (False, 'ordering_fence')
+    assert waiting(owner, sid) == [row['id'].removeprefix('topic:')]
+
+
+def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
+    from core.input_admission import DefaultAdmissionPolicy, InputEnvelope, InputProvenance, InputSender
+
+    def decide(**fields):
+        return DefaultAdmissionPolicy().decide(InputEnvelope(
+            session_id=PERSON, scope_id=None, sender=InputSender('user', 'local', None), kind='user',
+            provenance=InputProvenance('web_composer'), dispatch_text='hi', to_bot=True, steer_user_input=True, **fields))
+    assert decide().intent == 'steer' and decide(next_turn=True).intent == 'queue'
+
+
+def test_a_name_given_meanwhile_is_not_overwritten_by_the_first_words(talk, monkeypatch):  # noqa: F811
+    from vibe import ui_server
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    load = ui_server._load_workbench_send_target
+
+    def renamed_after_the_read(*args, **kwargs):
+        found = load(*args, **kwargs)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_sessions SET title='Mine' WHERE id=?", (sid,))
+        return found
+
+    monkeypatch.setattr(ui_server, '_load_workbench_send_target', renamed_after_the_read)
+    send(owner, sid, 'First words')
+    assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == 'Mine'
 
 
 @pytest.mark.parametrize('fault', ['decode', 'unavailable', 'timeout', 'status'])
@@ -381,13 +510,14 @@ def test_a_removed_partner_leaves_the_topic_to_read(talk, partner):  # noqa: F81
     with run_update_event_transaction(engine) as conn:
         assert accept(conn, tid)
     assert end(engine, tid)
+    unheard = send(owner, sid, 'Not heard', 'waiting')
     bots.remove_bot(bot.handle)
-    assert shown(owner, sid) == [('user', 'A question')]
+    assert shown(owner, sid) == [('user', 'A question')] and waiting(owner, sid) == [unheard['id']]
     for method, path in (('POST', 'messages'), ('POST', 'cancel'), ('POST', 'reset')):
         refused = owner(method, f'/api/sessions/{sid}/{path}', payload={'text': 'no'} if path == 'messages' else {})
         assert (refused.status_code, refused.get_json()['code']) == (409, 'bot_unavailable')
     assert page(owner, sid, 'turn-state')['foreground'] == 'idle'
-    assert len(wakes) == 1
+    assert len(wakes) == 2
     bots.set_bot(bot.agent.name, display_name='Again')
     send(owner, sid, 'back', 'two')
     assert wakes[-1]['session_id'] == bot.session_id
@@ -395,7 +525,7 @@ def test_a_removed_partner_leaves_the_topic_to_read(talk, partner):  # noqa: F81
 
 @pytest.mark.asyncio
 async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  # noqa: F811
-    """The partner forgets what was said in all of them, wherever the reset was asked for."""
+    """MESSAGE-DELIVERY-345: The partner forgets what was said in all of them, wherever the reset was asked for."""
     from storage.agent_transcript import SQLiteTranscriptStore
 
     engine, owner, wakes = talk
@@ -403,6 +533,7 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     rooms = {PERSON, here, other}
     send(owner, here, 'Before')
     tid = await begin(engine, wakes[0])
+    await step(engine, tid, 'answer', address=here, words='Answer')
     assert end(engine, tid, text='Done')
     transcript = SQLiteTranscriptStore(engine)
 
@@ -412,7 +543,13 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     def lines(sid):
         return [row for row in page(owner, sid)['messages'] if row['metadata'].get('event') == 'conversation_reset']
 
+    def heads():
+        with engine.connect() as conn:
+            return set(conn.exec_driver_sql('SELECT session_id FROM message_revision_heads').scalars())
+
+    assert here in heads()
     first = await reset()
+    assert not heads()  # What it forgot, it cannot rewrite.
     assert first['changed'] and {line['session_id'] for line, new in first['topics'] if new} == rooms - {PERSON}
     assert all(len(lines(sid)) == 1 for sid in rooms)
     assert shown(owner, here)[0] == ('user', 'Before')  # The words stay to read.
@@ -435,7 +572,7 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
 
 @pytest.mark.asyncio
 async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
-    """He stopped the partner before it read his last message. After the reset it reads it, as said here."""
+    """MESSAGE-DELIVERY-345: He stopped the partner before it read his last message. After the reset it reads it, as said here."""
     from core.agent_input import resolve_room_input
     from storage.agent_transcript import _queue_reset_steers
 
@@ -461,7 +598,7 @@ async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa
 
 @pytest.mark.asyncio
 async def test_words_in_a_topic_are_not_words_in_the_main_chat(talk):  # noqa: F811
-    """The partner remembers both as said to it. Who reads by Session must not take one for the other."""
+    """MESSAGE-DELIVERY-345: The partner remembers both as said to it. Who reads by Session must not take one for the other."""
     from datetime import datetime, timezone
 
     from core.services.who import Roster

@@ -72,14 +72,17 @@ def _saved(conn, session_id):
     return raw, raw is not None and _enabled(raw), decode(raw)
 
 
-def snapshot(conn: Connection, session_id: str, backend: str) -> str:
-    """Where topics are on, every partner speaks by send: a final message could not say which room it is for."""
+def snapshot(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> str:
+    """Where topics are on, every partner speaks by send: a final message could not say which room it is for.
+
+    ``topic``: the Turn opens with words that waited in one while topics were switched off. They are answered there.
+    """
     from storage import topic_list_setting
 
     if backend == 'vibey' and is_bot_session_id(session_id):
         topics = topic_list_setting.settings(conn)
         _, on, saved = _saved(conn, session_id)
-        if (on or topics.get('enabled') is True) and is_bot_session(conn, session_id) and _ready():
+        if (on or topic or topics.get('enabled') is True) and is_bot_session(conn, session_id) and _ready():
             # Each time topics come on, a partner whose finals were shown until then is told once.
             generation = topics.get('generation') or 'initial'
             pending = saved.get('pending') if on else generation if saved.get('topics') != generation else None

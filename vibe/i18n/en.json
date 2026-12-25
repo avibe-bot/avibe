@@ -2409,6 +2409,10 @@
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
   },
+  "partnerTopic": {
+    "notSent": "A message in a topic was not sent.",
+    "startFailed": "Couldn't start. A message in a topic was not sent."
+  },
   "topicList": {
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",

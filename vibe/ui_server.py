@@ -162,7 +162,7 @@ from vibe import (
 from storage import message_quotes
 from storage.project_access_service import can_read_partner_topic
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
-from storage.rooms import TOPIC_INPUT, heard_id, place, room_of, shown_id
+from storage.rooms import TOPIC_INPUT, heard_id, place, queue_of, room_of, shown_id
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
@@ -13165,6 +13165,12 @@ async def _person_of(session_id: str) -> str | None:
     return await _session_db(lambda: _projects_engine().connect(), person_of, session_id)
 
 
+def _for_room(body: dict, session_id: str) -> dict:
+    """The controller answers for the person. The page asked for this room, and knows only the shown ids."""
+    ids = {key: shown_id(body[key]) for key in ("delivery_id", "message_id") if isinstance(body.get(key), str)}
+    return {**body, **ids, **({"session_id": session_id} if "session_id" in body else {})}
+
+
 def _nobody_there():
     """The partner of this topic was removed. What was said stays readable."""
     return jsonify({"ok": False, "code": "bot_unavailable"}), 409
@@ -15795,7 +15801,7 @@ async def sessions_messages_create(session_id: str):
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
             else:
-                untitled = topic_list.title_from_first_words(conn, session, dispatch_text, attachment_specs) if where.topic else {}
+                untitled = topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs) if where.topic else {}
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
@@ -15997,10 +16003,7 @@ async def sessions_messages_create(session_id: str):
         body = result.get("body") or {}
         if not isinstance(body, dict) or not isinstance(status, int):
             raise ValueError("invalid dispatch response")
-        # The controller answers for the person. The page asked for this room.
-        body = {**body, **{key: shown_id(body[key]) for key in ("delivery_id", "message_id") if isinstance(body.get(key), str)}}
-        if "session_id" in body:
-            body["session_id"] = session_id
+        body = _for_room(body, session_id)
     except Exception as exc:
         # Even a missing socket leaves a durable input for startup and periodic recovery.
         logger.warning("Wake unconfirmed for Delivery %s: %s", message["id"], type(exc).__name__)
@@ -16448,7 +16451,7 @@ async def sessions_turn_state(session_id: str):
     authority = getattr(g, "authorization_context", None)
     shared_bot = bool(authority and not authority.is_instance_owner and _is_bot_session(person))
     own_pending = None
-    if shared_bot or person != session_id:
+    if person != session_id or _is_bot_session(session_id):  # The partner's queue holds what was said in all its rooms.
         own_pending = 0
         if authority is None or authority.can_chat:
             rows = await _session_db(_projects_engine().connect, _web_conversation_queue, session_id, authority)
@@ -16487,7 +16490,7 @@ def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
     from storage.sender_identity import attach_sender_labels
 
-    rows = message_deliveries.list_queued(conn, place(conn, session_id).person, include_steering=True)
+    rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
     visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
     visible = message_deliveries.public_delivery_payloads(visible, conn, context)
     attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
@@ -16557,7 +16560,7 @@ async def sessions_queue_send_now(session_id: str, message_id: str):
     except internal_client.InternalServerUnavailable as exc:
         return jsonify({"ok": False, "code": "internal_unavailable", "detail": str(exc)}), 503
     status = result.get("status_code", 500)
-    body = result.get("body") or {}
+    body = _for_room(result.get("body") or {}, session_id)
     body.setdefault("ok", status < 400)
     return jsonify(body), status
 

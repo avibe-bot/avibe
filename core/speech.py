@@ -14,7 +14,7 @@ from core.bots import bot_handle_for_session_id
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
-from storage import context_visibility, message_deliveries as deliveries, messages_service, topic_list_setting
+from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
 
@@ -180,7 +180,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if not main:
         if binding.status != 'active':
             raise RoomRefused('room_archived', address=address)
-        if not topic_list_setting.enabled(conn):
+        if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
     if len(text) > DEFAULT_RESULT_MAX_CHARS:
