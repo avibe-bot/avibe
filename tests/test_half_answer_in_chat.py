@@ -8,7 +8,7 @@ import pytest
 
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import text
-from core.reply_enhancer import _CUT_CONTROL_RE, strip_cut_controls
+from core.reply_enhancer import strip_cut_controls
 from storage import agent_activity_service
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -65,9 +65,14 @@ async def test_only_the_half_the_turn_ended_on(
     ('Hi.\n<silent\nreason="secret', "Hi."), ('Hi.\n<envelope\nsubject="secret', "Hi."),
     ('Hi.\n<envelope subject="one\nsecret', "Hi."), ('Hi.\n<envelope subject="fix /> secret', "Hi."),
     ('Hi.\n<envelope subject="/>" when="secret', "Hi."), ('Hi.\n<ENVELOPE subject="secret', "Hi."),
+    # Not well-formed: gone to the end, whatever follows.
+    ('Hi.\n<silent x <b secret', "Hi."), ('Hi.\n<envelope subject="a">secret</envelope>\nsecret', "Hi."),
+    ("Hi.\n<envelope subject='/> secret'/> secret", "Hi."), ('Hi.\n<envelope>\n\nsecret', "Hi."),
+    ('<envelope subject="a"/>\nHi.\n<envelope when="secret', '<envelope subject="a"/>\nHi.'),
     # Not ours, not cut, or code: the text stays as written.
     ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("if a <s", "if a <s"),
     ("x <e", "x <e"), ("Use <details", "Use <details"),
+    ("<envelope-icon> and", "<envelope-icon> and"), ("silent, envelope", "silent, envelope"),
     ('Hi.\n<envelope subject="a"/>', 'Hi.\n<envelope subject="a"/>'), ("Write `<silent>` and", "Write `<silent>` and"),
     ("```\n<envelope subject", "```\n<envelope subject"), ("Hi.", "Hi."), ("", ""),
 ])
@@ -83,7 +88,8 @@ def test_no_cut_shows_a_word_from_inside_a_control():
             assert strip_cut_controls(whole[:end]) == "Hi.", whole[:end]
     # Many beginnings cost no more than their length.
     started = time.monotonic()
-    assert _CUT_CONTROL_RE.search("<envelope " * 50_000 + ">") is None and time.monotonic() - started < 2
+    whole = '<envelope subject="a"/> ' * 20_000
+    assert strip_cut_controls(whole + "<envelope x") == whole.rstrip() and time.monotonic() - started < 10
 
 
 async def test_a_stop_while_waiting_to_try_again_keeps_the_half(

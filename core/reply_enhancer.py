@@ -798,19 +798,26 @@ def strip_silent_blocks(text: str) -> str:
     return _strip_silent_blocks_with_mask(text)[0]
 
 
-#: A ``<silent>`` or ``<envelope/>`` control the text broke off inside, down to two letters of its name. Only a
-#: ``>`` or ``/>`` outside quotes closes one, so a line break or a quoted ``/>`` never leaves private words behind.
-_CUT_CONTROL_RE = re.compile(
-    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?"
-    r'|(?:silent|envelope)\b(?:"[^"]*"|/(?!>)|[^"/<>])*(?:"[^"]*)?)\Z',
-    re.IGNORECASE,
+_CONTROL_START_RE = re.compile(r"<(?:silent|envelope)(?![\w-])", re.IGNORECASE)
+_WHOLE_ENVELOPE_RE = re.compile(
+    r'<envelope(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*/>', re.IGNORECASE
+)
+#: The name of a control cut at the very end, down to two letters of it, or its closing tag.
+_CUT_CONTROL_NAME_RE = re.compile(
+    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?|(?<=/)(?:silent|envelope)\s*)\Z", re.IGNORECASE
 )
 
 
 def strip_cut_controls(text: str) -> str:
-    """What a reader may see of an answer that broke off: no silent text, and no control cut in its middle."""
+    """What a reader may see of an answer that broke off, which can end anywhere inside a private control.
+
+    From a ``<silent`` or ``<envelope`` that is no complete, well-formed tag, everything goes: better a few
+    harmless words lost than a private one shown.
+    """
     visible, markdown_mask = _strip_silent_blocks_with_mask(text)
-    cut = _CUT_CONTROL_RE.search(markdown_mask)
+    starts = _CONTROL_START_RE.finditer(markdown_mask)
+    cut = next((start for start in starts if not _WHOLE_ENVELOPE_RE.match(markdown_mask, start.start())), None)
+    cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
     return visible[:cut.start()].rstrip() if cut else visible
 
 
