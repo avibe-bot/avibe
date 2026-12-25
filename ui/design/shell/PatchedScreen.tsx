@@ -26,7 +26,7 @@ export function PatchedScreen({ children, patches }: { children: ReactNode; patc
   const rootRef = useRef<HTMLDivElement>(null);
   const latest = useRef(patches);
   const placed = useRef<Record<string, HTMLElement>>({});
-  const replaced = useRef<Set<HTMLElement>>(new Set());
+  const replaced = useRef<Set<HTMLElement | SVGElement>>(new Set());
   const [hosts, setHosts] = useState<Record<string, HTMLElement>>({});
 
   useLayoutEffect(() => {
@@ -50,8 +50,10 @@ export function PatchedScreen({ children, patches }: { children: ReactNode; patc
         else if (patch.place === 'append') target.append(host);
         else if (patch.place === 'after') target.after(host);
         else target.before(host);
-        if (patch.place === 'replace' && target instanceof HTMLElement) {
-          target.hidden = true;
+        if (patch.place === 'replace' && (target instanceof HTMLElement || target instanceof SVGElement)) {
+          // `hidden` is an HTML attribute; a drawing (an icon) leaves by its display.
+          if (target instanceof HTMLElement) target.hidden = true;
+          else target.style.display = 'none';
           replaced.current.add(target);
         }
         next[patch.key] = host;
@@ -68,7 +70,10 @@ export function PatchedScreen({ children, patches }: { children: ReactNode; patc
     return () => {
       observer.disconnect();
       for (const host of Object.values(placed.current)) host.remove();
-      for (const target of replaced.current) target.hidden = false;
+      for (const target of replaced.current) {
+        if (target instanceof HTMLElement) target.hidden = false;
+        else target.style.display = '';
+      }
       replaced.current = new Set();
       placed.current = {};
     };
