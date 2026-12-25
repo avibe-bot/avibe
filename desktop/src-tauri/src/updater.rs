@@ -1846,6 +1846,17 @@ pub fn desktop_update_skip(window: Webview, app: AppHandle) -> Result<(), String
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn mark_rollback_notified_if_unlocked(
+    store: &avibe_runtime_host::update_rollback::UpdateRollbackStore,
+    current: &str,
+) -> bool {
+    let Ok(_fs_lock) = super::update_install::install_fs_lock().try_lock() else {
+        return false;
+    };
+    store.mark_notified(current).unwrap_or(false)
+}
+
 #[tauri::command]
 pub fn desktop_update_rollback_dismiss(window: Webview, app: AppHandle) -> Result<(), String> {
     ensure_workbench(&window)?;
@@ -1854,7 +1865,7 @@ pub fn desktop_update_rollback_dismiss(window: Webview, app: AppHandle) -> Resul
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         use avibe_runtime_host::update_rollback::{UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
         let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
-        let _ = store.mark_notified(&current);
+        let _ = mark_rollback_notified_if_unlocked(&store, &current);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = current;
@@ -3732,5 +3743,29 @@ mod tests {
             rolled_back_from: Some("3.2.15-rc.18".into()),
         };
         assert_eq!(serde_json::to_value(state).unwrap()["rolledBackFrom"], "3.2.15-rc.18");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn rollback_dismiss_skips_disk_write_while_install_fs_lock_is_held() {
+        use avibe_runtime_host::update_rollback::{
+            UpdateRollbackRecord, UpdateRollbackState, UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        let rec = UpdateRollbackRecord::pending("3.2.15-rc.17", "3.2.15-rc.18", None)
+            .transition(UpdateRollbackState::RolledBack);
+        store.write(&rec).unwrap();
+
+        let guard = super::update_install::install_fs_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
+        assert_eq!(store.read().unwrap().unwrap().notified_at, None);
+        drop(guard);
+
+        assert!(mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
+        assert!(store.read().unwrap().unwrap().notified_at.is_some());
     }
 }

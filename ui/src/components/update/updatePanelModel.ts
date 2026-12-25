@@ -78,7 +78,7 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   checkedAt = null,
   installFailed = false,
   hidden = false,
-  rollbackNoticeDismissed = false,
+  rollbackCheckRequested = false,
 }: {
   subject?: UpdateSubject;
   current: string;
@@ -87,34 +87,33 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   installFailed?: boolean;
   /** The offer is a skipped version the desktop app would not prompt for. */
   hidden?: boolean;
-  /** The one-time post-rollback notice has already been dismissed in this view. */
-  rollbackNoticeDismissed?: boolean;
+  /** The user explicitly clicked Check while the rollback notice was open, so the real check status shows below it. */
+  rollbackCheckRequested?: boolean;
 }): UpdatePanelModel {
   const latest = state.latest ? normalizeVersion(state.latest) : null;
-  const rolledBackFrom = !rollbackNoticeDismissed && state.rolledBackFrom
-    ? normalizeVersion(state.rolledBackFrom)
-    : null;
+  const rolledBackFrom = state.rolledBackFrom ? normalizeVersion(state.rolledBackFrom) : null;
+  const foldIntoNotice = Boolean(rolledBackFrom) && !rollbackCheckRequested;
   // An install a browser asked for carries its progress and outcome on the request.
   const remote = state.remoteRequest ?? null;
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
   const status: UpdatePanelStatus = (() => {
     switch (state.phase) {
       case 'checking':
-        return rolledBackFrom && !state.interactive
-          ? { kind: 'rolled-back', version: rolledBackFrom }
+        return foldIntoNotice && !state.interactive
+          ? { kind: 'rolled-back', version: rolledBackFrom! }
           : { kind: 'checking' };
       case 'available': return hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest };
       case 'downloading':
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
       case 'installing': return { kind: 'installing' };
       case 'installed': return { kind: 'updated', version: latest, restarting: true };
-      case 'disabled': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'disabled' };
+      case 'disabled': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'disabled' };
       case 'error':
         return installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
-          : rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'check-failed' };
-      case 'current': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'current' };
-      case 'idle': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'not-checked' };
+          : foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'check-failed' };
+      case 'current': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'current' };
+      case 'idle': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'not-checked' };
     }
   })();
   const offered = ['available', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;

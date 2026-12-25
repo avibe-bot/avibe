@@ -50,6 +50,19 @@ import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 // Its own chunk: the first screen draws only the badge (scripts/check-first-load-budget.mjs).
 const UpdatePanel = lazyPage(() => withCopy('update', () => import('./update/UpdatePanel')).then((module) => module.UpdatePanelFor));
 
+/** Only a visible badge instance may auto-open the one-time rollback popover,
+ *  so a responsive-hidden badge (such as the Settings mobile header at desktop
+ *  width) cannot open an unanchored popover or prematurely dismiss the visible one. */
+function isBadgeVisible(node: HTMLElement | null): boolean {
+  if (!node) return false;
+  if (typeof node.checkVisibility === 'function' && !node.checkVisibility()) return false;
+  for (let cur: HTMLElement | null = node; cur; cur = cur.parentElement) {
+    if (cur.hidden) return false;
+    if (window.getComputedStyle(cur).display === 'none') return false;
+  }
+  return true;
+}
+
 // Dev / regression builds carry long versions like
 // `3.0.1.dev33+g1df6865a1.d20260608`. Collapse to the release core
 // (major.minor.patch) + a short tail, dropping the build metadata in between,
@@ -122,9 +135,11 @@ export const VersionBadge: React.FC<{
   const standaloneManager = standalone && capabilities.can_manage_instance;
   const [desktopUpdateState, setDesktopUpdateState] = React.useState<DesktopUpdateState | null>(null);
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
+  const [checkedDuringRollbackNotice, setCheckedDuringRollbackNotice] = React.useState(false);
   const autoOpenedRollbackRef = React.useRef<string | null>(null);
   const closePopup = React.useCallback(() => {
     setIsPopupOpen(false);
+    setCheckedDuringRollbackNotice(false);
     if (desktopUpdateState?.rolledBackFrom) {
       setDesktopUpdateState((prev) => (prev?.rolledBackFrom ? { ...prev, rolledBackFrom: undefined } : prev));
       void desktopActions?.dismissRollbackNotice().catch(() => undefined);
@@ -408,7 +423,7 @@ export const VersionBadge: React.FC<{
         setDesktopActions(shellActions);
         setDesktopUpdateState(state);
         if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
-        if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
+        if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom && isBadgeVisible(popupRef.current)) {
           autoOpenedRollbackRef.current = state.rolledBackFrom;
           setIsPopupOpen(true);
         }
@@ -592,7 +607,7 @@ export const VersionBadge: React.FC<{
       if (!active || !probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted || probeOwner.current.desktopManaged !== true) return;
       setDesktopUpdateState(state);
       if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
-      if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
+      if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom && isBadgeVisible(popupRef.current)) {
         autoOpenedRollbackRef.current = state.rolledBackFrom;
         setIsPopupOpen(true);
       }
@@ -1058,6 +1073,7 @@ export const VersionBadge: React.FC<{
         checkedAt: versionInfo?.checked_at ?? null,
         installFailed: nativeInstall.failed,
         hidden: false,
+        rollbackCheckRequested: checkedDuringRollbackNotice,
       })
       : isDesktopManaged && versionInfo
         ? modelFromDesktopRelay(versionInfo, {
@@ -1094,7 +1110,9 @@ export const VersionBadge: React.FC<{
   const legacyHost = !nativeState && isDesktopManaged && Boolean(versionInfo?.phase)
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => versionInfo?.host_actions?.includes(action));
   const refresh = () => {
-    // A new check supersedes the last install's result.
+    // A new check supersedes the last install's result, and reveals the real
+    // check outcome below the rollback warning if one is open.
+    if (desktopUpdateState?.rolledBackFrom) setCheckedDuringRollbackNotice(true);
     setUpgradeResult(null);
     setRestartRefused(false);
     setRemoteRequestError(null);

@@ -588,8 +588,9 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offl
       expect(preserved.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
     }
 
-    // Once dismissed, the panel returns to the normal up-to-date status.
-    const dismissed = modelFromDesktopState({
+    // After the user explicitly clicks Check while the rollback notice is open,
+    // real check outcomes (`current`, `error`) render below the rollback warning.
+    const checkedCurrent = modelFromDesktopState({
       phase: 'current',
       latest: null,
       channel: 'test',
@@ -597,9 +598,29 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offl
       skippedVersion: '3.2.15-rc.18',
       interactive: false,
       rolledBackFrom: '3.2.15-rc.18',
-    }, { current: '3.2.15-rc.17', rollbackNoticeDismissed: true });
-    expect(dismissed.status).toEqual({ kind: 'current' });
-    expect(dismissed.rolledBackFrom).toBeNull();
+    }, { current: '3.2.15-rc.17', rollbackCheckRequested: true });
+    expect(checkedCurrent.status).toEqual({ kind: 'current' });
+    expect(checkedCurrent.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={checkedCurrent} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
+    cleanup();
+
+    const checkedError = modelFromDesktopState({
+      phase: 'error',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17', rollbackCheckRequested: true });
+    expect(checkedError.status).toEqual({ kind: 'check-failed' });
+    expect(checkedError.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={checkedError} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    cleanup();
 
     // A newer release than the failed one is still offered while keeping the rollback warning visible.
     const newer = modelFromDesktopState({
