@@ -716,7 +716,7 @@ IMAGE_CALL_FIELDS: frozenset[str] = frozenset({"model", "prompt", "size", "aspec
 # API keys use an image-only OpenAI-compatible registration. OAuth instead relies on
 # the engine's native, credential-specific inventory (CPA d2eeed23, openai_images_handlers.go).
 IMAGE_PROTOCOLS: frozenset[str] = frozenset({"openai_responses", "openai_chat", "google"})
-_SUBSCRIPTION_IMAGES = {"openai": "openai_responses", "gemini": "openai_chat", "xai": "openai_chat"}
+_SUBSCRIPTION_IMAGES = {"openai": "openai_responses", "gemini": "google", "xai": "openai_chat"}
 IMAGE_MODEL_PARAMS: tuple[str, ...] = ("images", "n", "size")
 IMAGE_SIZE_FORMS: tuple[str, ...] = ("pixels", "ratio")
 # One line in every request's tool block: bounded so a catalog line cannot grow every prompt prefix.
@@ -1065,24 +1065,13 @@ def source_executor_models(vendor: str, protocol: str) -> tuple[str, ...]:
     )
 
 
-def executor_wire_protocol(vendor: str, protocol: str, kind: str, model_id: str) -> str:
-    """The wire protocol a Source model speaks when it runs a proxied search as the executor.
+def antigravity_search_model(model_id: str) -> bool:
+    """Only the listed Flash Lite models can execute search-only requests on a Gemini subscription."""
 
-    A Gemini hub subscription (Antigravity) is pinned to ``openai_chat`` for agent traffic, but its
-    account runs Google Search only on the search-only Gemini surface, and only on an executor model
-    the google overlay declares ``web_search`` for. Every other model keeps the Source protocol.
-    """
-
-    if vendor.strip().lower() != "gemini" or protocol != "openai_chat" or kind != "subscription":
-        return protocol
     from core.handlers.model_hub.identifiers import normalized_model_id
 
     bare = normalized_model_id(model_id).removeprefix("models/")
-    # Antigravity publishes its search-only model in the inventory, not the ordinary
-    # agent models. Never route a general-purpose fallback through the Google bridge.
-    if not (bare.startswith("gemini-") and re.search(r"-flash-lite(?:-|$)", bare)):
-        return protocol
-    return "google" if hosted_tool_spec("gemini", "google", model_id, "web_search") is not None else protocol
+    return bare.startswith("gemini-") and bool(re.search(r"-flash-lite(?:-|$)", bare))
 
 
 def image_key_route(vendor: str, protocol: str) -> bool:

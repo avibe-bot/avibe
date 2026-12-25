@@ -12,9 +12,9 @@ Base URL and the usual transient `key` through the existing observe/create APIs.
 Since v22 the `gemini` catalog row pins `google` on Google's native root, so a
 Gemini API key is a `google` Source of vendor `gemini` (`../vibey-gemini-native.md`
 §3), and one saved on the OpenAI-compatible endpoint moves to it on load.
-Existing vendor pins, subscriptions, OAuth and native CLI configuration do not
-change. The UI protocol picker still contains only its three approved options.
-Existing Source details can label Google; its tier suggestions are empty.
+Gemini Hub subscriptions also use `google` on sign-in and load. Only the protocol
+moves. OAuth stays bound by Source id and vendor. Pre-change v22+ builds accept
+the moved Source; sign-in there still creates a Chat Source.
 The Google vendor rule (`custom`, or the `gemini` catalog pin) is validated before
 API credential work and at config/runtime Source admission; unverified save cannot
 bypass it. Source and SourceCreate schemas enforce the same conditional.

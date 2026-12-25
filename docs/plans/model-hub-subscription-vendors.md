@@ -110,20 +110,13 @@ never leaves the engine, and the upstream behind it is the vendor's CLI plane
 rather than an endpoint Avibe may synthesize a request against. Vendors with a
 reachable upstream keep proving their protocol by response.
 
-**Per-vendor pins**, read at the shipped pin `2a6b87ac` (v7.2.149). All three
-are `openai_chat`, and each is one of the engine's own serving surfaces:
+**Per-vendor pins** name an engine serving surface, not necessarily the upstream protocol.
 
-| vendor | engine evidence at `2a6b87ac` | protocol |
+| vendor | engine evidence | protocol |
 | --- | --- | --- |
-| `gemini` | `internal/translator/antigravity/openai/chat-completions/init.go:9` registers `translator.Register(OpenAI, Antigravity, …)`, translating an OpenAI-chat request onto the antigravity upstream (`cloudcode-pa.googleapis.com/v1internal:generateContent`) | `openai_chat` |
+| `gemini` | `internal/translator/antigravity/gemini/init.go` registers the `/v1beta` translator. Existing Hub grants move on load without reauthentication. | `google` |
 | `kimi` | `internal/runtime/executor/kimi_executor.go:54` returns `FormatOpenAI` from `RequestToFormat`, `:119` translates to `openai`, `:150` calls the upstream's `/v1/chat/completions` | `openai_chat` |
 | `xai` | `internal/runtime/executor/xai_executor_request.go:517` accepts `FormatOpenAI` and folds its output controls into the Responses body the executor sends to `/responses` (`xai_executor_execute.go:45`) | `openai_chat` |
-
-The native upstream differs per vendor — Gemini's own wire format, Moonshot's
-OpenAI-compatible endpoint, xAI's Responses API — and for gemini it is not in
-Avibe's `SOURCE_PROTOCOLS` vocabulary at all. The pin therefore names the
-**served** surface rather than the upstream one, and picking the surface the
-gateway's engine client already speaks is what makes all three converge.
 
 This table is independent of `api_key_vendors.json`, and since 2026-09-08 the
 two disagree for `xai`: the catalog pins the protocol Avibe speaks to a

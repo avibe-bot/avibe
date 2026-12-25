@@ -247,28 +247,26 @@ def on_gemini_openai_compatible_endpoint(vendor: object, protocol: object, base_
 
 
 def _migrate_gemini_native_sources(payload: dict) -> dict:
-    """Move every Gemini API key saved on Google's OpenAI-compatible endpoint to the native protocol it now speaks.
-
-    Only the protocol and endpoint change here. Keep model ids and routes intact until Model Hub can also
-    rename persisted SQLite selections. Idempotent: a moved Source no longer matches.
-    """
-
-    def moves(source: object) -> bool:
-        return (
-            isinstance(source, dict) and source.get("kind") == "api_key"
-            and on_gemini_openai_compatible_endpoint(source.get("vendor"), source.get("protocol"), source.get("base_url"))
-        )
+    """Move official Gemini keys and Hub subscriptions without renaming models or touching grants."""
 
     hub = payload.get("model_hub")
     sources = hub.get("sources") if isinstance(hub, dict) else None
-    if not isinstance(sources, list) or not any(moves(source) for source in sources):
+    if not isinstance(sources, list):
         return payload
-    migrated_hub = dict(hub)
-    migrated_hub["sources"] = [
-        {**source, "protocol": "google", "base_url": GEMINI_NATIVE_BASE_URL} if moves(source) else source
-        for source in sources
-    ]
-    return {**payload, "model_hub": migrated_hub}
+    migrated = list(sources)
+    for index, source in enumerate(sources):
+        if not isinstance(source, dict) or source.get("vendor") != "gemini" or source.get("protocol") != "openai_chat":
+            continue
+        if source.get("kind") == "subscription" and source.get("supply_channel") == "hub":
+            # OAuth binds the Source id and vendor, not its wire. Engine sync keeps the same prefix.
+            migrated[index] = {**source, "protocol": "google"}
+        elif source.get("kind") == "api_key" and on_gemini_openai_compatible_endpoint(
+            source["vendor"], source["protocol"], source.get("base_url"),
+        ):
+            migrated[index] = {**source, "protocol": "google", "base_url": GEMINI_NATIVE_BASE_URL}
+    if migrated == sources:
+        return payload
+    return {**payload, "model_hub": {**hub, "sources": migrated}}
 
 
 @dataclass

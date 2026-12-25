@@ -611,7 +611,7 @@ def _sent_effort(backend: str, source: ModelHubSourceConfig, model_id: str, effo
     """
 
     if backend == "vibey":
-        return sent_effort(source.protocol, model_id, effort)
+        return sent_effort(source.protocol, model_id, effort, google_subscription=source.kind == "subscription")
     return effort
 
 

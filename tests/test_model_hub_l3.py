@@ -8471,7 +8471,7 @@ def test_hub_subscription_observation_binds_on_the_engine_declared_protocol(
                 vendor,
                 None,
                 credential_ref,
-                _MODEL_FREE_OBSERVATION_PROTOCOLS,
+                MODEL_PROTOCOLS,
             )
         )
 
@@ -8508,7 +8508,7 @@ def test_hub_subscription_projects_on_its_pin_whatever_the_api_key_pin_is(
         f"{vendor}-test.json",
     )
     protocol = hub_subscription_serving_protocol(vendor)
-    assert protocol in _MODEL_FREE_OBSERVATION_PROTOCOLS
+    assert protocol in MODEL_PROTOCOLS
 
     projected = state_store.sync_sources(
         [
