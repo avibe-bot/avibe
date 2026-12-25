@@ -39,10 +39,10 @@ const seeds: Seed[] = [
   seed('ses_avibe_update', 'proj_avibe', 'vibey', 6 * HOUR, '桌面端自动更新', '回滚路径测过了，两次都回到旧版本。'),
   seed('ses_avibe_voice', 'proj_avibe', 'codex', 9 * HOUR, '语音输入的延迟', '首字延迟从 900 毫秒降到 380。'),
   seed('ses_avibe_drag', 'proj_avibe', 'vibey', DAY, '侧边栏拖拽排序', '拖到边缘会自动滚动了。', 'failed'),
-  seed('ses_gas', 'proj_chainbot', 'codex', 9, 'Gas 优化方案', '批量转账能省三成手续费。'),
+  seed('ses_gas', 'proj_chainbot', 'codex', 9, 'Gas 优化方案', '批量转账能省三成手续费。', 'running'),
   seed('ses_audit', 'proj_chainbot', 'claude', 2 * HOUR, '合约审计', '重入检查过了，剩权限这一项。'),
   seed('ses_bridge', 'proj_chainbot', 'vibey', 7 * HOUR, '跨链桥风控', '单笔上限定在五万。'),
-  seed('ses_oracle', 'proj_chainbot', 'vibey', DAY, '预言机延迟排查', '延迟来自第二个数据源。'),
+  seed('ses_oracle', 'proj_chainbot', 'vibey', DAY, '预言机延迟排查', '延迟来自第二个数据源。', 'failed'),
   seed('ses_testnet', 'proj_chainbot', 'codex', 2 * DAY, '测试网部署', '三个合约都已部署，地址在说明里。'),
   seed('ses_fees', 'proj_chainbot', 'claude', 5 * DAY, '手续费模型', '按交易量分三档。'),
   ...Array.from({ length: 8 }, (_, n) => seed(`ses_relay_${n}`, 'proj_relay', 'vibey', (n + 3) * HOUR, `中转节点 ${n + 1}`, '每个节点每分钟六百次。')),
@@ -52,8 +52,9 @@ const seeds: Seed[] = [
 ];
 /** How many chats each Project holds in all. */
 const TOTAL: Record<string, number> = { proj_avibe: 48, proj_chainbot: 6, proj_relay: 14, proj_work: 23, proj_article: 3, proj_askill: 2 };
-const OPEN = 'proj_avibe';
-const unreadOf: Record<string, number> = { ses_demo_pr: 2, ses_work_2: 3 };
+// The open Project is a small one, so that the folded ones around it stand on the same screen.
+const OPEN = 'proj_chainbot';
+const unreadOf: Record<string, number> = { ses_demo_pr: 2, ses_audit: 1, ses_work_2: 3 };
 
 const sessionOf = (each: Seed): WorkbenchSession =>
   session(each.id, each.project, each.title, {
