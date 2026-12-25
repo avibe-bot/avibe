@@ -50,6 +50,44 @@ def test_direct_suspend_route_requires_local_cli_token(monkeypatch):
     assert stopped == [10.0]
 
 
+def test_refused_unbind_releases_only_its_direct_pause_through_the_ui(monkeypatch):
+    """A separate CLI must reach the real release route, not just the in-process lifecycle."""
+    config = _config()
+    config.remote_access.vibe_cloud.direct = True
+    owner = direct_lifecycle.DirectAccessLifecycle(object())
+    owner._loop = SimpleNamespace(call_soon_threadsafe=lambda fn, *args: fn(*args))
+    owner._pairing_suspended = True
+    owner._suspension_token = "c" * 32
+    monkeypatch.setattr(direct_lifecycle, "active_lifecycle", lambda: owner)
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: False)
+    monkeypatch.setattr("core.show_pages.show_cli_event_token", lambda: "test-cli-token")
+    monkeypatch.setattr(ui_server, "show_cli_event_token", lambda: "test-cli-token")
+    client = ui_server.app.test_client()
+    path = "/api/remote-access/direct/release"
+    headers = {"X-Vibe-Show-Client": "cli", "X-Vibe-Show-Cli-Token": "test-cli-token"}
+    bad = client.post(path, headers=headers, json={"token": owner._suspension_token, "extra": True})
+    assert bad.status_code == 400 and bad.get_json() == {"ok": False, "error": "invalid_request"}
+    assert client.post(path, headers=headers, json={"token": "a" * 32}).status_code == 200
+    assert owner._pairing_suspended
+
+    responses = []
+
+    def post(_session, url, **kwargs):
+        with monkeypatch.context() as ui:
+            ui.setattr(direct_lifecycle, "active_lifecycle", lambda: owner)
+            response = client.post(url, headers=kwargs["headers"], json=kwargs["json"])
+        responses.append(response)
+        return response
+
+    # The caller has no local owner. Only the HTTP transport crosses into the UI process.
+    monkeypatch.setattr(direct_lifecycle, "active_lifecycle", lambda: None)
+    monkeypatch.setattr(remote_access.requests.Session, "post", post)
+    remote_access._release_direct_lifecycle_after_refused_change(config, owner._suspension_token)
+    [released] = responses
+    assert released.status_code == 200 and released.get_json() == {"ok": True}
+    assert not owner._pairing_suspended and owner._resume_required and owner._wake.is_set()
+
+
 @pytest.mark.parametrize("persisted_direct", [False, True])
 @pytest.mark.parametrize("candidate_direct", [False, True])
 @pytest.mark.parametrize("pairing_change", ["unpair", "re-pair"])
