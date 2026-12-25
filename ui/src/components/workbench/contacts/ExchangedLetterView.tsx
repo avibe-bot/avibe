@@ -41,8 +41,6 @@ export interface ExchangedLetterViewProps {
   at?: string | null;
   now: number;
   resolveBotName: (handle: string) => string;
-  /** Replaced by design frames and tests. */
-  load?: typeof defaultFriendsClient.readLetter;
   onOpenFriend?: () => void;
   onOpenPartner?: () => void;
   onOpenOlder?: (id: string) => void;
@@ -56,7 +54,6 @@ export function ExchangedLetterView({
   at = null,
   now,
   resolveBotName,
-  load = defaultFriendsClient.readLetter,
   onOpenFriend,
   onOpenPartner,
   onOpenOlder,
@@ -69,7 +66,7 @@ export function ExchangedLetterView({
 
   useEffect(() => {
     const controller = new AbortController();
-    load({ id: friendId, bot, at }, controller.signal).then(
+    defaultFriendsClient.readLetter({ id: friendId, bot, at }, controller.signal).then(
       (next) => {
         if (controller.signal.aborted) return;
         setLetter(next);
@@ -81,7 +78,7 @@ export function ExchangedLetterView({
       },
     );
     return () => controller.abort();
-  }, [load, friendId, bot, at, attempt]);
+  }, [friendId, bot, at, attempt]);
 
   const backButton = onBack ? (
     <button

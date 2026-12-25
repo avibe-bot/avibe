@@ -11,6 +11,7 @@ import {
   buildFriendAndSentRows,
   buildPartnerListRows,
   ContactsPageView,
+  ExchangedLetterView,
   FriendCardView,
   FriendRequestsView,
   PartnerAddressesReadOnly,
@@ -423,6 +424,26 @@ export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean
         onHandOver={noopAsync}
         onOpenSender={() => {}}
         onOpenQuietBox={() => {}}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+export function ExchangedLetterScene({ at }: { at?: string }) {
+  const { t, i18n } = useTranslation();
+  const bots = buildPublicBots(i18n.language.startsWith('en'));
+  return (
+    <div className="px-4 py-3">
+      <ExchangedLetterView
+        friendId="fr_cedar"
+        bot="release"
+        at={at}
+        now={NOW}
+        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
+        onOpenFriend={() => {}}
+        onOpenPartner={() => {}}
+        onOpenOlder={() => {}}
         onBack={() => {}}
       />
     </div>
