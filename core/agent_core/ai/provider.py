@@ -8,11 +8,9 @@ given, converts canonical messages with the cross-provider rules, and yields
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
 
-if TYPE_CHECKING:
-    from core.agent_core.ai.image_recovery import ImageTrial
-
+from core.agent_core.ai.image_recovery import ImageTrial
 from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, Message, ProtocolName
@@ -125,8 +123,6 @@ class ModelEndpoint:
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     # Only declared Sources accept clear reasoning content, as one typed part or an array.
     responses_reasoning: Literal["part", "parts"] | None = None
-    # One render only; never part of route equality or a replay_refusal transcript entry.
-    image_trial: ImageTrial | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -189,6 +185,8 @@ class ModelRequest:
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
     # Per gateway POST (including failures), independent of successful-upload accounting.
     stream_requests: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
+    # One render only; never part of route equality or a replay_refusal transcript entry.
+    image_trial: ImageTrial | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

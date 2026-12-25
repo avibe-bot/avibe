@@ -195,6 +195,7 @@ class GoogleAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            image_trial=request.image_trial,
             speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
@@ -242,6 +243,7 @@ class GoogleAdapter(ProviderAdapter):
                 cancel=cancel,
                 assembler=assembler,
                 endpoint=request.endpoint,
+                image_trial=request.image_trial,
                 resolver=self._served_hop_resolver,
                 gateway=self._gateway,
                 translate=translate,

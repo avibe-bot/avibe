@@ -1214,7 +1214,7 @@ class Agent:
                     ep = request.endpoint
                     source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
                     trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
-                    request = replace(request, endpoint=replace(request.endpoint, image_trial=trial))
+                    request = replace(request, image_trial=trial)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False

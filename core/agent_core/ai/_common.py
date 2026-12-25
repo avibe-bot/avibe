@@ -27,7 +27,7 @@ from core.agent_core.ai.errors import (
 )
 from core.agent_core.ai.hosted import MAX_HOSTED_COUNTERS
 from core.agent_core.ai.image_limits import LoadedImage, fit_image
-from core.agent_core.ai.image_recovery import stream_refusal, unreadable
+from core.agent_core.ai.image_recovery import ImageTrial, stream_refusal, unreadable
 from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
@@ -1955,6 +1955,7 @@ async def drive_sse_stream(
     resolver: ServedHopResolver | None,
     gateway: bool,
     translate: WireTranslator,
+    image_trial: ImageTrial | None = None,
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
@@ -1984,7 +1985,7 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
-    trial = endpoint.image_trial
+    trial = image_trial
     image_error = None
 
     async def observe_first(events):
@@ -2467,6 +2468,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    image_trial: ImageTrial | None = None,
     speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
@@ -2482,7 +2484,7 @@ async def prepare_messages(
             endpoint=endpoint,
             speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint)
+        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint, image_trial)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2548,6 +2550,7 @@ async def load_images(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    trial: ImageTrial | None = None,
 ) -> dict[str, LoadedImage]:
     """Load every image token once for a request, fitted to the providers' per-image size limit (``image_limits``)."""
 
@@ -2563,9 +2566,8 @@ async def load_images(
                 tokens[block.media_token] = block
                 recent.add(block.media_token)
     loaded: dict[str, LoadedImage] = {}
-    trial = endpoint.image_trial if endpoint else None
     known = set()
-    if tokens and trial and endpoint.source_identity:
+    if tokens and trial and endpoint and endpoint.source_identity:
         trial.records = getattr(media_loader, "refused_images", None)
         if trial.records:
             known = await _await_injected(asyncio.to_thread(trial.remember, endpoint.source_identity), cancel)
