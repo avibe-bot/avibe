@@ -9,7 +9,7 @@ Cleanup runs outside this scope, after admission has closed.
 from __future__ import annotations
 
 import asyncio
-from typing import Awaitable, Callable, TypeVar
+from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, TypeVar
 
 from core.agent_core.cancel import CancelToken
 
@@ -32,6 +32,52 @@ class RunScope:
 
     def stop(self) -> None:
         self._closed = True
+
+    async def iter_stream(self, stream: AsyncIterator[T]) -> AsyncGenerator[T, None]:
+        """Run one cancellable reader, with no read-ahead while its caller emits.
+
+        Close this iterator on early exit, before closing the provider stream.
+        The reader owns anext only; a blocked emit stays in the caller's task.
+        """
+        self.check()
+        ready, advance = asyncio.Event(), asyncio.Event()
+        closing = False
+        slot: list[T] = []
+
+        async def read() -> None:
+            while not closing:
+                self.check()
+                try:
+                    item = await anext(stream)
+                except StopAsyncIteration:
+                    return
+                # A provider can catch CancelledError and return a final item.
+                # Never wait for another pull once the consumer is gone.
+                if closing:
+                    return
+                self.check()
+                slot.append(item)
+                ready.set()
+                await advance.wait()
+                advance.clear()
+
+        reader = asyncio.create_task(self.call(read))
+        reader.add_done_callback(lambda _: ready.set())
+        try:
+            while True:
+                await ready.wait()
+                if reader.done():
+                    await reader  # propagate provider errors and cancellation
+                    return
+                ready.clear()
+                self.check()
+                yield slot.pop()
+                advance.set()
+        finally:
+            closing = True
+            if not reader.done():
+                reader.cancel()
+            await _join(reader)
 
     async def call(self, factory: Callable[[], Awaitable[T]], *, interruptible: bool = True) -> T:
         self.check()
@@ -62,12 +108,8 @@ class RunScope:
                 operation.cancel()
             if cancelled is not None and not cancelled.done():
                 cancelled.cancel()
-            joined = asyncio.gather(operation, *([cancelled] if cancelled is not None else []), return_exceptions=True)
             try:
-                await asyncio.shield(joined)
-            except asyncio.CancelledError:
-                await joined
-                raise
+                await _join(operation, cancelled)
             finally:
                 self._operations.pop(operation, None)
 
@@ -78,3 +120,12 @@ class RunScope:
                 task.cancel()
         if self._operations:
             await asyncio.gather(*self._operations, return_exceptions=True)
+
+
+async def _join(*tasks: asyncio.Task | None) -> None:
+    joined = asyncio.gather(*(task for task in tasks if task is not None), return_exceptions=True)
+    try:
+        await asyncio.shield(joined)
+    except asyncio.CancelledError:
+        await joined
+        raise

@@ -9,15 +9,18 @@ import tempfile
 import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict
+from typing import TYPE_CHECKING
 
 import anyio
 from fastapi import Request
 from starlette.responses import JSONResponse, StreamingResponse
 
-from modules.agents.acp.trial import TrialProgress, try_command
 from vibe.assistant_settings import TrialReceipts, command_arguments
 from vibe.desktop_backends import safe_process_environment
 from vibe.ui_compat import g
+
+if TYPE_CHECKING:
+    from modules.agents.acp.trial import TrialProgress
 
 BASE = "/api/settings/assistants"
 _receipts = TrialReceipts()
@@ -29,7 +32,15 @@ def _error(key: str, status: int):
     return JSONResponse({"ok": False, "error": key}, status_code=status, headers=_headers)
 
 
+def _load_trial_command():
+    from modules.agents.acp.trial import try_command
+
+    return try_command
+
+
 async def _result(argv, message, actor, progress: Callable[[TrialProgress], None] | None = None):
+    # Keep the first import of the agent stack off the ASGI loop.
+    try_command = await asyncio.to_thread(_load_trial_command)
     # Only the trial working directory is disposable; native login configuration
     # stays discoverable at the user's normal platform/XDG paths.
     env = safe_process_environment(os.environ)

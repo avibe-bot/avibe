@@ -7,6 +7,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -173,8 +174,14 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
     allowed = {f"[{harness_hint(s, receiver=session)}]" for s in sources}
     allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
     allowed.add(f"[Harness: {merged_label}]")
+    written = re.compile(
+        r"\[Written \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC[+-]\d\d:\d\d"
+        r"(?:; delivered \d+ minutes late: check that it still applies before acting"
+        r"|, before \d+ newer messages? from (?:this sender|#<[\w.-]+>|@<bot:[a-z][a-z0-9-]{1,23}>)"
+        r" that you already have)\.\]"
+    )
     if any(
-        line not in allowed and not (line.startswith("[Now: ") and line.endswith("]"))
+        line not in allowed and not (line.startswith("[Now: ") and line.endswith("]")) and not written.fullmatch(line)
         for line in header.removeprefix(handoff + "\n\n").splitlines()
     ):
         return None
@@ -203,7 +210,7 @@ def surviving_input(
         raise ValueError("surviving_input requires a surviving Delivery")
     row = (
         conn.execute(
-            select(messages.c.content_json, messages.c.metadata_json, messages.c.session_id).where(
+            select(messages.c.content_text, messages.c.content_json, messages.c.metadata_json, messages.c.session_id).where(
                 messages.c.id == message_id
             )
         )
@@ -211,6 +218,8 @@ def surviving_input(
         .one()
     )
     content = json.loads(row["content_json"])
+    if row["content_text"] is not None:
+        content.setdefault("text", row["content_text"])
     meta = json.loads(row["metadata_json"])
     render = meta.get("carry_render") or {}
     histories = conn.execute(

@@ -201,12 +201,15 @@ const MODELS_DEFERRED_METHODS: Record<keyof Omit<ModelsApi, keyof InitialModelsA
   codexModels: true,
   antigravityModels: true,
   readModelHubAgentCatalogForModelPicker: true,
+  getModelBots: true,
 };
 
 const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>, true> = {
+  getBotCard: true,
   createBot: true,
   setBot: true,
   updateBot: true,
+  getBotRemovalCounts: true,
   removeBot: true,
   uploadBotAvatar: true,
   suggestBotHandle: true,
@@ -305,6 +308,7 @@ const VAULT_DEFERRED_METHODS: Record<keyof Omit<VaultApi, keyof InitialVaultApi>
 
 const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   getHarnessCounts: true,
+  getHarnessWaitsCounts: true,
   getHarnessBootstrap: true,
   listHarnessTasks: true,
   getHarnessTask: true,
@@ -316,6 +320,8 @@ const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   deleteHarnessWatch: true,
   listHarnessRuns: true,
   getHarnessRun: true,
+  listHarnessWaits: true,
+  runHarnessTaskNow: true,
 };
 
 export const useApi = () => {

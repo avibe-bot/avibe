@@ -1,0 +1,245 @@
+"""Local mailbox names. Mutations run under the same SQLite writer as Bot changes."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import re
+from uuid import uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.engine import Connection
+
+from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_bots_in
+from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
+from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
+
+_RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
+_KEEP = timedelta(days=30)
+
+
+class Refused(ValueError):
+    def __init__(self, code: str, status: int = 409, **details):
+        super().__init__(code)
+        self.status = status
+        self.body = {"error": code, **details}
+
+
+def check_name(name: str) -> None:
+    if not isinstance(name, str) or not 2 <= len(name) <= 32:
+        raise Refused("name_invalid", 422, rule="length")
+    if not re.fullmatch("[a-z0-9-]+", name):
+        raise Refused("name_invalid", 422, rule="chars")
+    if name.startswith("-") or name.endswith("-"):
+        raise Refused("name_invalid", 422, rule="hyphen")
+    if name in _RESERVED:
+        raise Refused("name_reserved", 422)
+
+
+LETTERS_RELEASED = False
+
+
+def _preview():
+    return select(state_meta.c.key).filter_by(key="letters.preview", value_json="true").exists()
+
+
+def letters_released(conn: Connection) -> bool:
+    """Read only. Never create or import an instance override."""
+    return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
+
+
+def advertises_mail(conn: Connection, bot: str) -> bool:
+    own = select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).exists()
+    return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))
+
+
+def has_open_mailbox() -> bool:
+    """Best-effort disclosure before reset, even during a preview pause. Never bootstrap or wait for SQLite."""
+    try:
+        import sqlite3
+        from contextlib import closing
+        from config.paths import get_sqlite_state_path
+
+        path = get_sqlite_state_path()
+        if not path.is_file():
+            return False
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            return db.execute("SELECT 1 FROM mail_names WHERE closed_at IS NULL LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
+
+
+def open_generation(conn: Connection) -> str | None:
+    """One covering index seek. Even an immediate close/reopen changes the fence."""
+    return conn.scalar(select(names.c.generation).filter_by(closed_at=None).limit(1))
+
+
+def writer(conn: Connection, bot: str) -> str | None:
+    return conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).limit(1))
+
+
+def recipient(conn: Connection, name: str) -> str | None:
+    return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
+
+
+def local_recipient(conn: Connection, name: str) -> str | None:
+    # Only a never-claimed name falls back to the old local handle syntax.
+    row = conn.execute(select(names.c.bot, names.c.closed_at).filter_by(name=name)).first()
+    if row is None:
+        return name
+    return row.bot if row.closed_at is None else None
+
+
+def _until(closed: str) -> str:
+    return (datetime.fromisoformat(closed) + _KEEP).isoformat()
+
+
+def _bots(conn: Connection) -> dict[str, str]:
+    return {bot.handle: bot.display_name for bot in list_bots_in(conn)
+            if bot.handle not in SYSTEM_BOT_HANDLES and bot.agent.enabled and bot.agent.backend == BOT_BACKEND}
+
+
+def mailbox(conn: Connection, bot: str) -> dict:
+    rows = conn.execute(select(names).filter_by(bot=bot).order_by(names.c.since, names.c.name)).all()
+    return {"bot": bot, "open": any(not row.closed_at for row in rows), "names": [
+        dict(name=row.name, note=row.note, writes_from=row.writes_from, since=row.since,
+             returns=not row.removed, closed_at=row.closed_at, back_until=_until(row.closed_at) if row.closed_at else None)
+        for row in rows
+    ]}
+
+
+def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict]:
+    """One count across writers, excluding old pairings, local retries and settled mail."""
+    from core.mail import _now
+
+    box, letters = mail_outbox.c, mail_letters.c
+    counts = select(letters.from_bot, func.count()).select_from(mail_outbox).join(
+        mail_letters, letters.id == box.row_id).where(
+            box.backend_origin == origin, box.local_instance_id == instance_id, box.state == "accepted",
+            box.accepted_at > (_now() - timedelta(days=14)).isoformat(),
+        ).group_by(letters.from_bot)
+    sent = dict(conn.execute(counts).all())
+    return [dict(mailbox(conn, bot), sent_open=sent.get(bot, 0)) for bot in _bots(conn)]
+
+
+def suggest(conn: Connection, bot: str) -> str:
+    display = _bots(conn).get(bot)
+    if display is None:
+        raise Refused("changed")
+    base = fallback_handle_base(display)[:32].rstrip("-")
+    if len(base) < 2 or base in _RESERVED or base == "main":
+        base = "mail"
+    taken = set(conn.scalars(select(names.c.name)))
+    candidate = base
+    number = 1
+    while candidate in taken:
+        number += 1
+        suffix = f"-{number}"
+        candidate = base[:32-len(suffix)].rstrip("-") + suffix
+    return candidate
+
+
+def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
+    from core.mail import outbox_end
+
+    c = mail_outbox.c
+    source = select(mail_letters.c.id).correlate(mail_outbox).where(
+        mail_letters.c.id == c.row_id, mail_letters.c.route == "outgoing", mail_letters.c.from_bot == bot)
+    if name is not None:
+        source = source.where(mail_letters.c.from_addr.startswith(name + "@"))
+    outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
+
+
+def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
+    # Individually removed names must not come back on a whole-mailbox reopen.
+    active = names.update().filter_by(closed_at=None)
+    if bot is not None:  # Pairing reset closes all mailboxes in one transaction.
+        active = active.filter_by(bot=bot)
+    changed = bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
+    if changed and bot is not None:  # Reset ends all outstanding letters as pairing_reset itself.
+        _withdraw(conn, bot)
+    return changed
+
+
+def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> None:
+    check_name(name)
+    found = conn.execute(select(names).filter_by(name=name)).first()
+    if found:
+        if not found.closed_at:
+            raise Refused("name_taken", bot=found.bot)
+        if found.bot != bot:
+            until = _until(found.closed_at)
+            if now < datetime.fromisoformat(until):
+                raise Refused("name_kept", bot=found.bot, until=until)
+        elif note is None:
+            note = found.note
+    values = dict(bot=bot, note=note or "", writes_from=writes_from, since=now.isoformat(), closed_at=None,
+                  removed=False, generation=uuid4().hex)
+    if found:
+        conn.execute(names.update().filter_by(name=name).values(**values))
+    else:
+        conn.execute(names.insert().values(name=name, **values))
+
+
+def edit(conn: Connection, action: str, data: dict) -> dict:
+    """Caller owns the transaction. A refused rename rolls back both halves."""
+    fields = {"open": {"bot", "name", "note"}, "add": {"bot", "name", "note", "writes_from"},
+              "change": {"bot", "name", "new_name", "note", "writes_from"}, "close": {"bot", "name"}}
+    if action not in fields or not isinstance(data, dict) or data.keys() - fields[action]:
+        raise Refused("invalid_request", 422)
+    bot, name, note = data.get("bot"), data.get("name"), data.get("note")
+    if (not is_valid_handle(bot) or any(not isinstance(data[k], str) for k in data.keys() - {"writes_from"})
+            or type(data.get("writes_from", False)) is not bool or action in ("add", "change") and name is None
+            or note is not None and (len(note) > 512 or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", note))):
+        raise Refused("invalid_request", 422)
+    if name is not None:
+        check_name(name)
+    reserve_write_lock(conn)
+    if bot not in _bots(conn):
+        raise Refused("changed")
+    now = datetime.now(timezone.utc)
+    active = names.update().filter_by(bot=bot, closed_at=None)
+    current = writer(conn, bot)
+    if action == "open":
+        if current:
+            raise Refused("changed")
+        # Reclaiming the last writer can leave only secondary names. Choose
+        # the oldest remaining one, never a name now owned by another Bot.
+        prior = conn.scalar(select(names.c.name).filter_by(bot=bot, removed=False).order_by(
+            names.c.writes_from.desc(), names.c.since, names.c.name).limit(1))
+        if prior:
+            if (name is not None and name != prior) or note is not None:
+                raise Refused("changed")
+            conn.execute(names.update().filter_by(bot=bot, removed=False).values(
+                closed_at=None, writes_from=names.c.name == prior, generation=uuid4().hex))
+        elif name is None:
+            raise Refused("changed")
+        else:
+            _claim(conn, bot, name, note, True, now)
+    elif not current:
+        raise Refused("changed")
+    elif action == "add":
+        primary = data.get("writes_from", False)
+        _claim(conn, bot, name, note, primary, now)
+        if primary:
+            conn.execute(active.where(names.c.name == current).values(writes_from=False))
+    elif action == "close" and name is None:
+        close_mailbox(conn, bot, now)
+    else:
+        row = conn.execute(select(names).filter_by(name=name, bot=bot, closed_at=None)).first()
+        if row is None:
+            raise Refused("changed")
+        if row.writes_from and (action == "close" or data.get("writes_from") is False):
+            another = conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=False).limit(1))
+            raise Refused("writes_from" if another else "last_name")
+        if action == "change":
+            primary = data.get("writes_from", row.writes_from)
+            if primary and not row.writes_from:
+                conn.execute(active.where(names.c.name == current).values(writes_from=False))
+            note = data.get("note", row.note)
+            if "new_name" not in data:
+                conn.execute(active.where(names.c.name == name).values(note=note, writes_from=primary))
+                return mailbox(conn, bot)
+            _claim(conn, bot, data["new_name"], note, primary, now)
+        conn.execute(active.where(names.c.name == name).values(closed_at=now.isoformat(), removed=True, writes_from=False))
+        _withdraw(conn, bot, name)
+    return mailbox(conn, bot)

@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
-from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
+from storage.agent_session_rows import is_partner_topic, is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -390,6 +390,45 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
     return {sid: context.instance_role for sid in ids if sid in visible}
 
 
+def partner_topic_owner(context: AuthorizationContext) -> bool:
+    from vibe.authorization import InstanceAuthorizationError, require_room_owner
+
+    if not isinstance(context, (AuthorizationContext, Mapping)):
+        return False
+    try:
+        require_room_owner(context)
+    except InstanceAuthorizationError:
+        return False
+    return True
+
+
+def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> bool:
+    """Owner-only operations, including notifications. Never grant these from Project access."""
+    from storage import topic_list_setting
+
+    return partner_topic_owner(context) and topic_list_setting.enabled(conn)
+
+
+def can_read_partner_history(conn: Connection, context: AuthorizationContext, sid: str) -> bool:
+    from storage import topic_list_setting
+
+    if not is_partner_topic(sid) or not context or not context.can_read_instance or not topic_list_setting.enabled(conn):
+        return False
+    if partner_topic_owner(context):
+        return session_exists(conn, sid)
+    pid = get_session_project_id(conn, sid)
+    return bool(pid and is_active_project(conn, pid) and can_read_project(conn, context, pid))
+
+
+def history_visibility(context):
+    """Batch form inside a switched-on query already restricted to readable active Projects."""
+    c = agent_sessions.c
+    if context is None:
+        return c.visibility == 'foreground'
+    topic = c.visibility == 'topic'
+    return (c.visibility == 'foreground') | (topic if partner_topic_owner(context) else topic & c.scope_id.is_not(None))
+
+
 def get_effective_session_role(
     conn: Connection,
     context: AuthorizationContext,
@@ -397,6 +436,8 @@ def get_effective_session_role(
     *,
     bot_conversation: bool = False,
 ) -> str | None:
+    if is_partner_topic(session_id):
+        return "viewer" if can_read_partner_history(conn, context, session_id) else None
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return bot_conversation_roles(conn, context, [session_id]).get(session_id)
     project_id = get_session_project_id(conn, session_id)
@@ -417,6 +458,8 @@ def can_chat_session(
     if not context.can_chat:
         return False
     role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
+    if is_partner_topic(session_id):
+        return role is not None and partner_topic_owner(context)
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return role is not None
     return role_allows(role, "editor")

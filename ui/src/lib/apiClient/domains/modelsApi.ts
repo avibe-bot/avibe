@@ -1,7 +1,7 @@
 import type { PickerAgentCatalog } from '../../../components/settings/models/types';
 import type { WebOAuthBackend } from '../../agentBackends';
 import { withApiDeadline } from '../../apiFetch';
-import type { ApiTransport } from '../transport';
+import { ApiError, type ApiTransport } from '../transport';
 import { createInitialModelsApi } from './initialCoreApi';
 import type {
   AntigravityAuthPayload,
@@ -21,6 +21,8 @@ import type {
   DependencyReadOptions,
   EngineOperationReceipt,
   InstallResult,
+  ModelBotsReadResult,
+  ModelBotStatus,
   OAuthWebMutationResult,
   OAuthWebStartResult,
   OAuthWebStatus,
@@ -353,6 +355,26 @@ export function createModelsApi(transport: ApiTransport) {
             : null;
         })
         .catch(() => null),
+    // Per-partner effective model & routing status (`GET /api/models/bots`).
+    // A 404 means the endpoint is not on the server yet: return `available: false`
+    // without raising a toast so callers fall back without claiming "all well".
+    getModelBots: async (signal?: AbortSignal): Promise<ModelBotsReadResult> => {
+      try {
+        const payload = await getJson<{ ok?: boolean; bots?: ModelBotStatus[] }>(
+          '/api/models/bots',
+          { handleError: false, signal },
+        );
+        if (payload?.ok === false || !Array.isArray(payload?.bots)) {
+          throw new Error('Malformed /api/models/bots payload');
+        }
+        return { available: true, bots: payload.bots };
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          return { available: false };
+        }
+        throw error;
+      }
+    },
   };
 }
 

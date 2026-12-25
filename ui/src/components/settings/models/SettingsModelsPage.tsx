@@ -29,7 +29,7 @@ import { SourcesCard } from './SourcesCard';
 import { agentUsesHubRuntime } from './modelHubSurfaceState';
 import { attributableBackends } from './sourceStatePresentation';
 import { focusDialogReturn, focusModelHubProjection } from './modelHubFocus';
-import { MODEL_HUB_SOURCE_PARAM } from './modelHubRoutes';
+import { MODEL_HUB_ACCOUNT_PARAM, MODEL_HUB_SOURCE_PARAM, MODEL_HUB_TAB_PARAM } from './modelHubRoutes';
 import { buildSupplyRelations } from './supplyRelations';
 import {
   emptySuspendedRouteAttempts,
@@ -792,6 +792,8 @@ export const SettingsModelsPage: React.FC<{
   // Counts settled reads, so a re-read that lands with the same pending set
   // still re-arms the timer below.
   const [quotaSettled, setQuotaSettled] = React.useState(0);
+  // The navigation that last named an account: it is read for at once, also on the open tab.
+  const [quotaAskedBy, setQuotaAskedBy] = React.useState<string | null>(null);
   const [quotaReadAuthority] = React.useState(() => createLatestAsyncAuthority<RegionRead<QuotaSummary>>((incoming) => {
     if (!aliveRef.current) return;
     setQuotaRead((previous) => settleRegionRead(previous, incoming));
@@ -850,7 +852,7 @@ export const SettingsModelsPage: React.FC<{
     void readQuota(false);
     const timer = window.setInterval(() => { void readQuota(false); }, QUOTA_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [tab, readQuota, resetQuotaRereads]);
+  }, [tab, readQuota, resetQuotaRereads, quotaAskedBy]);
 
   const refreshQuotaNow = React.useCallback(async (sourceId: string | null = null) => {
     resetQuotaRereads();
@@ -1282,6 +1284,33 @@ export const SettingsModelsPage: React.FC<{
     next.delete(MODEL_HUB_SOURCE_PARAM);
     setSearchParams(next, { replace: true, state: location.state });
   }, [location.state, requestedSourceId, searchParams, selectSource, setSearchParams, sources, sourcesKnown, windowed]);
+  // `?tab=quota&account=<source id>` is a quota row's way in: that tab at once, and
+  // that account when the quota read knows it, unless the tab was left before then.
+  // `?tab=usage` opens 用量, from a balance page.
+  const requestedTab = windowed ? null : searchParams.get(MODEL_HUB_TAB_PARAM);
+  const requestedAccountId = searchParams.get(MODEL_HUB_ACCOUNT_PARAM);
+  const quotaKnown = quotaRead.kind === 'ready' || quotaRead.kind === 'unread' || (quotaRead.kind === 'degraded' && quotaRead.cause === 'read_failed');
+  if ((requestedTab === 'quota' || requestedTab === 'usage') && runtimeConfigurationVisible && tab !== requestedTab) setTab(requestedTab);
+  if (requestedTab === 'quota' && requestedAccountId !== null && quotaAskedBy !== location.key) setQuotaAskedBy(location.key);
+  const quotaAccountRef = React.useRef<{ id: string; settled: number } | null>(null);
+  React.useEffect(() => {
+    if ((requestedTab !== 'quota' && requestedTab !== 'usage') || tab !== requestedTab) return;
+    quotaAccountRef.current = requestedAccountId === null || requestedTab !== 'quota' ? null : { id: requestedAccountId, settled: quotaSettled };
+    const next = new URLSearchParams(searchParams);
+    next.delete(MODEL_HUB_TAB_PARAM);
+    next.delete(MODEL_HUB_ACCOUNT_PARAM);
+    setSearchParams(next, { replace: true, state: location.state });
+  }, [location.state, quotaSettled, requestedAccountId, requestedTab, searchParams, setSearchParams, tab]);
+  React.useEffect(() => {
+    if (tab !== 'quota') quotaAccountRef.current = null;
+    const wanted = quotaAccountRef.current;
+    if (wanted === null) return;
+    const card = [...document.querySelectorAll<HTMLElement>('[data-quota-source]')].find((item) => item.dataset.quotaSource === wanted.id);
+    // Figures from before this address may not know the account yet; only a later read can say there is none.
+    if (card === undefined && (!quotaKnown || quotaSettled === wanted.settled)) return;
+    quotaAccountRef.current = null;
+    card?.scrollIntoView({ block: 'center' });
+  }, [quotaKnown, quotaSettled, requestedTab, tab]);
   /**
    * A committed delete leaves the detail dialog with no entity to render, so the
    * page closes it and returns the user to the list. It goes through

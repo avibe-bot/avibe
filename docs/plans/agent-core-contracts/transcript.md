@@ -32,7 +32,7 @@ Display-only rows keep `context_seq` null: `interim`, `notify`, an `error` that 
 an `output` that is not a committed response, queued or removed inputs, and the `tool_call` trace row written at tool start (its `metadata_json` carries
 `tool_call_id` and `job_id` so the activity panel can pair it with the result). Audit rows are never context
 either: `agent_events` with `visibility = 'audit'` and no `context_seq`, written by `append_audit`, as
-`fork_turn` (`ForkTurn`, C-10 `fork.md` §7: one side turn, such as a C-9 checkpoint, with its own attempts' partials
+`fork_turn` (`ForkTurn`, C-10 `fork.md` §7: one side turn, such as a C-9 checkpoint, with its outcome
 and usage) or
 `model_attempt` (`ModelAttempt`: the usage and/or optional cache diagnostics of a conversation attempt that did not become a response row, C-9
 `context.md` §10, invariant 4). The activity panel does not read them.

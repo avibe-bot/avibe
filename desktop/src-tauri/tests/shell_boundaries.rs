@@ -343,7 +343,7 @@ fn desktop_update_commands_are_workbench_scoped() {
     let capability = read_json(crate_dir().join("capabilities/main-desktop-update.json"));
     assert_eq!(capability["windows"], serde_json::json!([MAIN_WINDOW]));
     assert_eq!(capability["local"], Value::Bool(false));
-    let patterns: Vec<tauri::utils::acl::RemoteUrlPattern> = capability["remote"]["urls"]
+    let patterns: Vec<tauri::utils::url::UrlPattern> = capability["remote"]["urls"]
         .as_array()
         .unwrap()
         .iter()
@@ -1704,7 +1704,7 @@ fn automatic_installs_recheck_the_controller_after_verification_and_platform_pre
 
 #[test]
 fn workbench_window_permissions_are_narrow_and_match_literal_loopback_origins() {
-    use tauri::utils::acl::RemoteUrlPattern;
+    use tauri::utils::url::UrlPattern;
     let grant = read_json(crate_dir().join("capabilities/window-drag.json"));
     assert_eq!(grant["windows"], serde_json::json!(["main"]));
     assert_eq!(grant["platforms"], serde_json::json!(["macOS"]));
@@ -1716,7 +1716,7 @@ fn workbench_window_permissions_are_narrow_and_match_literal_loopback_origins() 
             "core:window:allow-internal-toggle-maximize"
         ])
     );
-    let patterns: Vec<RemoteUrlPattern> = grant["remote"]["urls"]
+    let patterns: Vec<UrlPattern> = grant["remote"]["urls"]
         .as_array()
         .unwrap()
         .iter()
@@ -1744,7 +1744,7 @@ fn workbench_window_permissions_are_narrow_and_match_literal_loopback_origins() 
     }
 }
 
-fn loopback_patterns(grant: &Value) -> Vec<tauri::utils::acl::RemoteUrlPattern> {
+fn loopback_patterns(grant: &Value) -> Vec<tauri::utils::url::UrlPattern> {
     grant["remote"]["urls"]
         .as_array()
         .unwrap()
@@ -2136,7 +2136,7 @@ fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
         let cap = build(raw).unwrap();
         let pattern_str = cap["remote"]["urls"][0].as_str().unwrap();
         assert_eq!(pattern_str, expected_pattern);
-        let parsed: tauri::utils::acl::RemoteUrlPattern = pattern_str.parse().unwrap();
+        let parsed: tauri::utils::url::UrlPattern = pattern_str.parse().unwrap();
         assert!(parsed.test(&url::Url::parse(allowed).unwrap()), "{allowed}");
         assert!(!parsed.test(&url::Url::parse(rejected).unwrap()), "{rejected}");
     }

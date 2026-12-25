@@ -852,7 +852,7 @@ def test_restart_notice_names_the_watch_running_the_command_and_offers_no_retry(
     dispatch.assert_not_awaited()
 
 
-@pytest.mark.parametrize("then", ["handed_over", "stopped"])
+@pytest.mark.parametrize("then", ["handed_over", "stopped", "archived"])
 def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolated_state, tmp_path, then):
     """MESSAGE-DELIVERY-322: with no Watch to take the command yet, the Turn stays open (T2 before
     T4): no notice without the Watch, nothing failed under a running command; the retry hands it
@@ -875,12 +875,24 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
     jobs.hand_over = locked_once
     cut = _accepted_turn(tmp_path, backend="vibey", jobs=jobs)
     _hold_restart_recovery_retry(cut.manager)
-    _then(_previous_process("running"), _switch_off_vibey)(cut.engine, cut.session_id, cut.turn_id)
+    _then(_previous_process("running"), _archive if then == "archived" else _switch_off_vibey)(
+        cut.engine, cut.session_id, cut.turn_id,
+    )
     cut.manager._active_identity = lambda *_args: None
 
     async def startup():
+        from core.controller import Controller
+        from storage import workbench_sessions_service as sessions
+
         assert await cut.manager.controller.vibey_recovery.start() == []
         await cut.manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+        if then == "archived":
+            # The retry owns this Turn even without an in-flight adapter or poll.
+            await Controller._settle_archived_orphans(cut.manager.controller)
+            with cut.engine.begin() as conn:
+                with pytest.raises(sessions.RestoreError, match="archive_unfinished"):
+                    sessions.restore_session(conn, cut.session_id)
+            jobs.states["job_1"] = JobStatus("exited", exit_code=0)
         with cut.engine.connect() as conn:
             assert message_deliveries.get_turn(conn, cut.turn_id)["state"] == "active"
         assert _notices(cut.engine, cut.session_id) == []
@@ -893,9 +905,15 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
                 )
         retry = _wake_restart_recovery_retry(cut.manager, cut.session_id)
         await hang_guard.within(retry, "restart recovery retry to settle the Turn")
+        if then == "archived":
+            with cut.engine.begin() as conn:
+                assert sessions.restore_session(conn, cut.session_id)["status"] == "active"
 
     asyncio.run(startup())
 
+    if then == "archived":
+        assert jobs.killed == [] and jobs.watches == {}
+        return
     if then == "stopped":
         # Ended as the Stop would end it, never left running as a Watch, and no notice owed.
         assert jobs.killed == ["job_1"] and jobs.watches == {}
@@ -949,6 +967,28 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
             content=content,
         )
     return session_id, notice, turn, inputs
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retry_links_notice_without_copying_or_losing_display_text(isolated_state, tmp_path, legacy):
+    _, notice, _, _ = _retry_notice(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        target = messages.c.id == notice["id"]
+        if legacy:
+            conn.execute(update(messages).where(target).values(
+                content_text=None, content_json='{"text":"Legacy failure"}',
+            ))
+        retry = reserve_failure_retry(conn, notice)
+        plain, raw = conn.execute(select(messages.c.content_text, messages.c.content_json).where(target)).one()
+        body = json.loads(raw)
+        assert body.pop("failure_retry") == {"delivery_id": retry["id"]}
+        if legacy:
+            assert plain is None and body == {"text": "Legacy failure"}
+        else:
+            assert plain == "Backend interrupted" and "text" not in body
+        assert messages_service.get_message(conn, notice["id"])["text"] == (
+            "Legacy failure" if legacy else "Backend interrupted"
+        )
 
 
 @pytest.mark.parametrize("can_manage", [True, False])
@@ -1520,7 +1560,6 @@ async def test_retry_tracks_the_still_waiting_sibling(isolated_state, tmp_path, 
 
 def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_state, tmp_path, monkeypatch):
     from storage import quota_continuations as quota
-    from storage.models import state_meta
     from tests.test_internal_server import _dispatch_round_trip
     from tests.test_quota_continuation import _evidence
     from vibe import ui_server
@@ -1528,8 +1567,6 @@ def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_stat
     scope, sid = _make_session(tmp_path, agent_backend="codex")
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=message_deliveries.turn_now_iso()))
         notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=_evidence())
         owner = quota.pending(conn, sid)
     wakes = []
@@ -1574,11 +1611,8 @@ def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(iso
         evidence = {"output_provenance": {"error_kind": "network"}}
         if quota_cut:
             from storage import quota_continuations as quota
-            from storage.models import state_meta
             from tests.test_quota_continuation import _evidence
 
-            conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                    updated_at=store.turn_now_iso()))
             evidence = _evidence(backend="vibey")
             # The same accepted Harness Message, without its server Retry binding,
             # must not convert a copied member identity into Bot authority.

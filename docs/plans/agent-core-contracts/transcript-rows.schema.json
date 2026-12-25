@@ -439,7 +439,7 @@
       }
     },
     "ForkTurn": {
-      "description": "`agent_events.content_json` of a `fork_turn` audit row (`TranscriptStore.append_audit(kind='fork_turn')`, `visibility = 'audit'`, no `context_seq`): one side turn (C-10 fork.md section 7), such as a C-9 checkpoint turn, and the messages it produced, from the attempt ledger. Written once on every exit but an abort (C-10 F7). Never context.",
+      "description": "`agent_events.content_json` of a `fork_turn` audit row (`TranscriptStore.append_audit(kind='fork_turn')`, `visibility = 'audit'`, no `context_seq`): one side turn (C-10 fork.md section 7), such as a C-9 checkpoint turn. Written once on every exit but an abort (C-10 F7). Never context.",
       "type": "object",
       "required": [
         "version",
@@ -447,8 +447,7 @@
         "policy",
         "point",
         "detail",
-        "outcome",
-        "messages"
+        "outcome"
       ],
       "additionalProperties": false,
       "properties": {
@@ -541,7 +540,7 @@
         },
         "messages": {
           "type": "array",
-          "description": "Every attempt's response or partial (failed and retried ones included), the turn's tool results, and a repair's follow-up user message, in order; a refused response that JSON cannot hold is left out (context.md section 10, invariant 6).",
+          "description": "In-memory audits and older rows only. New SQLite audits omit this side conversation, including partials, tool results and repair follow-ups.",
           "items": {
             "$ref": "message.schema.json"
           }

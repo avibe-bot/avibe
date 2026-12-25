@@ -339,6 +339,9 @@ def test_deferred_first_create_death_resumes_real_preparation_in_place(tmp_path,
     path = paths.get_sqlite_state_path()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
+    # Only a pre-existing file has an identity that must survive the crash.
+    path.touch(exist_ok=False)
+    original = path.stat()
     code = '''
 from types import SimpleNamespace
 import os, main
@@ -356,7 +359,7 @@ with main._shipping_preparation() as prepare:
     result = subprocess.run([sys.executable, '-c', code], env=env, cwd=Path(__file__).resolve().parents[1], timeout=30)
     assert result.returncode == 71
     before = path.stat()
-    assert before.st_size > 0
+    assert os.path.samestat(original, before) and before.st_size > 0
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == []
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)

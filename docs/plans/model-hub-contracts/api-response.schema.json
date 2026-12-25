@@ -27,6 +27,7 @@
     {"method": "GET", "path": "/api/models/agents/<backend>/models/candidates", "response_schema": "AgentModelCandidatesResponse", "exercise": {"path": "/api/models/agents/claude/models/candidates", "status": 200}},
     {"method":"PUT","path":"/api/models/agents/<backend>/models","response_schema":"AgentModelsResponse","exercises":[{"path":"/api/models/agents/claude/models","status":200,"json":{"baseline":[],"models":[]}},{"path":"/api/models/agents/claude/models","status":409,"setup":"backend_model_guard"},{"path":"/api/models/agents/claude/models","status":200,"setup":"backend_model_forced_removal"},{"path":"/api/models/agents/claude/models","status":409,"setup":"candidate_suppliers_guard"}]},
     {"method": "GET", "path": "/api/models/catalog/models-dev?query=<text>", "response_schema": "ModelsDevResponse", "exercise": {"path": "/api/models/catalog/models-dev?query=contract-model", "status": 200}},
+    {"method": "GET", "path": "/api/models/bots", "response_schema": "BotSupplyResponse", "exercise": {"path": "/api/models/bots", "status": 200}},
     {"method": "GET", "path": "/api/models/agents/<backend>/chains", "response_schema": "ChainListResponse", "exercise": {"path": "/api/models/agents/claude/chains", "status": 200}},
     {"method": "GET", "path": "/api/models/agents/<backend>/chain?model=<id>", "response_schema": "ChainResponse", "exercise": {"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200}},
     {"method": "PUT", "path": "/api/models/agents/<backend>/chain?model=<id>", "response_schema": "ChainMutationResponse", "exercises": [{"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200, "json": {"hops": [{"source_id": "src_conform001", "model_id": "claude-opus-4-6"}]}}, {"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200, "json": {"hops": []}}]},
@@ -494,6 +495,32 @@
         "ok": {"const": true},
         "contract_version": {"const": 23},
         "chain": {"$ref": "model-hub/agent-chain.schema.json"}
+      }
+    },
+    "BotSupplySource": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["id", "display_name"],
+      "properties": {"id": {"type": "string"}, "display_name": {"type": "string"}}
+    },
+    "BotSupplyResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "contract_version", "bots"],
+      "properties": {
+        "ok": {"const": true}, "contract_version": {"const": 23},
+        "bots": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["handle", "model", "reasoning_effort", "state", "retry_at", "reason", "action_source", "current_source", "usual"],
+          "properties": {
+            "handle": {"type": "string"},
+            "model": {"type": ["string", "null"]}, "reasoning_effort": {"type": ["string", "null"]},
+            "state": {"enum": ["ok", "waiting", "interrupted", "none"]},
+            "retry_at": {"type": ["string", "null"], "format": "date-time"},
+            "reason": {"type": ["string", "null"]},
+            "action_source": {"$ref": "#/definitions/BotSupplySource"},
+            "current_source": {"$ref": "#/definitions/BotSupplySource"},
+            "usual": {"type": ["boolean", "null"]}
+          }
+        }}
       }
     },
     "ChainListResponse": {

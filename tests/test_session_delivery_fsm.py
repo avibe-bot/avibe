@@ -4814,6 +4814,91 @@ def test_late_t1_terminal_cannot_clear_active_t2(managers) -> None:
     assert still_active is not None and still_active["id"] == t2["id"]
 
 
+@pytest.mark.anyio
+async def test_pass_cannot_spend_the_replay_it_saw_born(managers, monkeypatch):
+    """MESSAGE-DELIVERY-017: the one automatic replay must actually reach dispatch."""
+    first, manager, engine, _, starts = managers
+
+    async def ambiguous(*args, **kwargs):
+        raise OSError("first process lost native receipt")
+
+    first._run = ambiguous
+    request = await first.deliver(DeliveryRequest("ses_fsm", "p3", "keep me"), context=_context())
+    manager._active_identity = lambda *_: None
+    terminal = manager._run_terminalize_transaction
+    born, resume = threading.Event(), threading.Event()
+    replay, exhausted = [], []
+    run = manager._run
+    holder = asyncio.create_task(asyncio.Event().wait())
+
+    async def live(session_id, context, text, **kwargs):
+        await run(session_id, context, text, **kwargs)
+        # The capture fixture records calls only. Publish the live projection
+        # a real dispatch owns before a waiter can scan the new Turn.
+        manager.in_flight[session_id] = Turn(holder, context, logical_turn_id=kwargs["logical_turn_id"])
+
+    manager._run = live
+
+    def after_commit(**kwargs):
+        tx = terminal(**kwargs)
+        if tx.result.get("successor_turn_id"):
+            replay.append(tx.result["successor_turn_id"])
+            born.set()
+            assert resume.wait(5)
+        if tx.result.get("unknown_start_exhausted"):
+            exhausted.append(kwargs["turn_id"])
+        return tx
+
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", after_commit)
+    # Browser reconciliation can yield before terminalization. Check the
+    # launch fence at the actual committed-but-undispatched handoff.
+    recover = manager.recover_durable_delivery_state
+    earlier = asyncio.create_task(recover(service_restart=True))
+    assert await asyncio.to_thread(born.wait, 5)
+    assert manager._inflight_terminals
+    later = asyncio.create_task(recover("ses_fsm", service_restart=True))
+    try:
+        await asyncio.sleep(0)
+        assert not later.done() and not starts
+    finally:
+        resume.set()
+        try:
+            await asyncio.gather(earlier, later)
+        finally:
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+    assert len(replay) == 1
+    assert (_row(engine, request.delivery_id)["state"], len(starts), exhausted) == ("claimed", 1, [])
+    assert starts[0][0] == replay[0] and starts[0][1].endswith("keep me")
+
+
+@pytest.mark.anyio
+async def test_recovery_does_not_signal_an_interrupt_awaiting_its_receipt(managers):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    entered, answer = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def interrupt(ctx):
+        calls.append(ctx.platform_specific["turn_token"])
+        if len(calls) == 1:
+            entered.set()
+            await answer.wait()
+        return True
+
+    manager.controller.command_handler.handle_stop = interrupt
+    stop = asyncio.create_task(manager.cancel("ses_fsm", person_stop=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with engine.connect() as conn:
+            assert delivery_store.get_turn(conn, tid)["control_state"] == "interrupting"
+        assert not await asyncio.wait_for(manager._run_pending_interrupt("ses_fsm", tid), 5)
+    finally:
+        answer.set()
+        assert (await stop)["ok"]
+    assert calls == [tid]
+
+
 def test_start_write_ambiguity_replays_once_after_restart(managers) -> None:
     """MESSAGE-DELIVERY-017: availability wins after an unresolvable start."""
 
@@ -10314,6 +10399,108 @@ def test_send_now_does_not_partially_steer_unavailable_attachments(managers, tmp
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize('poll,settle_error,live', [(True, False, False), (False, False, False),
+                                                    (False, True, False), (False, False, True)])
+async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll, settle_error, live, caplog):
+    """A crash between archive commit and Stop must not strand a lost start."""
+    from core.controller import Controller
+    from storage.models import runtime_records
+
+    first, restarted, engine, _, starts = managers
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_fsm').values(
+            agent_backend='opencode', agent_name='opencode', agent_variant='opencode', native_session_id='oc-old',
+        ))
+    admitted = await first.deliver(DeliveryRequest(session_id='ses_fsm', priority='p3', content='old'), context=_context())
+    with engine.begin() as conn:
+        turn = delivery_store.get_turn(conn, admitted.turn_id)
+        assert turn['backend'] == 'opencode'
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+        if poll:
+            conn.execute(runtime_records.insert().values(
+                id='poll', record_type='active_poll', record_key='oc-old', payload_json='{}', created_at='2026', updated_at='2026',
+            ))
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    controller._recover_vibey_agent_runtime_state = AsyncMock()
+    controller.scheduled_task_service = SimpleNamespace(recover_processing_requests=lambda: None)
+    controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock())
+    controller._delivery_recovery_complete = asyncio.Event()
+    if live:
+        restarted._active_identity = lambda backend, sid, turn_id: (turn_id, 'runtime-id')
+    if settle_error:
+        restarted.fail_restored_backend_turn_async = AsyncMock(side_effect=RuntimeError('settle failed'))
+    await controller._recover_runtime_owners()
+    assert controller._delivery_recovery_complete.is_set()
+    if settle_error:
+        assert 'settle failed' in caplog.text
+    with engine.begin() as conn:
+        if poll or settle_error or live:
+            with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
+                workbench_sessions_service.restore_session(conn, 'ses_fsm')
+        else:
+            assert workbench_sessions_service.restore_session(conn, 'ses_fsm')['status'] == 'active'
+            assert delivery_store.get_delivery(conn, admitted.delivery_id)['state'] == 'retired'
+    assert [text for _, text in starts] == ['old']
+
+
+_DURABLE_RECOVERY_BACKENDS = {"vibey", "claude", "codex", "antigravity"}
+
+
+@pytest.mark.parametrize("backend", sorted(_DURABLE_RECOVERY_BACKENDS))
+async def test_archive_orphan_scan_leaves_durable_recovery_owners_alone(managers, backend):
+    from core.controller import Controller
+    from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
+
+    assert _NON_RESTORABLE_RUNTIME_BACKENDS == _DURABLE_RECOVERY_BACKENDS
+    first, restarted, engine, _, _ = managers
+    turn_id, _ = await _activate(first)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(backend=backend))
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    await controller._settle_archived_orphans()
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, turn_id)['state'] == 'active'
+
+
+async def test_terminal_turn_with_uncertain_steer_still_blocks_restore(managers):
+    manager, _, engine, _, _ = managers
+    turn, _ = await _activate(manager)
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN, reason='evidence_unavailable'))
+    result = await manager.deliver(DeliveryRequest(session_id='ses_fsm', priority='p1', content='unknown'), context=_context())
+    with engine.begin() as conn:
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    manager._terminalize_durable_turn(turn, 'canceled', settled_by='stopped')
+    with engine.begin() as conn:
+        assert delivery_store.active_turn(conn, 'ses_fsm') is None
+        assert delivery_store.get_delivery(conn, result.delivery_id)['state'] == 'reconciling_steer'
+        with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
+            workbench_sessions_service.restore_session(conn, 'ses_fsm')
+
+
+async def test_late_completion_cannot_stop_the_restored_chat(managers):
+    manager, _, engine, _, starts = managers
+    old, old_context = await _activate(manager)
+    queued = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="obsolete"), context=_context())
+    with engine.begin() as conn:
+        archived = workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
+    assert archived["archive_turn_id"] == old
+    assert _row(engine, queued.delivery_id)["state"] == "retired"
+    manager._terminalize_durable_turn(old, "canceled", settled_by="stopped")
+    with engine.begin() as conn:
+        workbench_sessions_service.restore_session(conn, "ses_fsm")
+    new, _ = await _activate(manager, text="new request")
+    assert manager.on_native_terminal(old_context, outcome="completed") is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm")["id"] == new
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+    assert [text for _, text in starts] == ["primary", "new request"]
+
+
 def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers) -> None:
     first, restarted, engine, _engine_b, starts = managers
 
@@ -10330,6 +10517,8 @@ def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers)
     )
     with engine.begin() as conn:
         workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
     assert _row(engine, str(admitted.delivery_id))["state"] == "claimed"
     restarted._active_identity = lambda _b, _s, logical: (logical, f"native-{logical}")
     asyncio.run(restarted.recover_durable_delivery_state())

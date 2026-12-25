@@ -837,13 +837,10 @@ async def _publish_event_round_trip():
                     "data": {},
                 },
             )
+            mailbox = await client.post("/internal/events", json={"type": "mail.mailboxes.updated", "data": {}})
+            assert mailbox.status_code == 200
             bad_resp = await client.post("/internal/events", json={"type": "unsupported", "data": {}})
-        events = [
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-        ]
+        events = [await asyncio.wait_for(queue.get(), timeout=1.0) for _ in range(5)]
         return resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events
     finally:
         inbox_events.bus.unsubscribe(sub_id)
@@ -870,6 +867,7 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
         ("queue.updated", {"session_id": "ses_queue"}),
         ("definitions.updated", {"definition_type": "scheduled"}),
         ("device_requests.updated", {}),
+        ("mail.mailboxes.updated", {}),
     ]
 
 
@@ -3407,7 +3405,13 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
 
         controller.command_handler.handle_stop = AsyncMock(side_effect=_not_active)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            resp = await client.post(f"/internal/cancel/{session_id}")
+            path = f"/internal/cancel/{session_id}"
+            controller.session_turns._reset_stopped_turns[session_id] = 'other'
+            stale = await client.post(path, params={"archive_turn_id": "previous"})
+            assert stale.status_code == 404 and stale.json()["code"] == "not_in_flight"
+            assert controller.session_turns._reset_stopped_turns[session_id] == 'other'
+            controller.command_handler.handle_stop.assert_not_awaited()
+            resp = await client.post(path, params={"archive_turn_id": turn_id})
         for _ in range(200):
             if session_id not in app.state.in_flight_dispatches:
                 break
@@ -3432,9 +3436,11 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
     assert notices == [True]
 
 
+@pytest.mark.parametrize('archiving', [False, True])
 def test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt(
     tmp_path,
     monkeypatch,
+    archiving,
 ):
     """HFR-431: a successful Stop may emit terminal proof before its receipt lands."""
 
@@ -3479,7 +3485,11 @@ def test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt(
             transport=transport,
             base_url="http://testserver",
         ) as client:
-            response = await client.post(f"/internal/cancel/{session_id}")
+            if archiving:
+                response = await client.post(f"/internal/cancel/{session_id}", params={"archive_turn_id": turn_id})
+                assert session_id not in controller.session_turns._reset_stopped_turns
+            else:
+                response = await client.post(f"/internal/cancel/{session_id}")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         return response

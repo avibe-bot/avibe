@@ -323,8 +323,6 @@ class VibeyAgent(BaseAgent):
             response_metadata=self._response_metadata,
             file_write=self._record_instruction_write,
         )
-        from core.handlers.session_digest import Digests
-        self.digests = Digests(self._engine, controller)
         self._providers = providers or registry_providers(media_loader=self.media)
         # The client of the Turn's other gateway calls (the hosted-tool executor); None opens one per call.
         self._gateway_client = gateway_client
@@ -741,10 +739,7 @@ class VibeyAgent(BaseAgent):
                 # Finish T3 under the lock so recovery cannot admit both copies.
                 for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
                     await self.store.consume_input(session_id, item.message_id, item.message)
-            result = await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
-            if result.get('ok'):
-                self.digests.forget(session_id)
-            return result
+            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
 
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
@@ -1224,13 +1219,7 @@ class VibeyAgent(BaseAgent):
             selection, finish = await resolve()
             return await finish() if finish else selection
 
-        await self.digests.initialize()
-        router = HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
-        if self.digests.sent is not None:
-            router.capture_request = lambda request, seq, projection: self.digests.sent.capture(
-                session_id, turn.route.model, request, seq, projection,
-            ) if self.digests.sent is not None else None
-        return router
+        return HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
 
     async def _follow_session(self, turn: _Run) -> None:
         """Before each model request after the Turn's first: take what the Session asks for now.
@@ -1740,7 +1729,9 @@ class VibeyAgent(BaseAgent):
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of
                 # its own; any earlier reply in the Turn was already delivered as one.
-                await emit_output(self.controller, context, TurnEnd(output=terminal_output_for(request)))
+                output = terminal_output_for(request)
+                output = replace(output, metadata={**output.metadata, 'intentional_silence': True})
+                await emit_output(self.controller, context, TurnEnd(output=output))
             return
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
@@ -2208,7 +2199,7 @@ class VibeyAgent(BaseAgent):
         Only Turns this backend ran count, so history from an earlier backend of the
         same Session never enters the context.
         """
-        from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+        from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
         with self._engine.connect() as conn:
             # CROSS JOIN fixes SQLite's loop order: start with indexed live
@@ -2239,12 +2230,10 @@ class VibeyAgent(BaseAgent):
                     continue
                 seen.add(row["id"])
                 content = _json_object(row["content_json"])
-                specs = resolve_attachment_specs(
-                    conn, session_id=session_id, attachments=list(content.get("attachments") or [])
-                )
                 delivery = delivery_store.get_delivery(conn, row["delivery_id"])
                 if delivery is None:
                     continue
+                specs = resolve_delivery_attachments(conn, delivery, content.get('attachments'))
                 # A Turn's initial input is sent as the Turn's dispatch text, which the Turn owner
                 # derived from its Delivery batch (attachment notes, merged scheduled inputs) and
                 # keeps after acceptance; the row's display text omits that.
@@ -2287,7 +2276,8 @@ class VibeyAgent(BaseAgent):
                 try:
                     images.append(
                         await self.media.snapshot_file(
-                            attachment.local_path, mime, session_id=session_id, name=attachment.name or None
+                            attachment.local_path, mime, session_id=attachment.media_topic_id or session_id,
+                            name=attachment.name or None
                         )
                     )
                     if attachment.media_token:
@@ -2688,6 +2678,9 @@ class VibeyAgent(BaseAgent):
             # A proxied hosted call shows once, as its card, when its result lands.
             return
         call = run.tool_calls.get(event.tool_call_id)
+        from core.tool_activity import private_topic_reply
+        if call and private_topic_reply(event.name, call.arguments):
+            return
         await self._emit_tool_line(run, event.name, dict(call.arguments) if call is not None else {}, call_id=event.tool_call_id)
 
     @staticmethod

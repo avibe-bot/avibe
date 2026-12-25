@@ -2196,6 +2196,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ChatPage owns the window listener because the shortcut applies across that
   // page, while the composer remains the sole owner of voice state and actions.
   // No deps array keeps every exposed operation on the latest render state.
+  const appendPlain = (text: string, separator: string) => {
+    const next = valueRef.current ? `${valueRef.current}${separator}${text}` : text;
+    draftEditedRef.current = true;
+    valueRef.current = next;
+    setHasText(next.trim().length > 0);
+    setValue(next);
+    onDraftChange?.(next);
+    seedFocusRef.current = true;
+  };
   const appendDraftLine = (text: string, surface?: 'ask_vibey') => {
     setInputSurface(surface ?? inputSurfaceRef.current);
     draftEditedRef.current = true;
@@ -2204,12 +2213,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       mentionRef.current?.focus();
       return;
     }
-    const next = valueRef.current ? `${valueRef.current}\n${text}` : text;
-    valueRef.current = next;
-    setHasText(next.trim().length > 0);
-    setValue(next);
-    onDraftChange?.(next);
-    seedFocusRef.current = true;
+    appendPlain(text, '\n');
   };
 
   useImperativeHandle(ref, () => ({
@@ -2227,7 +2231,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       mentionRef.current?.insertMention('#', title?.trim() || refSessionId, { sessionId: refSessionId });
     },
     appendText: (text: string) => {
-      if (!voiceDraftLocked()) mentionRef.current?.append(text);
+      if (voiceDraftLocked()) return;
+      if (useMentions) mentionRef.current?.append(text);
+      else appendPlain(text, ' ');
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;

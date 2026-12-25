@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { conversationDetails, liveBotAgentNames, parseBot, parseMainBotUnavailable } from './bots';
+import { botsInFixedOrder, conversationDetails, liveBotAgentNames, parseBot, parseMainBotUnavailable } from './bots';
 
 // What a Bot's conversation shows besides what the Bot says (docs/plans/bots.md D5):
 // "Hide details" (per Bot, on by default) and the Settings switch "Show Agent
@@ -18,6 +18,12 @@ describe('conversationDetails', () => {
 });
 
 describe('parseBot', () => {
+  it('keeps when a Bot was added, which gives its face a place that never moves', () => {
+    const read = (handle: string, created_at: string) => parseBot({ handle, created_at })!;
+    const bots = [read('money', '2026-12-17T00:00:00Z'), read('product', '2026-11-08T00:00:00Z'), { ...read('main', '2026-12-20T00:00:00Z'), builtin: true }];
+    expect(botsInFixedOrder(bots).map((bot) => bot.handle)).toEqual(['main', 'product', 'money']);
+  });
+
   it('reads "Hide details" as on unless the server says it is off', () => {
     const payload = { handle: 'cso', display_name: 'CSO', avatar: null, role: '', builtin: false };
 
@@ -47,6 +53,44 @@ describe('parseBot', () => {
       hide_details: true,
       agent_status: 'running',
     });
+  });
+
+  it('parses optional Contacts fields when present and keeps missing fields undefined', () => {
+    const older = parseBot({
+      handle: 'pm',
+      display_name: 'Product Manager',
+      avatar: null,
+      role: 'Keeps the backlog in order',
+      agent_name: 'pm',
+      session_id: 'ses_pm',
+      builtin: false,
+    });
+    expect(older).not.toBeNull();
+    expect('line' in older!).toBe(false);
+    expect('line_set_at' in older!).toBe(false);
+    expect('last_turn_failed' in older!).toBe(false);
+    expect('last_turn_error' in older!).toBe(false);
+    expect('rooms' in older!).toBe(false);
+
+    const enriched = parseBot({
+      handle: 'pm',
+      display_name: 'Product Manager',
+      avatar: null,
+      role: 'Keeps the backlog in order',
+      agent_name: 'pm',
+      session_id: 'ses_pm',
+      builtin: false,
+      line: 'Reviewing the release checklist',
+      line_set_at: '2026-12-24T04:00:00Z',
+      last_turn_failed: true,
+      last_turn_error: { text: 'Upstream timed out', at: '2026-12-24T07:55:00Z' },
+      rooms: { groups: 2, direct: 1 },
+    });
+    expect(enriched?.line).toBe('Reviewing the release checklist');
+    expect(enriched?.line_set_at).toBe('2026-12-24T04:00:00Z');
+    expect(enriched?.last_turn_failed).toBe(true);
+    expect(enriched?.last_turn_error).toEqual({ text: 'Upstream timed out', at: '2026-12-24T07:55:00Z' });
+    expect(enriched?.rooms).toEqual({ groups: 2, direct: 1 });
   });
 });
 

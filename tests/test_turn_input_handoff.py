@@ -36,6 +36,83 @@ def _merge(manager, text, *, harness=True):
     return str(accepted.delivery_id)
 
 
+@pytest.mark.parametrize("backend", ["claude", "codex", "vibey", "opencode"])
+def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(managers, backend, monkeypatch):
+    """A crash before Stop must neither replay a joined report nor block restore forever."""
+    from core.controller import Controller
+    from storage import workbench_sessions_service as sessions
+    from storage.models import agent_sessions, session_turns
+    from tests.test_session_delivery_fsm import _seed_session
+
+    first, restarted, engine, _, starts = managers
+    tid, _ = asyncio.run(_activate(first, text="long work"))
+    _merge(first, "a report")
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == tid).values(backend=backend))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_fsm").values(agent_backend=backend))
+        sessions.archive_session(conn, "ses_fsm")
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    restarted._active_identity = lambda *_args, **_kwargs: None
+
+    if backend == "opencode":
+        # Let a wrongly scheduled queue resume claim the report before the archive sweep.
+        settle = restarted.fail_restored_backend_turn_async
+
+        async def slow_cleanup(*args, **kwargs):
+            result = await settle(*args, **kwargs)
+            await asyncio.sleep(0.05)
+            return result
+
+        monkeypatch.setattr(restarted, "fail_restored_backend_turn_async", slow_cleanup)
+
+    async def restart():
+        await restarted.recover_durable_delivery_state(service_restart=True)
+        _seed_session(engine, "ses_control")
+        with engine.begin() as conn:
+            store.enqueue_queued(conn, scope_id=None, session_id="ses_control", text="still wanted")
+        await controller._settle_archived_orphans()
+        with engine.begin() as conn:
+            assert [item["dispatch_text"] for item in store.list_queued(conn, "ses_control")] == ["still wanted"]
+            assert list(conn.scalars(select(session_turns.c.id).where(session_turns.c.session_id == "ses_fsm"))) == [tid]
+            assert sessions.restore_session(conn, "ses_fsm")["status"] == "active"
+        await restarted._resume_post_terminal("ses_fsm")
+
+    asyncio.run(restart())
+    assert [text for _, text in starts] == ["long work"]
+
+
+def test_archived_queue_recovery_rolls_back_only_the_failing_chat(managers, monkeypatch, caplog):
+    from core.controller import Controller
+    from storage import session_reclaim, workbench_sessions_service as sessions
+    from tests.test_session_delivery_fsm import _seed_session
+
+    _, restarted, engine, _, _ = managers
+    _seed_session(engine, "ses_other")
+    with engine.begin() as conn:
+        for sid in ("ses_fsm", "ses_other"):
+            sessions.archive_session(conn, sid)
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="returned report")
+    retire = session_reclaim.retire_session_delivery_owners
+    attempted = []
+
+    def fail_first(conn, sid):
+        attempted.append(sid)
+        retire(conn, sid)
+        if len(attempted) == 1:
+            raise RuntimeError("queue cleanup failed")
+
+    monkeypatch.setattr(session_reclaim, "retire_session_delivery_owners", fail_first)
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    asyncio.run(controller._settle_archived_orphans())
+    assert "queue cleanup failed" in caplog.text
+    failed, recovered = attempted
+    with engine.connect() as conn:
+        assert store.list_queued(conn, failed)
+        assert not store.list_queued(conn, recovered)
+
+
 def _run(engine, run_id, delivery_id, **values):
     now = store.utc_now_iso()
     with engine.begin() as conn:
@@ -342,6 +419,69 @@ def _complete(conn, turn_id):
     store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={})
     store.terminalize_turn(conn, turn_id, outcome="completed", settled_by="terminal_result",
                            evidence_kind="terminal_result")
+
+
+def test_claude_clear_takes_over_unanswered_stop_and_carries_the_report(managers):
+    from types import SimpleNamespace
+
+    from core.session_turns import Turn
+    from modules.agents.claude_agent import ClaudeAgent
+    from tests.test_claude_agent_sessions import _StubController
+
+    manager, _, engine, _, _ = managers
+    turn_id, ctx = asyncio.run(_activate(manager))
+    report = _merge(manager, "joined report")
+    _run(engine, "report", report)
+    key = "wechat_o9:/tmp/work"
+    controller = _StubController()
+    agent = ClaudeAgent(controller)
+    entered = asyncio.Event()
+
+    async def interrupt():
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def signal(context):
+        request = SimpleNamespace(context=context, composite_session_id=key, stop_failure_reason=None)
+        handled = await agent.handle_stop(request)
+        context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
+        return handled
+
+    async def emit(context, kind, text, **options):
+        manager.on_terminal_result(context, is_error=False, settled_by=options["output"].settled_by)
+        manager.on_terminal_delivery_complete(context)
+
+    controller.emit_agent_message = AsyncMock(side_effect=emit)
+    client = controller.claude_sessions[key] = SimpleNamespace(interrupt=interrupt, disconnect=AsyncMock())
+    agent._pending_requests[key] = [SimpleNamespace(context=ctx)]
+    agent._remove_ack_reaction = AsyncMock()
+    agent._remove_specific_pending_reaction = AsyncMock()
+    manager.controller.command_handler.handle_stop = signal
+
+    async def exercise():
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_fsm"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+        stopping = asyncio.create_task(manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert await asyncio.wait_for(agent.clear_sessions("wechat-user"), 2) == 1
+            result = await asyncio.wait_for(stopping, 2)
+            assert result["ok"] and not result.get("joined_existing_interrupt")
+            await manager._join_session_terminal("ses_fsm")
+        finally:
+            stopping.cancel()
+            holder.cancel()
+            await asyncio.gather(stopping, holder, return_exceptions=True)
+            manager.in_flight.pop("ses_fsm", None)
+
+    asyncio.run(exercise())
+    client.disconnect.assert_awaited_once()
+    controller.emit_agent_message.assert_awaited_once()
+    call = controller.emit_agent_message.await_args
+    assert (call.args[1], call.kwargs["level"], call.kwargs["output"].settled_by) == ("result", "silent", "stopped")
+    with engine.connect() as conn:
+        assert store.get_turn(conn, turn_id)["settled_by"] == "stopped"
+        assert _run_delivery(conn, "report") == report + "~carry"
 
 
 def test_a_stopped_turn_carries_what_other_sessions_sent_and_nothing_else(managers):

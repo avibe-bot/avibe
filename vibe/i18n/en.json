@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "Another conversation",
+      "other": {
+        "name": "{actor} renamed \"{old}\" to \"{new}\"",
+        "avatar": "{actor} changed the avatar of \"{old}\"",
+        "both": "{actor} renamed \"{old}\" to \"{new}\" and changed the avatar"
+      },
+      "self": {
+        "name": "{actor} renamed itself to \"{new}\"",
+        "avatar": "{actor} changed its own avatar",
+        "both": "{actor} renamed itself to \"{new}\" and changed its avatar"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Who the Agent is",
@@ -615,6 +630,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "This Bot's chat is not set up yet, so its speed cannot be changed.",
     "settingsConflict": {
       "message": "Agent routing changed while these settings were open.",
       "hint": "Reload the settings and apply your change again."
@@ -777,7 +793,8 @@
     "settingsFailed": "Failed to open settings. Please try again.",
     "cwdChangeFailed": "Failed to open directory change dialog. Please try again.",
     "resumeFailed": "Failed to open resume dialog. Please try again.",
-    "stopFailed": "Error sending stop command: {error}",
+    "stopFailed": "Couldn't confirm that it stopped; it may still be working. Send /new to start a new conversation.",
+    "stopFailedShort": "Couldn't confirm that it stopped; it may still be working.",
     "cwdSetFailed": "Error setting working directory: {error}",
     "cwdCreateFailed": "Cannot create directory: {error}",
     "cwdNotDirectory": "Path exists but is not a directory: `{path}`",
@@ -818,7 +835,9 @@
     "sessionConnectionLost": "Connection to Claude was lost. Please try your message again.",
     "claudeProcessSignal": "{signal} (signal {number})",
     "claudeProcessExitCode": "exit code {code}",
-    "claudeProcessTerminated": "Claude Code process terminated ({reason}); the session was reset. Please try your message again.",
+    "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
+    "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
+    "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
@@ -826,6 +845,7 @@
     "claudeCredentialTypeInvalid": "Choose either API key or auth token for the Claude Code credential.",
     "claudeSessionNotFound": "Claude Code could not find the historical session `{sessionId}` in the current working directory:\n`{path}`\n\nClaude Code sessions are scoped to a working directory. This usually means the conversation was resumed after switching workdirs, or the local Claude Code session data changed. Restore the original session in its original working directory, then explicitly retry the pending input; or start a new conversation from the current directory.",
     "claudeInputRuntimeChanged": "Your message was not sent because the Claude connection changed before the native write. Your conversation and background work are preserved; retry the pending message when ready.",
+    "claudeInterruptFailed": "Claude couldn't be interrupted; it is still on the earlier work.",
     "sessionGeneric": "An error occurred: {error}",
     "codexPromptRefreshUnavailable": "Codex could not confirm that it can safely refresh Avibe's instructions for this existing session. Check or update Codex, then retry this turn.",
     "codexForkBoundaryUnavailable": "Codex could not determine a safe history boundary for this fork. Wait for the source turn to finish, then retry. If the problem persists, check or update Codex.",
@@ -1149,6 +1169,7 @@
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
+      "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
       "waitCanceled": "Stopped. It will not continue when the quota returns."
     }
   },
@@ -1195,7 +1216,8 @@
   "message": {
     "ack": "{agent} received, processing...",
     "quickReplyNote": "Reply: {text}",
-    "citationUnresolved": "(source unavailable)"
+    "citationUnresolved": "(source unavailable)",
+    "removedBotNotice": "{name} no longer answers here."
   },
   "reasoning": {
     "none": "None",
@@ -1302,7 +1324,7 @@
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
         "appDialogUnresolved": "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
         "desktopAuditUnavailable": "Avibe cannot record desktop input locally. Stop and tell the user.",
-        "desktopDragUnsupported": "Full desktop control does not support dragging. Drag manually, or use window-scoped Computer Use when both ends are in one authorized window.",
+        "desktopDragUnsupported": "This version of Avibe Desktop does not support dragging in full desktop control. Update Avibe Desktop, or drag manually. If both ends are in one authorized window, you can also use window-scoped Computer Use.",
         "desktopInputFailed": "Desktop input may have been interrupted after it started. Observe what changed before deciding what to do.",
         "desktopModeDisabled": "The instance owner can enable full desktop control in Settings → Computer Use.",
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
@@ -1597,9 +1619,15 @@
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
-      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
+      "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
-      "quota_continue_reset": "{source} quota used up. Expected back {month} {day}, {time}; this Session continues by itself then.",
+      "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "quota_duration_few_minutes": "in a few minutes",
+      "quota_duration_minutes": "in about {count} minutes",
+      "quota_duration_hour": "in about an hour",
+      "quota_duration_hours": "in about {count} hours",
+      "quota_duration_day": "in about a day",
+      "quota_duration_days": "in about {count} days",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {

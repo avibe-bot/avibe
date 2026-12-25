@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping
 from core import device_channel_release
 from core.inbox_events import (
     BOTS_CHANGED_EVENT,
+    MAILBOXES_UPDATED_EVENT,
     DEFINITIONS_UPDATED_EVENT,
     DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -464,7 +465,7 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type in {"room.message", "topic.updated"}:
+    if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
         return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
@@ -480,7 +481,7 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        if event_type in {"room.message", "topic.updated"}:
+        if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
             require_room_owner(context)
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
@@ -504,6 +505,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/projects(?:/[^/]+)?$",
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
+        r"^/api/archived-chats$",
         r"^/api/topic-list(?:/page|/row/[^/]+)?$",
         r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
@@ -617,6 +619,7 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/models/sources/[^/]+/models/.+$"),
         ("DELETE", r"^/api/models/sources/[^/]+/models/.+$"),
         ("GET", r"^/api/models/agents$"),
+        ("GET", r"^/api/models/bots$"),
         ("GET", r"^/api/models/agents/[^/]+/chains$"),
         ("GET", r"^/api/models/agents/[^/]+/chain$"),
         ("PUT", r"^/api/models/agents/[^/]+/chain$"),
@@ -769,6 +772,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/cli-activity$"),
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
+        ("POST", r"^/api/sessions/[^/]+/restore$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),

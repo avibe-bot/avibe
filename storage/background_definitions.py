@@ -20,6 +20,7 @@ from storage.definition_invalidation import DefinitionWriter
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.models import agent_runs, agent_sessions, command_failure_incidents, run_definitions
 from storage.pagination import PageRequest, PageResult
+from storage.task_clock import remove_cron_clock, reset_cron_clock
 
 if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
@@ -56,6 +57,12 @@ class DefinitionReceipt:
             insort(rows, tuple(self.row.values()), key=lambda row: (row[created], row[ident]))
         count_logical("definition_compare", self_patched=1)
         return rows
+
+
+def _without_bot_pause(raw):
+    path = f"$.{_background().BOT_PAUSE}"
+    marked = case((func.json_valid(raw) == 1, func.json_type(raw, path))).is_not(None)
+    return case((marked, func.json_remove(raw, path)), else_=raw)
 
 
 def _reconcile_browser_successors(conn, definition_id):
@@ -177,6 +184,7 @@ class _BackgroundDefinitionsMixin:
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
         retry_busy: bool = False,
+        reset_clock: bool = True,
         receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """Write a whole scheduled-task row. ``False`` means the write was REFUSED.
@@ -191,6 +199,7 @@ class _BackgroundDefinitionsMixin:
         def write():
             return self._upsert_definition(
                 self._scheduled_task_values(payload),
+                reset_clock=reset_clock,
                 receipt=receipt,
                 expect=expect,
                 definition_type="scheduled task",
@@ -243,9 +252,11 @@ class _BackgroundDefinitionsMixin:
                 update(run_definitions)
                 .where(run_definitions.c.id == definition_id)
                 .where(run_definitions.c.deleted_at.is_(None))
-                .values(deleted_at=deleted_at or bg._utc_now_iso())
+                .values(deleted_at=deleted_at or bg._utc_now_iso(),
+                        metadata_json=_without_bot_pause(run_definitions.c.metadata_json))
             )
             if result.rowcount:
+                remove_cron_clock(conn, definition_id)
                 conn.execute(command_failure_incidents.delete().where(command_failure_incidents.c.definition_id == definition_id))
                 _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
@@ -317,6 +328,8 @@ class _BackgroundDefinitionsMixin:
                                 resumed_at=values["updated_at"],
                             )
                         )
+            raw = values.get("metadata_json", run_definitions.c.metadata_json)
+            values["metadata_json"] = _without_bot_pause(raw)
             stmt = (
                 update(run_definitions)
                 .where(run_definitions.c.id == definition_id)
@@ -327,6 +340,11 @@ class _BackgroundDefinitionsMixin:
                 stmt = stmt.where(run_definitions.c.definition_type == definition_type)
             result = conn.execute(stmt)
             if result.rowcount:
+                if (enabled and current is not None and not current["enabled"]
+                        and current["definition_type"] == "scheduled" and current["schedule_type"] == "cron"):
+                    reset_cron_clock(conn, definition_id)
+                elif not enabled and definition_type != "watch":
+                    remove_cron_clock(conn, definition_id)
                 _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
 
@@ -580,6 +598,7 @@ class _BackgroundDefinitionsMixin:
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         extra_predicates: Sequence[Any] = (),
+        reset_clock: bool = False,
         receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """The one full-row ``run_definitions`` write, guarded once for both types."""
@@ -610,6 +629,11 @@ class _BackgroundDefinitionsMixin:
                 extra_predicates=extra_predicates,
             )
             if written:
+                if reset_clock:
+                    if values["schedule_type"] == "cron" and values["enabled"]:
+                        reset_cron_clock(conn, values["id"])
+                    elif expect is not None:
+                        remove_cron_clock(conn, values["id"])
                 _reconcile_browser_successors(conn, values["id"])
                 if receipt is not None:
                     receipt.capture(conn, values["id"])
