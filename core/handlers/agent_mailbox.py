@@ -4,6 +4,7 @@ from argparse import Namespace
 import re
 
 from config.json_time import utc_now
+from core import mail, mail_box
 from core.caller_context import caller_context_from_env
 from core.send_address import AddressError, parse_address
 from core.services.sessions import require_session_turn_authority
@@ -28,6 +29,7 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
     if not caller:
         return dict(ok=False, code='needs_session')
     sid = caller.session_id
+    owed = []
     with run_update_event_transaction(invocation.stores.session_engine) as conn:
         if listing:
             conn.exec_driver_sql('BEGIN')  # pin authorization, address and rows to one snapshot
@@ -35,8 +37,16 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
             reserve_write_lock(conn)
         require_session_turn_authority(conn, sid)
         now = utc_now()
+        bot = mail_box.caller(conn, sid)
         address, number = getattr(args, 'address', None), None
-        if address is not None:
+        letters_only = bot and isinstance(address, str) and '@' in address
+        if letters_only:
+            try:
+                name, label, number = mail_box.parse(address, pattern=operation != 'outbox.withdraw')
+                address = f'{name}@{label}'
+            except mail.MailError:
+                return dict(ok=False, code='invalid_address')
+        elif address is not None:
             if not isinstance(address, str) or not re.fullmatch(r'[a-zA-Z0-9_.*\-/]{1,256}', address):
                 return dict(ok=False, code='invalid_address')
             if operation == 'inbox.read' and re.fullmatch('[1-9][0-9]{0,18}', address) and int(address) < 2**63:
@@ -51,11 +61,37 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
                 return dict(ok=False, code='invalid_address')
             if number and operation != 'inbox.read':
                 return dict(ok=False, code='invalid_address')
+        include_letters = bot and (letters_only or address is None)
         if operation == 'outbox.withdraw':
+            if number:
+                return dict(ok=False, code='invalid_address')
+            if include_letters:
+                letter = mail_box.withdraw(conn, bot, args.number, address=address)
+                if letter or letters_only:
+                    return letter or dict(ok=False, code='not_yours', number=args.number)
             return store.withdraw(conn, sid, number=args.number, address=address, now=now)
-        if not listing:
-            result, _ = store.read_box(conn, sid, address=address, number=number, now=now, budget=store.READ_BUDGET)
+        options = dict(address=address, now=now)
+        budget = store.READ_BUDGET
+        result = dict(ok=True, items=[], remaining=0)
+        if listing:
+            incoming = operation == 'inbox.list'
+            options.update(incoming=incoming, q=args.q, all_rows=args.all)
+            if not letters_only:
+                result, _ = store.list_box(conn, sid, **options, budget=budget)
+            elif incoming and (args.q or '').split():
+                result['unsearched'] = 0
+            elif incoming and not args.all:
+                result = dict(ok=True, unread=0, senders=[], remaining=0)
+            if include_letters:
+                result = mail_box.add_list(conn, bot, result, number=number, owed=owed, **options)
         else:
-            result, _ = store.list_box(conn, sid, incoming=operation == 'inbox.list', address=address,
-                                       q=args.q, all_rows=args.all, now=now, budget=store.READ_BUDGET)
-        return result
+            if not letters_only:
+                messages, budget = store.read_box(conn, sid, **options, number=number, budget=budget)
+                if not include_letters or (number and messages.get('code') != 'not_to_you'):
+                    return messages
+                if not number:
+                    result = messages
+            return mail_box.add_read(conn, bot, result, **options, number=number, budget=budget, sid=sid)
+    if owed:
+        mail_box.settle(invocation.stores.session_engine, sid, bot, owed)
+    return result

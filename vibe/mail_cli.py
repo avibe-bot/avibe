@@ -90,6 +90,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
         "It is not sent again by itself."
     ),
+    "taken_back": "Not sent: it was taken back before it left this Avibe.",
     "no_exchange": (
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
         "It is not sent again by itself."

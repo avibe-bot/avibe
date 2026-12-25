@@ -162,6 +162,8 @@ _COMPLETED = ("completed", "ended_by_hook")
 # A transient source failure may use the existing bounded continuation policy; a silent normal stop gets one
 # transcript-only continuation before the ordinary empty-response failure is delivered.
 _MAX_AUTO_CONTINUATIONS = 5
+# How a response ends whose connection broke or fell silent; a provider's own error is neither.
+_BROKEN_CONNECTION = frozenset({"network", "stalled", "interrupted"})
 _JOB_PRUNE_INTERVAL_S = 3600.0
 _DELIVERY_TURN_RECOVERY_STATES = ("claimed", "interrupt_waiting")
 _DELIVERY_TARGET_RECOVERY_STATES = ("steering", "reconciling_steer")
@@ -1742,6 +1744,7 @@ class VibeyAgent(BaseAgent):
                 await emit_output(self.controller, context, TurnEnd(output=output))
             return
         by_design = reason in _COMPLETED and kind is None
+        lost = self._connection_broke(run, kind)
         await self._release_half(run, ended=not by_design)
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
@@ -1758,8 +1761,19 @@ class VibeyAgent(BaseAgent):
             return
         self._log_failure(run, reason, kind, origin, diagnostic)
         await self._fail(
-            request, kind, diagnostic, reason=reason, refusal=run.refusal, source=source,
+            request, kind, diagnostic, reason=reason, refusal=run.refusal, source=source, lost=lost,
             cause=run.refusal_cause if run.refusal else None,
+        )
+
+    @staticmethod
+    def _connection_broke(run: _Run, kind: Optional[str]) -> bool:
+        """Whether a connection that stood broke at the end, or fell silent. One never reached did not break."""
+        if kind != "network":
+            return kind in _BROKEN_CONNECTION
+        half = run.responses.get(run.half) if run.half else None
+        return (
+            half is not None and half.error_kind in _BROKEN_CONNECTION
+            or run.agent is not None and run.agent.last_attempt_response is not None
         )
 
     @staticmethod
@@ -2811,6 +2825,7 @@ class VibeyAgent(BaseAgent):
         cause: Optional[BaseException] = None,
         refusal: Optional[str] = None,
         source: bool = False,
+        lost: bool = False,
     ) -> None:
         """A failed Turn's notice; a Model Hub ``refusal`` copy takes precedence, as at preflight.
 
@@ -2825,6 +2840,8 @@ class VibeyAgent(BaseAgent):
         if kind:
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
+        if lost:
+            output = replace(output, metadata={**output.metadata, "connection_lost": True})
         user_copy = refusal or error_text(kind, self._language(), reason=reason)
         context = request.context
         turn_id = (context.platform_specific or {}).get("turn_token")

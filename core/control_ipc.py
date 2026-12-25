@@ -2,27 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import hmac
 import json
+import logging
 import os
-import re
 import secrets
 import socket
 import stat
+import struct
+import sys
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from config import paths
 from config.atomic_io import write_atomic
+from core import unix_control
 from core.private_fs import PrivatePathError, windows_security
 
 CONTROL_IPC_SCHEMA_VERSION = 1
-CONTROL_IPC_INSTANCE_HEADER = "X-Avibe-Control-Instance"
-MAX_DESCRIPTOR_BYTES = 4096
+CONTROL_IPC_INSTANCE_HEADER = unix_control.INSTANCE_HEADER
+MAX_DESCRIPTOR_BYTES = unix_control.MAX_BYTES
 _SOCKET_MODE = 0o600
 _SOCKET_UMASK_MODE = 0o700
 _UNSUPPORTED_SOCKET_CHMOD_ERRNOS = frozenset(
@@ -44,12 +49,10 @@ _DESCRIPTOR_FIELDS = frozenset(
         "bearer_token",
     }
 )
-_INSTANCE_ID_RE = re.compile(r"[0-9a-f]{32}")
-_BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 
 
 class ControlIpcDescriptorError(ValueError):
-    """Raised when the Windows endpoint descriptor is absent or invalid."""
+    """Raised when endpoint discovery fails."""
 
 
 # Raised when a Windows control IPC path is not private to its owner. The
@@ -78,22 +81,29 @@ class ControlIpcDescriptor:
 
 
 @dataclass(frozen=True)
+class UnixControlDescriptor:
+    instance_id: str
+    bearer_token: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class BoundControlIpc:
     listener: socket.socket
     transport: str
     socket_path: Optional[Path] = None
     descriptor: Optional[ControlIpcDescriptor] = None
+    socket_generation: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
 class ControlIpcClientEndpoint:
     transport: str
     socket_path: Optional[Path] = None
-    descriptor: Optional[ControlIpcDescriptor] = None
+    descriptor: ControlIpcDescriptor | UnixControlDescriptor | None = None
 
     @property
     def base_url(self) -> str:
-        if self.descriptor is None:
+        if not isinstance(self.descriptor, ControlIpcDescriptor):
             return "http://localhost"
         return f"http://{self.descriptor.host}:{self.descriptor.port}"
 
@@ -136,17 +146,69 @@ class ControlIpcHost(ABC):
 
 class PosixUnixSocketHost(ControlIpcHost):
     def __init__(self, socket_path: Optional[Path] = None):
-        self.socket_path = (socket_path or default_unix_socket_path()).expanduser().resolve()
+        path = (socket_path or default_unix_socket_path()).expanduser()
+        # Resolve linked homes, not the directory entry we are about to replace.
+        self.socket_path = path.parent.resolve() / path.name
+        self.descriptor_path = Path(f"{self.socket_path}.ipc") / "endpoint.json"
+        self.instance_id = secrets.token_hex(16)
+        self.bearer_token = secrets.token_urlsafe(32)
+
+    @contextmanager
+    def _writer(self) -> Iterator[None]:
+        import fcntl
+
+        self.descriptor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = unix_control.open_directory(str(self.socket_path), repair=True)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open("endpoint.lock", flags, 0o600, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise PermissionError("invalid control IPC lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    async def start(self) -> BoundControlIpc:
+        """The service lease owns the socket. Wait only for a short handover."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2
+        with ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(self._writer())
+                except BlockingIOError:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.05, remaining))
+                    continue
+                except OSError:
+                    break
+                bound = self.bind()
+                try:
+                    self.publish(bound)
+                except OSError:
+                    _warn_discovery_unavailable()
+                return bound
+        _warn_discovery_unavailable()
+        return self.bind()
 
     def bind(self) -> BoundControlIpc:
         target = self.socket_path
         target.parent.mkdir(parents=True, exist_ok=True)
         _remove_stale_owned_socket(target)
 
-        previous_umask = os.umask(0o077)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        previous_umask = os.umask(0o077)
+        bound = False
         try:
             listener.bind(str(target))
+            bound = True
             listener.listen(2048)
             listener.setblocking(False)
             try:
@@ -161,10 +223,12 @@ class PosixUnixSocketHost(ControlIpcHost):
                 listener=listener,
                 transport="unix",
                 socket_path=target,
+                socket_generation=unix_control.generation(target.lstat()),
             )
         except Exception:
             listener.close()
-            _remove_socket_after_bind_failure(target)
+            if bound:
+                _remove_socket_after_bind_failure(target)
             raise
         finally:
             os.umask(previous_umask)
@@ -172,22 +236,59 @@ class PosixUnixSocketHost(ControlIpcHost):
     def publish(self, bound: BoundControlIpc) -> None:
         if bound.transport != "unix" or bound.socket_path != self.socket_path:
             raise ValueError("bound endpoint does not belong to this Unix socket host")
+        if unix_control.generation(self.socket_path.lstat()) != bound.socket_generation:
+            raise OSError("control IPC socket changed before publication")
+        self.descriptor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.close(unix_control.open_directory(str(self.socket_path), repair=True))
+        write_atomic(
+            self.descriptor_path,
+            json.dumps(
+                {
+                    "schema_version": CONTROL_IPC_SCHEMA_VERSION,
+                    "transport": "unix",
+                    "socket": bound.socket_generation,
+                    "instance_id": self.instance_id,
+                    "bearer_token": self.bearer_token,
+                }
+            ),
+        )
 
     def cleanup(self, bound: BoundControlIpc) -> None:
         try:
+            with ExitStack() as stack:
+                target = self.socket_path
+                if bound.socket_path != target:
+                    return
+                try:
+                    stack.enter_context(self._writer())
+                except BlockingIOError:
+                    return  # Another generation owns the handover.
+                except OSError:
+                    locked = False
+                else:
+                    locked = True
+                try:
+                    if unix_control.generation(target.lstat()) == bound.socket_generation:
+                        target.unlink()
+                except FileNotFoundError:
+                    pass
+                if not locked:
+                    return
+                data = unix_control.read_descriptor(str(target))
+                if (
+                    data
+                    and data["instance_id"] == self.instance_id
+                    and hmac.compare_digest(data["bearer_token"], self.bearer_token)
+                ):
+                    self.descriptor_path.unlink()
+        except (OSError, ValueError):
+            pass
+        finally:
             bound.listener.close()
-        except OSError:
-            pass
-        target = bound.socket_path
-        if target is None:
-            return
-        try:
-            _verify_owned_socket(target, allow_umask_mode=True)
-            target.unlink()
-        except FileNotFoundError:
-            return
-        except OSError:
-            pass
+
+
+def _warn_discovery_unavailable() -> None:
+    logging.getLogger(__name__).warning("Controller IPC discovery unavailable; accepting callers of earlier versions")
 
 
 def _remove_stale_owned_socket(target: Path) -> None:
@@ -195,7 +296,7 @@ def _remove_stale_owned_socket(target: Path) -> None:
         metadata = target.lstat()
     except FileNotFoundError:
         return
-    if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+    if metadata.st_uid != os.getuid() or not (stat.S_ISSOCK(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
         raise OSError("control IPC socket owner mismatch")
     target.unlink()
 
@@ -224,6 +325,50 @@ def _verify_owned_socket(target: Path, *, allow_umask_mode: bool = False) -> Non
     )
     if stat.S_IMODE(metadata.st_mode) not in allowed_modes:
         raise OSError("control IPC socket mode mismatch")
+
+
+@cache
+def _proc_pidpath():
+    import ctypes
+
+    lookup = ctypes.CDLL(None).proc_pidpath
+    lookup.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lookup.restype = ctypes.c_int
+    return lookup
+
+
+def earlier_unix_caller(sock: socket.socket | None) -> bool:
+    """Classify callers of earlier versions once per Unix connection."""
+    if sock is None or sock.family != socket.AF_UNIX:
+        return False
+    try:
+        if sys.platform == "darwin":
+            # SOL_LOCAL, LOCAL_PEERCRED: xucred starts with version and uid.
+            version, uid = struct.unpack_from("II", sock.getsockopt(0, 1, 76))
+            if version != 0:
+                return False
+        elif sys.platform.startswith("linux"):
+            pid, uid, _ = struct.unpack("iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        else:
+            return False
+    except (OSError, struct.error):
+        return False
+    if uid != os.geteuid():
+        return False
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+
+            pid, = struct.unpack("i", sock.getsockopt(0, 2, 4))  # LOCAL_PEERPID
+            path = ctypes.create_string_buffer(4096)
+            if pid <= 0 or _proc_pidpath()(pid, path, len(path)) <= 0:
+                return True
+            executable = os.fsdecode(path.value)
+        else:
+            executable = os.readlink(f"/proc/{pid}/exe")
+    except (OSError, AttributeError, struct.error):
+        return True
+    return os.path.basename(executable).removeprefix(".").lower().startswith(("python", "node"))
 
 
 class WindowsLoopbackHost(ControlIpcHost):
@@ -324,8 +469,13 @@ def resolve_client_endpoint(
 ) -> ControlIpcClientEndpoint:
     platform_name = platform_name or os.name
     if socket_path is not None or platform_name != "nt":
-        target = (socket_path or default_unix_socket_path()).expanduser().resolve()
-        return ControlIpcClientEndpoint(transport="unix", socket_path=target)
+        target = _absolute_path(socket_path or default_unix_socket_path())
+        try:
+            pair = unix_control.credentials(str(target)) if os.name == "posix" else None
+        except (OSError, ValueError) as exc:
+            raise ControlIpcDescriptorError("control IPC descriptor unavailable") from exc
+        return ControlIpcClientEndpoint(transport="unix", socket_path=target,
+                                        descriptor=UnixControlDescriptor(*pair) if pair else None)
     descriptor = load_descriptor(descriptor_path or default_descriptor_path())
     return ControlIpcClientEndpoint(transport="tcp", descriptor=descriptor)
 
@@ -481,7 +631,7 @@ def remove_descriptor_if_owned(
 
 
 def response_instance_matches(
-    descriptor: ControlIpcDescriptor,
+    descriptor: ControlIpcDescriptor | UnixControlDescriptor,
     response_instance_id: Optional[str],
 ) -> bool:
     return bool(response_instance_id) and hmac.compare_digest(
@@ -491,12 +641,12 @@ def response_instance_matches(
 
 
 def _validate_instance_id(value: object) -> None:
-    if not isinstance(value, str) or _INSTANCE_ID_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or unix_control.INSTANCE_ID.fullmatch(value) is None:
         raise ControlIpcDescriptorError("control IPC descriptor instance is invalid")
 
 
 def _validate_bearer_token(value: object) -> None:
-    if not isinstance(value, str) or _BEARER_TOKEN_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or unix_control.BEARER_TOKEN.fullmatch(value) is None:
         raise ControlIpcDescriptorError("control IPC descriptor credential is invalid")
 
 

@@ -153,6 +153,9 @@ vibe who set - <<'MSG_END'                         # the same line, read from st
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # when others should wake this Session and when a message can wait (<= 200 chars; empty removes it)
+now if something is broken, else later
+MSG_END
 ```
 
 A Session's `doing:` is its own line when it has set one recently. Otherwise it
@@ -164,6 +167,9 @@ latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessio
 it dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
+When a Session or Bot has set a `--when` card, `when:` appears on explicit address
+lookups (`vibe who ADDRESS`, `--bot`, `--session-id`, or `ADDRESS/NUMBER`) and
+never in lists or `--q` search.
 
 `--bot HANDLE` and `--session-id ID` remain accepted as aliases for positional
 `ADDRESS` (an existing Session id shadows a Bot handle of the same spelling).
@@ -183,6 +189,13 @@ caller Session. Each Session row carries `backend`.
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
 instance Owner.
+
+For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
+lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
+shows another Bot's writing address when open, and `vibe who --all` adds the
+friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
+friend on another Avibe to your user (at most 100 characters in one line), and
+`vibe who remove ADDRESS` takes back a friend request you proposed.
 
 ### Changes run in the service
 
@@ -1204,7 +1217,9 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
-  spelling.
+  spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
+  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
   up to 30 days until the receiver reads its inbox without waking it (requires
@@ -1214,8 +1229,10 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   wanted.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
-  50414` when answering). If older messages from your Session are still waiting
-  at that receiver, a second line lists the newest 5 (with dates when not from
+  50414` when answering). If the receiver has set a `--when` card (shown once
+  per pair and again after a change), the next line prints
+  `product's when: ...`. If older messages from your Session are still waiting
+  at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
   `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
   outcomes (`Not certain: ...`, exit 1; inside a Session, points to
@@ -1251,7 +1268,8 @@ vibe inbox read product/50414
   never searched; if any exist, an extra line reports how many were skipped.
 - Every list shows up to the newest 50 rows; if older ones exist, the last line
   reports how many were omitted (`N older ones not shown. Add an ADDRESS or --q
-  to narrow it.`).
+  to narrow it.`). For a Bot with a mailbox: Letters have a limit of their own
+  beside it, the newest 50; a blocked friend's are the first to be left out.
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
@@ -1259,7 +1277,10 @@ vibe inbox read product/50414
   second `[No reply needed. ...]` line when sent with `--no-reply`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
-  its Session id (`ses_read`).
+  its Session id (`ses_read`). For a Bot with letters, incoming letters appear
+  in the same lists (including `blocked` for unread letters from a blocked
+  friend, and `*@harbor` filters) and are printed marked and every line quoted
+  in `vibe inbox read`.
 
 ### `vibe outbox`
 
@@ -1286,7 +1307,9 @@ vibe outbox withdraw product/50415
   back a message the receiver has not received yet and erases its stored text.
   Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
   whether the receiver already has it, it is being handed over now, or its
-  delivery is not certain.
+  delivery is not certain. For a Bot with letters, outgoing letters share the
+  same list (with an indented reason line under `not delivered` and
+  `not certain`), and can be withdrawn only until they leave this Avibe.
 
 ### `vibe agent run`
 
@@ -1363,7 +1386,9 @@ shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`no_reply` is included when set. `waiting` lists older messages from your
+`no_reply` is included when set. `when` carries the receiver's `--when` card
+on the first message from your Session to that receiver and again after the card
+changes. `waiting` lists older messages from your
 Session still waiting at that receiver (`number`, `at`) when any exist. `--sync`
 replaces this with the finished run record; historical callback fields remain
 readable in stored records.
