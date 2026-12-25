@@ -169,11 +169,7 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
     executing ``vibe task add``, so the ONLY channel between the conversation that asked
     for it and the ``created_by.caller`` row that records it is the subprocess env. The
     capture dropped every IM id on the floor: ``CallerContext`` carried session/run/
-    source/backend ids and nothing about where the request came from. Two consequences,
-    both closed here — the failure ladder's rungs (3) and (4) read
-    ``caller["session_key"]`` / ``caller["platform"]`` / ``caller["user_id"]``, fields
-    nothing had ever written, so the owner-DM rung was dead code; and the notice body
-    had no origin to name.
+    source/backend ids and nothing about the conversation. Only that conversation belongs on a definition.
 
     RED at 3578f2b6 (round 11) as an overlay spelling the env vars as string literals
     rather than importing the new constants — an ``ImportError`` is not a red. There the
@@ -215,8 +211,8 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
     # And the REAL writer — the function ``vibe task add`` uses to build the row.
     metadata = _definition_creation_metadata_from_caller(rehydrated)
     caller = metadata["created_by"]["caller"]
-    assert caller["platform"] == "slack", "rung (4) reads exactly this key"
-    assert caller["user_id"] == "U0AUTHOR", "and exactly this one"
+    assert caller["platform"] == "slack"
+    assert "user_id" not in caller and "message_id" not in caller
     assert caller["session_key"] == "slack::channel::C0123::thread::1710000000.000100", (
         "rung (3) reads exactly this key"
     )
@@ -225,7 +221,6 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
         "``parse_scope_id`` cannot express from the five-part form"
     )
     assert caller["channel_id"] == "C0123"
-    assert caller["message_id"] == "1710000000.000100"
     assert caller["workspace_id"] == "T0999"
 
 

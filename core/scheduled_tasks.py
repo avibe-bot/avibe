@@ -34,7 +34,6 @@ from config.v2_config import (
 from core.read_attribution import track_read_op
 from core.agent_session_context import session_model_settings
 from core.message_context import build_thread_session_anchor
-from core.origin_links import origin_link
 from core.reply_enhancer import strip_silent_blocks
 from core.runtime_activation import (
     RuntimeActivationIdentity,
@@ -4060,11 +4059,11 @@ class ScheduledTaskService:
 
         (1) the definition's delivery key; (2) the bound session's scope while the
         session is still alive; (3) the scope the definition was created from;
-        (4) a DM to the owner; (5) the workbench inbox.
+        (5) the workbench inbox. Never synthesize a DM from a Turn starter.
 
         Rung (5) carries the definitions no person is addressable for. For one
         created by a plain ``vibe task add`` at a terminal there is no caller
-        provenance at all, so rungs (3) and (4) are both empty; an unscoped
+        provenance at all, so rung (3) is empty; an unscoped
         ``create_per_run`` definition can also have no delivery key, and once its
         per-run session is gone rung (2) goes with it.
 
@@ -4187,13 +4186,6 @@ class ScheduledTaskService:
         if caller is not None:
             _add(caller.get("session_key") or caller.get("scope_id"), None)
 
-        # (4) a DM to the owner, from the same provenance.
-        if caller is not None:
-            platform = str(caller.get("platform") or "").strip()
-            user_id = str(caller.get("user_id") or "").strip()
-            if platform and user_id:
-                _add(f"{platform}::user::{user_id}", None)
-
         # (5) the workbench inbox, addressed through the run's own session — the rung
         # that survives rung (2)'s refusal, because ``persist_agent_message`` resolves
         # the avibe scope from ``_session_row`` (no status filter) where
@@ -4264,7 +4256,7 @@ class ScheduledTaskService:
         #      an empty ladder. Too narrow by exactly the case #1060 reported (maintainer
         #      note 5120451508): a NON-EMPTY ladder is not a DELIVERABLE one. Rung (5)
         #      above is manufactured from the run's session id and nothing checks that the
-        #      row it names still exists, and rungs (3)/(4) can point at the same dead
+        #      row it names still exists, and rung (3) can point at the same dead
         #      session. A watch bound to a HARD-DELETED session therefore builds a ladder
         #      that can never persist a receipt: every attempt sends to a candidate that
         #      resolves to nothing, the receipt-only ack source correctly refuses it, the
@@ -4469,10 +4461,7 @@ class ScheduledTaskService:
             return None
 
     def _origin_lines(self, caller: Optional[dict[str, Any]]) -> list[str]:
-        """The creation-origin line, plus a deep link when one can be built honestly.
-
-        Zero, one or two lines — never a placeholder. Three separate refusals, each of
-        which independently yields FEWER lines rather than vaguer ones:
+        """Name the conversation, never the message that started the Turn.
 
         * **No provenance at all.** Every definition created before the origin capture
           landed, and every definition created from the CLI with no conversation behind
@@ -4482,11 +4471,6 @@ class ScheduledTaskService:
           map — and never gets interpolated. Same call as
           ``notice_failure_class_i18n_key``'s: ``None`` means no line, because "Created
           in: mystery_platform" leaks an identifier into product copy for no benefit.
-        * **No followable link.** ``origin_link`` returns ``None`` for a Feishu/Lark or
-          WeChat origin, for a Workbench origin (a localhost URL is not reachable from
-          the IM notice this may be delivered to), and for any platform whose permalink
-          grammar needs an id that was not captured. The origin TEXT still renders; only
-          the second line is dropped.
 
         The channel and thread are rendered from the CAPTURED ids — a raw ``C0123`` is
         the identifier the user's own client shows in a URL, and inventing a display
@@ -4543,17 +4527,7 @@ class ScheduledTaskService:
             # platform alone is still true and still narrows the search.
             origin = platform_label
 
-        lines = [self._t("harness.notice.origin", origin=origin)]
-        link = origin_link(
-            platform,
-            caller.get("channel_id"),
-            thread_id,
-            caller.get("message_id"),
-            caller.get("workspace_id"),
-        )
-        if link:
-            lines.append(self._t("harness.notice.originLink", url=link))
-        return lines
+        return [self._t("harness.notice.origin", origin=origin)]
 
     def _definition_action_body(self, run: dict[str, Any], notice: dict[str, Any]) -> str:
         from storage.harness_delivery import STEER_UNCONFIRMED, TASK_IDLE_LIMIT, due_time

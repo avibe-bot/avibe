@@ -5602,6 +5602,11 @@ def _session_creation_metadata_from_caller(caller_context) -> dict:
 
 
 def _definition_creation_metadata_from_caller(caller_context) -> dict:
+    from dataclasses import replace
+
+    # The Turn starter need not be the person whose request led to this command.
+    if caller_context is not None:
+        caller_context = replace(caller_context, user_id=None, message_id=None)
     return _session_creation_metadata_from_caller(caller_context)
 
 
