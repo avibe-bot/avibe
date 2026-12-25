@@ -31,7 +31,7 @@ from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
 )
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
@@ -1184,8 +1184,10 @@ class AntigravityAgent(AcpRuntimeBase):
         diagnostic, display_text, _ = self._classify_failure(error, language=self._language())
         # The chat text omits protocol detail (ACP code, capability name); keep it in the log.
         logger.warning("Antigravity turn failed: %s", diagnostic)
+        output = terminal_output_for(request)
         if session is not None and not session.client.is_alive:
             session.exit_failure = (diagnostic, display_text)
+            output = process_ended(output) if session.client.exited else output
             await self._close_session(session, intentional=False, retire_activation=True)
         await emit_backend_failure(
             self.controller,
@@ -1194,6 +1196,7 @@ class AntigravityAgent(AcpRuntimeBase):
             diagnostic,
             display_text=display_text,
             request=request,
+            output=output,
             cause=error,
         )
         await self._remove_ack_reaction(request)
