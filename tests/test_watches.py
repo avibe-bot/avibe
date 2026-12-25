@@ -6430,12 +6430,22 @@ async def test_stateless_poll_wait_uses_requested_delay_without_retrying_notice(
         request_store=request_store,
         runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
-    monkeypatch.setattr(watches_module, "WATCH_RETRY_NOTICE_SECONDS", 0.01)
+
+    clock = [datetime(2026, 12, 25, 11, 0, 0, tzinfo=timezone.utc)]
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0] if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(watches_module, "datetime", _FakeDatetime)
+    monkeypatch.setattr(watches_module, "_utc_now_iso", lambda: clock[0].isoformat())
 
     delays: list[float] = []
     # Seed an earlier transient retrying streak + failure backoff to prove a marked
     # poll-wait cycle clears both, sleeps 90s instead of retry_delay_seconds=30s,
-    # never queues a retrying notice, and delivers cleanly once an event arrives.
+    # never queues a retrying notice even past WATCH_RETRY_NOTICE_SECONDS, and
+    # delivers cleanly once an event arrives.
     cycles = iter([
         _CycleResult(75, "", "transient blip", False),
         _CycleResult(75, "", f"3 GitHub request(s)\n{POLL_WAIT_PREFIX}90.000", False),
@@ -6445,6 +6455,9 @@ async def test_stateless_poll_wait_uses_requested_delay_without_retrying_notice(
 
     async def fake_sleep(seconds: float) -> None:
         delays.append(seconds)
+        # Advance past WATCH_RETRY_NOTICE_SECONDS (3600s) after poll-wait ticks to
+        # prove poll-wait cleared watch_retrying_since instead of firing a notice.
+        clock[0] += timedelta(seconds=4000 if len(delays) >= 2 else seconds)
 
     async def fake_run_cycle(_watch, *, timeout_seconds: float):
         result = next(cycles, None)
