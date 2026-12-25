@@ -241,6 +241,36 @@ async def test_quotes_references_and_buttons_go_through(talk, here):  # noqa: F8
     assert free.status_code in (200, 202), free.text
 
 
+def test_a_quote_reaches_only_words_said_in_this_room(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    sid = here
+    original = send(owner, sid, 'First line\nThen some   words')
+    url = f'/api/sessions/{sid}/messages'
+    body = {'text': 'Question', 'metadata': {'input': 'voice', 'client_message_id': 'two'}}
+
+    def ask(mid, selection):
+        response = owner('POST', url, payload={**body, 'quote': {'message_id': mid, 'text': selection}})
+        assert response.status_code in (200, 202), response.text
+        return response.get_json()
+
+    assert ask(original['id'], 'pending')['quote_dropped']
+    start(engine, [wakes[0]])
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, 'turn_topic')
+    assert end(engine, 'turn_topic')
+    original, = page(owner, sid)['messages']
+    other = send(owner, create(owner, 'main'), 'Other conversation')
+    row = ask(original['id'], 'some words')
+    assert row['quote']['text'] == 'some words'
+    assert row['quote']['author'] == 'user' and row['quote']['number'] == original['number']
+    assert ask(original['id'], 'some words')['id'] == row['id']
+    assert ask(original['id'], 'not present')['quote']['text'] == 'First line'
+    dropped = ask(other['id'], None)
+    assert dropped['quote_dropped'] and 'quote' not in dropped and dropped['text'] == 'Question'
+    assert len({wake['id'] for wake in wakes}) == 6
+    assert [item['quote']['text'] for item in page(owner, sid, 'queue')['queued'] if 'quote' in item] == ['some words', 'First line']
+
+
 def test_topics_make_every_partner_speak_by_send_and_say_so_once(talk):  # noqa: F811
     engine, owner, wakes = talk
 

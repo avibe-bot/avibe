@@ -789,7 +789,7 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     }
 
     // Signal session-end waiters ONLY AFTER activity has moved off
-    // ACTIVITY_BOOTSTRAP (so stop_for_session_end's claim_runtime_stop succeeds
+    // ACTIVITY_BOOTSTRAP (so stop_for_session_end's claim_lifecycle_stop succeeds
     // when take-over just adopted Desktop's new Runtime).
     in_progress.store(false, Ordering::SeqCst);
     finished.notify_waiters();

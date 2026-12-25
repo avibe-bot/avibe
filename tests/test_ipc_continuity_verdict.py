@@ -1,17 +1,49 @@
 """Pure verdict tests. No product process, SDK, network, installer or Desktop."""
 
+import io
+import json
 import sqlite3
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from scripts.ipc_row import probe
+from scripts.ipc_row import agent, probe
 from scripts.ipc_row.witness import Failure, Row, inspect_turn, readback
 
 
 OLD = [50, "3.2.15rc22"]
 NEW = [51, "3.2.15rc23"]
+
+
+def test_source_routes_engine_posts_with_beta_query(monkeypatch):
+    # Exercise the HTTP request target without opening a listener or running a tool.
+    monkeypatch.setattr(agent, "time", Mock())
+    source = SimpleNamespace(dummy="fixture", marker="row-marker", command="read-only", done=Mock())
+    source.done.is_set.return_value = False
+    body = json.dumps({"model": "ipc-row-local", "stream": True,
+                       "messages": [{"role": "user", "content": "row-marker"}]}).encode()
+
+    def post(target):
+        request = (f"POST {target} HTTP/1.0\r\nx-api-key: fixture\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+        response = io.BytesIO()
+        transport = SimpleNamespace(makefile=lambda *args: io.BytesIO(request + body), sendall=response.write)
+        agent.Handler(transport, ("127.0.0.1", 0), source)
+        head, payload = response.getvalue().split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), payload
+
+    status, stream = post("/v1/messages?beta=true")
+    assert status == 200
+    events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: ")]
+    assert [event["type"] for event in events] == [
+        "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop",
+    ]
+    assert events[1]["content_block"]["name"] == "bash"
+    assert events[4]["delta"]["stop_reason"] == "tool_use"
+    status, count = post("/v1/messages/count_tokens?beta=true")
+    assert status == 200 and json.loads(count) == {"input_tokens": 128}
+    assert post("/v1/messages/other?beta=true")[0] == 400
 
 
 def timeline():
