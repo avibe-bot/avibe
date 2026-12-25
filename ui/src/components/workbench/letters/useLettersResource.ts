@@ -370,11 +370,12 @@ export function useLettersResource<
           return (value === undefined ? { ok: true } : { ok: true, data: value }) as LettersActionResult<TData, TRefusal>;
         } catch (err) {
           const isApiError = err instanceof LettersApiError;
+          const isServerAnswer = isApiError && !err.noServerAnswer;
           const refusal: TRefusal =
             isApiError ? (err.refusal as TRefusal) : ({ error: 'later' } as TRefusal);
-          // Re-read on refusal codes that stale local state, and on deadline/network failures
-          // where nobody knows whether the server received the action.
-          if (isSameLifecycle(startLifecycle) && (!isApiError || shouldRefetchRef.current?.(refusal))) {
+          // Re-read on refusal codes that stale local state, and on any failure without a server
+          // refusal (timeout, network drop, 502 HTML, bare 503, broken 200).
+          if (isSameLifecycle(startLifecycle) && (!isServerAnswer || shouldRefetchRef.current?.(refusal))) {
             notifyMountedHooks(event);
           }
           return { ok: false, refusal };

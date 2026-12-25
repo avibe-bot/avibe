@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { copyTextToClipboard } from '@/lib/utils';
 
+import { LettersApiError } from './lettersWire';
 import {
   defaultPartnerMailboxClient,
   hasAnyOpenMailbox,
@@ -16,7 +17,7 @@ import { useLettersResource, useMountedRef } from './useLettersResource';
 
 export type MailboxActionResult =
   | { ok: true; entry: PartnerMailboxBot }
-  | { ok: false; refusal: MailboxRefusal };
+  | { ok: false; refusal: MailboxRefusal; timedOut?: boolean };
 
 const COPY_FEEDBACK_MS = 2000;
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
@@ -82,8 +83,21 @@ export function usePartnerMailbox(bot: string) {
     ): Promise<MailboxActionResult> => {
       // One serial queue per partner (`bot:<bot>`) so cross-name mutations such as
       // switching `writes_from` across two names always execute in tap order.
-      const res = await act({ dedupeKey, mark: `bot:${bot}`, serialize: true }, task, mergeBotEntry);
-      return res.ok ? { ok: true, entry: res.data } : res;
+      let noServerAnswer = false;
+      const res = await act(
+        { dedupeKey, mark: `bot:${bot}`, serialize: true },
+        async () => {
+          try {
+            return await task();
+          } catch (err) {
+            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
+            throw err;
+          }
+        },
+        mergeBotEntry,
+      );
+      if (res.ok) return { ok: true, entry: res.data };
+      return noServerAnswer ? { ok: false, refusal: res.refusal, timedOut: true } : res;
     },
     [act, bot],
   );

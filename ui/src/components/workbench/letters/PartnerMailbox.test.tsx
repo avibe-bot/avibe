@@ -1326,4 +1326,134 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     expect(finalNames.find((n) => n.name === 'product')?.writes_from).toBe(true);
     expect(finalNames.find((n) => n.name === 'hiring')?.writes_from).toBe(false);
   });
+
+  it('shows uncertain copy and triggers a re-read on 502 HTML / broken 200 across open, close, delete, and hides writes_from switch until the read answers', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    let getCount = 0;
+    let holdNextGet = false;
+    let enteredHeldGet: (() => void) | null = null;
+    let releaseHeldGet: (() => void) | null = null;
+    let queuedPostResponse: Response | null = null;
+
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && path === '/api/mail/mailboxes') {
+        getCount += 1;
+        if (holdNextGet) {
+          holdNextGet = false;
+          enteredHeldGet?.();
+          await new Promise<void>((resolve) => {
+            releaseHeldGet = resolve;
+          });
+        }
+      }
+      if (method === 'POST' && queuedPostResponse) {
+        const res = queuedPostResponse;
+        queuedPostResponse = null;
+        return res;
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    // 1. writes_from switch hits 502 HTML -> shows 「没有收到回应，不知道有没有生效。」,
+    // triggers a follow-up GET, and MUST NOT draw the switch until that read answers!
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    const detailDlg = await screen.findByRole('dialog');
+    const heldSwitchReadEntered = new Promise<void>((resolve) => {
+      enteredHeldGet = resolve;
+    });
+    holdNextGet = true;
+    queuedPostResponse = new Response('<html>502 Bad Gateway</html>', { status: 502 });
+    const getsBeforeSwitch = getCount;
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+
+    await heldSwitchReadEntered;
+    expect(getCount).toBeGreaterThan(getsBeforeSwitch);
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+
+    // Once the follow-up GET answers, the switch reappears with the server's truthful state and pressing again succeeds.
+    await act(async () => {
+      releaseHeldGet?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const restoredSwitch = await within(detailDlg).findByRole('switch', { name: '写信用这个' });
+    expect(restoredSwitch.getAttribute('aria-checked')).toBe('false');
+
+    // 2. Delete name hits 200 broken body -> shows uncertain copy (NOT 「没有删掉，再试一次。」) and re-reads.
+    const getsBeforeDelete = getCount;
+    queuedPostResponse = new Response('not-json', { status: 200 });
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉这个名字' }));
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉' }));
+    await waitFor(() =>
+      expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeDelete));
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // 3. Close mailbox hits 502 HTML -> shows uncertain copy (NOT 「没有关上，再试一次。」) and re-reads,
+    // and pressing again safely closes the mailbox.
+    const getsBeforeClose = getCount;
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    const closeDlg = await screen.findByRole('dialog');
+    queuedPostResponse = new Response('<html>502 Bad Gateway</html>', { status: 502 });
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await waitFor(() =>
+      expect(within(closeDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeClose));
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // 4. Reopen hits 502 HTML -> shows uncertain copy (NOT 「没有重新开通，再试一次。」) and re-reads.
+    const getsBeforeReopen = getCount;
+    queuedPostResponse = new Response('<html>502 Bad Gateway</html>', { status: 502 });
+    fireEvent.click(await screen.findByRole('button', { name: '重新开通' }));
+    await screen.findByText('没有收到回应，不知道有没有生效。');
+    await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeReopen));
+
+    // 5. Open first mailbox sheet hits 200 broken body -> shows uncertain copy (NOT 「没有开通，再试一次。」) and re-reads.
+    cleanup();
+    const unopenedServer = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: [],
+    });
+    let openGets = 0;
+    let nextOpenPost: Response | null = new Response('not-json', { status: 200 });
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && path === '/api/mail/mailboxes') openGets += 1;
+      if (method === 'POST' && path === '/api/mail/mailboxes/open' && nextOpenPost) {
+        const res = nextOpenPost;
+        nextOpenPost = null;
+        return res;
+      }
+      return (await unopenedServer.handleRequest(path, init))!;
+    });
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const openDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(openDlg).getByLabelText('它的名字'), { target: { value: 'helper' } });
+    const getsBeforeOpen = openGets;
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
+    );
+    await waitFor(() => expect(openGets).toBeGreaterThan(getsBeforeOpen));
+    // Pressing again safely completes opening the mailbox.
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('helper@studio');
+  });
 });

@@ -132,6 +132,8 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     setReopening(false);
     if (result.ok) {
       focusSectionHeading();
+    } else if (result.timedOut) {
+      setReopenError(t('contacts.mailFriends.refusal.timedOut'));
     } else if (result.refusal.error === 'allow') {
       setReopenError(t('letters.mailbox.open.allowKeychain'));
     } else if (result.refusal.error === 'not_paired') {
@@ -154,6 +156,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       if (!mountedRef.current) return;
       setRestoringName(null);
       if (result.ok) focusSectionHeading();
+      else if (result.timedOut) setRestoreError(t('contacts.mailFriends.refusal.timedOut'));
       else setRestoreError(t('letters.mailbox.card.restoreFailed'));
     },
     [focusSectionHeading, mailbox, mountedRef, restoringName, t],
@@ -348,6 +351,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         activeCount={activeNames.length}
         onChangeName={mailbox.changeName}
         onDeleteName={mailbox.closeName}
+        onRefresh={() => void mailbox.refresh()}
         onDeleted={focusSectionHeading}
       />
       <CloseMailboxSheet
