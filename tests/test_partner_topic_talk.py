@@ -804,6 +804,43 @@ async def test_first_input_only_invites_its_partner_to_title_once(talk, partner,
     assert not harness_hints(store.scheduled_delivery_provenance(store.delivery_payload(wakes[-1]))['platform_specific'])
 
 
+@pytest.mark.parametrize('from_phone', [True, False])
+def test_topic_take_back_across_owner_devices(talk, from_phone):
+    """MESSAGE-DELIVERY-022: strict author ids differ between the owner's two authenticated entry points."""
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+
+    engine, phone, _ = talk
+    client = ui_server.app.test_client()
+    base = 'http://127.0.0.1:5123'
+    headers = csrf_headers(client, base_url=base)
+
+    def local(method, route, *, payload=None):
+        return client.request(method, route, json=payload, headers=headers, base_url=base,
+                              environ_base={'REMOTE_ADDR': '127.0.0.1'})
+
+    sender, other = (phone, local) if from_phone else (local, phone)
+    sid = create(phone)
+    row = send(sender, sid)
+    route = f"/api/sessions/{sid}/queue/{row['id']}"
+    with engine.begin() as conn:
+        m = messages.c
+        author = conn.scalar(select(m.author_id).where(m.id == row['id']))
+        assert author == ('remote:owner' if from_phone else 'local')
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id='remote:someone-else'))
+    assert other('DELETE', route).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id=author))
+    resend = 'resend:' + row['id']
+    sent = [send(device, sid, key=resend) for device in (sender, other)]
+    assert sent[0]['id'] == sent[1]['id'] and sent[0]['delivery_id'] == sent[1]['delivery_id']
+    for device in (other, sender):
+        response = device('DELETE', route)
+        assert response.status_code == 200 and response.get_json()['removed']
+    remaining, = phone('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert remaining['id'] == sent[0]['id'] and remaining['metadata']['client_message_id'] == resend
+
+
 def test_topic_take_back_hides_only_own_waiting_row(talk, management_http, monkeypatch):
     """MESSAGE-DELIVERY-022: withdrawal wins before claim; retain the number, not the visible words."""
     from pathlib import Path

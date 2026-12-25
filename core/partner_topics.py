@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 import re
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, or_, select
 
 from core import topics, message_answers
 from core.agent_input import is_voice_input
@@ -65,7 +65,10 @@ def send(engine, sid, context, payload, reader, author, language):
     except (ValueError, TypeError, AttributeError):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
-    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=media,
+    # A resend names one owner action across local and remote pages. Preserve
+    # the actual sender below for attribution and push routing.
+    actor = 'owner' if isinstance(client_id, str) and client_id.startswith('resend:') else reader
+    key = deliveries.composer_delivery_key(sid, actor, client_id, text=text, content=media,
         answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=voice)
     with engine.begin() as conn:
         reserve_write_lock(conn)
@@ -152,7 +155,12 @@ def take_back(conn, sid, mid, context, author):
     m, s = messages.c, agent_sessions.c
     row = conn.execute(select(m.type, m.native_message_id, m.metadata_json, s.status).join_from(
         messages, agent_sessions, s.id == m.session_id).where(
-        m.id == mid, m.session_id == sid, m.author == 'user', m.author_id == author,
+        m.id == mid, m.session_id == sid, m.author == 'user',
+        # Only the owner can post. Local and the verified remote author are
+        # the two names for that owner; never match a different remote account.
+        or_(m.author_id.in_((author, 'local')),
+            (m.author_id.like('remote:%') & (m.author_id == func.json_extract(m.metadata_json, '$._web_push_user_key')))
+            if author == 'local' else False),
         m.platform == 'avibe', s.visibility == 'topic')).first()
     if not row:
         raise topic_list.ListError(404, 'not_found')
