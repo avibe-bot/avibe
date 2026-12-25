@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 import unicodedata
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 # Released wire titles must remain recognizable even if translations change.
@@ -81,6 +81,23 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
+#: Turn-start unread kept-message count line (``SEND/words2.md``, THE COUNT).
+UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
+
+
+def unread_count_line(unread_senders: Sequence[tuple[str, int]]) -> str | None:
+    """Format the Turn-start unread-count line, or ``None`` when no positive counts exist."""
+    parts: list[str] = []
+    total = 0
+    for sender, count in unread_senders:
+        if type(count) is not int or count <= 0:
+            continue
+        label = _token(sender) if isinstance(sender, str) and sender.strip() else "(the CLI)"
+        parts.append(f"{label} {count}")
+        total += count
+    if not parts:
+        return None
+    return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
 
 
 def mail_notice_text(count: int) -> str:
@@ -438,6 +455,8 @@ class AgentInputMetadata:
     stop_fact: str | None = None
     #: Execution-only ``<message id>@<revision>`` offer for eligible Harness batches; never from sender metadata.
     room_ref: str | None = None
+    #: Unread kept-message counts ``(sender, count)`` attached only to new Turn starts (never steers).
+    unread_senders: tuple[tuple[str, int], ...] = ()
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
@@ -473,4 +492,6 @@ class AgentInputMetadata:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:
             lines.append(f"[Source: {self.source}]")
+        if self.unread_senders and (unread_line := unread_count_line(self.unread_senders)):
+            lines.append(unread_line)
         return "\n".join([*lines, text]) if lines else text
