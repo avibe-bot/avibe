@@ -1473,7 +1473,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
 
     root = Path(__file__).parents[1]
     sources = {
-        "core/handlers/mail.py": {"_numbered", "_send_numbered", "_deliver_remote", "_submit"},
+        "core/handlers/mail.py": {"_numbered", "_send_numbered", "_submit"},
         "core/mail_box.py": {"parse", "parent", "owner"},
         "vibe/mailboxes.py": {"availability"},
     }

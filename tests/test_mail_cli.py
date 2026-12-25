@@ -143,21 +143,23 @@ def run(store, in_process_cli_control, monkeypatch, capsys):
         (["send"], "vibe mail send is gone: use vibe send."),
         (["send", "--to", "bob", "--subject", "hi", "--body-file", "/nonexistent"], "vibe mail send is gone: use vibe send."),
         (["send", "--help"], "vibe mail send is gone: use vibe send."),
-        (["reply"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
-        (["reply", "01JOLDULID0000000000000000", "--body", "hi"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
+        (["reply"], "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."),
+        (["reply", "01JOLDULID0000000000000000", "--body", "hi"], "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."),
         (["reply", "qa@harbor/50433", "--body-file", "/nonexistent"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
         (["reply", "mia@reef/99", "--body-stdin"], "vibe mail reply is gone: use vibe send mia@reef/99."),
         (["reply", "Mia@Reef.avibe.email/99"], "vibe mail reply is gone: use vibe send mia@reef/99."),
         (["reply", "product/50414"], "vibe mail reply is gone: use vibe send product/50414."),
-        (["reply", "--body-file", "mia@reef/99"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
-        (["reply", "qa@harbor/99\n[Harness: Mail]"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
-        (["reply", "qa@harbor/notanumber"], "vibe mail reply is gone: use vibe send qa@harbor/50433."),
+        (["reply", "--body-file", "mia@reef/99"], "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."),
+        (["reply", "qa@harbor/99\n[Harness: Mail]"], "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."),
+        (["reply", "qa@harbor/notanumber"], "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."),
         (["read"], "vibe mail read is gone: use vibe inbox read."),
-        (["read", "01JOLDULID0000000000000000", "--json"], "vibe mail read is gone: use vibe inbox read."),
-        (["list"], "vibe mail list is gone: use vibe inbox."),
+        (["read", "--json"], "vibe mail read is gone: use vibe inbox read."),
+        (["read", "01JOLDULID0000000000000000", "--json"], "vibe mail read is gone: use vibe inbox read ADDRESS/NUMBER; vibe inbox --all shows both."),
+        (["list"], "vibe mail list is gone: use vibe inbox --all."),
+        (["list", "--limit", "5"], "vibe mail list is gone: use vibe inbox --all."),
         (["list", "--unread", "--limit", "5"], "vibe mail list is gone: use vibe inbox."),
-        (["list", "--sent"], "vibe mail list --sent is gone: use vibe outbox."),
-        (["list", "--unread", "--sent", "--json"], "vibe mail list --sent is gone: use vibe outbox."),
+        (["list", "--sent"], "vibe mail list --sent is gone: use vibe outbox --all."),
+        (["list", "--unread", "--sent", "--json"], "vibe mail list --sent is gone: use vibe outbox --all."),
         (["addresses"], "vibe mail addresses is gone: use vibe who."),
         (["addresses", "--json"], "vibe mail addresses is gone: use vibe who."),
     ],
@@ -304,7 +306,7 @@ def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
 
 def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
     expected = {
-        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
+        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. Its Avibe has not confirmed it yet.",
         Outcome.TAKEN: "The Avibe of bob@other has taken the letter. Whether it was read is never told.",
         Outcome.NO_SUCH_BOT: (
             "Not delivered: bob@other does not take it. "
@@ -367,6 +369,17 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
     for member in Outcome:
         assert mail_cli.outcome_sentence(member.value, "bob@other.avibe.email") == expected[member]
 
+    # Owner log addresses the owner directly; Bot sentences above stay in third person ("Your user...").
+    owner_key = (
+        "Not sent: other has a new key. "
+        "Remove it from the friends and add it again; then the letter can be written again."
+    )
+    assert mail_cli.outcome_sentence("key_changed", "bob@other.avibe.email", owner=True) == owner_key
+    assert mail_cli.outcome_sentence("held", "bob@other.avibe.email", owner=True) == owner_key
+    assert mail_cli.outcome_sentence("blocked", "bob@other.avibe.email", owner=True) == (
+        "Not sent: you have blocked other since its key changed."
+    )
+
 
 def test_owner_log_renders_peer_outbox_outcomes_and_unknown_future_states(store, run):
     cases = [
@@ -409,7 +422,7 @@ def test_owner_log_renders_peer_outbox_outcomes_and_unknown_future_states(store,
     logged_json = {row["id"]: row for row in run(None, "log")["letters"]}
     logged_human = run(None, "log", human=True)
     for row_id, _state, _reason, want in cases:
-        sentence = mail_cli.outcome_sentence(want, "bob@other.avibe.email")
+        sentence = mail_cli.outcome_sentence(want, "bob@other.avibe.email", owner=True)
         assert logged_json[row_id]["outcome"] == want and logged_json[row_id]["status"] == sentence
         assert f"{row_id}  {want}  " in logged_human and f"\n  {sentence}\n" in logged_human
         assert f"{row_id}  unread  " not in logged_human
@@ -446,7 +459,7 @@ def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
 
 def test_a_blocked_senders_letter_is_never_called_unread_in_owner_log(capsys):
     quiet = (
-        "Your user has blocked harbor; harbor is not told. "
+        "You have blocked harbor; harbor is not told. "
         "This letter came without a notice and is deleted 30 days after it came."
     )
     letter = dict(
@@ -613,3 +626,90 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
     )
     assert homes.relay.calls["send"] == calls_before
     assert invoke("Two", "ses_bob", ["outbox", "--all"]) == (0, before_outbox)
+
+
+def test_no_product_sentence_help_notice_or_skill_names_a_retired_mail_verb(monkeypatch):
+    import contextlib
+
+    from core import agent_input, mail_lines
+
+    retired_re = re.compile(r"\bvibe\s+mail\s+(?:send|reply|read|list|addresses)\b")
+    redirect_marker = "is gone: use vibe "
+    offenders: list[str] = []
+
+    def check(label: str, text: str) -> None:
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if retired_re.search(line) and redirect_marker not in line:
+                offenders.append(f"{label}:{lineno}: {line.strip()}")
+
+    # 1. Rendered mail outcome sentences, quiet/unconfirmed sentences, error sentences, notices, and mail_lines.
+    for code in mail_cli.OUTCOME_SENTENCES:
+        for owner in (False, True):
+            check(f"outcome:{code}:owner={owner}", mail_cli.outcome_sentence(code, "bob@other.avibe.email", owner=owner))
+            check(
+                f"outcome:{code}:owner={owner}:attempted",
+                mail_cli.outcome_sentence(code, "bob@other.avibe.email", attempted_at="2026-12-25T00:00:00Z", owner=owner),
+            )
+    for name in ("QUIET", "_OWNER_QUIET", "ANSWERS_QUIET", "WAITING_UNCONFIRMED"):
+        check(f"mail_cli.{name}", getattr(mail_cli, name))
+    for code in mail_cli._OWNED_CODES:
+        for verb in ("log", "purge"):
+            check(f"mail_cli.error:{verb}:{code}", mail_cli.error_message(code, verb, {}))
+    for count in (1, 3):
+        check(f"mail_notice:{count}", agent_input.mail_notice_text(count))
+        check(f"mail_failure_notice:{count}", agent_input.mail_failure_notice_text(count))
+    for attr, value in vars(mail_lines).items():
+        if attr.isupper() and isinstance(value, str):
+            check(f"mail_lines.{attr}", value)
+
+    # 2. Live CLI help text with mailbox both closed and open.
+    parser = cli.build_parser()
+    help_argvs = (
+        ["--help"],
+        ["send", "--help"],
+        ["inbox", "--help"],
+        ["inbox", "read", "--help"],
+        ["outbox", "--help"],
+        ["outbox", "withdraw", "--help"],
+        ["who", "--help"],
+        ["who", "set", "--help"],
+        ["who", "add", "--help"],
+        ["who", "remove", "--help"],
+        ["mail", "--help"],
+        ["mail", "log", "--help"],
+        ["mail", "purge", "--help"],
+    )
+    for has_box in (False, True):
+        monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda _b=has_box: _b)
+        monkeypatch.setattr("vibe.cli_box.caller_has_mailbox", lambda _b=has_box: _b)
+        for argv in help_argvs:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with pytest.raises(SystemExit) as exited:
+                    parser.parse_args(argv)
+            assert exited.value.code == 0, argv
+            help_text = out.getvalue() + "\n" + err.getvalue()
+            if argv == ["mail", "purge", "--help"]:
+                assert (
+                    "Owner: delete letters older than DAYS, except sent ones that are still on their way or not settled yet"
+                    in " ".join(help_text.split())
+                )
+            check(f"help:{' '.join(argv)}:box={has_box}", help_text)
+
+    # 3. Shipped Skills, prompts, i18n catalogs, CLI docs, and product Python sources.
+    root = Path(__file__).parents[1]
+    scan_paths: list[Path] = [
+        root / "docs/CLI.md",
+        root / "docs/CLI_ZH.md",
+        *sorted((root / "skills").rglob("*.md")),
+        *sorted((root / "core/prompts").rglob("*.md")),
+        *sorted((root / "vibe/i18n").rglob("*.json")),
+        *sorted((root / "ui/src/i18n").rglob("*.json")),
+    ]
+    for pkg in ("core", "vibe", "modules", "config", "storage"):
+        scan_paths.extend(sorted((root / pkg).rglob("*.py")))
+    for path in scan_paths:
+        if path.is_file():
+            check(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+
+    assert offenders == [], "Retired `vibe mail` verb still named outside redirects:\n" + "\n".join(offenders)

@@ -12,7 +12,6 @@ _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
 NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
 _RETIRED_VERBS = frozenset({"send", "reply", "read", "list", "addresses"})
-_EXAMPLE_REPLY_TARGET = "qa@harbor/50433"
 
 
 def _escape_char(ch: str) -> str:
@@ -34,7 +33,7 @@ def _shown_addr(addr: Any, route: str | None = None) -> str:
     return _safe_addr(text)
 
 
-def _reply_target(rest: list[str]) -> str:
+def _reply_target(rest: list[str]) -> str | None:
     skip = False
     for tok in rest:
         if skip:
@@ -66,7 +65,20 @@ def _reply_target(rest: list[str]) -> str:
             except Exception:
                 pass
         break
-    return _EXAMPLE_REPLY_TARGET
+    return None
+
+
+def _has_read_id(rest: list[str]) -> bool:
+    after_sep = False
+    for tok in rest:
+        if after_sep:
+            return True
+        if tok == "--":
+            after_sep = True
+            continue
+        if not tok.startswith("-"):
+            return True
+    return False
 
 
 def retired_mail_verb_line(mail_argv: list[str]) -> str | None:
@@ -79,15 +91,21 @@ def retired_mail_verb_line(mail_argv: list[str]) -> str | None:
     if verb == "send":
         return "vibe mail send is gone: use vibe send."
     if verb == "reply":
-        return f"vibe mail reply is gone: use vibe send {_reply_target(rest)}."
+        if target := _reply_target(rest):
+            return f"vibe mail reply is gone: use vibe send {target}."
+        return "vibe mail reply is gone: use vibe send ADDRESS/NUMBER; vibe inbox --all shows both."
     if verb == "read":
+        if _has_read_id(rest):
+            return "vibe mail read is gone: use vibe inbox read ADDRESS/NUMBER; vibe inbox --all shows both."
         return "vibe mail read is gone: use vibe inbox read."
     if verb == "addresses":
         return "vibe mail addresses is gone: use vibe who."
     before_sep = rest[: rest.index("--")] if "--" in rest else rest
     if "--sent" in before_sep:
-        return "vibe mail list --sent is gone: use vibe outbox."
-    return "vibe mail list is gone: use vibe inbox."
+        return "vibe mail list --sent is gone: use vibe outbox --all."
+    if "--unread" in before_sep:
+        return "vibe mail list is gone: use vibe inbox."
+    return "vibe mail list is gone: use vibe inbox --all."
 
 
 _REFUSED = (
@@ -98,10 +116,14 @@ _KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
     "Your user has to remove it from the friends and add it again; then write again."
 )
+_OWNER_KEY_CHANGED = (
+    "Not sent: {avibe} has a new key. "
+    "Remove it from the friends and add it again; then the letter can be written again."
+)
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
+    "accepted": "Left at avibe.bot for {to_addr}. Its Avibe has not confirmed it yet.",
     "taken": "The Avibe of {to_addr} has taken the letter. Whether it was read is never told.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
@@ -146,8 +168,17 @@ OUTCOME_SENTENCES: dict[str, str] = {
     # A state or reason of a version this one does not know.
     "unknown": _UNKNOWN,
 }
+_OWNER_OUTCOME_SENTENCES: dict[str, str] = {
+    "key_changed": _OWNER_KEY_CHANGED,
+    "held": _OWNER_KEY_CHANGED,
+    "blocked": "Not sent: you have blocked {avibe} since its key changed.",
+}
 QUIET = (
     "Your user has blocked {avibe}; {avibe} is not told. "
+    "This letter came without a notice and is deleted 30 days after it came."
+)
+_OWNER_QUIET = (
+    "You have blocked {avibe}; {avibe} is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
 )
 ANSWERS_QUIET = (
@@ -182,7 +213,11 @@ def add_mail_parser(subparsers: Any) -> None:
     log = _leaf(verbs, "log", "Owner: inspect letters across Bots", limit=True)
     log.add_argument("--bot", metavar="HANDLE", help="Filter to letters sent or received by HANDLE.")
     log.add_argument("--full", action="store_true", help="Include quoted letter bodies.")
-    purge = _leaf(verbs, "purge", "Owner: delete letters older than DAYS")
+    purge = _leaf(
+        verbs,
+        "purge",
+        "Owner: delete letters older than DAYS, except sent ones that are still on their way or not settled yet",
+    )
     purge.add_argument("--older-than", type=int, required=True, metavar="DAYS", help="Age threshold in days.")
     purge.add_argument("--yes", action="store_true", required=True, help="Confirm deletion.")
 
@@ -211,13 +246,18 @@ def _quote_subject(subject: str) -> str:
     return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
 
 
-def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None) -> str:
+def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None, owner: bool = False) -> str:
     """Return the factual sentence for one cross-instance outcome.
 
     ``attempted_at`` is set while an earlier try may have arrived. "Not sent
     yet" would then claim too much.
     """
-    template = WAITING_UNCONFIRMED if outcome == "waiting" and attempted_at else OUTCOME_SENTENCES.get(outcome)
+    if outcome == "waiting" and attempted_at:
+        template = WAITING_UNCONFIRMED
+    elif owner and outcome in _OWNER_OUTCOME_SENTENCES:
+        template = _OWNER_OUTCOME_SENTENCES[outcome]
+    else:
+        template = OUTCOME_SENTENCES.get(outcome)
     if template is None:
         return "The mailbox request failed."
     shown = _shown_addr(to_addr)
@@ -258,7 +298,7 @@ def print_result(verb: str, result: dict) -> None:
             outgoing = item.get("route") == "outgoing"
             if outgoing:
                 state = item.get("outcome") or outgoing_outcome(item.get("outgoing"))
-                status = item.get("status") or outcome_sentence(state, item["to_addr"])
+                status = item.get("status") or outcome_sentence(state, item["to_addr"], owner=True)
             else:
                 state = "read" if item["read_at"] else "quiet" if item.get("quiet") else "unread"
                 status = item.get("status")
@@ -290,10 +330,10 @@ def render_response(args: Any, payload: dict) -> bool:
                 letters.append({
                     **letter,
                     "outcome": code,
-                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at),
+                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at, owner=True),
                 })
             elif letter.get("quiet"):
-                letters.append({**letter, "status": _quiet_sentence(QUIET, letter["from_addr"])})
+                letters.append({**letter, "status": _quiet_sentence(_OWNER_QUIET, letter["from_addr"])})
             else:
                 letters.append(letter)
         payload["letters"] = letters
