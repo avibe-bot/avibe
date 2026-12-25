@@ -7021,7 +7021,7 @@ class SessionTurnManager:
                         else "unknown"
                     ),
                     "control_receipt_json": json.dumps(
-                        {**({} if definitive else delivery_store.person_stop_origin(durable_turn)),
+                        {**({} if definitive and not terminal_proven else delivery_store.person_stop_origin(durable_turn)),
                          "reason": reason or "stop_error"}, sort_keys=True
                     ),
                     **(
@@ -7073,6 +7073,11 @@ class SessionTurnManager:
                     "turn.end",
                     _turn_event_payload(session_id, logical_turn_id),
                 )
+            # The old runner defers resume on adapter_not_active. A FIFO
+            # claim has no replacement link; launch only the transaction's winner.
+            claimed = terminal.get("successor_turn_id")
+            if claimed and claimed != successor_turn_id:
+                await self._start_persisted_turn(str(claimed))
             successor_turn_id = await self._resume_linked_control_successor(
                 session_id,
                 str(logical_turn_id),
