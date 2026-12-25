@@ -75,6 +75,13 @@ def room_of(delivery) -> str:
     return delivery.get("room_id") or delivery["session_id"]
 
 
+def topic_of(conn: Connection, delivery) -> str | None:
+    """The topic of an input, also of one accepted before Deliveries named it: its shown row knows."""
+    if delivery.get("room_id") or not delivery["id"].startswith(TOPIC_INPUT):
+        return delivery.get("room_id")
+    return conn.exec_driver_sql("SELECT session_id FROM messages WHERE id = ?", (shown_id(delivery["id"]),)).scalar()
+
+
 def shown_id(message_id: str) -> str:
     return message_id.removeprefix(TOPIC_INPUT)
 

@@ -10,10 +10,10 @@ from sqlalchemy import select
 from core.handlers.message_handler import MessageHandler
 from core.session_turns import SessionTurnManager
 from core.workbench_media import resolve_attachment_specs, rewrite_agent_media
-from storage import media_service, topic_list_setting
+from storage import media_service, message_deliveries as store, topic_list_setting
 from storage.models import media_objects
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _Harness, _context, accept, create, end, history, management_http, partner, published, send, start, talk,
+    local_owner, _Harness, _context, accept, create, end, history, management_http, partner, published, send, start, talk,
 )
 from tests.test_workbench_media import _png_bytes
 from tests.two_rooms import begin, step
@@ -72,7 +72,9 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     with engine.begin() as conn:
         link = f'[download]({path.as_uri()})'
         assert rewrite_agent_media(conn, scope_id=None, session_id=a, text=link) == f"[download]({doc['url']})"
-    tid = start(engine, wakes[:1])
+    with engine.connect() as conn:
+        asked = store.get_delivery(conn, wakes[0]['id'])  # The repeated send left its mark on it.
+    tid = start(engine, [asked])
     with engine.begin() as conn:
         assert accept(conn, tid)
     h = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
@@ -195,7 +197,8 @@ async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, manage
 
 @pytest.mark.asyncio
 async def test_voice_metadata_reaches_topic_and_partner_not_just_display(talk, monkeypatch):
-    engine, owner, wakes = talk
+    engine, _, wakes = talk
+    owner = local_owner()
     sid = create(owner, 'main')
     doc = upload(owner, sid)
     row = post(owner, sid, [doc], text='dictated', voice=True).get_json()

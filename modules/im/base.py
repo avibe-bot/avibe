@@ -68,7 +68,6 @@ class MessageContext:
     # Never put it in platform_specific (which can be persisted or replayed).
     on_inbound_result: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
     inbound_retry_available: bool = field(default=False, repr=False, compare=False)
-    # Computed from the durable dispatch batch, never from sender metadata.
 
     def resolve_inbound(self, *, received: bool) -> None:
         callback, self.on_inbound_result = self.on_inbound_result, None

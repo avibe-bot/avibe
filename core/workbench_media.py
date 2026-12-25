@@ -489,7 +489,7 @@ def upload_cards(conn, sid, attachments):
             for row in _attachment_rows(conn, {sid}, attachments) if row['source'] == 'user_upload']
 
 
-def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) -> list[dict]:
+def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments, topic: str | None = None) -> list[dict]:
     """Resolve UI-sent attachment refs (media tokens) to agent-turn file specs.
 
     The browser only ever holds opaque tokens (never local paths); this maps each
@@ -498,16 +498,28 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
     the send path (→ dispatch payload) and the queue-flush path (→ rebuilt turn)
     so both carry the same uploaded files into the agent turn.
     """
-    return _resolve_attachment_specs(conn, {session_id}, attachments)
+    return [
+        {
+            "name": row.get("file_name"),
+            "token": row["token"],
+            # What the partner makes of a private file stays with the topic it was given in.
+            **({"topic_id": topic} if topic else {}),
+            "mimetype": row.get("content_type"),
+            "path": row.get("local_path"),
+            "size": row.get("size_bytes"),
+        }
+        for row in _attachment_rows(conn, {session_id}, attachments)
+    ]
 
 
 def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> list[dict]:
     """The executor reads the files; only their originating history owns them."""
     if not attachments:
         return []
-    from storage.rooms import room_of
+    from storage.rooms import topic_of
 
-    return resolve_attachment_specs(conn, session_id=room_of(delivery), attachments=attachments)
+    topic = topic_of(conn, delivery)
+    return resolve_attachment_specs(conn, session_id=topic or delivery["session_id"], attachments=attachments, topic=topic)
 
 
 def _attachment_rows(conn, owners, attachments):
@@ -521,22 +533,6 @@ def _attachment_rows(conn, owners, attachments):
         if not row or row.get("session_id") not in owners or row.get("revoked_at"):
             continue
         yield row
-
-
-def _resolve_attachment_specs(conn, owners, attachments, *, topic=False):
-    specs = []
-    for row in _attachment_rows(conn, owners, attachments):
-        specs.append(
-            {
-                "name": row.get("file_name"),
-                "token": row["token"],
-                **({"topic_id": row["session_id"]} if topic else {}),
-                "mimetype": row.get("content_type"),
-                "path": row.get("local_path"),
-                "size": row.get("size_bytes"),
-            }
-        )
-    return specs
 
 
 def file_attachments_from_specs(specs) -> list | None:
