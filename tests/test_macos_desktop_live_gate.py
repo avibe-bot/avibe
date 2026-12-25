@@ -153,6 +153,44 @@ def test_ipc_setup_distinguishes_no_response_from_malformed_success(status, reas
     assert exc.value.detail == {"method": "GET", "path": "/api/models/sources", "status": status, "reason": reason}
 
 
+def test_ipc_setup_launches_with_writable_workbench_defaults(tmp_path, monkeypatch):
+    import runpy
+    from config.v2_config import AGENT_CREDENTIAL_SECTIONS, V2Config, config_recovery_refusal
+
+    class BeforeLaunch(Exception):
+        pass
+
+    # Use the checkout as the installed package, without pip, a listener or an App.
+    def run_seed(row, interpreter, flags, script, port):
+        assert interpreter == tmp_path / "h/ipc-row/old/bin/python" and flags == "-IB"
+        with monkeypatch.context() as patch:
+            patch.setenv("AVIBE_HOME", row.env["AVIBE_HOME"])
+            patch.setenv("HOME", row.env["HOME"])
+            patch.setattr(sys, "argv", [str(script), port])
+            patch.chdir(row.root)
+            runpy.run_path(str(script), run_name="__main__")
+
+    monkeypatch.setenv("MACOS_GATE_IPC_CONTINUITY", "true")
+    with (
+        mock.patch.object(gate.intel_smoke, "occupied", return_value=False),
+        mock.patch.object(gate, "_extract_signed_app", return_value={"app": tmp_path, "manifest": {}}),
+        mock.patch.object(gate.base, "verified_wheel"),
+        mock.patch.object(gate.witness.Row, "install", lambda row, wheel: row.root.mkdir()),
+        mock.patch.object(gate.witness.Row, "command", run_seed),
+        mock.patch.object(gate, "_launch_and_hydrate", side_effect=BeforeLaunch),
+        mock.patch.object(gate, "_cleanup_case"),
+        pytest.raises(BeforeLaunch),
+    ):
+        gate.run_self_update("gh-v3.2.15rc22", "gh-v3.2.15rc24", tmp_path, tmp_path, token=None)
+
+    config = V2Config.load(tmp_path / "h/.avibe/config/config.json")
+    assert config_recovery_refusal(config, *AGENT_CREDENTIAL_SECTIONS) is None
+    assert not config.load_warnings and config.setup_completed
+    assert config.model_hub.enabled and not config.model_hub.sources
+    assert not config.platforms.enabled and config.platforms.primary == "avibe"
+    assert (config.ui.setup_host, config.ui.setup_port) == ("127.0.0.1", gate.PORT)
+
+
 def test_ipc_setup_waits_for_both_startup_dependencies_before_configuring_the_source():
     helper = {"id": "avault", "installed": True, "status": "ready"}
     engine = {"id": "model-hub-engine", "installed": True, "status": "ready"}
