@@ -47,6 +47,10 @@ const current = (): LabelsByBackend => (labelsByBackend ??= readStored());
 export function rememberModelLabels(backend: string, labels: Record<string, string>): void {
   if (!backend) return;
   readThisLoad.add(backend);
+  // The same answer again wakes nobody: a reader that asks on every draw would ask without end.
+  const held = current()[backend];
+  const ids = Object.keys(labels);
+  if (held && ids.length === Object.keys(held).length && ids.every((id) => labelOf(backend, id) === labels[id])) return;
   const next = Object.assign(Object.create(null), current()) as LabelsByBackend;
   next[backend] = Object.assign(Object.create(null), labels);
   labelsByBackend = next;

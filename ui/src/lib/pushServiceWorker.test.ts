@@ -88,11 +88,11 @@ describe('push service worker notification launches', () => {
     ]);
   });
 
-  it('posts to a reused window without WindowClient.navigate support', async () => {
+  it.each(['/inbox', '/contacts', '/contacts/main', '/balance/bal_1'])('posts to a window open on %s without WindowClient.navigate support', async (open) => {
     const source = await readFile(new URL('../../public/push-sw.js', import.meta.url), 'utf8');
     const handlers = new Map<string, (event: unknown) => void>();
     const client = {
-      url: 'https://avibe.local/inbox',
+      url: `https://avibe.local${open}`,
       focus: vi.fn(async () => client),
       navigate: vi.fn(async () => null),
       postMessage: vi.fn(),

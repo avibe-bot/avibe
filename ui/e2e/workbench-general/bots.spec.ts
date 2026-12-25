@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '../support/browserTest';
 
 import { DESKTOP, NARROW, open, serveProduct, type Lang } from './support';
+import { CONTRACT_VERSION } from '../../src/components/settings/models/types';
 
 // The Bots surfaces (docs/plans/bots.md D3, D5) against a hermetic fixture: the
 // strip in the Inbox's old place with the Inbox as the brand row's icon, the
@@ -985,7 +986,7 @@ for (const theme of ['light'] as const) {
     const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM]);
     // An instance with nothing in the Model Hub yet, in the shapes the server gives.
     await page.route('**/api/models/sources', (route) => route.fulfill({ json: { ok: true, sources: [] } }));
-    await page.route('**/api/models/bots', (route) => route.fulfill({ json: { ok: true, contract_version: 1, bots: [] } }));
+    await page.route('**/api/models/bots', (route) => route.fulfill({ json: { ok: true, contract_version: CONTRACT_VERSION, bots: [] } }));
     await page.route('**/api/models/quota', (route) => route.fulfill({ json: { ok: true, quota: { refresh_interval_seconds: 300, sources: [] } } }));
     await page.route('**/api/models/balance', (route) => route.fulfill({ json: { ok: true, balance: { refresh_interval_seconds: 300, accounts: [], unsupported: [], pending: [] } } }));
     for (const agent of AGENTS) {

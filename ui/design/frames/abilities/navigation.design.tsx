@@ -4,10 +4,6 @@
 // and viewer capability filtering.
 import { CapabilityTabs } from '@/components/workbench/CapabilityTabs';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
-import {
-  InstanceAuthorizationContext,
-  type InstanceAuthorizationValue,
-} from '@/context/InstanceAuthorizationContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { frames } from '../../frame';
@@ -17,15 +13,10 @@ import { workbenchFixtures } from '../workbench/fixtures';
 
 const baseFixtures = workbenchFixtures({}, { projects: demoProjects, bots: [mainBot] });
 
-const viewerAuth: InstanceAuthorizationValue = {
-  remote: true,
-  instanceKind: null,
-  instanceRole: 'viewer',
-  capabilities: {
-    ...DENIED_INSTANCE_CAPABILITIES,
-    can_read_instance: true,
-    can_use_show_pages: true,
-  },
+const viewerFixtures = {
+  ...baseFixtures,
+  instanceRole: 'viewer' as const,
+  capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true, can_use_show_pages: true },
 };
 
 const renderSidebar = () => (
@@ -34,26 +25,10 @@ const renderSidebar = () => (
   </SidebarColumn>
 );
 
-const renderViewerSidebar = () => (
-  <InstanceAuthorizationContext.Provider value={viewerAuth}>
-    <SidebarColumn>
-      <WorkbenchSidebar />
-    </SidebarColumn>
-  </InstanceAuthorizationContext.Provider>
-);
-
 const renderPhoneStrip = () => (
   <div className="min-h-full bg-background px-4 py-4">
     <CapabilityTabs />
   </div>
-);
-
-const renderViewerPhoneStrip = () => (
-  <InstanceAuthorizationContext.Provider value={viewerAuth}>
-    <div className="min-h-full bg-background px-4 py-4">
-      <CapabilityTabs />
-    </div>
-  </InstanceAuthorizationContext.Provider>
 );
 
 const designFrames = frames([
@@ -104,8 +79,8 @@ const designFrames = frames([
     height: 640,
     status: 'shipped',
     route: '/contacts',
-    fixtures: baseFixtures,
-    render: renderViewerSidebar,
+    fixtures: viewerFixtures,
+    render: renderSidebar,
   },
   {
     name: 'phone-strip-intelligence',
@@ -144,8 +119,8 @@ const designFrames = frames([
     height: 88,
     status: 'shipped',
     route: '/contacts',
-    fixtures: baseFixtures,
-    render: renderViewerPhoneStrip,
+    fixtures: viewerFixtures,
+    render: renderPhoneStrip,
   },
 ]);
 
