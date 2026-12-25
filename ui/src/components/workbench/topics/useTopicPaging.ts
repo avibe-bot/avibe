@@ -15,16 +15,19 @@ const ROOT_FIRST = 5;
 
 /**
  * 「加载更多」 at the end of a place, as the list of Projects has always had it: a tap brings the next
- * eight in place, the list stays where it is, and a Project folded and opened again starts anew.
+ * eight in place and the list stays where it is.
  */
 export function useTopicPaging(
   topicList: TopicList,
   hold: TopicListHoldController,
   initial: MobileProjectsVisibleCounts = {},
+  /** The chat he has open: never below the end of its place, once its row is here. */
+  openTopicId: string | null = null,
 ) {
   const [counts, setCounts] = useState(initial);
-  // What a tap still waits for. A place painted from the last visit is read anew first, which brings no
-  // further rows, so the next page is asked for once more; after a failed read it is his tap again.
+  // What a tap still waits for. A place painted from the last visit, or just being read, is read from its
+  // beginning first, which brings no further rows: then its next page is asked for once more. After a
+  // failed read it is his tap again.
   const wanted = useRef(new Map<string, { place: TopicPlace; count: number; again: boolean }>());
 
   const limitOf = useCallback(
@@ -39,14 +42,18 @@ export function useTopicPaging(
     setCounts((current) => ({ ...current, [keyOf(place)]: count }));
     hold.commitLoadMore(place);
     if (loaded >= count || !group.hasMore) return;
-    wanted.current.set(keyOf(place), { place, count, again: true });
+    wanted.current.set(keyOf(place), { place, count, again: group.loading });
     topicList.loadMore(place);
   }, [hold, limitOf, topicList]);
 
   useEffect(() => {
     for (const [key, want] of wanted.current) {
       const group = topicList.group(want.place);
-      if (group.loading || group.loadingMore) continue;
+      if (group.loadingMore) continue;
+      if (group.loading) {
+        if (!want.again) wanted.current.set(key, { ...want, again: true });
+        continue;
+      }
       if (want.again && group.hasMore && !group.error && (group.rows?.length ?? 0) < want.count) {
         wanted.current.set(key, { ...want, again: false });
         topicList.loadMore(want.place);
@@ -56,6 +63,7 @@ export function useTopicPaging(
     }
   });
 
+  /** Folded: opened again, the place starts with its first rows. */
   const forget = useCallback((projectId: string) => {
     wanted.current.delete(projectId);
     setCounts((current) => clearProjectVisibleCount(current, projectId));
@@ -65,7 +73,8 @@ export function useTopicPaging(
   const slice = (place: TopicPlace, open = true) => {
     const group = topicList.group(place);
     const rows = open ? group.rows : [];
-    const limit = limitOf(place);
+    const openAt = openTopicId && rows ? rows.findIndex((row) => row.id === openTopicId) : -1;
+    const limit = Math.max(limitOf(place), openAt + 1);
     return {
       rows,
       limit,
