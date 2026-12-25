@@ -4002,6 +4002,8 @@ async def test_stop_without_runtime_waits_for_send_now_but_not_new_input(manager
         assert item["id"] == first.delivery_id and item["requires_explicit_retry"]
         assert item["retry_reason"] == "stopped_before_start"
         assert delivery_store.claimable_fifo_head(conn, sid) is None
+        # The queue owns an unwritten Stop; no input or turn_stopped row in chat.
+        assert not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid))
     assert not restarted.has_close_after_successor(sid, first.turn_id)
     fresh = await restarted.deliver(DeliveryRequest(sid, priority, "new input"), context=_context(sid))
     assert fresh.state == "claimed" and starts[-1] == (fresh.turn_id, "new input")
@@ -4034,6 +4036,15 @@ async def test_send_now_releases_a_stop_even_when_the_attempt_does_not_write(man
         await restarted.recover_durable_delivery_state(sid)
     assert [text for _, text in starts] == ["first", "second" if busy else "first", "first"]
     assert _row(engine, first.delivery_id)["turn_id"] == starts[-1][0]
+
+    # A second Stop applies to the new attempt, not the earlier Send Now.
+    owner = manager if busy else restarted
+    owner._active_identity = lambda *_: None
+    assert (await owner.cancel(sid, person_stop=True))["ok"]
+    with engine.connect() as conn:
+        [held] = delivery_store.list_queued(conn, sid, include_steering=True)
+        assert held["id"] == first.delivery_id and held["retry_reason"] == "stopped_before_start"
+        assert delivery_store.claimable_fifo_head(conn, sid) is None
 
 
 @pytest.mark.anyio
@@ -4223,6 +4234,8 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert settle_calls == ([(["run-stop-prewrite"], SETTLED_BY_STOPPED)] if source == "harness" else [])
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
+        if source == "user" and person_stop:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.session_id == "ses_fsm"))
     assert turn is not None
     assert turn["state"] == "terminal"
     assert turn["terminal_outcome"] == "not_written"
