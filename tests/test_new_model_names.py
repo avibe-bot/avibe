@@ -34,6 +34,7 @@ from tests.test_model_hub_api import FakeAdapter as OAuthAdapter
 from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _source
 from tests.test_session_model_cli import _row, _run, _seed, _setup
 from vibe import api, cli
+from vibe.models_dev_catalog import models_dev_metadata_matches
 
 VENDORS = {"claude": "anthropic", "codex": "openai"}
 # A new version of a known family, and a family no table, prefix or pattern of ours can place.
@@ -354,9 +355,9 @@ def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tm
     """Two witnesses say who made a model our map cannot place: a vendor's own subscription, and its own description."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
     vendor, claude = VENDORS[backend], "claude-opus-9-9"
-    google = _source("src_google0001", ("breeze-1", claude), kind="subscription", vendor="gemini")
+    google = _source("src_google0001", (claude,), kind="subscription", vendor="gemini")
     own = _source("src_vendor0001", ("known-before",), kind="subscription", vendor=vendor)
-    key = _source("src_apikey0001", ("mistral-key-1", "gust-1"), vendor=vendor)
+    key = _source("src_apikey0001", ("gust-1",), vendor=vendor)
     config = _config([google, own, key])
     config.agents["vibey"] = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
     for name in (backend, "vibey"):
@@ -364,10 +365,10 @@ def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tm
     service, store, _ = _service(tmp_path, config)
     chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
     service.models_dev_catalog = lambda: {
-        "a-reseller": {"models": {name: {**chat, "name": "Resold"} for name in ("zephyr-1", "breeze-1", "gust-1", "resold-1")}},
+        "a-reseller": {"models": {name: {**chat, "name": "Resold"} for name in ("zephyr-1", "gust-1", "resold-1")}},
         vendor: {"models": {"zephyr-1": {**chat, "name": "Zephyr"}, "gust-1": chat}},
         "anthropic": {"models": {claude: chat, **({"zephyr-1": {**chat, "name": "Zephyr"}} if backend == "claude" else {})}},
-        "google": {"models": {"breeze-1": {**chat, "name": "Breeze"}, claude: chat}},
+        "google": {"models": {claude: chat}},
     }
     assert service.agent_model_candidates("vibey")["new_model_ids"] == []
 
@@ -382,9 +383,52 @@ def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tm
     [row] = [row for row in store.load().agents[backend].models if row.id == "zephyr-1"]
     assert (row.models_dev_id, row.display_name) == (f"{vendor}/zephyr-1", "Zephyr")
 
-    described = service._models_dev_descriptions([claude, "breeze-1", "gust-1"], store.load().sources)
-    assert {name: (match["provider_id"], match["first_party"]) for name, match in described.items()} == {
-        claude: ("anthropic", True), "breeze-1": ("google", True), "gust-1": ("a-reseller", False)}
+
+
+@pytest.mark.parametrize("listed_by, described_by, maker", [
+    ({"openai"}, ("a-reseller", "openai"), "openai"),
+    ({"google", "openai"}, ("a-reseller", "openai"), "openai"),
+    (set(), ("a-reseller", "openai"), None),  # Only a key lists it.
+    ({"openai"}, ("a-reseller",), None),
+    ({"openrouter"}, ("openrouter", "openai"), None),
+    ({"anthropic", "openai"}, ("anthropic", "openai"), None),  # Two that could both have made it.
+    ({"anthropic", "openai"}, ("openai", "anthropic"), None),
+])
+def test_a_new_familys_maker_is_the_one_vendor_that_lists_and_describes_it(listed_by, described_by, maker):
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    # A family our map knows keeps its maker, behind a prefix and in capitals too.
+    known = ("claude-opus-9-9", "router/claude-opus-9-9", "router/CLAUDE-opus-9-9")
+    catalog = {vendor: {"models": dict.fromkeys(("zephyr-1", *known), chat)} for vendor in described_by}
+    listing = dict.fromkeys(("zephyr-1", *known), listed_by)
+    found = models_dev_metadata_matches(listing, catalog, listed_by=listing)
+    assert (found["zephyr-1"]["provider_id"] if found["zephyr-1"]["first_party"] else None) == maker
+    assert {name: found[name] for name in known} == models_dev_metadata_matches(known, catalog)
+
+
+@pytest.mark.parametrize("listing", ["a guess stored for a CLI", "retired while models.dev was read"])
+def test_only_a_listing_that_still_stands_puts_a_new_family_on_a_menu(tmp_path, monkeypatch, listing):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    guess = listing.startswith("a guess")
+    google = _source("src_google0001", ("zephyr-1",), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai",
+                  **({"channel": "native_cli", "credential_ref": None, "status": "active"} if guess else {}))
+    own.models[0].discovered_at = own.last_discovered_at = "2026-12-01T00:00:00Z"
+    config = _config([google, own])
+    config.agents["codex"].mode, config.agents["codex"].sources.order = "hub", [google.id, own.id]
+    service, store, _ = _service(tmp_path, config)
+
+    def catalog():
+        if not guess:
+            later = service._clone_config(store.load())
+            later.sources[1].models[0].retired = True
+            store.save(later)
+        return {"openai": {"models": {"zephyr-1": {
+            "tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}}}}
+
+    service.models_dev_catalog = catalog
+    before = _menu(service, "codex")
+    asyncio.run(service.backfill_subscription_models())
+    assert _menu(service, "codex") == before
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
