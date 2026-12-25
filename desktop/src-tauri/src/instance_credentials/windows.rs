@@ -103,7 +103,12 @@ impl Scope {
             .create(true)
             .truncate(false)
             .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE: no rename/unlink while locked
-            .open(dir.join("instance-client.lock"))
+            .open(dir.join(if owner.service.ends_with(".device-proofs-v1") {
+                // A delayed optional operation must never lock out account persistence.
+                "device-proofs.lock"
+            } else {
+                "instance-client.lock"
+            }))
             .map_err(|_| unavailable())?;
         let deadline = Instant::now() + MAX_LOCK_WAIT;
         loop {
@@ -278,6 +283,11 @@ impl CredentialWrite for Change {
     }
 }
 impl Credentials for NativeCredentials {
+    fn device_proofs(&self) -> Option<Arc<dyn Credentials>> {
+        Some(Arc::new(Self {
+            service: format!("{}.device-proofs-v1", self.service),
+        }))
+    }
     fn read(&self, id: &str) -> Result<Option<Vec<u8>>> {
         Scope::open(self, id)?.read()
     }

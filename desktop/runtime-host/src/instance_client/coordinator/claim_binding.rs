@@ -343,6 +343,7 @@ impl Coordinator {
         inner.account = flow;
         inner.state.account = found.account.clone();
         inner.state.catalog = found.catalog.clone();
+        self.proofs.catalog(&inner.state, None);
         refresh_display(&mut inner);
         order_catalog(&mut inner);
         inner.state.revision += 1;

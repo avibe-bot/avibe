@@ -28,8 +28,9 @@ struct Http {
     replies: Mutex<VecDeque<(&'static str, Reply)>>,
     calls: Mutex<Vec<String>>,
     cookies: Mutex<Vec<String>>,
-    /// Each instance sign-out: its method, `Origin`, CSRF header and cookies.
-    logouts: Mutex<Vec<[String; 4]>>,
+    /// Each instance sign-out: method, origin, CSRF header, cookies and proof disposition.
+    logouts: Mutex<Vec<[String; 5]>>,
+    proof_callbacks: Mutex<Vec<String>>,
     /// Instance sign-outs find no network.
     offline: AtomicBool,
 }
@@ -37,6 +38,23 @@ struct Http {
 impl Transport for Http {
     async fn send(&self, request: Request) -> Result<Response, ClientError> {
         let path = request.url.path().to_owned();
+        if let Some(value) = request.headers.get("x-avibe-device-proof") {
+            if path != "/auth/logout" {
+                assert_eq!(path, "/auth/callback");
+                assert_eq!(value, "1");
+                self.proof_callbacks
+                    .lock()
+                    .unwrap()
+                    .push(request.url.host_str().unwrap().into());
+            }
+        }
+        if let Some(header) = request.headers.get("cookie") {
+            if header.to_str().unwrap().contains("__Host-avibe_device_proof=") {
+                assert_eq!(path, "/auth/callback");
+                assert!(header.is_sensitive());
+                assert!(!format!("{:?}", request.headers).contains("__Host-avibe_device_proof="));
+            }
+        }
         self.calls.lock().unwrap().push(path.clone());
         self.cookies.lock().unwrap().push(
             request
@@ -86,6 +104,7 @@ impl Transport for Http {
                 header("origin"),
                 header("x-vibe-csrf-token"),
                 header("cookie"),
+                header("x-avibe-device-proof"),
             ]);
             if self.offline.load(Ordering::SeqCst) {
                 return Err(ClientError::new("network_unavailable"));
@@ -131,8 +150,12 @@ struct Private(
     AtomicBool,
     Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     AtomicBool,
+    std::sync::OnceLock<Arc<device_proof::Store>>,
 );
 impl Credentials for Private {
+    fn device_proofs(&self) -> Option<Arc<dyn Credentials>> {
+        Some(self.5.get()?.clone())
+    }
     fn read(&self, id: &str) -> Result<Option<Vec<u8>>, ClientError> {
         let bytes = self.0.lock().unwrap().get(id).cloned();
         if let Some((entered, release)) = self.3.lock().unwrap().take() {
@@ -244,8 +267,9 @@ impl ClientView for View {
         &self,
         epoch: Epoch,
         target: ClientTarget,
-        _: Vec<cookie::Cookie<'static>>,
+        cookies: Vec<cookie::Cookie<'static>>,
     ) -> Result<(), ClientError> {
+        assert!(cookies.iter().all(|c| c.name() != "__Host-avibe_device_proof"));
         epoch.check()?;
         if self.open_failure.load(Ordering::SeqCst) {
             return Err(ClientError::new("window_unavailable"));
@@ -300,6 +324,7 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
         calls: Mutex::new(vec![]),
         cookies: Mutex::new(vec![]),
         logouts: Mutex::new(vec![]),
+        proof_callbacks: Mutex::new(vec![]),
         offline: AtomicBool::new(false),
     });
     let private = Arc::new(Private::default());
@@ -3443,7 +3468,7 @@ async fn a_kept_sign_in_the_instance_no_longer_takes_is_replaced_by_a_new_one() 
 }
 
 /// The instance sign-outs attempted so far, once there are at least `count`.
-async fn logouts(f: &Fixture, count: usize) -> Vec<[String; 4]> {
+async fn logouts(f: &Fixture, count: usize) -> Vec<[String; 5]> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while f.http.logouts.lock().unwrap().len() < count {
             tokio::task::yield_now().await;
@@ -3536,6 +3561,7 @@ async fn a_renamed_instance_signs_in_at_its_new_origin_and_ends_the_old_sign_in(
     let logouts = logouts(&f, 1).await;
     assert_eq!(logouts.len(), 1, "{logouts:?}");
     assert_eq!(logouts[0][1], "https://one.avibe.bot");
+    assert_eq!(logouts[0][4], "keep");
     assert!(logouts[0][3].contains("__Host-vibe_remote_session=instance-only"));
 
     // The new origin's sign-in is the one kept.
@@ -3568,7 +3594,8 @@ async fn signing_out_ends_the_kept_sign_ins_even_offline() {
         .expect("the instance sign-out was attempted");
         let logouts = f.http.logouts.lock().unwrap().clone();
         assert_eq!(logouts.len(), 1, "{logouts:?}");
-        let [method, origin, csrf, cookies] = &logouts[0];
+        let [method, origin, csrf, cookies, disposition] = &logouts[0];
+        assert!(disposition.is_empty());
         assert_eq!(
             (method.as_str(), origin.as_str(), csrf.as_str()),
             ("POST", "https://one.avibe.bot", "csrf-from-instance")
@@ -3723,8 +3750,11 @@ async fn terminal_home_owner_survives_local_lifecycle_but_not_a_new_escape() {
 /// A relaunch of the same Desktop: a new coordinator over the record, the
 /// credentials and the network the last one left.
 fn relaunched(f: &Fixture) -> Arc<Coordinator> {
+    relaunched_version(f, "0.1.0")
+}
+fn relaunched_version(f: &Fixture, version: &str) -> Arc<Coordinator> {
     Arc::new(Coordinator::new(
-        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        ClientState::new("小明的 Mac".into(), version.into(), json!({})),
         f.store.load("unused").unwrap(),
         f.store.clone(),
         f.http.clone(),
@@ -3733,6 +3763,9 @@ fn relaunched(f: &Fixture) -> Arc<Coordinator> {
         f.view.clone(),
     ))
 }
+#[path = "instance_coordinator/device_proof.rs"]
+mod device_proof;
+
 /// The instance the next launch opens, as the record on disk has it.
 fn remembered(f: &Fixture) -> Option<String> {
     match f.store.load("unused").unwrap().last_committed {

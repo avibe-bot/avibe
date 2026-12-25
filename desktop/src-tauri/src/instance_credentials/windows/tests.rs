@@ -113,6 +113,7 @@ fn interrupted_staging_child() {
 fn windows_native_account_jar_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     use_fixture_dir(dir.path());
+    super::super::hosted_proof_roundtrip();
     let profile = uuid::Uuid::new_v4().to_string();
     let app = "org.avibe.test.accountjar";
     let account = "synthetic-account";

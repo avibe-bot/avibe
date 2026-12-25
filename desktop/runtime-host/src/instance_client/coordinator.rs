@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -12,6 +13,7 @@ use reqwest::Method;
 
 use super::{
     account::{AccountFlow, Passkeys, ProviderAttempt, SystemBrowser},
+    device_proof::Proofs,
     enrollment::EnrollmentFlow,
     loopback::CallbackCopy,
     protocol::*,
@@ -109,6 +111,7 @@ struct Inner {
     account: AccountFlow,
     local: Option<NativeSession>,
     selection: Option<Selection>,
+    fresh_proof: Option<(String, String)>,
     update_session: Option<Arc<CommittedUpdate>>,
     record: ConnectionRecord,
     recency: InstanceRecency,
@@ -192,6 +195,7 @@ pub struct Coordinator {
     descriptor_refresh: tokio::sync::Mutex<()>,
     operation: Operations,
     credential_io: Arc<tokio::sync::Mutex<CredentialWrites>>,
+    proofs: Arc<Proofs>,
     signing_out: Arc<AtomicBool>,
     restore_started: AtomicBool,
     show_intents: Arc<show_intent::ShowIntents>,
@@ -248,6 +252,7 @@ impl Coordinator {
                 account: AccountFlow::new(transport.clone(), passkeys.supported()),
                 local: None,
                 selection: None,
+                fresh_proof: None,
                 update_session: None,
                 record,
                 recency,
@@ -267,6 +272,7 @@ impl Coordinator {
                 claim: Default::default(),
                 view: view.clone(),
             },
+            proofs: Arc::new(store.proofs(&*credentials)),
             credential_io: Arc::new(tokio::sync::Mutex::new(CredentialWrites {
                 ids: credential_ids,
                 cleanup_error: None,
@@ -334,12 +340,14 @@ impl Coordinator {
         let io = self.credential_io.clone();
         let credentials = self.credentials.clone();
         let store = self.store.clone();
+        let proofs = self.proofs.clone();
         // The forget has already been accepted. Its owner survives cancellation
         // both while queued behind a write and after crossing into blocking I/O.
         tokio::spawn(async move {
             let mut owned = io.lock_owned().await;
             tokio::task::spawn_blocking(move || {
                 let _forget = guard;
+                proofs.forget(&id);
                 let saved = store_call(|| store.save(&record));
                 let erased = store_call(|| credentials.erase(&id));
                 let result = saved.and(erased);
@@ -939,11 +947,19 @@ impl Coordinator {
             .selection
             .as_mut()
             .ok_or_else(|| ClientError::new("invalid_action"))?;
+        let mut fresh = None;
         let ready = selection
-            .authorize(&mut working.account, &mut working.state, decision)
+            .authorize(
+                &mut working.account,
+                &mut working.state,
+                decision,
+                &self.proofs,
+                &mut fresh,
+            )
             .await?;
         if ready {
             self.commit_selection(working, epoch).await?;
+            working.fresh_proof = fresh;
         }
         Ok(())
     }
@@ -975,7 +991,7 @@ impl Coordinator {
             .lock()
             .expect("kept sessions")
             .find(&account, &instance.id, origin);
-        sign_out_sessions(dropped);
+        sign_out_sessions(dropped, true);
         let Some(kept) = kept else {
             return Ok(None);
         };
@@ -1005,7 +1021,7 @@ impl Coordinator {
                 Recheck::Refused => {}
             }
             let refused = self.kept.lock().expect("kept sessions").forget(&kept);
-            sign_out_sessions(refused);
+            sign_out_sessions(refused, true);
             return Ok(None);
         }
     }
@@ -1046,7 +1062,7 @@ impl Coordinator {
                 epoch.check()?;
                 kept.keep(account, &target, session)
             };
-            sign_out_sessions(dropped);
+            sign_out_sessions(dropped, true);
         }
         working.selection = None;
         Ok(())
@@ -1057,6 +1073,7 @@ impl Coordinator {
             inner: self.inner.clone(),
             claims: self.claims.clone(),
             credentials: self.credentials.clone(),
+            proofs: self.proofs.clone(),
             store: self.store.clone(),
             view: self.view.clone(),
         };
@@ -1071,6 +1088,7 @@ impl Coordinator {
 }
 
 struct AccountCommit {
+    proofs: Arc<Proofs>,
     inner: Arc<Mutex<Inner>>,
     claims: Arc<Mutex<claims::Claims>>,
     credentials: Arc<dyn Credentials>,
@@ -1135,6 +1153,7 @@ impl AccountCommit {
         let write_id = written_id.clone();
         // Already on the blocking owner of credential_io. Keep the platform's
         // undo handle alive through the in-memory commit, even if publish fails.
+        let started = Instant::now();
         let checkpoint = write_id
             .as_deref()
             .map(|id| store_call(|| credentials.begin_write(id)))
@@ -1153,6 +1172,10 @@ impl AccountCommit {
                 (saved, previous)
             }
         };
+        if written_id.is_some() {
+            self.proofs.account_access(saved.is_ok(), started);
+        }
+        let fresh = working.fresh_proof.take();
         let mut recency = None;
         let rollback_record = {
             let mut current = self.inner.lock().expect("client state");
@@ -1220,6 +1243,7 @@ impl AccountCommit {
             if let Some(old) = retired_id {
                 // (3) Still under credential_io: no sign-out, forget or other
                 // persist can touch a key until this ends.
+                self.proofs.forget(&old);
                 let erased = store_call(|| self.credentials.erase(&old));
                 match erased {
                     Ok(()) => {
@@ -1241,6 +1265,7 @@ impl AccountCommit {
                     }
                 }
             }
+            self.proofs.catalog(&working.state, fresh);
         }
         if let Some(recency) = recency {
             // Order is a local preference: a failed write keeps this run's
@@ -1437,6 +1462,7 @@ impl Coordinator {
         let credentials = self.credentials.clone();
         let store = self.store.clone();
         let view = self.view.clone();
+        let proofs = self.proofs.clone();
         let state_owner = self.inner.clone();
         let action_epoch = Epoch::new(self.action_generation.clone(), epoch.value);
         tokio::spawn(async move {
@@ -1447,6 +1473,11 @@ impl Coordinator {
                 // never allow restart to revive a signed-out credential.
                 // A later local escape may supersede selection but never cancel
                 // erasure. New sign-in is blocked until this cleanup finishes.
+                if signing_out {
+                    for id in &owned.ids {
+                        proofs.forget(id);
+                    }
+                }
                 let saved = if signing_out || write_epoch.check().is_ok() {
                     store_call(|| store.save(&record))
                 } else {
@@ -1497,7 +1528,7 @@ impl Coordinator {
                 });
                 // So are the sign-ins this run opened on instances. Offline,
                 // nothing of them is left here; the instances let them lapse.
-                sign_out_sessions(kept);
+                sign_out_sessions(kept, false);
             }
             let result = view_result.and(cleanup);
             if signing_out {
@@ -1579,10 +1610,16 @@ impl Coordinator {
         };
         let credentials = self.credentials.clone();
         let credential_id = id.clone();
-        let bytes = tokio::task::spawn_blocking(move || credentials.read(&credential_id))
-            .await
-            .map_err(|_| ClientError::new("credentials_unavailable"))??
-            .ok_or_else(|| ClientError::new("credentials_unavailable"))?;
+        let proofs = self.proofs.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let bytes = credentials.read(&credential_id);
+            proofs.account_access(matches!(bytes, Ok(Some(_))), started);
+            bytes
+        })
+        .await
+        .map_err(|_| ClientError::new("credentials_unavailable"))??
+        .ok_or_else(|| ClientError::new("credentials_unavailable"))?;
         epoch.check()?;
         working.account.session = NativeSession::restore_account(self.transport.clone(), &bytes)?;
         working.account.resumes = Some(id.clone());
@@ -1789,8 +1826,8 @@ fn refresh_display(inner: &mut Inner) {
 
 /// Signs each session that left the kept list (`kept.rs`) out of its
 /// instance, as far as the instance can be reached. Nothing waits on it.
-fn sign_out_sessions(sessions: Vec<Arc<CommittedUpdate>>) {
+fn sign_out_sessions(sessions: Vec<Arc<CommittedUpdate>>, keep_proof: bool) {
     for session in sessions {
-        tokio::spawn(async move { session.sign_out().await });
+        tokio::spawn(async move { session.sign_out(keep_proof).await });
     }
 }
