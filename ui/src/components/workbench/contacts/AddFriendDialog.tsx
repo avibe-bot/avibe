@@ -429,7 +429,7 @@ export function AddFriendDialog({
               role="alert"
               className="flex flex-col gap-2.5 rounded-xl border border-gold/40 bg-field px-3.5 py-3"
             >
-              <p className="text-xs leading-relaxed text-gold-ink">
+              <p className="whitespace-pre-line text-xs leading-relaxed text-gold-ink">
                 {formatFriendsRefusal(refusal, t, { context: 'add' })}
               </p>
               <div className="flex items-center gap-2">

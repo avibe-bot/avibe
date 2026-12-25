@@ -384,7 +384,7 @@ export function FriendRequestsView({
 
             {askingConfirm ? (
               <div className="flex flex-col gap-2.5 rounded-lg border border-gold/40 bg-field px-3 py-2.5">
-                <p className="text-xs leading-relaxed text-gold-ink">
+                <p className="whitespace-pre-line text-xs leading-relaxed text-gold-ink">
                   {askingConfirm}
                 </p>
                 <div className="flex items-center gap-2">

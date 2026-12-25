@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_notice, mail_pins
+from core import mail, mail_key_notices, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -882,6 +882,17 @@ class MailExchange:
         scope = self._scope[0]
         with self.engine.connect() as conn:
             return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
+
+    def key_notice(self):
+        """What the person is still to be told. A round never fails over it."""
+        if self._scope is None:
+            return None
+        scope = self._scope[0]
+        try:
+            return mail_key_notices.owed(self.engine, Binding(scope.backend_origin, scope.instance_id))
+        except Exception as exc:
+            _unexpected("key notice", exc)
+            return None
 
     def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
         self.network_pause = network and not retry

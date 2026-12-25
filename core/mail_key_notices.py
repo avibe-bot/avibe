@@ -8,12 +8,15 @@ workspace-notifications Session, where failed background work is reported too.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 import json
 import logging
 
 from sqlalchemy import select
 
 from core.mail import transaction
+from storage.agent_session_rows import reserve_write_lock
+from storage.db import retry_sqlite_write
 from storage.models import mail_friend_work as work
 
 KIND = "key_notice"
@@ -32,35 +35,42 @@ def settle(conn, scope, instance) -> None:
     conn.execute(work.delete().filter_by(**scope, kind=KIND, slot=instance))
 
 
-def owed(engine) -> list:
+def owed(engine, binding):
+    """At most one a round, so that a ring never waits for more than one message."""
     with engine.connect() as conn:
-        return conn.execute(select(work.c.id, work.c.payload_json).filter_by(kind=KIND).order_by(
-            work.c.due_at).limit(20)).all()
+        return conn.execute(select(work.c.id, work.c.payload_json).filter_by(**asdict(binding), kind=KIND).order_by(
+            work.c.due_at).limit(1)).first()
 
 
 def _paid(engine, uid) -> None:
-    with transaction(engine) as conn:
-        conn.execute(work.delete().filter_by(id=uid, kind=KIND))
+    def write():
+        with transaction(engine) as conn:
+            reserve_write_lock(conn)
+            conn.execute(work.delete().filter_by(id=uid, kind=KIND))
+
+    retry_sqlite_write(write)
 
 
-async def deliver(engine, rows, translate) -> None:
+async def deliver(engine, row, translate) -> None:
     """The row's ID names the message: a crash between the two never tells it twice."""
     from core.message_mirror import persist_agent_message_async
     from core.storage_notices import _workspace_session
     from modules.im.base import MessageContext
 
+    def prepare():
+        address = json.loads(row.payload_json)["address"]
+        return (_workspace_session(translate("harness.notice.workspaceSession")),
+                translate("mail.notice.keyChanged", address=address))
+
     try:
-        session = await asyncio.to_thread(_workspace_session, translate("harness.notice.workspaceSession"))
+        session, text = await asyncio.to_thread(prepare)
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",
                                  platform_specific={"agent_session_id": session})
-        for row in rows:
-            address = json.loads(row.payload_json)["address"]
-            failures: list = []
-            await persist_agent_message_async(context, "notify", translate("mail.notice.keyChanged", address=address),
-                                              native_message_id=f"mail-key-changed:{row.id}", error_sink=failures)
-            if failures:
-                return  # Still owed. The next round tries again.
+        failures: list = []
+        await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{row.id}",
+                                          error_sink=failures)
+        if not failures:
             await asyncio.to_thread(_paid, engine, row.id)
     except Exception as exc:
-        # Never the message or the address. A letter must not fail over its notice.
+        # Still owed, a later round tries again. Never log the message or the address.
         logging.getLogger(__name__).warning("Mail key notice: %s", type(exc).__name__)

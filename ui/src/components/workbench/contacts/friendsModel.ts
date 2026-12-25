@@ -537,9 +537,10 @@ export function formatFriendsRefusal(
         : t('contacts.mailFriends.refusal.limit');
     }
     case 'confirm':
-      return 'other_avibe' in refusal
-        ? t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: refusal.other_avibe })
-        : t('contacts.mailFriends.add.confirmKeyChanged');
+      return [
+        refusal.other_avibe && t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: refusal.other_avibe }),
+        refusal.key_changed_on && t('contacts.mailFriends.add.confirmKeyChanged'),
+      ].filter(Boolean).join('\n');
     case 'changed':
       return t('contacts.mailFriends.refusal.changed');
     case 'not_paired':

@@ -15,6 +15,7 @@ import i18n from '@/i18n';
 
 import { AddFriendDialog } from './AddFriendDialog';
 import { FriendRequestsView } from './FriendRequestsView';
+import { formatFriendsRefusal } from './friendsModel';
 
 const FORMER = '这不是你以前认识的 harbor，是另一台现在用这个名字的 Avibe。';
 const refusal = parseFriendsRefusal(409, { error: 'confirm', other_avibe: 'harbor' });
@@ -37,6 +38,15 @@ describe('a name that went to somebody else', () => {
     fireEvent.click(screen.getByRole('button', { name: '仍然发送' }));
     await waitFor(() => expect(onAddFriend).toHaveBeenLastCalledWith({ address: 'qa@harbor', confirmed: true }));
     expect(onAddFriend.mock.calls[0][0]).toEqual({ address: 'qa@harbor' });
+  });
+
+  it('says both when the one who has the name now also has another key than before', () => {
+    const both = parseFriendsRefusal(409, { error: 'confirm', other_avibe: 'harbor', key_changed_on: '2026-12-26' });
+    const text = formatFriendsRefusal(both, i18n.getFixedT('zh'));
+    expect(text.split('\n')).toEqual([FORMER, expect.stringContaining('对方的钥匙和你以前认识的不一样了')]);
+    expect(formatFriendsRefusal(parseFriendsRefusal(409, { error: 'confirm', key_changed_on: '2026-12-26' }), i18n.getFixedT('zh')))
+      .not.toContain('harbor');
+    expect(parseFriendsRefusal(409, { error: 'confirm' })).toEqual({ error: 'unknown' });
   });
 
   it('is written on the request of the one who has it now, and asked before a proposal goes out', async () => {

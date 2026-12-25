@@ -1,12 +1,14 @@
 """A friend's changed key stops the letters: the person hears of it, once."""
 import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core import mail, mail_friends, mail_key_notices
 from core.mail import MailError, MailStore
+from core.mail_exchange import MailExchange
 from core.mail_exchange_work import ExchangeWork
 from core.mail_friends import Friends
 from core.mail_peer import PeerMailStore
@@ -33,26 +35,26 @@ def _observe(store, peer):
 
 def test_the_debt_is_written_with_the_stop_and_goes_with_its_reason(client):
     engine = client.store.engine
-    assert mail_key_notices.owed(engine) == []
+    assert mail_key_notices.owed(engine, client.binding) is None
     _stop(client)
-    owed, = mail_key_notices.owed(engine)
+    owed = mail_key_notices.owed(engine, client.binding)
     assert BOB.label in owed.payload_json
     with pytest.raises(MailError):  # Stopped already: nothing new to tell.
         client.queue("ses_alice", ROTATED, "bob", "", "another")
-    assert mail_key_notices.owed(engine) == [owed]
+    assert mail_key_notices.owed(engine, client.binding) == owed
     _observe(client, BOB)  # The known key is back before anybody was told.
-    assert mail_key_notices.owed(engine) == []
+    assert mail_key_notices.owed(engine, client.binding) is None
 
     _stop(client)
     with engine.connect() as conn:
         friend = mail_friends._friend(conn, Friends(client).scope, BOB.instance_id)
     Friends(client).remove(BOB.instance_id, friend.request)
-    assert mail_key_notices.owed(engine) == []
+    assert mail_key_notices.owed(engine, client.binding) is None
 
     with engine.begin() as conn:
         conn.execute(models.mail_friends.update().filter_by(instance_id=OTHER.instance_id).values(blocked_at=NOW.isoformat()))
     _observe(client, mail_friends.replace(OTHER, seal_key="x9", sign_key="a9", key_id="k9"))
-    assert mail_key_notices.owed(engine) == []
+    assert mail_key_notices.owed(engine, client.binding) is None
 
 
 def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatch, tmp_path):
@@ -73,11 +75,12 @@ def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatc
             return conn.scalars(select(models.messages.c.content_text).filter_by(
                 session_id=WORKSPACE_NOTICE_SESSION_ID)).all()
 
-    rows = mail_key_notices.owed(engine)
+    row = mail_key_notices.owed(engine, BINDING)
+    assert mail_key_notices.owed(engine, mail_friends.replace(BINDING, local_instance_id="later pairing")) is None
     paid = mail_key_notices._paid
     monkeypatch.setattr(mail_key_notices, "_paid", lambda *args: (_ for _ in ()).throw(RuntimeError("stopped here")))
-    asyncio.run(mail_key_notices.deliver(engine, rows, translate))
-    assert len(told()) == 1 and mail_key_notices.owed(engine) == rows
+    asyncio.run(mail_key_notices.deliver(engine, row, translate))
+    assert len(told()) == 1 and mail_key_notices.owed(engine, BINDING) == row
     monkeypatch.setattr(mail_key_notices, "_paid", paid)
 
     class Supervisor:
@@ -87,8 +90,30 @@ def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatc
             return step()
 
     work = ExchangeWork(engine, Supervisor(), translate)
-    monkeypatch.setattr(work, "_tick", lambda: setattr(work, "_key_notices", mail_key_notices.owed(engine)))
+    monkeypatch.setattr(work, "_tick", lambda: setattr(work, "_key_notice", mail_key_notices.owed(engine, BINDING)))
     asyncio.run(work.process(None))
     text, = told()
-    assert mail_key_notices.owed(engine) == work._key_notices == []
+    assert mail_key_notices.owed(engine, BINDING) is work._key_notice is None
     assert f"{BOB.label} 的钥匙换了，和它的信停了。" in text and "「不再是好友」" in text
+
+
+def test_a_round_neither_scans_for_the_debt_nor_fails_over_it(client, monkeypatch):
+    engine = client.store.engine
+    service = MailExchange(engine)
+    assert service.key_notice() is None  # No round yet.
+    service._scope = (SimpleNamespace(backend_origin=BINDING.backend_origin, instance_id=BINDING.local_instance_id),)
+    _stop(client)
+    assert service.key_notice().id
+    plans = []
+
+    def capture(conn, cursor, sql, args, *rest):
+        plans.extend(r[3] for r in cursor.connection.execute("EXPLAIN QUERY PLAN " + sql, args))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        mail_key_notices.owed(engine, BINDING)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert plans and all("ix_mail_friend_work_due" in step for step in plans), plans
+    monkeypatch.setattr(mail_key_notices, "owed", lambda *args: (_ for _ in ()).throw(RuntimeError("database is locked")))
+    assert service.key_notice() is None

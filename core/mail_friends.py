@@ -238,10 +238,16 @@ class Friends:
         if conn.scalar(select(func.count()).select_from(_active(self.scope).subquery())) >= 5000:
             raise MailError("limit", retry_after=60)
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
-        if not incoming and not confirmed and pin and pin.keys() != peer.keys():
-            raise MailError("confirm", key_changed_on=now.date().isoformat())
-        if claim and not confirmed and another(conn, self.scope, peer.label, peer.instance_id):
-            raise MailError("confirm", other_avibe=peer.label)
+        if not incoming and not confirmed:
+            # An incoming request carries both warnings itself. One yes answers
+            # both here, so say both when both hold.
+            warnings = {}
+            if claim and another(conn, self.scope, peer.label, peer.instance_id):
+                warnings["other_avibe"] = peer.label
+            if pin and pin.keys() != peer.keys():
+                warnings["key_changed_on"] = now.date().isoformat()
+            if warnings:
+                raise MailError("confirm", **warnings)
         request = incoming["request"] if incoming else str(uuid4())
         peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
@@ -293,7 +299,10 @@ class Friends:
             raise MailError("changed")
         data = json.loads(row.payload_json)
         if answer == "agree":
-            return self._grant(conn, Peer(**data["peer"]), data["from"], now, incoming=data)
+            peer = Peer(**data["peer"])
+            # The yes gives the name to this one, unless an active friend has it.
+            return self._grant(conn, peer, data["from"], now, incoming=data,
+                               claim=resolve(conn, self.binding, peer.label) is None)
         if answer == "block":
             _put(conn, self.scope, "blocked", row.slot, dict(label=data["peer"]["label"], address=data["from"],
                                                           name=data["subject"]), now)

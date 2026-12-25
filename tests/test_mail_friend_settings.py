@@ -264,6 +264,36 @@ def test_a_name_that_went_to_somebody_else_is_said_after_its_friend_was_removed(
     assert "former" not in _api(homes, "Two", "find", address="alice@one")
 
 
+def test_agreeing_gives_the_name_to_the_one_who_has_it_now(homes):
+    from core.mail_friends import resolve
+
+    one, two = _two(homes)
+    first = replace(homes.relay.keys["One"], instance_id="First")
+    two.remove("First", two.add(first, "desk"))
+    one.add(homes.relay.keys["Two"], "bob", proposer="alice")
+    _next(homes, "One")
+    _next(homes, "Two")
+    incoming, = _api(homes, "Two")["requests"]
+    assert incoming["warning"]["former"] is True
+    friend = _api(homes, "Two", "answer", id=incoming["id"], answer="agree")
+    with two.store.engine.connect() as conn:
+        assert resolve(conn, two.binding, "one").instance_id == "One"  # A partner can write to it.
+    assert _api(homes, "Two", "remove", id=friend["id"]) == {}
+    # Now the first one is the stranger, and says so in turn.
+    homes.relay.keys["One"] = first
+    assert _api(homes, "Two", "add", 409, address="alice@one") == {"error": "confirm", "other_avibe": "one"}
+
+
+def test_one_yes_answers_both_warnings_so_both_are_given(homes):
+    _, two = _two(homes)
+    peer = homes.relay.keys["One"]
+    other = replace(peer, label="elsewhere", seal_key=homes.relay.keys["Two"].seal_key)
+    two.remove("One", two.add(other, "alice"))  # Known by another name and another key.
+    two.remove("First", two.add(replace(peer, instance_id="First"), "desk"))
+    answer = _api(homes, "Two", "add", 409, address="alice@one")
+    assert answer == {"error": "confirm", "other_avibe": "one", "key_changed_on": homes.relay.now.date().isoformat()}
+
+
 def test_release_removed_during_directory_call_cannot_create_a_friend_or_publish(homes, monkeypatch):
     one, _ = _two(homes)
     events = []

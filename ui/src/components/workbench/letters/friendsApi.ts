@@ -177,8 +177,8 @@ const FRIENDS_SIMPLE_SET: ReadonlySet<string> = new Set(FRIENDS_SIMPLE_REFUSAL_C
 export type FriendsRefusal =
   | SimpleRefusal<FriendsSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'limit'; retry_after: number }
-  | { error: 'confirm'; key_changed_on: string }
-  | { error: 'confirm'; other_avibe: string };
+  /** One yes answers both, so whoever draws this says both. */
+  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string };
 
 export class FriendsApiError extends LettersApiError<FriendsRefusal> {
   constructor(status: number, refusal: FriendsRefusal, message?: string, noServerAnswer = false) {
@@ -449,9 +449,9 @@ export function parseFriendsRefusal(status: number, body: unknown): FriendsRefus
     }),
     confirm: (data) => {
       const other = nonEmptyStr(data.other_avibe);
-      if (other) return { error: 'confirm', other_avibe: other };
       const date = nonEmptyStr(data.key_changed_on);
-      return date ? { error: 'confirm', key_changed_on: date } : { error: 'unknown' };
+      if (!other && !date) return { error: 'unknown' };
+      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}) };
     },
   });
 }
