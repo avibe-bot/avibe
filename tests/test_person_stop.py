@@ -198,6 +198,8 @@ async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(
 
 async def test_only_person_joining_an_unconfirmed_interrupt_gets_the_join_flag(managers):
     manager, _, _, _, _ = managers
+    # This test needs an unconfirmed durable claim, not a signal before the claim.
+    manager._probe_stop_writer = AsyncMock(return_value=None)
     await _activate(manager)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -227,6 +229,9 @@ async def test_only_person_joining_an_unconfirmed_interrupt_gets_the_join_flag(m
 async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, outcome):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
+    # The first press must claim before signaling. Even a timed-out probe
+    # on either follower must join that claim rather than signal again.
+    manager._probe_stop_writer = AsyncMock(side_effect=[None, asyncio.TimeoutError(), asyncio.TimeoutError()])
     entered, release, both_joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = manager.deliver
     joins = []
@@ -291,6 +296,45 @@ async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, o
     if outcome == "refused":
         assert not initial["ok"] and initial["backend"] == "codex"
     signal.assert_awaited_once()
+
+
+async def test_room_second_stop_during_early_signal_shares_acceptance(managers, monkeypatch):
+    from dataclasses import replace
+    from tests.test_quota_continuation import _im_stop
+
+    manager, _, _, _, _ = managers
+    tid, _ = await _activate(manager)
+    entered, following, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    manager._probe_stop_writer = AsyncMock(side_effect=asyncio.TimeoutError)
+    early = manager._early_person_stop
+
+    async def observe(sid):
+        if entered.is_set():
+            following.set()
+        return await early(sid)
+
+    async def interrupt(_, request):
+        assert request.context.platform_specific['turn_token'] == tid
+        entered.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(manager, '_early_person_stop', observe)
+    signal = AsyncMock(side_effect=interrupt)
+    handler, context, send = _im_stop(manager, signal)
+    first = asyncio.create_task(handler.handle_im_stop(context))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(handler.handle_im_stop(replace(context, platform_specific=dict(context.platform_specific))))
+        await asyncio.wait_for(following.wait(), 3)
+        assert not second.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(asyncio.gather(first, second), 3) == [True, True]
+    if note := manager._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    signal.assert_awaited_once()
+    send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("captured", [True, False])

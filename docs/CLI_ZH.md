@@ -124,13 +124,17 @@ vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读�
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # 告诉别人何时应唤醒本 Session、何时消息可稍后再看（最多 200 字，空文本清除）
+now if something is broken, else later
+MSG_END
 ```
 
 `doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
 截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
 改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
-的方式脱敏。
+的方式脱敏。若 Session 或伙伴设置了 `--when` 提示卡，按显式地址查询时（`vibe who ADDRESS`、
+`--bot`、`--session-id` 或 `ADDRESS/NUMBER`）会显示 `when:` 行；列表视图和 `--q` 搜索不显示。
 
 `--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
 id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
@@ -145,6 +149,11 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 
 `vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
 伙伴命令一样，`vibe who` 只对实例的 Owner 开放。
+
+对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
+前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
+列出其他 Avibe 上的好友。`vibe who add ADDRESS --say TEXT` 向用户提议添加其他 Avibe 上的
+好友（单行最多 100 个字符），`vibe who remove ADDRESS` 撤回自己提议的好友请求。
 
 ### 由服务执行的变更
 
@@ -807,14 +816,17 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
-  Session id 优先于同名伙伴 handle。
+  Session id 优先于同名伙伴 handle。对于已开启邮箱的伙伴，`qa@harbor`（或
+  `qa@harbor/50433` 回复该信件）可向其他 Avibe 上的好友寄出加密信件；寄信不使用非 `now`
+  的 `--when` 与 `--no-reply`。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
   Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
 - `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，第二行会列出最新的
+  `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
+  下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
   5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe outbox withdraw NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
@@ -844,12 +856,15 @@ vibe inbox read product/50414
 - `--q WORDS` 在最近 30 天内已读过的消息中查找包含任意词的消息（不加 `--all` 也会搜索）；未读消息
   不会被搜索，如有未读，会额外提示跳过了几条。
 - 所有列表最多显示最新的 50 行；如有更早记录未显示，末行会提示未显示的条数（`N older ones not
-  shown. Add an ADDRESS or --q to narrow it.`）。
+  shown. Add an ADDRESS or --q to narrow it.`）。对于有邮箱的伙伴，信件另有自己的上限：最新的
+  50 封；拉黑的好友的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
   抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
-  子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
+  子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。对于有信件的伙伴，收到的信件会
+  并入同一列表（被拉黑好友的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
+  `vibe inbox read` 中带来源说明逐行引用输出。
 
 ### `vibe outbox`
 
@@ -870,7 +885,8 @@ vibe outbox withdraw product/50415
   显示最新 50 行，超出时在末行提示未显示的条数。
 - `vibe outbox withdraw NUMBER`（接受 `NUMBER` 或 `ADDRESS/NUMBER`）撤回对方尚未收到的消息
   并清除其正文；重复撤回会提示 `Withdrawn already: ...`，无法撤回时会区分对方已收到、正在投递中
-  或投递结果不明确三种情况。
+  或投递结果不明确三种情况。对于有信件的伙伴，发出的信件也在同一列表中（`not delivered` 与
+  `not certain` 下方会缩进显示原因），且只能在离开本机 Avibe 前撤回。
 
 ### `vibe agent run`
 
@@ -926,7 +942,8 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe agent models <agent>` 会列出可用的值。
 
 命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
-`session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。如果当前 Session 发给该接收方的
+`session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。若接收方设置了 `--when`
+提示卡，本 Session 首次发给它以及该提示卡变更后的首次发送会在 `run` 对象中包含 `when`。如果当前 Session 发给该接收方的
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。`--sync` 会用结束后的
 Run 记录替换它；旧记录中的 callback 字段仍可读取。
 

@@ -54,7 +54,21 @@ _INSERT = text("""
 """)
 
 
-def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
+def reserve_number(conn: Connection) -> int:
+    """Allocate in the caller's transaction for a record stored elsewhere.
+
+    Only the AUTOINCREMENT high-water mark survives. A rollback undoes the
+    allocation together with the caller's record; never publish before commit.
+    """
+    number = conn.exec_driver_sql(
+        "INSERT INTO agent_messages(receiver_session_id, wished, reply_wanted, created_at) "
+        "VALUES ('', '', 0, '')"
+    ).lastrowid
+    conn.exec_driver_sql("DELETE FROM agent_messages WHERE number=?", (number,))
+    return number
+
+
+def enqueue_message_run(conn: Connection, values: dict[str, Any], *, admitted_at: str | None = None) -> int | None:
     """Replace the ordinary upsert inside enqueue_run's run_update_event_transaction.
 
     The caller has checked live authority and the pinned Agent. Only direct
@@ -78,7 +92,7 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     row = conn.execute(_INSERT, {
         "run_id": values["id"], "sender": sender, "receiver": values["session_id"],
         "wished": "next" if metadata.get("delivery_intent") == "queue" else "now",
-        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": values["created_at"],
+        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": admitted_at or values["created_at"],
     })
     if row.rowcount != 1:
         if answers is not None:

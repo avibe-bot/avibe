@@ -81,7 +81,7 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
-MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
+MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 #: Turn-start unread kept-message count line.
 UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
 #: At most this many newest senders are named individually; the rest fold into ``others N``.
@@ -113,14 +113,16 @@ def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int 
 
 def mail_notice_text(count: int) -> str:
     """Format the unread-letter notice with exact singular/plural wording."""
-    noun = "letter" if count == 1 else "letters"
-    return MAIL_NOTICE_TEXT.format(count=count, noun=noun)
+    if count == 1:
+        return MAIL_NOTICE_TEXT.format(count=1, noun="letter", origin="another Avibe", pronoun="it")
+    return MAIL_NOTICE_TEXT.format(count=count, noun="letters", origin="other Avibes", pronoun="them")
 
 
 def mail_failure_notice_text(count: int) -> str:
     """Tell a sending Bot that letters ended without arriving, or may have. Count only: no address, no reason."""
-    ended = "1 letter you sent failed or is unconfirmed" if count == 1 else f"{count} letters you sent failed or are unconfirmed"
-    return f"Mailbox: {ended}. `vibe mail list --sent` shows which."
+    noun = "letter" if count == 1 else "letters"
+    verb = "was" if count == 1 else "were"
+    return f"{count} {noun} you sent {verb} not delivered, or that is not certain. `vibe outbox` shows which."
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -285,9 +285,11 @@ export function ArchivedChatsPage() {
   }, [api, reloadPages, requestPages, retryFirstPage]);
 
   // Restore scroll position ONLY after rows have landed (not while six skeleton
-  // rows clamp the scroller to 0 and overwrite the saved offset).
+  // rows clamp the scroller to 0 and overwrite the saved offset). Use a layout
+  // effect so scrollTop is written synchronously after DOM commit, before the
+  // browser paints a frame at 0 (matching ProjectsPage, TopicsHome, and ContactsPage).
   const hasLoadedRows = rows !== null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasLoadedRows) return;
     const top = readArchivedScroll();
     const restore = () => writeAppShellScrollTop(appShellScrollElement(), top);

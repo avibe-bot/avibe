@@ -331,23 +331,20 @@ for (const reduced of [false, true]) test(`the working bubble fades where the re
   });
 });
 
-test('Send and Stop trade places with a morph, and nothing morphs as the composer first draws', async ({ page }) => {
+test('the send button stays where it is while a Turn runs, and no Stop comes beside it', async ({ page }) => {
   await open(page, 'delay=0&sendDelay=600');
-  // The animations a control was given as it mounted (whether or not they are still running).
-  const morphs = (selector: string) => page.locator(selector).evaluate((el) => getComputedStyle(el).animationName);
-  expect(await morphs('button:has(.lucide-send)')).toBe('none');
-  await send(page, 'Morph.');
-  await expect(page.locator('button:has(.lucide-square)')).toBeVisible();
-  expect(await morphs('button:has(.lucide-square)')).toBe('motion-morph, motion-fade-in');
-  // And back: Send arrives as its own element, growing in as Stop did, not Stop's element recoloured.
-  await page.evaluate(() => { (window as unknown as { stop: Element }).stop = document.querySelector('button:has(.lucide-square)')!; });
-  await page.evaluate(() => window.__scrollLab.turn('end'));
+  const button = page.locator('button:has(.lucide-send)');
+  await button.evaluate((el) => { (window as unknown as { send: Element }).send = el; });
+  const same = () => button.evaluate((el) => el === (window as unknown as { send: Element }).send);
+  const before = await button.boundingBox();
+  await send(page, 'Stay.');
+  await expect(button.locator('.lucide-clock')).toBeVisible();
   await expect(page.locator('button:has(.lucide-square)')).toHaveCount(0);
-  const back = await page.locator('button:has(.lucide-send)').last().evaluate((el) => ({
-    fresh: el !== (window as unknown as { stop: Element }).stop,
-    morph: getComputedStyle(el).animationName,
-  }));
-  expect(back).toEqual({ fresh: true, morph: 'motion-morph, motion-fade-in' });
+  expect(await same()).toBe(true);
+  expect(await button.boundingBox()).toEqual(before);
+  await page.evaluate(() => window.__scrollLab.turn('end'));
+  await expect(button.locator('.lucide-clock')).toHaveCount(0);
+  expect(await same()).toBe(true);
 });
 
 test('under reduced motion what arrives fades in where it lands, and nothing glides', async ({ page }) => {

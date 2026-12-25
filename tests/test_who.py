@@ -213,6 +213,23 @@ def test_inbound_membership_requires_an_open_pair_and_excludes_self(db):
         assert all(r["waits_detail"]["sessions"] == ["me"] and r["waits_detail"]["on_caller"] for r in groups["yours"])
 
 
+def test_when_is_only_on_an_explicit_session_detail_and_independent_of_the_own_line(db):
+    # A field placed in every detail would leak into broad roster queries.
+    from core.services.who import set_when
+
+    session(db, 'worker')
+    set_line(db, 'worker', 'working', NOW)
+    set_when(db, 'worker', 'keep it for later')
+    roster = Roster(db, None, NOW)
+    for lookup in ({'session_id': 'worker'}, {'address': 'worker'}, {'address': 'worker/5'}):
+        assert roster.snapshot(**lookup)['session']['when'] == 'keep it for later'
+    assert 'when' not in roster.detail('worker')
+    set_line(db, 'worker', None, NOW)
+    assert roster.snapshot(session_id='worker')['session']['when'] == 'keep it for later'
+    set_when(db, 'worker', '')
+    assert 'when' not in roster.snapshot(session_id='worker')['session']
+
+
 def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
     session(db, "worker")
     start = NOW - timedelta(hours=4)
@@ -476,6 +493,12 @@ def test_bot_dispatch_includes_active_peers_after_they_answer_but_not_as_waits(d
     run(db, "new", "pending", "agent_run", "queued", bot.session_id)
     roster = Roster(db, None, NOW)
     roster.bots[bot.session_id] = bot
+    from storage.message_when import set_when
+
+    set_when(db, bot.session_id, 'later')
+    assert 'when' not in roster.bot(bot, detail=False, all_rows=False)
+    for lookup in ({'handle': 'product'}, {'address': 'product'}, {'address': 'product/5'}):
+        assert roster.snapshot(**lookup)['bot']['when'] == 'later'
     assert set(roster.detail(bot.session_id)["waits_detail"]["sessions"]) == {"open", "pending"}
     statements = []
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
@@ -1329,3 +1352,84 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
         assert status == 200 and resp["exit_code"] == 1 and resp["stderr"] == 'No Bot or Session "nosuch".\n'
         status, resp = asyncio.run(handle_fast_cli_dispatch(warm_controller, {**base_req, "argv": ["who", "nosuch", "--json"]}))
         assert status == 200 and resp["exit_code"] == 1 and json.loads(resp["stderr"])["error"] == 'No Bot or Session "nosuch".'
+
+
+def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+    from core.bots import BotService
+    from core.services import who as who_service
+    from vibe import cli
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    parser = cli.build_parser()
+
+    # Without caller Session: plain refusal.
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "now if urgent"])) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == "This needs a Session: run it from inside one.\n"
+
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Product", handle="product", role="Product partner")
+        saved: list[tuple[str, str]] = []
+        set_line_calls: list[object] = []
+        bot_events: list[object] = []
+
+        def fake_set_when(_conn, sid, line):
+            if len(line) > 200 or (line.strip() and not line.isprintable()):
+                raise ValueError("invalid_when")
+            saved.append((sid, line))
+
+        monkeypatch.setattr(who_service, "set_when", fake_set_when, raising=False)
+        monkeypatch.setattr(who_service, "set_line", lambda *a: set_line_calls.append(a))
+        monkeypatch.setattr("core.inbox_events.publish_bots_changed", bot_events.append)
+        monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+
+        # Stdin `-` reads the line and calls set_when without touching set_line or bots_changed.
+        monkeypatch.setattr(sys, "stdin", io.StringIO("now if something is broken, else later\n"))
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "-"])) == 0
+        capsys.readouterr()
+        assert saved == [(bot.session_id, "now if something is broken, else later")]
+        assert set_line_calls == [] and bot_events == []
+
+        # Empty removes it.
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", ""])) == 0
+        capsys.readouterr()
+        assert saved[-1] == (bot.session_id, "")
+
+        # Over 200 chars rejected cleanly.
+        assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "x" * 201])) == 1
+        assert "at most 200 characters" in capsys.readouterr().err
+
+    # Single-Session detail and explicit Bot card render `when:` verbatim when present;
+    # list and `--q` search views never render it.
+    row = dict(
+        ref="@<bot:product>", title="Product", state="idle", state_age_seconds=60,
+        **{"from": None}, own_line=None, doing="Check", last=None, when="now if something is broken, else later",
+        project=None, started_at=None, last_active_at=None, waits=[],
+    )
+    rendered = render({"session": row})
+    assert "  when: now if something is broken, else later\n" in rendered + "\n"
+
+    bot_row = dict(
+        ref="@<bot:product>", handle="product", name="Product", state="idle", state_age_seconds=60,
+        when="now if something is broken, else later",
+        matters=["Release notes"], matter_count=1, dispatched=[], open_count=0,
+        open_count_is_lower_bound=False, recent=[], recent_count=0, recent_count_is_lower_bound=False,
+        recent_hours=6,
+    )
+    bot_rendered = render({"bot": bot_row})
+    assert bot_rendered.splitlines()[:2] == [
+        "@<bot:product> Product · idle 1m",
+        "  when: now if something is broken, else later",
+    ]
+    list_rendered = render({
+        "bots": [bot_row],
+        "sessions": {"live": [row]},
+        "hours": 6,
+        "remaining": 0,
+        "remaining_is_lower_bound": False,
+    })
+    query_rendered = render({"query": "product", "sessions": [row], "bots": [bot_row], "remaining": 0})
+    assert "when:" not in list_rendered and "when:" not in query_rendered

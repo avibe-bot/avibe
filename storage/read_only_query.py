@@ -34,7 +34,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Topics are owner-only, including titles and previews.
 _DENIED_TABLES = frozenset({"agent_messages", "agent_message_bodies", "session_message_when", "session_envelopes",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
-                            "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+                            "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
                             "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
                             "message_revision_heads", "message_revisions", "message_revision_splits",
                             "vault_secrets", "vault_standard_upgrade_staged",
@@ -115,7 +115,7 @@ RECALL_VIEWS = {
                 WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
         AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
             JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))
-        WHERE m.content_text IS NOT NULL AND m.content_text != ''
+        WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != ''
     """,
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "
@@ -293,7 +293,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             ).fetchone():
                 select = (f'SELECT session_id, coalesce(delivered_at,created_at) AS at, author AS role, type AS kind, '
                           f'content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, id AS message_id, NULL AS number '
-                          "FROM messages WHERE content_text IS NOT NULL AND content_text != ''")
+                          "FROM messages WHERE type != 'topic_removed' AND content_text IS NOT NULL AND content_text != ''")
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():

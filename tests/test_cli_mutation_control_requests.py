@@ -105,7 +105,8 @@ def test_every_named_mutation_is_covered():
     # test_cli_control_requests, test_cli_send and test_room_cli; test_room_revisions exercises
     # the latter two through the real controller, including their closed schema.
     assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
-                         "inbox.read", "outbox.list", "outbox.withdraw"} == set(OPERATIONS)
+                         "inbox.read", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
+                         "mail.propose"} == set(OPERATIONS)
 
 
 @pytest.mark.parametrize("operation", sorted(_ARGV))

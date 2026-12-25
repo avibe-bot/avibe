@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 import re
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, or_, select
 
 from core import topics, message_answers
 from core.agent_input import is_voice_input
@@ -66,7 +66,10 @@ def send(engine, sid, context, payload, reader, author, language):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
     from storage import message_quotes
-    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=media, quote=payload.get('quote'),
+    # A resend names one owner action across local and remote pages. Preserve
+    # the actual sender below for attribution and push routing.
+    actor = 'owner' if isinstance(client_id, str) and client_id.startswith('resend:') else reader
+    key = deliveries.composer_delivery_key(sid, actor, client_id, text=text, content=media, quote=payload.get('quote'),
         answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=voice)
     with engine.begin() as conn:
         reserve_write_lock(conn)
@@ -147,6 +150,46 @@ def send(engine, sid, context, payload, reader, author, language):
             row['_draft_advanced'] = True
         row['_draft'] = deliveries.get_draft_state(conn, sid, context)
         return row, delivery
+
+
+def take_back(conn, sid, mid, context, author):
+    """Dismiss the author's own original, serialized with the partner's claim."""
+    reserve_write_lock(conn)
+    if not author or not context or not is_partner_topic(sid) or not access.can_chat_session(conn, context, sid):
+        raise topic_list.ListError(404, 'not_found')
+    m, s = messages.c, agent_sessions.c
+    row = conn.execute(select(m.type, m.native_message_id, m.metadata_json, s.status).join_from(
+        messages, agent_sessions, s.id == m.session_id).where(
+        m.id == mid, m.session_id == sid, m.author == 'user',
+        # Only the owner can post. Local and the verified remote author are
+        # the two names for that owner; never match a different remote account.
+        or_(m.author_id.in_((author, 'local')),
+            (m.author_id.like('remote:%') & (m.author_id == func.json_extract(m.metadata_json, '$._web_push_user_key')))
+            if author == 'local' else False),
+        m.platform == 'avibe', s.visibility == 'topic')).first()
+    if not row:
+        raise topic_list.ListError(404, 'not_found')
+    if row.type == 'topic_removed':
+        return False
+    if row.status != 'active' or row.type != 'user' or not row.native_message_id:
+        raise topic_list.ListError(409, 'message_unavailable')
+    native = deliveries.native_dedupe_key('avibe', row.native_message_id, scope_id=topics._room(sid))
+    delivery = deliveries.get_delivery_by_dedupe(conn, deliveries.native_dedupe_key('avibe', native))
+    if not delivery or origin(delivery) != sid:
+        raise topic_list.ListError(409, 'message_unavailable')
+    if delivery['state'] == 'retired':
+        if json.loads(row.metadata_json or '{}').get('topic_unsent') is not True:
+            raise topic_list.ListError(409, 'message_unavailable')
+    else:
+        # Settle silently before the generic retirement callback. A lost CAS
+        # rolls back this pending-input change along with the rest of the write.
+        did, target = delivery['id'], delivery['session_id']
+        change = _answer(conn, sid, target, [did], '', silent=True)
+        if not change or not deliveries.retire_not_written(conn, target, did, reason='topic_take_back'):
+            raise topic_list.ListError(409, 'message_unavailable')
+        _defer(conn, change)
+    conn.execute(messages.update().where(m.id == mid).values(type='topic_removed'))
+    return True
 
 
 def turn_state(running):
@@ -230,7 +273,7 @@ def _quota_notice(turn, cut):
 
 
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, quota_notice=None, person_stopped=False, answer_to=None):
+            prepared=None, quota_notice=None, person_stopped=False, answer_to=None, unsent=False):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -250,7 +293,12 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         return None
     lang = meta['language'] = pending[match[0]][1] if match else meta.get('language', 'en')
     for did in match:
-        del pending[did]
+        mid, _ = pending.pop(did)
+        if unsent:
+            # The topic already owns the user's text and files. Settle that same row.
+            m = messages.c
+            conn.execute(messages.update().where(m.id == mid, m.session_id == sid, m.author == 'user').values(
+                metadata_json=func.json_set(m.metadata_json, '$.topic_unsent', func.json('true'))))
     status = 'running' if pending else 'idle'
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
@@ -298,10 +346,10 @@ def _defer(conn, change, *, retired=None, push=True):
         conn.info[PENDING].append((*change, retired, push))
 
 
-def retire(conn, row, *, person_stopped=False):
+def retire(conn, row, *, unsent=False):
     if sid := origin(row):
-        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, person_stopped=person_stopped):
-            _defer(conn, change, retired=row['id'], push=not person_stopped)
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, silent=unsent, unsent=unsent):
+            _defer(conn, change, retired=row['id'], push=not unsent)
 
 
 def _said(conn, turn):

@@ -31,14 +31,16 @@ def _sources(conn, targets):
     page = _history_by_id().columns(*messages.c).subquery()
     m = page.c
     stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
-                  m.content_text, m.content_json).where(
+                  m.content_text, m.content_json, func.json_extract(m.metadata_json, '$.topic_unsent').label('unsent')).where(
         _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
         ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
         rows = conn.execute(stmt, {'ids': list({mid for _, mid in targets})})
         return {(r.session_id, r.id): dict(r._mapping) for r in rows
-                if (r.session_id, r.id) in targets and mask.message(r.session_id, r.id, r.context_seq)}
+                if (r.session_id, r.id) in targets
+                and not (r.unsent == 1 and r.author == 'user' and is_partner_topic(r.session_id))
+                and mask.message(r.session_id, r.id, r.context_seq)}
     finally:
         mask.close()
 

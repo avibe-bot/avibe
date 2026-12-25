@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
+    probeShowPageAccess: vi.fn(),
     getSessionBootstrap: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
@@ -131,6 +132,8 @@ vi.mock('./useShowPageAnnotation', () => ({
   }),
 }));
 
+vi.mock('./ShowPageLaunchControl', () => ({ ShowPageLaunchControl: () => null }));
+
 vi.mock('./Composer', () => ({
   Composer: (props: ComposerProps) => {
     mocks.composer = props;
@@ -157,6 +160,12 @@ const deferred = <T,>(): Deferred<T> => {
     reject = fail;
   });
   return { promise, resolve, reject };
+};
+
+/** 「急停」 stands in the ⋯ beside the title. */
+const pressStop = () => {
+  fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+  fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' }));
 };
 
 const idleTurnState: SessionRuntimeState = {
@@ -438,6 +447,42 @@ describe('ChatPage transcript hydration', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    { order: 'before', early: true },
+    { order: 'after', early: false },
+  ])('reads a chat without a Show Page, told so $order the chat itself has loaded', async ({ early }) => {
+    window.dispatchEvent(new Event('keydown')); // Somebody is there.
+    mocks.realInbox = true;
+    mocks.authorizationCapabilities.can_use_show_pages = true;
+    document.hasFocus = () => true;
+    mocks.api.connectWorkbenchEvents.mockImplementation(() => () => {});
+    mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+    mocks.api.listInbox.mockResolvedValue({ sessions: [], next_cursor: null, unread_by_session: { 'session-new': 1 } });
+    mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {} });
+    const access = deferred<unknown>();
+    mocks.api.probeShowPageAccess.mockReturnValue(access.promise);
+    const settle = () => act(async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const answers = [
+      () => access.resolve({ status: 'denied', access: null }),
+      () => bootstrap.resolve(bootstrapPayload('session-new')),
+    ];
+    render(
+      <WorkbenchInboxProvider>
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+        </MemoryRouter>
+      </WorkbenchInboxProvider>,
+    );
+    await settle();
+    for (const answer of early ? answers : answers.reverse()) {
+      answer();
+      await settle();
+    }
+    expect(mocks.api.markSessionRead).toHaveBeenCalledExactlyOnceWith('session-new', undefined, { handleError: false });
   });
 
   it('waits for a new count or a read elsewhere before marking a chat read again after the write is refused', async () => {
@@ -2262,7 +2307,8 @@ describe('ChatPage transcript hydration', () => {
       if (activity) expect(screen.getByText('existing tool narration')).toBeTruthy();
       else expect(container.querySelectorAll('.vr-typing-dot')).toHaveLength(3);
 
-      await act(async () => mocks.composer?.onStop?.());
+      pressStop();
+      await act(async () => {});
       expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('session-new');
       expect(mocks.composer?.busy).toBe(true);
       expect(screen.getByText('chat.modelRecovery.waitingSeconds')).toBeTruthy();
@@ -2873,9 +2919,10 @@ describe('ChatPage transcript hydration', () => {
       // Stop releases a stale turn -> forces activity refresh via syncTurnState.
       mocks.api.cancelSession.mockResolvedValueOnce({ ok: true, status: 'stale_released' });
       mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      pressStop();
       await act(async () => {
-        vi.advanceTimersByTime(5_000);
-        await mocks.composer?.onStop?.();
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -2890,10 +2937,7 @@ describe('ChatPage transcript hydration', () => {
       await act(async () => {
         vi.advanceTimersByTime(5_000);
       });
-      let stopCall: Promise<void> | undefined;
-      act(() => {
-        stopCall = mocks.composer?.onStop?.();
-      });
+      pressStop();
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
       await flushPromises();
       // onTurnEnd triggers direct scheduleActivityRefresh + reconcile -> 2 coalesced reads (2 -> 4).
@@ -2901,7 +2945,7 @@ describe('ChatPage transcript hydration', () => {
 
       await act(async () => {
         pendingCancel.resolve({ ok: false, code: 'not_in_flight' });
-        await stopCall;
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });

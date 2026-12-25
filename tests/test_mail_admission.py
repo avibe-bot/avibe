@@ -44,6 +44,9 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     with pytest.raises(MailError, match="reply_address") as wrong:
         client.queue("ses_alice", BOB, "different", "", "letter", reply_to=parent.row_id)
     assert wrong.value.details == {"to": "different@there.avibe.email"}
+    with pytest.raises(MailError, match="unread_answer"):
+        client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
+    client.store.read("alice", [parent.row_id], "ses_alice")
     new = client.queue("ses_alice", BOB, "other-desk", "", "letter")
     answer = client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
     receipts = set()

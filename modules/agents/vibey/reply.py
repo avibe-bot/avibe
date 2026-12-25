@@ -51,10 +51,11 @@ def receipt_result(receipt: dict) -> ToolResult:
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send plain text into a room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
-        "`reply_to` its `message=` id; never invent either. Not for acknowledging. After `uncertain`, or `failed` with "
-        "`parts_sent`, some text may have arrived: do not resend. After `not_bound`, `unknown_thread`, "
-        "`unknown_reply_to` or `invalid_room`, do not guess another address.",
+        "Send into a room bound to you, plain text; an Avibe partner topic also takes `file://` links (files, images) "
+        "and quick replies. `room` is an IM line's `room=` verbatim (thread included), `reply_to` its `message=` id; "
+        "never invent either. Not for acknowledging. After `uncertain`, or `failed` with `parts_sent`, some text may "
+        "have arrived: do not resend. After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do "
+        "not guess another address.",
         {"type": "object", "properties": {key: {"type": "string"} for key in ("room", "text", "reply_to")},
          "required": ["room", "text"], "additionalProperties": False},
     )
