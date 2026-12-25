@@ -1,0 +1,109 @@
+"""A room reference belongs to the displayed Message, not to each delivery copy."""
+from contextlib import closing
+import sqlite3
+
+from alembic import command
+import pytest
+from sqlalchemy import event
+
+from storage import messages_service as messages, migrations, room_numbers
+from storage.db import create_sqlite_engine
+from tests.test_agent_messages import _send
+from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+
+
+def test_room_inputs_and_results_share_one_counter_without_numbering_the_mirror(talk):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    question = send(owner, sid, 'numbered question')
+    assert send(owner, sid, 'numbered question')['number'] == question['number']
+    letter = _send(engine, 'letter')
+    tid = start(engine, wakes[:1])
+    with engine.begin() as conn:
+        accept(conn, tid)
+    assert end(engine, tid, text='numbered answer')
+    direct = main_delivery(engine)
+    tid = start(engine, [direct], tid='direct')
+    with engine.begin() as conn:
+        accept(conn, tid)
+        main = messages.get_message(conn, direct['id'])
+        first, answer = messages.list_session_messages(conn, session_id=sid, tail=True)['messages']
+        assert first['number'] == question['number'] < letter < answer['number'] < main['number']
+        assert room_numbers.number_for(conn, sid, first['id']) == first['number']
+        assert room_numbers.number_for(conn, 'ses_main', first['id']) is None
+        assert room_numbers.number_for(conn, 'ses_main', wakes[0]['id']) is None
+        assert [row['number'] for row in messages.find_in_session(conn, session_id=sid,
+                query='numbered')['matches']] == [first['number'], answer['number']]
+        assert conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
+            WHERE receiver_session_id=? AND run_id IS NULL AND held_state='room'
+            AND reply_wanted=0 AND body_until IS NULL ORDER BY number''', (sid,)).scalars().all() == [first['id'], answer['id']]
+
+
+def test_one_insert_per_visible_row_and_one_indexed_batch_for_the_page(talk):
+    engine, owner, _ = talk
+    sid = create(owner)
+    statements = []
+
+    def capture(conn, cursor, sql, params, *args):
+        if 'agent_messages' in sql:
+            statements.append((sql, params))
+
+    event.listen(engine, 'before_cursor_execute', capture)
+    try:
+        with engine.begin() as conn:
+            for kind in ('assistant', 'result', 'result'):
+                messages.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+                                text='same body', message_type=kind)
+            page = messages.list_session_messages(conn, session_id=sid, types=['result'])
+    finally:
+        event.remove(engine, 'before_cursor_execute', capture)
+    assert len({row['number'] for row in page['messages']}) == 2
+    first, second, batch = statements
+    assert first[0].startswith('INSERT') and second[0] == first[0] and batch[0].startswith('SELECT')
+    with engine.connect() as conn:
+        for sql, params in (first, batch):
+            plan = conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()
+            assert any('ix_agent_messages_room' in row[-1] and 'room_message_id=?' in row[-1] for row in plan), plan
+
+
+def test_number_failure_rolls_back_the_room_message(talk):
+    from sqlalchemy.exc import IntegrityError
+
+    engine, owner, _ = talk
+    sid = create(owner)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""CREATE TRIGGER refuse_room BEFORE INSERT ON agent_messages
+            WHEN NEW.room_message_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'room refused'); END""")
+    with pytest.raises(IntegrityError, match='room refused'), engine.begin() as conn:
+        messages.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+                        text='uncommitted', message_type='result')
+    with engine.connect() as conn:
+        assert not messages.list_session_messages(conn, session_id=sid)['messages']
+
+
+def test_previous_writer_omits_room_columns_and_keeps_high_water(tmp_path):
+    path = tmp_path / 'compat.sqlite'
+    previous, current = '20261225_0143', '20261225_0144'
+    migrations.run_migrations(path, revision=previous)
+
+    def old_writer():
+        with closing(sqlite3.connect(path)) as db, db:
+            return db.execute("INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at) "
+                              "VALUES('sesabc','now',1,'before')").lastrowid
+
+    first = old_writer()
+    migrations.run_migrations(path, revision=current)
+    with closing(sqlite3.connect(path)) as db, db:
+        number = db.execute("INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at,room_message_id) "
+                            "VALUES('ses_main','room',0,'now','msg_a')").lastrowid
+    command.downgrade(migrations.alembic_config(path), previous)
+    assert old_writer() > number > first
+    migrations.run_migrations(path, revision=current)
+    db = create_sqlite_engine(path)
+    try:
+        with db.connect() as conn:
+            assert room_numbers.number_for(conn, 'ses_main', 'msg_a') == number
+            assert room_numbers.number_for(conn, 'ses_main', 'msg_old') is None
+    finally:
+        db.dispose()

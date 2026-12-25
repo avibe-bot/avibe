@@ -96,6 +96,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261225_0141',  # Head admission requires all three mail_outbox retry columns in model metadata even with mail off.
     '20261225_0142',  # Pairing reset clears private friend work even with mail off.
     '20261225_0143',  # Direct Agent Run admission requires the numbered message ledger.
+    '20261225_0144',  # Room references require the additional columns on that ledger.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

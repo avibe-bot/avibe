@@ -1,0 +1,71 @@
+"""Number visible partner-room rows in the same transaction as their first display."""
+from __future__ import annotations
+
+import json
+
+from sqlalchemy.engine import Connection
+
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from vibe.message_types import types_with
+
+
+_SHOWN = types_with('transcript')
+
+
+def number_for(conn: Connection, room_session_id: str, message_id: str) -> int | None:
+    """A number is a reference, not authority. Call only after verifying room access."""
+    return conn.exec_driver_sql('''SELECT number FROM agent_messages
+        WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
+
+
+def record(conn: Connection, row: dict) -> None:
+    """Called only after winning the Message insert or a visibility transition."""
+    sid = row.get('session_id')
+    if (not sid or row['platform'] != 'avibe' or row['type'] not in _SHOWN
+            or row['id'].startswith('topic:') or row.get('scope_id') is not None):
+        return
+    if is_partner_topic(sid):
+        sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
+            JOIN agents a ON a.id=json_extract(t.metadata_json,'$.partner_agent_id')
+            JOIN agent_sessions b ON b.id='ses_'||json_extract(a.metadata_json,'$.bot.handle') AND b.agent_id=a.id
+            WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
+        if not sender:
+            return
+    elif is_bot_session_id(sid) and visible_bot_session_agent_id(conn, sid):
+        sender = sid
+    else:
+        return
+    # A non-mail state also excludes these references from a previous binary's
+    # reverse-address validation. No Agent Run, letter body or waiting work.
+    result = conn.exec_driver_sql('''INSERT INTO agent_messages
+            (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at)
+        SELECT ?, ?, ?, 'room', 'room', 0, ?
+        WHERE NOT EXISTS (SELECT 1 FROM agent_messages WHERE room_message_id=? AND receiver_session_id=?)''',
+        (row['id'], sender if row['author'] == 'agent' else None, sid, row['created_at'], row['id'], sid))
+    if result.rowcount:
+        row['number'] = result.lastrowid
+
+
+def promoted(conn: Connection, mid: str) -> None:
+    row = conn.exec_driver_sql('''SELECT id, session_id, scope_id, platform, author, type, created_at
+        FROM messages WHERE id=?''', (mid,)).mappings().first()
+    if row:
+        record(conn, dict(row))
+
+
+def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
+    """One indexed batch for a reader's already-authorized window, never a query per row."""
+    by_id = {}
+    for row in rows:
+        room = sid or row.get('session_id')
+        if is_bot_session_id(room) or is_partner_topic(room):
+            by_id[row.get('id') or row['message_id']] = (room, row)
+    if not by_id:
+        return
+    refs = conn.exec_driver_sql('''SELECT n.room_message_id, n.receiver_session_id, n.number
+        FROM json_each(?) ids CROSS JOIN agent_messages n ON n.room_message_id=ids.value''',
+        (json.dumps(list(by_id)),)).all()
+    for mid, room, number in refs:
+        expected, row = by_id[mid]
+        if room == expected:
+            row['number'] = number

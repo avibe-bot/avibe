@@ -1998,6 +1998,9 @@ def _insert_message(
             values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
+        from storage import room_numbers
+
+        room_numbers.record(conn, values)
         stamp_message(conn, snapshot["session_id"], message_id)
         if snapshot.get("source") == "harness":
             _record_run_route(conn, turn, members)

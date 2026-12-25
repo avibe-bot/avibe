@@ -1284,6 +1284,10 @@ def _write_committed_row(
         else:
             logger.warning("persist_agent_message: native id %s already belongs to row %s", native_message_id, holder["id"])
     conn.execute(update(messages).where(messages.c.id == row_id).values(**values))
+    if not suppress_delivery and (old_metadata.get('delivery_suppressed') or row['type'] != message_type):
+        from storage import room_numbers
+
+        room_numbers.promoted(conn, row_id)
     return messages_service.get_message(conn, row_id, include_local_error_detail=True)
 
 
