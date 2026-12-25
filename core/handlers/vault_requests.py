@@ -26,7 +26,7 @@ def _arguments(request: ControlRequest) -> Namespace:
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
         "provision_request_id": None, "prior_approval_request_id": None, "reason": None,
-        "grant_id": None,
+        "grant_id": None, "topic": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
@@ -37,7 +37,7 @@ def _arguments(request: ControlRequest) -> Namespace:
     values = {**defaults, **request.arguments}
     for key in (
         "auth", "url", "method", "body_b64", "session_id",
-        "request_id", "provision_request_id", "prior_approval_request_id", "reason", "grant_id",
+        "request_id", "provision_request_id", "prior_approval_request_id", "reason", "grant_id", "topic",
     ):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
@@ -199,6 +199,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
         with engine.connect() as conn, conn.begin_nested():
+            if topic := getattr(args, "topic", None):
+                requester["topic"] = cli._own_topic(conn, args.session_id, topic)
             if provision_request_id is not None:
                 vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode="fetch")
             record_meta = vault_service.get_secret_record_meta(

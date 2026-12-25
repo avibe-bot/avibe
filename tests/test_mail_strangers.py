@@ -506,13 +506,13 @@ def test_the_migration_only_adds_and_nobody_queries_the_new_table(tmp_path):
     from storage.migration_policy import classify_migration_source, startup_migration_problem
     from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
-    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261226_0149_mail_strangers.py").read_text()
+    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261226_0150_mail_strangers.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     path = tmp_path / "letters.sqlite"
-    migrations.run_migrations(path, revision="20261225_0148")
+    migrations.run_migrations(path, revision="20261226_0149")
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO mail_outbox (letter_id,row_id,queued_at,waiting_since,state) VALUES ('id','row','t','t','waiting')")
-    migrations.run_migrations(path, revision="20261226_0149")
+    migrations.run_migrations(path, revision="20261226_0150")
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT stranger, state FROM mail_outbox").fetchall() == [(None, "waiting")]
         for table in (models.mail_letters, models.mail_outbox, models.mail_known):

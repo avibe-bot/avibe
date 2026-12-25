@@ -77,6 +77,7 @@ const states: State[] = [
   { name: 'name-held', title: '弹窗 · 自己保留着的名字放在输入框下面', render: bind({ kind: 'name', name: 'max-macmini', check: 'free', held: HELD }) },
   { name: 'name-checking', title: '弹窗 · 正在查', render: bind({ kind: 'name', name: 'maxwell', check: 'checking' }) },
   { name: 'name-taken', title: '弹窗 · 不可用：不加数字', render: bind({ kind: 'name', name: 'max', check: 'taken' }) },
+  { name: 'name-taken-390', title: '弹窗 · 不可用 · 390 宽', render: bind({ kind: 'name', name: 'max', check: 'taken' }), width: 390, height: 844 },
   { name: 'name-reclaim', title: '弹窗 · 你用过的：只说这个词，小按钮只放其他保留着的名字', render: bind({ kind: 'name', name: 'maxlab', check: 'reclaim', held: HELD }) },
   { name: 'name-empty', title: '弹窗 · 输入框空着：什么都不说，不能按', render: bind({ kind: 'name', name: '', check: 'invalid' }) },
   ...reasonStates,

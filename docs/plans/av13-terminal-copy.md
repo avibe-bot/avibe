@@ -668,7 +668,7 @@ Nothing was bound here.
 **G7** · `name_taken`
 
 ```
-That domain became unavailable before the binding finished. Nothing was bound.
+This name is already registered. Nothing was bound.
 Run this and choose another:
   vibe remote rebind
 ```
@@ -676,7 +676,7 @@ Run this and choose another:
 中文说明：
 
 ```
-绑定完成之前，这个域名变得不可用了。什么都没有绑定。请运行 vibe remote rebind 并换一个。
+这个名字已被注册。什么都没有绑定。请运行 vibe remote rebind 并换一个。
 ```
 
 **G8** · reviewer: no reset offer, no inference · `binding_unavailable` with no reason. It says what is true and stops.

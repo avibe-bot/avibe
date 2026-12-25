@@ -2044,6 +2044,8 @@ browser_handover_grants = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
+    # Where its card stands, when the partner named a topic of its own. Never an authority.
+    Column("topic_id", String),
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
     Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
