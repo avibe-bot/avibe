@@ -106,12 +106,13 @@ def classify(pending, config, installation, *, recent):
     if (not isinstance(remote, dict) or remote.keys() - {"provider", "vibe_cloud"}
             or not isinstance(cloud, dict) or cloud.keys() - {f.name for f in fields(VibeCloudRemoteAccessConfig)}):
         return PRESERVE
-    identity = pairing._pairing_identity_from_cloud(V2Config.from_payload(raw).remote_access.vibe_cloud)
+    stored = V2Config.from_payload(raw).remote_access.vibe_cloud
+    identity = pairing._pairing_identity_from_cloud(stored)
     # The normal loader may default/normalize an invalid field. That is not evidence of emptiness.
-    if any(type(cloud[k]) is not type(v) or cloud[k] != v for k, v in identity.items() if k in cloud):
+    if any(type(cloud[k]) is not type(v) or cloud[k] != v for k, v in identity.items() if k in cloud and not getattr(stored, k + '_ref', None)):
         return PRESERVE
     fingerprint = pairing._pairing_identity_fingerprint(identity)
-    unbound = not any(v for k, v in identity.items() if k != "backend_url")
+    unbound = not stored.has_any_credential() and not any(v for k, v in identity.items() if k != "backend_url")
     same_install = _installation(installation) == enrollment["installation_id"]
     same_source = record["source_fingerprint"] == fingerprint
     phase = record["phase"]

@@ -398,7 +398,11 @@ impl PrivateRuntimeBundle {
 
     fn read_manifest(&self) -> Result<RuntimeBundleManifest, PrivateRuntimeError> {
         let path = self.bundle_dir.join(MANIFEST_NAME);
-        let file = File::open(path).map_err(PrivateRuntimeError::ManifestUnavailable)?;
+        let meta = fs::symlink_metadata(&path).map_err(PrivateRuntimeError::ManifestUnavailable)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || is_windows_reparse_point(&meta) {
+            return Err(PrivateRuntimeError::ManifestInvalid);
+        }
+        let file = File::open(&path).map_err(PrivateRuntimeError::ManifestUnavailable)?;
         let mut bytes = Vec::new();
         file.take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -408,6 +412,51 @@ impl PrivateRuntimeBundle {
         }
         serde_json::from_slice(&bytes).map_err(|_| PrivateRuntimeError::ManifestInvalid)
     }
+}
+
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Reads and validates a bundled Runtime's declared `archive_sha256` without
+/// extracting it or following symlinks / Windows reparse points.
+pub fn read_bundle_runtime_id(bundle_dir: &Path) -> Option<String> {
+    let dir_meta = fs::symlink_metadata(bundle_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() || is_windows_reparse_point(&dir_meta) {
+        return None;
+    }
+    let bundle = PrivateRuntimeBundle::new(bundle_dir.to_path_buf(), bundle_dir.to_path_buf());
+    let manifest = bundle.read_manifest().ok()?;
+    validate_manifest(&manifest).ok()?;
+    Some(manifest.archive_sha256)
+}
+
+/// Verifies that `bundle_dir` is a real directory whose validated manifest
+/// matches `expected_runtime_id` and whose real archive file hashes to it.
+pub fn verify_bundle_runtime_id(bundle_dir: &Path, expected_runtime_id: &str) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(bundle_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() || is_windows_reparse_point(&dir_meta) {
+        return false;
+    }
+    let bundle = PrivateRuntimeBundle::new(bundle_dir.to_path_buf(), bundle_dir.to_path_buf());
+    let Ok(manifest) = bundle.read_manifest() else {
+        return false;
+    };
+    if validate_manifest(&manifest).is_err() || manifest.archive_sha256 != expected_runtime_id {
+        return false;
+    }
+    verify_archive(&bundle_dir.join(&manifest.archive), &manifest).is_ok()
 }
 
 fn validate_manifest(manifest: &RuntimeBundleManifest) -> Result<(), PrivateRuntimeError> {
@@ -664,13 +713,33 @@ fn prune_trees(
     Ok(())
 }
 
-/// Removes a file, directory, or symlink without following symlinks, ignoring NotFound.
+/// Removes a file, directory, symlink, or Windows NTFS junction without
+/// following links, ignoring `NotFound`.
 pub fn remove_path_no_follow(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = metadata.file_attributes();
+        let is_dir = (attrs & 0x0010) != 0;
+        let is_reparse = (attrs & 0x0400) != 0;
+        if is_reparse {
+            if is_dir {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
+        } else if is_dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    };
+    #[cfg(not(windows))]
     let result = if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)
     } else {
@@ -688,8 +757,12 @@ fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
 }
 
 fn verify_archive(path: &Path, manifest: &RuntimeBundleManifest) -> Result<(), PrivateRuntimeError> {
-    let metadata = fs::metadata(path).map_err(PrivateRuntimeError::ArchiveUnavailable)?;
-    if !metadata.is_file() || metadata.len() != manifest.archive_size {
+    let metadata = fs::symlink_metadata(path).map_err(PrivateRuntimeError::ArchiveUnavailable)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_file()
+        || is_windows_reparse_point(&metadata)
+        || metadata.len() != manifest.archive_size
+    {
         return Err(PrivateRuntimeError::ArchiveVerification);
     }
 
@@ -2082,5 +2155,65 @@ pub(crate) mod tests {
             Some(pointer),
             "current-runtime.json must survive prune_superseded untouched"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_path_no_follow_removes_top_level_and_nested_junctions_without_deleting_targets() {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let external = temp.path().join("external-target");
+        fs::create_dir_all(&external).unwrap();
+        let keep = external.join("keep.txt");
+        fs::write(&keep, b"must survive").unwrap();
+
+        let make_junction = |link: &Path, target: &Path| {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        };
+
+        // 1. Top-level NTFS junction is removed with remove_dir; target survives.
+        let top_junction = temp.path().join("top-junction");
+        make_junction(&top_junction, &external);
+        remove_path_no_follow(&top_junction).expect("remove top-level junction");
+        assert!(fs::symlink_metadata(&top_junction).is_err());
+        assert_eq!(fs::read(&keep).unwrap(), b"must survive");
+
+        // 2. Real directory containing a nested NTFS junction removes both without touching target.
+        let outer = temp.path().join("outer-real");
+        let sub = outer.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("file.txt"), b"owned").unwrap();
+        let nested = sub.join("nested-junction");
+        make_junction(&nested, &external);
+        remove_path_no_follow(&outer).expect("remove outer dir with nested junction");
+        assert!(fs::symlink_metadata(&outer).is_err());
+        assert_eq!(fs::read(&keep).unwrap(), b"must survive");
+    }
+
+    #[test]
+    fn verify_bundle_runtime_id_matches_manifest_and_rejects_mismatch_or_tamper() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manifest = write_bundle(temp.path(), None);
+        let bundle_dir = temp.path().join("bundle");
+        assert_eq!(
+            read_bundle_runtime_id(&bundle_dir).as_deref(),
+            Some(manifest.archive_sha256.as_str())
+        );
+        assert!(verify_bundle_runtime_id(&bundle_dir, &manifest.archive_sha256));
+        assert!(!verify_bundle_runtime_id(&bundle_dir, &"0".repeat(64)));
+
+        // Flip 1 byte in archive -> verification must fail.
+        let archive_path = bundle_dir.join(&manifest.archive);
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&archive_path, bytes).unwrap();
+        assert!(!verify_bundle_runtime_id(&bundle_dir, &manifest.archive_sha256));
     }
 }

@@ -147,8 +147,9 @@ def active_steer_identity(
     session_id: str,
     *,
     expected_logical_turn_id: str | None = None,
+    include_interrupting: bool = False,
 ) -> tuple[str, str] | None:
-    """Return the current logical/native identity pair for a steerable Turn."""
+    """Resolve a live owner. Stop reconciliation also needs a non-steerable receiver."""
 
     targets = _active_targets(controller, backend, session_id)
     if expected_logical_turn_id is not None:
@@ -157,6 +158,8 @@ def active_steer_identity(
         return None
     target = targets[0]
     native_identity = getattr(target.agent, "steering_native_turn_id", None)
+    if include_interrupting:
+        native_identity = getattr(target.agent, "interrupt_native_turn_id", native_identity)
     if not callable(native_identity):
         return None
     native_turn_id = str(native_identity(target) or "").strip()

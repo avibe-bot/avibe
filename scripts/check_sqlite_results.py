@@ -22,18 +22,23 @@ class _ShortReads(ast.NodeVisitor):
     def _open(self, expr):
         if isinstance(expr, ast.Name):
             return expr.id in self.results
+        if isinstance(expr, ast.GeneratorExp):
+            return any(self._open(g.iter) for g in expr.generators)
         if isinstance(expr, ast.Call):
             if isinstance(expr.func, ast.Name) and expr.func.id == 'iter' and expr.args:
                 return self._open(expr.args[0])
             if isinstance(expr.func, ast.Attribute):
+                # Connection.scalars(statement) starts a query; Result.scalars(index) filters one.
+                if expr.func.attr in {'execute', 'scalars'}:
+                    if any(k.arg == 'statement' for k in expr.keywords):
+                        return True
+                    if expr.args and not isinstance(expr.args[0], (ast.Constant, ast.JoinedStr)):
+                        return True
                 if expr.func.attr in {'mappings', 'scalars', 'tuples', 'unique', 'yield_per'}:
                     return self._open(expr.func.value)
                 # sqlite3's execute(str, ...) is not a SQLAlchemy result. The latter
                 # requires a statement (including text(...)) or exec_driver_sql.
-                return expr.func.attr == 'exec_driver_sql' or (
-                    expr.func.attr == 'execute' and expr.args
-                    and not isinstance(expr.args[0], (ast.Constant, ast.JoinedStr))
-                )
+                return expr.func.attr == 'exec_driver_sql'
         return False
 
     def visit_Assign(self, node):
@@ -68,9 +73,15 @@ class _ShortReads(ast.NodeVisitor):
 
     def visit_Call(self, node):
         if isinstance(node.func, ast.Name) and node.func.id in {'any', 'all', 'next'} and node.args:
-            arg = node.args[0]
-            if self._open(arg) or (isinstance(arg, ast.GeneratorExp) and any(self._open(g.iter) for g in arg.generators)):
+            if self._open(node.args[0]):
                 self.lines.append(node.lineno)
+        self.generic_visit(node)
+
+    def visit_Compare(self, node):
+        for op, rhs in zip(node.ops, node.comparators):
+            if isinstance(op, (ast.In, ast.NotIn)) and self._open(rhs):
+                self.lines.append(node.lineno)
+                break
         self.generic_visit(node)
 
     def visit_For(self, node):
@@ -92,7 +103,7 @@ def main(files: list[str]) -> int:
     failed = False
     for filename in files:
         source = Path(filename).read_text(encoding='utf-8')
-        if 'execute' not in source and 'exec_driver_sql' not in source:
+        if 'execute' not in source and 'exec_driver_sql' not in source and 'scalars' not in source:
             continue
         check = _ShortReads()
         check.visit(ast.parse(source, filename=filename))

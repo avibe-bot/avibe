@@ -153,6 +153,7 @@ class CodexTransport:
         self._notify_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self._notify_task: Optional[asyncio.Task[None]] = None
         self._notify_inflight = 0
+        self._stop_requested = False
         self._closed_event = asyncio.Event()
 
     # ------------------------------------------------------------------
@@ -175,6 +176,7 @@ class CodexTransport:
         if self._catalog_required and self._model_hub_catalog is None:
             raise RuntimeError("A stopped Codex Hub transport needs a newly prepared catalog")
 
+        self._stop_requested = False
         self._closed_event.clear()
         self._stderr_tail.clear()
         cmd = (
@@ -318,6 +320,7 @@ class CodexTransport:
             self._cleanup_tasks()
             return
 
+        self._stop_requested = True
         # Close stdin to signal EOF
         if proc.stdin and not proc.stdin.is_closing():
             proc.stdin.close()

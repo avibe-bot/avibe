@@ -798,22 +798,9 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     assert row["metadata"]["client_message_id"] == "client-2"
 
 
-@pytest.mark.parametrize(
-    ("error_kind", "expected_status", "expected_error", "expected_delivery_state"),
-    (
-        ("timeout", 504, "dispatch_pending", "reserved"),
-        ("ambiguous", 502, "dispatch_pending", "reserved"),
-        ("unavailable", 502, "internal_unavailable", "retired"),
-    ),
-)
+@pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500", "busy_read"])
 def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript(
-    isolated_state,
-    tmp_path,
-    monkeypatch,
-    error_kind,
-    expected_status,
-    expected_error,
-    expected_delivery_state,
+    isolated_state, tmp_path, monkeypatch, error_kind,
 ):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -821,11 +808,25 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     _, session_id = _make_session(tmp_path)
     published = []
 
+    import sqlite3
+
+    read = message_deliveries.get_delivery
+
+    def busy_read(*args):
+        monkeypatch.setattr(message_deliveries, "get_delivery", read)
+        raise sqlite3.OperationalError("database is locked")
+
     async def fail_after_connect(_payload):
+        if error_kind == "busy_read":
+            monkeypatch.setattr(message_deliveries, "get_delivery", busy_read)
         if error_kind == "timeout":
             raise internal_client.InternalServerTimeout("acceptance unknown")
         if error_kind == "unavailable":
             raise internal_client.InternalServerUnavailable("socket missing")
+        if error_kind == "malformed":
+            raise ValueError("500 returned HTML")
+        if error_kind == "empty_500":
+            return {"status_code": 500, "body": {}}
         raise RuntimeError("ambiguous response")
 
     monkeypatch.setattr(
@@ -837,13 +838,16 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
         client = app.test_client()
         response = client.post(
             f"/api/sessions/{session_id}/messages",
-            json={"text": "settle this after the timeout"},
+            json={"text": "settle this after the timeout", "metadata": {"client_message_id": "kept-at-restart"}},
             headers=csrf_headers(client),
         )
 
-    assert response.status_code == expected_status
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == expected_error
+    assert body["dispatch_pending"] is body["queued"] is body["draft_advanced"] is True
+    assert body["id"] == body["delivery_id"]
+    assert body["state"] == body["delivery_state"] == "reserved"
+    assert "dispatch_error" not in body
     assert body["type"] == "user"
     dispatch_mock.assert_awaited_once()
 
@@ -859,8 +863,43 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
         delivery = message_deliveries.get_delivery(conn, body["id"])
     assert queued == []
     assert visible["messages"] == []
-    assert delivery is not None and delivery["state"] == expected_delivery_state
+    assert delivery is not None and delivery["state"] == "reserved"
     assert "message.new" not in [event_type for event_type, _data in published]
+
+    if error_kind == "unavailable":
+        from tests.test_internal_server import _reserve_submission
+
+        with create_sqlite_engine().begin() as conn:
+            _reserve_submission(conn, scope_id=None, session_id=session_id, text="not a composer input")
+        with patch("vibe.internal_client.turn_state", AsyncMock(return_value={"body": {}})):
+            for endpoint in ("queue", "bootstrap"):
+                item, = client.get(f"/api/sessions/{session_id}/{endpoint}").get_json()["queued"]
+                assert item["id"] == body["delivery_id"] and item["state"] == "reserved"
+                assert item["text"] == body["text"] and item["created_at"] == body["created_at"]
+                assert item["author"] == item["source"] == "user"
+                assert item["metadata"]["client_message_id"] == "kept-at-restart"
+                assert "_web_push_user_key" not in item["metadata"]
+
+
+@pytest.mark.parametrize("early_stop", [False, True])
+def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path, early_stop):
+    from vibe import internal_client, ui_server
+
+    _, sid = _make_session(tmp_path)
+
+    async def retire(payload):
+        with create_sqlite_engine().begin() as conn:
+            assert message_deliveries.retire_reserved(conn, sid, payload["user_message_id"], reason="cancelled")
+        if early_stop:
+            return {"status_code": 202, "body": {"ok": True, "delivery_state": "retired"}}
+        raise internal_client.InternalServerTimeout("ack lost")
+
+    client = ui_server.app.test_client()
+    with patch.object(internal_client, "dispatch_async", side_effect=retire):
+        result = client.post(f"/api/sessions/{sid}/messages", json={"text": "stop"}, headers=csrf_headers(client))
+    assert result.status_code == (202 if early_stop else 409)
+    assert result.get_json()["state"] == "retired"
+    assert "dispatch_pending" not in result.get_json()
 
 
 def test_route_definitive_dispatch_rejection_retires_reserved_delivery(
@@ -937,9 +976,10 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     assert replay.get_json()["id"] == response.get_json()["id"]
     assert replay.get_json()["draft_advanced"] is False
     assert replay.get_json()["draft"]["text"] == "next thought"
-    assert response.status_code == 504
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == "dispatch_pending"
+    assert body["dispatch_pending"] is True
+    assert body["delivery_state"] == state
     assert body["type"] == ("queued" if state == "queued" else "user")
     assert replay.get_json()["delivery_state"] == state
     dispatch_mock.assert_awaited_once()
@@ -950,6 +990,45 @@ def test_route_timeout_observes_controller_queue_without_republishing(
         ]
     assert "message.new" not in [event_type for event_type, _data in published]
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
+
+
+@pytest.mark.parametrize("settled", ["removed", "accepted", "refused"])
+def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkeypatch, settled):
+    """A waiting send survives reload; only a real refusal retains a dismissible copy."""
+    from vibe import internal_client, ui_server
+    from tests.test_internal_server import _reserve_submission
+
+    scope, sid = _make_session(tmp_path)
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    base = f"/api/sessions/{sid}"
+    updates = []
+    monkeypatch.setattr("vibe.sse_broker.broker.publish", lambda kind, data: updates.append((kind, data)))
+    wake = AsyncMock(side_effect=internal_client.InternalServerUnavailable("offline"))
+    monkeypatch.setattr(internal_client, "dispatch_async", wake)
+    send = {"text": "keep this", "metadata": {"client_message_id": "reserved"}}
+    response = client.post(base + "/messages", json=send, headers=headers)
+    assert response.status_code == 200
+    key = response.get_json()["id"]
+    assert ("queue.updated", {"session_id": sid}) in updates
+    updates.clear()
+    with create_sqlite_engine().begin() as conn:
+        hidden = _reserve_submission(conn, scope_id=scope, session_id=sid, text="other producer")
+        if settled == "refused":
+            assert message_deliveries.retire_reserved(conn, sid, key, reason="empty_or_invalid_reserved_submission")
+    assert not client.delete(f"{base}/queue/{hidden['id']}", headers=headers).get_json()["removed"]
+    if settled == "accepted":
+        _settle_reserved_delivery(wake.await_args.args[0], state="accepted")
+    elif settled == "refused":
+        item, = client.get(base + "/queue").get_json()["queued"]
+        assert item["id"] == key and item["unconfirmed"] is item["unsent"] is True
+        assert item["text"] == "keep this" and item["metadata"]["client_message_id"] == "reserved"
+    removed = client.delete(f"{base}/queue/{key}", headers=headers).get_json()["removed"]
+    assert removed is (settled != "accepted")
+    assert (("queue.updated", {"session_id": sid}) in updates) is removed
+    assert not client.get(base + "/queue").get_json()["queued"]
+    assert client.post(base + "/messages", json=send, headers=headers).status_code == (409 if removed else 200)
+    wake.assert_awaited_once()
 
 
 @pytest.mark.parametrize("first_outcome", ["accepted", "unavailable", "rejected"])
@@ -996,21 +1075,28 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
         finally:
             finish.set()
         original = first.result()
+        if first_outcome == "rejected":
+            item, = app.test_client().get(f"/api/sessions/{session_id}/queue").get_json()["queued"]
+            assert item["unsent"] and item["id"] == duplicate.get_json()["id"]
         with create_sqlite_engine().begin() as conn:
             message_deliveries.set_draft(conn, session_id, "new draft")
         recovered = post("after original settled")
         accepted = post("one more retry")
-    assert duplicate.status_code == 503
-    assert duplicate.get_json()["dispatch_error"] == "dispatch_pending"
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["dispatch_pending"] is duplicate.get_json()["queued"] is True
     assert duplicate.get_json()["delivery_id"] == original.get_json()["id"]
-    assert original.status_code == (201 if first_outcome == "accepted" else 502)
-    assert recovered.status_code == (200 if first_outcome == "accepted" else 201)
+    assert original.status_code == {"accepted": 201, "unavailable": 200, "rejected": 502}[first_outcome]
+    # A waiting replay was already acknowledged. A late refusal stays in the
+    # unsent strip until dismissal or a fresh send; no old id can resubmit it.
+    assert recovered.status_code == (409 if first_outcome == "rejected" else 200)
     assert recovered.get_json()["id"] == original.get_json()["id"]
     assert recovered.get_json()["draft_advanced"] is False
     assert recovered.get_json()["draft"]["text"] == "new draft"
-    assert accepted.status_code == 200
+    assert accepted.status_code == (409 if first_outcome == "rejected" else 200)
     assert accepted.get_json()["id"] == original.get_json()["id"]
-    assert dispatch_mock.await_count == (1 if first_outcome == "accepted" else 2)
+    dispatch_mock.assert_awaited_once()
+    if first_outcome == "unavailable":
+        assert accepted.get_json()["dispatch_pending"] is True
     with create_sqlite_engine().connect() as conn:
         assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == session_id)).all() == [
             original.get_json()["id"]

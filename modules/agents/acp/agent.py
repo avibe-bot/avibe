@@ -261,6 +261,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                 mark_backend_dispatch_attempted(request.context)
                 turn.written = True
                 s.fresh = s.summary_needed = False
+                self.record_run_route(request.context, model, effort)
                 self.mark_runtime_turn_started(request.context, activation_identity=s.activation)
 
             response = await s.client.session_prompt(

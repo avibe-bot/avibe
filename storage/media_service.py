@@ -88,30 +88,6 @@ def _probe_image_dimensions(
     return None, None
 
 
-class PrivateTopicPath(ValueError):
-    """A private file cannot be published under a new reader boundary."""
-
-
-def private_topic_file(conn, path, session_id):
-    """Only an upload or its snapshot is private, not a partner's own file.
-
-    Probe the local_path prefix of ix_media_objects_dedup. A previous reply
-    grant never declassifies an upload, even after its token was revoked.
-    """
-    from storage.agent_session_rows import is_partner_topic
-
-    c = media_objects.c
-    private = None
-    for row in conn.execute(select(c.session_id, c.file_name, c.revoked_at).where(
-        c.local_path == path, c.source.in_(('user_upload', AGENT_CONTEXT_SOURCE))
-    )).all():
-        if is_partner_topic(row.session_id):
-            if row.session_id == session_id and not row.revoked_at:
-                return None
-            private = row
-    return private
-
-
 def _fingerprint(local_path):
     if is_mobile_private_path(local_path):
         raise ValueError("Private mobile storage is unavailable to media")
@@ -160,8 +136,6 @@ def register(
     derived from the path when not supplied so the proxy response and UI card
     don't re-compute them.
     """
-    if source == 'agent_reply' and (private := private_topic_file(conn, str(local_path), session_id)):
-        raise PrivateTopicPath(private.file_name or Path(local_path).name)
     path = Path(local_path)
     name = file_name or path.name
     ext = (path.suffix.lower().lstrip(".") or None)

@@ -32,6 +32,8 @@ const withFile = message('user', 'queued', tText('这是 NoteGrid 现在的定�
   content: { attachments: [{ url: '/api/media/tok_region', name: 'notegrid-pricing.png', mime: 'image/png', kind: 'image', width: 640, height: 300 }] },
 });
 
+const unsent = message('user', 'queued', TEXT, 2, { state: 'retired', unconfirmed: true, unsent: true });
+
 // Keep the frame's --lang active instead of letting settingsConfig override i18n back to zh.
 const api = { '/api/media/tok_region': regionUrl, '/api/config': { ...settingsConfig, language: undefined } };
 const title = tText('竞品调研', 'Competitor research');
@@ -48,6 +50,8 @@ const designFrames = frames([
   { ...base, ...DESKTOP, name: 'desktop-ended-files', title: '桌面 · 带附件：附件在话下面，状态在最后', fixtures: ended([withFile]), render: chatDesktop },
   { ...base, ...PHONE, name: 'phone-running', title: '手机 · 这一轮还在跑：显示「发送中…」，什么都不用做', fixtures: running, render: chatPhone },
   { ...base, ...PHONE, name: 'phone-ended-files', title: '手机 · 带附件：附件在话下面，状态在最后', fixtures: ended([withFile]), render: chatPhone },
+  { ...base, ...DESKTOP, name: 'desktop-unsent', title: '桌面 · 确定没有送到：「没有发出」，再发一次，或删除', fixtures: ended([unsent]), render: chatDesktop },
+  { ...base, ...PHONE, name: 'phone-unsent', title: '手机 · 确定没有送到：「没有发出」，再发一次，或删除', fixtures: ended([unsent]), render: chatPhone },
   { ...base, ...PHONE, name: 'phone-ended', title: '手机 · 这一轮结束了、仍未确认送达：再发一次，或删除', fixtures: ended(), render: chatPhone },
 ]);
 

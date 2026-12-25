@@ -406,22 +406,26 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
     service_entry.write_text('from vibe import runtime\nimport sys\nruntime.acquire_service_instance_lock()\n'
                              'print("held", flush=True)\nsys.stdin.readline()\n')
     ui_entry = pkg / 'ui_server.py'
-    ui_entry.write_text('from vibe import runtime\nimport socket,sys\n'
+    ui_entry.write_text('from vibe import runtime\nimport errno,socket,sys\n'
                         'def run_ui_server(host, port):\n'
                         + ('    assert sys.stdin.readline() == "published\\n"\n' if mode == 'released-republication' else '')
-                        + '    runtime.register_ui_start()\n'
-                        '    with socket.socket() as s:\n        s.bind((host,port))\n        s.listen()\n'
-                        '        print("listening",flush=True)\n        sys.stdin.readline()\n')
-    with socket.socket() as reservation:
-        reservation.bind(('127.0.0.1', 0))
-        port = reservation.getsockname()[1]
+                        + '    with socket.socket() as s:\n'
+                        '        try:\n'
+                        '            s.bind((host,port))\n'
+                        '            s.listen()\n'
+                        '        except OSError as exc:\n'
+                        '            if exc.errno == errno.EADDRINUSE:\n'
+                        '                print("addr-in-use",flush=True)\n'
+                        '                return\n'
+                        '            raise\n'
+                        '        runtime.register_ui_start()\n'
+                        '        print("listening",flush=True)\n'
+                        '        sys.stdin.readline()\n')
     with ExitStack() as stack:
-        def spawn(argv, expected, cwd=tree, before_ready=None):
+        def spawn(argv, expected, cwd=tree):
             child = stack.enter_context(subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, text=True))
             stack.callback(reap_child, child)
-            if before_ready:
-                before_ready(child)
             assert child.stdout.readline().strip() == expected
             return child
         survivor = (spawn([sys.executable, '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'],
@@ -438,8 +442,31 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
             child.stdin.write('published\n')
             child.stdin.flush()
 
-        ui = spawn(runtime.ui_server_argv(sys.executable, '127.0.0.1', port), 'listening',
-                   before_ready=newer_launcher if mode == 'released-republication' else None)
+        ui = None
+        for _ in range(5):
+            with socket.socket() as reservation:
+                reservation.bind(('127.0.0.1', 0))
+                port = reservation.getsockname()[1]
+            parent_record = None
+            candidate_ui = stack.enter_context(
+                subprocess.Popen(
+                    runtime.ui_server_argv(sys.executable, '127.0.0.1', port),
+                    cwd=tree, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+            )
+            stack.callback(reap_child, candidate_ui)
+            if mode == 'released-republication':
+                newer_launcher(candidate_ui)
+            line = candidate_ui.stdout.readline().strip()
+            if line == 'listening':
+                ui = candidate_ui
+                break
+            assert line == 'addr-in-use', f'unexpected ui child output: {line!r}'
+            reap_child(candidate_ui)
+            ui_pid_path = paths.get_runtime_ui_pid_path()
+            ui_pid_path.unlink(missing_ok=True)
+            ui_pid_path.with_suffix('.pid.json').unlink(missing_ok=True)
+        assert ui is not None, 'ui child hit EADDRINUSE on every port attempt'
         if mode == 'fresh':
             # A supervisor need not be the page server's parent. No elevated
             # helper, health request or global socket inventory can stand in.

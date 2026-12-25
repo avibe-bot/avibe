@@ -160,12 +160,12 @@ def _binding_from_config(config: Any) -> Binding:
             backend = f"https://{parsed_backend.netloc.lower()}"
     except ValueError:
         backend = ""
-    from vibe.device_metadata import binding_key
+    from vibe.remote_access import device_binding
     return Binding(
         active_host=active,
         instance_id=str(cloud.instance_id or "").strip(),
         epoch=pairing_epoch(config),
-        registry_binding=binding_key(cloud.instance_id, cloud.session_secret),
+        registry_binding=device_binding(config),
         paired=bool(cloud.is_runtime_paired()),
         instance_kind=str(cloud.instance_kind or ""),
         backend_origin=backend,
@@ -2101,6 +2101,7 @@ def _end_sessions(binding: Binding, previous: str) -> None:
         host_epoch=None,
         receipt_scope=pairing_epoch(config),
         prepare=snapshot,
+        address_change=True,
     )
     for session_id in ids:
         remote_access.publish_browser_session_revoked(session_id)

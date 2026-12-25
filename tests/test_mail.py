@@ -392,9 +392,12 @@ def test_additive_upgrade_replay_and_downgrade_preserve_parent(tmp_path):
         with engine.begin() as conn:
             assert not mailbox_enabled(conn)
             _seed(conn)
-        store = MailStore(engine, V2Config.default())
-        assert not store.log()
-        letter = store.create("ses_alice", "bob", "test", "private")
+        # Exercise the historical writer's shape, not a current mapper that
+        # requires later additive columns even for an empty SELECT.
+        with engine.begin() as conn:
+            assert not conn.exec_driver_sql("SELECT id FROM mail_letters").first()
+            conn.exec_driver_sql("INSERT INTO mail_letters VALUES ('id','original',NULL,'original','alice','bob',"
+                                 "'alice','bob','test','now',0,7,'text/plain','private','{}','local','local',NULL,NULL,'now')")
         with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
             run_read_only_query("SELECT body FROM mail_letters", page_request=None, db_path=path)
     finally:
@@ -402,7 +405,7 @@ def test_additive_upgrade_replay_and_downgrade_preserve_parent(tmp_path):
     command.stamp(migrations.alembic_config(path), parent)
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT message_id FROM mail_letters").fetchone() == (letter.message_id,)
+        assert db.execute("SELECT message_id FROM mail_letters").fetchone() == ("original",)
         with pytest.raises(sqlite3.IntegrityError, match="mail_letters.message_id"):
             db.execute("INSERT INTO mail_letters SELECT 'another-id', message_id, in_reply_to, thread_id, "
                        "from_addr, to_addr, from_bot, to_bot, subject, date, hops, size_bytes, content_type, "

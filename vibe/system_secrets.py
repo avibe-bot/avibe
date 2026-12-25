@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,10 +20,15 @@ from typing import Any, Iterator, Mapping
 from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
-from config.v2_config import AntigravityConfig, V2Config, config_file_lock, config_recovery_refusal
+from config.v2_config import (
+    AntigravityConfig, V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_file_locked,
+    config_recovery_refusal, try_config_file_lock,
+)
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
+REMOTE_ACCESS_SEALING_ENABLED = False
+REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
 
@@ -45,23 +51,29 @@ class Resolution:
 def _error_code(exc: Exception) -> str:
     from vibe import api
 
+    if isinstance(exc, api.AvaultStaleLoginSessionError):
+        return 'stale_login_session'
     if isinstance(exc, api.AvaultOutsideGuiSessionError):
         return "outside_gui_session"
     if isinstance(exc, (api.AvaultAuthorizationRequiredError, AvaultAgentAuthorizationRequiredError)):
         return "keychain_authorization_required"
-    if isinstance(exc, api.AvaultPreHandoffError):
-        return "avault_unavailable"
-    return "corrupt_envelope"
+    if isinstance(exc, api.AvaultSystemEnvelopeError):
+        return exc.code
+    if isinstance(exc, api.AvaultError) and str(exc) in ('invalid system credential envelope', 'invalid envelope'):
+        return 'corrupt_envelope'
+    return 'avault_unavailable'
 
 
-def _unseal(items: list[dict]) -> list[dict]:
+def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
     from vibe import api
 
     if not items:
         return []
+    if config_file_locked():
+        raise RuntimeError('unseal under config lock')
     if not api.avault_supports_system_secrets():
         return [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items]
-    if os.name != "nt":
+    if not bypass_agent and os.name != 'nt':
         manager = api._avault_agent_manager()
         try:
             manager.ensure_running()
@@ -88,6 +100,8 @@ def _unseal(items: list[dict]) -> list[dict]:
 def _verify(key: str, value: bytes) -> dict:
     from vibe import api
 
+    if config_file_locked():
+        raise RuntimeError('seal under config lock')
     envelope = api.avault_system_seal(key, value)
     if not hmac.compare_digest(value, api.avault_system_unseal(key, envelope)):
         raise ValueError("system credential verification failed")
@@ -104,10 +118,11 @@ def _section(doc: dict, item: CredentialField) -> dict:
 
 
 class SystemSecretStore:
-    def __init__(self, config_path: Path | None = None, *, allow_remote_access_sealing: bool = False):
+    def __init__(self, config_path: Path | None = None, *, allow_remote_access_sealing: bool | None = None):
         self.config_path = config_path or paths.get_config_path()
         self.root = paths.get_state_dir() / "vault" / "system"
-        self.allow_remote_access_sealing = allow_remote_access_sealing
+        self.allow_remote_access_sealing = (REMOTE_ACCESS_SEALING_ENABLED if allow_remote_access_sealing is None
+                                            else allow_remote_access_sealing)
 
     def path(self, key: str, generation: str) -> Path:
         item = BY_KEY[key]
@@ -138,7 +153,9 @@ class SystemSecretStore:
     def prepare_live(self, updates: Mapping[str, str | None]) -> dict[str, Prepared | None]:
         """Only new explicit edits are eligible; never migrate a settings snapshot."""
         replacements = {
-            key: value for key, value in updates.items() if value and BY_KEY[key].group != "remote.vibe_cloud"
+            key: value for key, value in updates.items() if value and (
+                BY_KEY[key].group != 'remote.vibe_cloud' or self.allow_remote_access_sealing and not headless_marker_active()
+            )
         }
         prepared = {key: None for key, value in updates.items() if value is None or value == ""}
         if replacements and live_sealing_enabled():
@@ -214,13 +231,21 @@ class SystemSecretStore:
         self, updates: Mapping[str, str | None], *, expected_plaintext: Mapping[str, str] | None = None
     ) -> set[str]:
         prepared = self.prepare(updates)
+        migrating_remote = bool(expected_plaintext and any(item.key in prepared for item in REMOTE_FIELDS))
+        if migrating_remote:
+            from vibe import binding_admission, remote_access
         with config_file_lock(self.config_path):
             config = V2Config.load(self.config_path, recover=expected_plaintext is None)
+            if migrating_remote and (remote_access._pending_pairing_path().exists() or binding_admission.reset_in_progress()
+                                     or headless_marker_active()):
+                return set()
             for key, expected in (expected_plaintext or {}).items():
                 item = BY_KEY[key]
                 owner = item.owner(config)
                 if getattr(owner, item.field, None) != expected or getattr(owner, item.field + "_ref", None):
                     prepared.pop(key, None)
+            if migrating_remote and not all(item.key in prepared and item.key in expected_plaintext for item in REMOTE_FIELDS):
+                return set()
             if prepared:
                 gemini = "sys.agent.antigravity.default.api_key"
                 binding = None
@@ -282,6 +307,8 @@ class SystemSecretStore:
                     return None, "corrupt_envelope"
                 return (generation, doc["envelope"]), None
             except FileNotFoundError:
+                if item in REMOTE_FIELDS:
+                    return None, 'envelope_missing'  # Never substitute a different pairing generation.
                 try:
                     live_owner = item.owner(V2Config.load(self.config_path))
                 except FileNotFoundError:
@@ -309,7 +336,7 @@ class SystemSecretStore:
                     return None, "credential_changed"
         raise AssertionError("unreachable")
 
-    def resolve(self, config: V2Config, *, fields=ACTIVE_FIELDS) -> Resolution:
+    def resolve(self, config: V2Config, *, fields=ACTIVE_FIELDS, bypass_agent=False) -> Resolution:
         started = time.monotonic()
         result = Resolution()
         items = []
@@ -320,7 +347,9 @@ class SystemSecretStore:
                 continue
             try:
                 request, error = self._read(item, owner, ref, getattr(owner, item.field + "_generation", None))
-            except (ValueError, OSError, RecursionError, TypeError):
+            except OSError:
+                error, request = 'avault_unavailable', None
+            except (ValueError, RecursionError, TypeError):
                 error, request = "corrupt_envelope", None
             if error:
                 result.errors[item.key] = error
@@ -329,7 +358,8 @@ class SystemSecretStore:
                 result.generations[item.key] = generation
                 items.append({"key": item.key, "envelope": envelope})
         try:
-            for opened in _unseal(items):
+            opened_items = _unseal(items, bypass_agent=True) if bypass_agent else _unseal(items)
+            for opened in opened_items:
                 key = opened["key"]
                 if opened["ok"]:
                     try:
@@ -371,6 +401,344 @@ class SystemSecretStore:
                         path.unlink()
                         count += 1
             return count
+
+
+CREDENTIAL_PRIORITY = ('ok', 'needs_reentry', 'outside_gui_session', 'needs_mac_approval')
+
+
+def _state(reason):
+    if reason == 'keychain_authorization_required':
+        return 'needs_mac_approval'
+    if reason in ('corrupt_envelope', 'envelope_missing', 'key_mismatch', 'invalid_domain'):
+        return 'needs_reentry'
+    return 'outside_gui_session'  # Unknown/transport failures are not proof of damage.
+
+
+@dataclass(frozen=True)
+class RemoteAccessCredentialStatus:
+    state: str = 'ok'
+    reason: str | None = None
+    since: str | None = None
+
+    @property
+    def error(self) -> str | None:
+        return {'needs_mac_approval': 'remote_access_credentials_locked',
+                'outside_gui_session': 'remote_access_outside_gui_session',
+                'needs_reentry': 'remote_access_credentials_corrupt'}.get(self.state)
+
+
+class RemoteCredentialUnavailable(RuntimeError):
+    pass
+
+
+# Writers only take the short metadata lock. Never wait on an in-flight
+# Keychain operation from a config transaction, even during invalidation.
+_metadata = threading.Lock()
+_opening = threading.Lock()
+_local = threading.local()
+_cache = {}
+_incidents = {}
+_revision = 0
+
+
+def invalidate_remote_access_cache() -> None:
+    global _revision
+    with _metadata:
+        _revision += 1
+        _cache.clear()
+
+
+def _remote_key(cloud, config_path=None):
+    refs = tuple((getattr(cloud, f.field + '_ref', None), getattr(cloud, f.field + '_generation', None))
+                 for f in REMOTE_FIELDS)
+    if not any(r is not None or g is not None for r, g in refs):
+        return None
+    path = config_path or getattr(_local, 'config_path', None) or paths.get_config_path()
+    return os.getpid(), Path(path).absolute(), refs
+
+
+def _open_remote(cloud, key, *, bypass_agent=False):
+    from types import SimpleNamespace
+    from vibe import avault_authorization
+
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud))
+    result = SystemSecretStore(key[1]).resolve(config, fields=REMOTE_FIELDS, bypass_agent=bypass_agent)
+    for item, (ref, generation) in zip(REMOTE_FIELDS, key[-1]):
+        if ref is None and generation is None:
+            continue
+        if ref != item.key or not valid_generation(generation):
+            result.errors[item.key] = 'corrupt_envelope'
+        elif not result.values.get(item.key, '').strip():
+            result.errors.setdefault(item.key, 'corrupt_envelope' if item.key in result.values else 'avault_unavailable')
+    if not result.errors:
+        return result.values, RemoteAccessCredentialStatus()
+    reason = max(result.errors.values(), key=lambda r: CREDENTIAL_PRIORITY.index(_state(r)))
+    state = _state(reason)
+    if state == 'needs_mac_approval' and not bypass_agent:
+        avault_authorization.record_authorization_required()
+    with _metadata:
+        old = _incidents.get(key)
+    since = old.since if old and old.state == state else datetime.now(timezone.utc).isoformat()
+    return {}, RemoteAccessCredentialStatus(state, reason, since)
+
+
+def _lookup_remote(cloud, key, fresh=False):
+    if key is None:
+        return {}, RemoteAccessCredentialStatus()
+    pinned = getattr(_local, 'pinned', {})
+    if key in pinned and not fresh:
+        return pinned[key]
+
+    def cached():
+        with _metadata:
+            entry = _cache.get(key)
+        if entry and not fresh and (not entry[1].error or time.monotonic() - entry[2] < 5):
+            return entry[:2]
+
+    if hit := cached():
+        return hit
+    if config_file_locked() or getattr(_local, 'admitted', False):
+        return {}, RemoteAccessCredentialStatus('outside_gui_session', 'credential_changed')
+    with _opening:
+        if hit := cached():
+            return hit
+        with _metadata:
+            revision = _revision
+        values, status = _open_remote(cloud, key)
+        with _metadata:
+            if revision == _revision:
+                if len(_cache) >= 4:
+                    _cache.pop(next(iter(_cache)))
+                _cache[key] = values, status, time.monotonic()
+                if status.error:
+                    if len(_incidents) >= 8:
+                        _incidents.pop(next(iter(_incidents)))
+                    _incidents[key] = status
+                else:
+                    _incidents.pop(key, None)
+        return values, status
+
+
+def resolve_remote_access(config, *, fresh=False, bypass_agent=False) -> tuple[VibeCloudRemoteAccessConfig, RemoteAccessCredentialStatus]:
+    """Resolve only this snapshot's immutable generations. Never mutate a settings object."""
+    cloud = config.remote_access.vibe_cloud if hasattr(config, 'remote_access') else config
+    key = _remote_key(cloud)
+    if key and bypass_agent:
+        # Successor proof is independent of both the resident key and all
+        # service caches. A timed-out probe must never hold _opening.
+        values, status = _open_remote(cloud, key, bypass_agent=True)
+    else:
+        values, status = _lookup_remote(cloud, key, fresh)
+    if hasattr(cloud, '_asdict'):
+        runtime = VibeCloudRemoteAccessConfig(**{k: v for k, v in cloud._asdict().items() if k != 'credentials'})
+    else:
+        runtime = copy.copy(cloud)
+    if key:
+        runtime._runtime_only = True
+        for item, (ref, generation) in zip(REMOTE_FIELDS, key[-1]):
+            if ref is not None or generation is not None or status.error:
+                setattr(runtime, item.field, values.get(item.key, ''))
+                setattr(runtime, item.field + '_ref', None)
+                setattr(runtime, item.field + '_generation', None)
+    return runtime, status
+
+
+def pin_pairing_publication(config, prepared, pairing):
+    """Only reuse verified input for the exact generation committed by this writer."""
+    cloud = config.remote_access.vibe_cloud
+    values = {}
+    for item in REMOTE_FIELDS:
+        update = prepared.get(item.key)
+        if (not update or getattr(cloud, item.field) or getattr(cloud, item.field + '_ref') != item.key
+                or getattr(cloud, item.field + '_generation') != update.generation):
+            raise ValueError('pairing_reconciliation_failed')
+        values[item.key] = pairing[item.field]
+    key = _remote_key(cloud)
+    with _metadata:
+        if key not in _cache and len(_cache) >= 4:
+            _cache.pop(next(iter(_cache)))
+        _cache[key] = values, RemoteAccessCredentialStatus(), time.monotonic()
+        _incidents.pop(key, None)
+
+
+def require_remote_access(config):
+    cloud, status = resolve_remote_access(config)
+    if status.error:
+        raise RemoteCredentialUnavailable(status.error)
+    return cloud
+
+
+@contextmanager
+def remote_config_lock(config_path=None, *, nonblocking=False, before_lock=None, expected=None,
+                       fresh=False, release_config=False):
+    """Pin before outer locks; optionally retain just admission across several transactions."""
+    from contextlib import ExitStack, nullcontext
+
+    lock = try_config_file_lock if nonblocking else config_file_lock
+    path = config_path or getattr(_local, 'config_path', None) or paths.get_config_path()
+    if config_file_locked():
+        if before_lock is not None or fresh or release_config:
+            raise RuntimeError('cannot acquire outer locks or refresh custody inside config lock')
+        expected_cloud = getattr(getattr(expected, 'remote_access', None), 'vibe_cloud', None)
+        if expected_cloud is not None and (key := _remote_key(expected_cloud, path)):
+            if key not in getattr(_local, 'pinned', {}):
+                raise RuntimeError('cannot pin unpinned expected remote credentials inside config lock')
+        with lock(config_path):
+            yield
+        return
+
+    def read():
+        try:
+            return V2Config.read_network(path, recover=False).remote_access.vibe_cloud
+        except (FileNotFoundError, ValueError, OSError):
+            return None  # Let the owner apply its normal missing/recovered-file policy.
+
+    for _ in range(4):
+        pins = {}
+        for cloud in (getattr(getattr(expected, 'remote_access', None), 'vibe_cloud', None), read()):
+            if cloud is not None and (key := _remote_key(cloud, path)):
+                pins[key] = _lookup_remote(cloud, key, fresh)
+        with before_lock() if before_lock else nullcontext(), ExitStack() as transaction:
+            transaction.enter_context(lock(path))
+            current = read()
+            if current is not None and (key := _remote_key(current, path)) and key not in pins:
+                continue
+            previous = vars(_local).copy()
+            _local.pinned = pins
+            _local.config_path = path
+            _local.admitted = True
+            try:
+                if release_config:
+                    transaction.close()
+                yield
+            finally:
+                vars(_local).clear()
+                vars(_local).update(previous)
+            return
+    raise TimeoutError('remote credential generation changed')
+
+
+def try_remote_config_lock(config_path=None):
+    return remote_config_lock(config_path, nonblocking=True)
+
+
+def controller_health(health) -> dict:
+    """Reflect later controller observations, not just its startup snapshot."""
+    from dataclasses import replace
+
+    with _metadata:
+        if not _incidents and health.remote_access == 'ok':
+            return health.summary()
+    try:
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+    except (OSError, ValueError):
+        return health.summary()
+    key = _remote_key(cloud)
+    with _metadata:
+        status = _incidents.get(key)
+        if key and not status and key not in _cache:
+            return health.summary()
+    return replace(health, remote_access=status.state if status else 'ok',
+                   remote_access_since=status.since if status else None).summary()
+
+
+def _legacy_state(state: str, *, for_platform: bool = False) -> str:
+    if state == 'outside_gui_session':
+        return 'needs_reentry' if for_platform else 'ok'
+    return state
+
+
+def remote_health(controller: dict) -> dict:
+    from vibe.upgrade import is_desktop_managed_runtime
+
+    try:
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+    except (OSError, ValueError):
+        cloud = VibeCloudRemoteAccessConfig()
+    _, observed = resolve_remote_access(cloud)
+    states = [controller.get('remote_access', 'ok'), observed.state]
+    worst = max(states, key=CREDENTIAL_PRIORITY.index)
+    since = min((s for state, s in zip(states, (controller.get('remote_access_since'), observed.since))
+                 if state == worst and s), default=None)
+    storage = ('sealed' if cloud.has_sealed_credentials() else
+               'plain_headless' if REMOTE_ACCESS_SEALING_ENABLED and cloud.has_any_credential() and headless_marker_active() else 'plain')
+    controller_state = _legacy_state(controller.get('state', 'ok'), for_platform=bool(controller.get('affected_platforms')))
+    overall = max(controller_state, _legacy_state(worst), key=CREDENTIAL_PRIORITY.index)
+    platform_state = controller.get('platform_state', controller.get('state', 'ok') if controller.get('affected_platforms') else 'ok')
+    affected = controller.get('platform_affected', controller.get('affected_platforms', []))
+    legacy_platform_state = _legacy_state(platform_state, for_platform=bool(affected))
+    legacy_affected = controller.get('affected_platforms', []) if controller.get('state') == legacy_platform_state else affected
+    return {**controller, 'remote_access': worst, 'remote_access_since': since,
+            'platform_state': platform_state, 'platform_affected': affected,
+            'affected_platforms': legacy_affected if overall == legacy_platform_state else [],
+            'remote_access_storage': storage, 'desktop_managed': bool(is_desktop_managed_runtime()),
+            'outside_gui_session': controller.get('outside_gui_session', []),
+            'state': overall}
+
+
+def wake_after_authorization() -> None:
+    """Called on the authorization worker, not the ASGI event loop."""
+    from vibe import internal_client, remote_access
+    import asyncio
+
+    invalidate_remote_access_cache()
+
+    def poke():
+        try:
+            asyncio.run(internal_client.reconcile_platforms())
+        except Exception:
+            logger.info('Controller credential refresh deferred')
+
+    threading.Thread(target=poke, daemon=True, name='credential-recovery').start()
+    try:
+        _, status = resolve_remote_access(V2Config.read_network(recover=False))
+        if not status.error and remote_access._connector_requested_path().is_file():
+            remote_access.restore_connector()
+    except Exception:
+        logger.info('Remote credential refresh deferred')
+
+
+def _headless_path():
+    return paths.get_state_dir() / 'remote-headless.json'
+
+
+def headless_marker_active() -> bool:
+    return sys.platform == 'darwin' and _headless_path().exists()
+
+
+def record_remote_startup(*, serving: bool) -> None:
+    if sys.platform != 'darwin':
+        return
+    from vibe import api
+    from vibe.macos_session_diagnostics import read_console_user
+
+    user, error = read_console_user()
+    if error:
+        return  # Inconclusive observation; do not discard a run of GUI starts.
+    headless = user in (None, 'root', 'loginwindow', '_mbsetupuser')
+    path = _headless_path()
+    if not path.exists() and not (headless and serving):
+        return
+    gui = not headless and not error and api.macos_login_session_state() == 'healthy'
+    now = time.time()
+    try:
+        with config_file_lock():
+            if not path.exists() and not (headless and serving):
+                return
+            try:
+                since = json.loads(read_snapshot(path)).get('gui_since') if gui else None
+            except (OSError, ValueError, AttributeError):
+                since = None
+            if gui:
+                if type(since) not in (int, float) or since > now:
+                    since = now
+                if now - since >= 30 * 86400:
+                    path.unlink(missing_ok=True)
+                    return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, json.dumps({'last_start': now, 'gui_since': since}))
+    except OSError:
+        logger.warning('Could not update remote startup history')
 
 
 def resolve_config_secrets(config: V2Config) -> Resolution:
@@ -422,7 +790,7 @@ def controller_secret_fields(config: V2Config) -> tuple[CredentialField, ...]:
         item.section in enabled
         and item.field in get_platform_descriptor(item.section).runtime_reconcile_field_names()
     ))
-    return _referenced_fields(config, fields)
+    return _referenced_fields(config, (*fields, *REMOTE_FIELDS))
 
 
 def controller_config(config: V2Config):
@@ -430,20 +798,27 @@ def controller_config(config: V2Config):
     from config.credential_fields import PlatformCredentialHealth
     from config.v2_compat import to_app_config
 
-    runtime, errors = _resolved_runtime(config, controller_secret_fields(config))
-    if not errors:
+    # Startup preloads the same custody dependencies for both domains. Keep
+    # the remote batch in its generation cache, not the long-lived AppConfig.
+    selected = tuple(item for item in controller_secret_fields(config) if item not in REMOTE_FIELDS)
+    runtime, errors = _resolved_runtime(config, selected)
+    _, remote = resolve_remote_access(config)
+    if not errors and not remote.error:
         return to_app_config(runtime)
-    approval, reentry = set(), set()
+    if runtime is config:
+        runtime = copy.deepcopy(config)
+    approval, outside, reentry = set(), set(), set()
     for key, code in errors.items():
         platform = BY_KEY[key].section
         if platform in runtime.platforms.enabled:
-            (approval if code == "keychain_authorization_required" else reentry).add(platform)
-    paused = approval | reentry
+            {'needs_mac_approval': approval, 'outside_gui_session': outside, 'needs_reentry': reentry}[_state(code)].add(platform)
+    paused = approval | outside | reentry
     runtime.platforms.enabled = [p for p in runtime.platforms.enabled if p not in paused]
     runtime.platforms.validate()
     runtime.platform = runtime.platforms.primary
     app = to_app_config(runtime)
-    app.system_credentials = PlatformCredentialHealth(tuple(sorted(approval)), tuple(sorted(reentry)))
+    app.system_credentials = PlatformCredentialHealth(tuple(sorted(approval)), tuple(sorted(reentry)),
+                                                       tuple(sorted(outside)), remote.state, remote.since)
     return app
 
 
@@ -517,10 +892,21 @@ def maintain_config_credentials(cancel_event=None) -> bool:
                 if (value := getattr(item.owner(config), item.field, None))
                 and not getattr(item.owner(config), item.field + "_ref", None)
             }
-            if plaintext:
+            remote_ready = (store.allow_remote_access_sealing and not headless_marker_active()
+                            and all(getattr(item.owner(config), item.field, None) for item in REMOTE_FIELDS))
+            if plaintext or remote_ready:
                 if not _migration_preflight():
                     logger.info("plaintext_deferred reason=dependency_unavailable")
                 else:
+                    if remote_ready:
+                        from vibe import binding_admission, remote_access
+                        remote = {item.key: getattr(item.owner(config), item.field) for item in REMOTE_FIELDS}
+                        if (not remote_access._pending_pairing_path().exists() and not binding_admission.reset_in_progress()
+                                and service_credential_migration_ready() and not (cancel_event and cancel_event.is_set())):
+                            try:
+                                store.put_and_commit(remote, expected_plaintext=remote)
+                            except Exception:
+                                logger.info('plaintext_deferred reason=remote_group_not_committed')
                     for key, value in plaintext.items():
                         if (cancel_event and cancel_event.is_set()) or not service_credential_migration_ready():
                             return False

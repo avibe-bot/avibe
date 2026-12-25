@@ -436,6 +436,27 @@ describe('waitsModel opened item formatting', () => {
     expect(pausedWhileRunningTask.whenLines.join(' ')).toContain('运行中');
     expect(pausedWhileRunningTask.pauseAction).toBe('resume');
     expect(pausedWhileRunningTask.canRunNow).toBe(false);
+
+    // Consumed one-shot Task whose scheduled fire is currently executing (`enabled: false` + `retired_at` set):
+    // never offers 「继续」 (schedule is already used up), still shows 「运行中」, and allows manual 「现在跑一次」.
+    const consumedRunningOneShot = formatOpenedWait(
+      makeTask({
+        schedule_type: 'at',
+        cron: null,
+        run_at: localIso(2026, 12, 24, 14, 0),
+        next_run_at: null,
+        retired_at: localIso(2026, 12, 24, 14, 0),
+        enabled: false,
+        wait_group: 'waiting',
+        lifecycle_state: 'running',
+      }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(consumedRunningOneShot.whenLines.join(' ')).toContain('运行中');
+    expect(consumedRunningOneShot.pauseAction).toBeNull();
+    expect(consumedRunningOneShot.canRunNow).toBe(true);
   });
 
   it('hides run-now on paused tasks and watches, but allows run-now on waiting and finished one-time tasks', () => {
@@ -506,6 +527,13 @@ describe('waitsModel opened item formatting', () => {
         started_at: '2026-12-24T13:30:00+08:00',
         created_at: '2026-12-24T13:30:00+08:00',
       } as HarnessRun,
+      {
+        id: 'run_command',
+        status: 'succeeded',
+        exit_code: 0,
+        started_at: '2026-12-24T13:00:00+08:00',
+        created_at: '2026-12-24T13:00:00+08:00',
+      } as HarnessRun,
     ];
     const vm = formatOpenedWait(failingTask, 'task', runs, {
       botsByHandle: BOTS_BY_HANDLE,
@@ -518,6 +546,7 @@ describe('waitsModel opened item formatting', () => {
 
     expect(vm.kindLabel).toBe('定时');
     expect(vm.whenLines[0]).toBe('每天 01:00（UTC）');
+    expect(vm.recentRuns.map((run) => run.statusLabel)).toEqual(['没成', '跑完了', '成了']);
     expect(vm.why?.summary).toBe('最近一次运行失败。连续失败 2 次。最近退出码 1。');
     expect(vm.why?.technicalDetails).toBe('HTTP 503 upstream');
 

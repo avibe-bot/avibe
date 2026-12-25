@@ -409,9 +409,11 @@
         "queueHoldExpired": "[Avibe Harness] 本次 run 在所属 session 的 turn 队列后面排队过久，始终没有开始执行。请检查该 session 是否有卡住的 turn，然后重新触发这次 run。"
       },
       "privateCallback": {
-        "ended": "本次运行已结束。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "failed": "本次运行失败。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "canceled": "本次运行已取消。接手这条消息的回合回复的是用户，没有给你写回内容。"
+        "ended": "本次运行已结束。",
+        "failed": "本次运行失败。",
+        "canceled": "本次运行已取消。",
+        "personInput": "这一轮里也有用户发来的消息，所以这里不显示它的文字。",
+        "unknown": "这一轮里可能也有用户发来的消息，所以这里不显示它的文字。"
       },
       "fallbackResult": {
         "canceled": "本次 run 在产出结果前被取消，因此没有结果。",
@@ -695,6 +697,8 @@
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
+    "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",
@@ -838,6 +842,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
     "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
     "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
+    "backendProcessTerminatedRetryable": "{backend} 意外退出了，可以重试。",
+    "backendProcessTerminated": "{backend} 意外退出了。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -2402,6 +2408,10 @@
     "compactRestartFailed": "离线压缩重启失败。",
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
+  },
+  "partnerTopic": {
+    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
+    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
   },
   "topicList": {
     "error": {

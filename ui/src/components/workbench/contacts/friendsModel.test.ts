@@ -263,6 +263,8 @@ describe('friendsModel', () => {
     expect(prevYear).toContain('2025');
 
     const prevYearZh = formatShortLocalDate('2025-12-20', 'zh', NOW);
+    expect(prevYearZh).toBe('2025 年 12 月 20 日');
+    expect(formatShortLocalDate('2026-12-01', 'zh', NOW)).toBe('12 月 1 日');
     expect(prevYearZh).toContain('2025');
     expect(prevYearZh).toContain('20');
   });

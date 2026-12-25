@@ -102,9 +102,10 @@ def _request(operation: str, argv: list[str], *, env=None, cwd: str | None = Non
 
 def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
-    # test_cli_control_requests and test_room_cli; test_room_revisions exercises
+    # test_cli_control_requests, test_cli_send and test_room_cli; test_room_revisions exercises
     # the latter two through the real controller, including their closed schema.
-    assert set(_ARGV) | {"agent.run", "room.rewrite", "room.withdraw"} == set(OPERATIONS)
+    assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
+                         "inbox.read", "outbox.list", "outbox.withdraw"} == set(OPERATIONS)
 
 
 @pytest.mark.parametrize("operation", sorted(_ARGV))

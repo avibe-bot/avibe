@@ -4,7 +4,7 @@
 // itself, and 「不用继续」 / "Don't continue" cancels that (docs/plans/quota-auto-continue.md, Q4).
 import { useCallback, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -188,6 +188,16 @@ describe('QuotaContinuationCancel', () => {
       'warning',
     );
     expect(cancelButton(label)).toBeTruthy();
+  });
+
+  it('says that it could not cancel when a topic’s server does not take the cancel, and keeps the button', async () => {
+    const onSettled = vi.fn(async () => undefined);
+    apiFetch.mockResolvedValue(json(409, { code: 'topic_not_runnable' }));
+    render(wrap(<QuotaContinuationCancel message={pendingNotice()} onSettled={onSettled} />));
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(showToast).toHaveBeenCalledWith(zh.chat.quotaContinuation.cancelFailed, 'warning');
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(cancelButton().disabled).toBe(false);
   });
 
   it('survives a failed read: no toast, nothing thrown, the button back', async () => {
@@ -479,6 +489,32 @@ describe('the quota notice row', () => {
       view.rerender(row(plainMsg, vi.fn()));
       expect(screen.getByText(untimedPlain, { exact: false })).toBeTruthy();
       view.unmount();
+    }
+  });
+
+  it('says the same on the error row of a topic with a partner, with a way to stop it and nothing to retry', async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    const inTopic = (content: Record<string, unknown>) => ({
+      ...notice(content, RESTORED_TEXT), type: 'error', metadata: {},
+    }) as unknown as WorkbenchMessage;
+    const quota_notice = { source: 'Claude', reset_at: FUTURE_RESET_AT };
+    try {
+      const { cut_turn_id: _none, ...continuation } = pending;
+      const view = render(row(inTopic({ quota_notice: { ...quota_notice, waiting: true }, quota_continuation: continuation }), vi.fn(async () => undefined)));
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复，届时自动继续。', { exact: false })).toBeTruthy();
+      expect(screen.queryByText(/再发一次/)).toBeNull();
+      expect(retry()).toBeNull();
+      fireEvent.click(cancelButton());
+      await waitFor(() => expect(cancelCalls()).toHaveLength(1));
+
+      view.rerender(row(inTopic({ quota_notice: { ...quota_notice, waiting: false } }), vi.fn()));
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复。你的消息还没有得到回答，恢复后再发一次。', { exact: false })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+      expect(retry()).toBeNull();
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
     }
   });
 

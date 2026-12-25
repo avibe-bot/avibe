@@ -718,7 +718,73 @@ describe('WaitsPage', () => {
     expect(
       Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
     ).toEqual(['task:a', 'task:b']);
+
+    // Resuming pointer movement inside the list after idle release re-arms the row hold without another pointerEnter.
+    act(() => {
+      vi.advanceTimersByTime(5100);
+    });
+    fireEvent.pointerMove(listContainer!);
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([rowB, rowA], { counts: { waiting: 2, problem: 1, paused: 0, finished: 0 } }),
+    );
+    await act(async () => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:a', 'task:b']);
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:b', 'task:a']);
     vi.useRealTimers();
+  });
+
+  it('upgrades a pending list-only trailing refresh to also refresh the opened item when runs.updated arrives', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let resolveInFlightList!: (v: HarnessWaitsResult) => void;
+    const api = createFakeApi(makeWaitsResult([makeWaitRow({ id: 'task_1', name: '每日同步检查' })]));
+    apiRef.current = api;
+
+    renderWaitsPage({ route: '/harness?task=task_1' });
+    expect(await screen.findByRole('heading', { name: '每日同步检查' })).toBeTruthy();
+    const initialTaskReads = api.getHarnessTask.mock.calls.length;
+
+    // 1. Trigger a background list refresh that stays in flight while a second event queues listPendingBackgroundRef.
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolveInFlightList = resolve;
+      }),
+    );
+    act(() => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(5100);
+    });
+    // Event while list refresh is in flight -> sets listPendingBackgroundRef.
+    act(() => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(5100);
+    });
+    // In-flight list finishes -> schedules a list-only trailing refresh (`includeOpened: false`).
+    await act(async () => {
+      resolveInFlightList(makeWaitsResult([makeWaitRow({ id: 'task_1', name: '每日同步检查' })]));
+      await Promise.resolve();
+    });
+    const readsBeforeUpgrade = api.getHarnessTask.mock.calls.length;
+    expect(readsBeforeUpgrade).toBeGreaterThan(initialTaskReads);
+
+    // 2. While that list-only trailing timer is pending, runs.updated arrives -> must upgrade timer to refresh opened item too!
+    await act(async () => {
+      eventHandlersRef.current?.onRunsUpdated?.();
+      vi.advanceTimersByTime(5100);
+      await Promise.resolve();
+    });
+    expect(api.getHarnessTask.mock.calls.length).toBeGreaterThan(readsBeforeUpgrade);
   });
 
   it('excludes watch_runtime & task_escalation from runs, never turns refused runs read into 还没有跑过, guards per-task run-now across switches, and scopes post-mutation refreshes', async () => {

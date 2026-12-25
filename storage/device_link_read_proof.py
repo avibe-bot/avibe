@@ -17,7 +17,8 @@ import time
 
 from sqlalchemy import select
 
-from config.v2_config import V2Config, try_config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import try_remote_config_lock as try_config_file_lock
 from storage.db import try_admitted_sqlite_writer
 from storage import mobile_read_proof as proof
 from storage import device_channel_registry as registry

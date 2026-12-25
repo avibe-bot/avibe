@@ -119,7 +119,7 @@ class ReadTool:
         if self._image_sink is None:
             return text_result(f"{header}\n[Image omitted: image attachments are not available.]", details=details)
         name = os.path.basename(absolute)
-        token = self._image_sink(image.data, image.mime_type, absolute)
+        token = self._image_sink(image.data, image.mime_type, name)
         if inspect.isawaitable(token):
             token = await token
         return ToolResult(
