@@ -4,7 +4,7 @@ import json
 import pytest
 
 from storage import topic_list_setting, vault_service
-from tests.test_partner_topic_talk import create, talk  # noqa: F401
+from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from vibe import cli
 
@@ -63,6 +63,25 @@ def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, 
         assert json.loads(capsys.readouterr().err)['code'] == 'room_not_found'
     assert not cards(owner)
 
+
+
+@pytest.mark.asyncio
+async def test_a_card_says_whether_its_turn_began_in_the_topic_it_stands_in(talk, ask, monkeypatch):  # noqa: F811
+    """The page hangs a card on the message that began it. One that began in another room has none here to hang on."""
+    from tests.two_rooms import begin
+
+    engine, owner, wakes = talk
+    here, other = create(owner, 'main'), create(owner, 'main')
+    said = send(owner, here, 'Do this')
+    tid = await begin(engine, wakes[0])
+    monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', wakes[0]['id'])
+    assert ask('HERE_KEY', '--topic', here) == 0 and ask('OTHER_KEY', '--topic', other) == 0 and ask('MAIN_KEY') == 0
+    monkeypatch.delenv('AVIBE_CALLER_MESSAGE_ID')  # Some backends do not say it. The Turn does.
+    assert ask('HERE_TOO_KEY', '--topic', here) == 0 and ask('OTHER_TOO_KEY', '--topic', other) == 0
+    found = cards(owner)
+    assert {name: row.get('from_elsewhere') for name, row in found.items()} == {
+        'HERE_KEY': False, 'HERE_TOO_KEY': False, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'MAIN_KEY': None}
+    assert found['HERE_KEY']['requester']['message_id'] == said['id'] and found['HERE_TOO_KEY']['requester']['turn_id'] == tid
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])

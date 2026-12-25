@@ -215,6 +215,13 @@ export function placeVaultProvisionRequests(
 
     const requestTime = timestampOrderTimeMs(request.created_at);
     const sameTurn = agentMessages.find((message) => sameRequestTurn(request, message));
+    // The partner named this topic from another room. Unless it says something here about it, no message here
+    // owns the card, and none that follows ends its turn: it waits at the end until it is settled.
+    if (request.from_elsewhere) {
+      if (sameTurn) appendRequest(byMessageId, sameTurn.id, request);
+      else awaitingReply.push(request);
+      continue;
+    }
     // The request row can be written after the Agent reply has already been
     // persisted, so its creation timestamp is not a reliable turn boundary.
     // Newer requesters carry the input message id; use that identity first.

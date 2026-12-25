@@ -417,6 +417,24 @@ describe('placeVaultProvisionRequests', () => {
     expect(placed.awaitingReply).toEqual([]);
   });
 
+  it('keeps a card that a partner put into this topic from another room in sight until it is settled', () => {
+    const asked = {
+      ...request('elsewhere', 'provision', '2026-07-30T10:00:01Z', null, { message_id: 'main-chat-input', turn_id: 'turn-main' }),
+      from_elsewhere: true,
+    };
+    const said = [message('user-1', '2026-07-30T10:00:00Z', 'user')];
+    const later = [...said, message('user-2', '2026-07-30T10:00:05Z', 'user'), message('agent-2', '2026-07-30T10:00:06Z')];
+    // No message here began it, so neither an answer to something else owns it, nor does his next message end its wait.
+    for (const messages of [[], said, later]) {
+      const placed = placeVaultProvisionRequests(messages, [asked]);
+      expect(placed.awaitingReply).toEqual([asked]);
+      expect(placed.byMessageId.size).toBe(0);
+    }
+    // A word about it from the same Turn does.
+    const word = { ...message('agent-3', '2026-07-30T10:00:07Z'), metadata: { turn_id: 'turn-main' } };
+    expect(placeVaultProvisionRequests([...later, word], [asked]).byMessageId.get('agent-3')).toEqual([asked]);
+  });
+
   it('shows a running turn request at the tail until its reply lands', () => {
     const source = message('source-user', '2026-07-30T10:00:00Z', 'user');
     const interim = { ...message('agent-interim', '2026-07-30T10:01:30Z'), type: 'interim' };

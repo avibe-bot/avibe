@@ -68,6 +68,7 @@ from storage.models import (
     vault_standard_upgrade_staged,
     vault_temporary_lifetimes,
     message_deliveries,
+    messages,
     session_turns,
 )
 from storage.vault_addresses import derive_addresses
@@ -2208,6 +2209,13 @@ def _request_row_payload(
         payload["solana_lifetime_hint"] = vault_solana.APPROVAL_LIFETIME_HINT
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
         payload["session"] = _request_session_summary(conn, room or _request_session_id(row))
+        if room and room != _request_session_id(row):
+            # Asked for in a topic by a Turn that began in another room: the page has no message there to hang the card on.
+            begun, turn_id = (payload["requester"].get(key) for key in ("message_id", "turn_id"))
+            payload["from_elsewhere"] = (
+                conn.scalar(select(messages.c.id).where(messages.c.id == begun, messages.c.session_id == room)) is None
+                if begun else room not in rooms.topics_of_turn(conn, turn_id or "")
+            )
     if new_bitcoin:
         try:
             vault_bitcoin.preflight_ecdsa_operation(payload)
