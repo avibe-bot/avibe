@@ -518,7 +518,8 @@ def test_person_stop_retires_unwritten_topic_privately(talk, management_http, pu
     assert status(owner, sid) == 'running'
 
 
-@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown', 'mixed', 'disabled'])
+@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown', 'mixed', 'disabled',
+                                  'model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted'])
 def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monkeypatch, management_http):
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
     from tests.test_partner_topic_media import path_of, post, upload
@@ -554,10 +555,12 @@ def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monke
             assert asyncio.run(manager.cancel(delivery['session_id'], person_stop=True))['ok']
         elif case == 'forced':
             manager._settle_durable_prewrite_failure(tid, outcome='invalid_input', failure_evidence={'retire_input': True})
-        elif case == 'disabled':
-            manager.controller.config.language = 'zh'
+        elif case == 'disabled' or case.startswith('model_'):
+            if case == 'disabled':
+                manager.controller.config.language = 'zh'
             manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', failure_evidence={
-                'requires_explicit_retry': True, 'reason': 'model_hub_disabled', 'terminal_error': 'private detail'})
+                'requires_explicit_retry': True, 'reason': 'model_hub_disabled' if case == 'disabled' else case,
+                'terminal_error': 'private detail'})
         else:
             for attempt in range(3):
                 manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
@@ -582,17 +585,18 @@ def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monke
         # Existing uncertain-write reporting is separate from a failed start.
         assert not shared and all(call.args[0]['session_id'] == sid for call in push.call_args_list)
         return
-    if case not in ('exhausted', 'disabled'):
+    if case in ('refused', 'forced', 'mixed'):
         assert not shared and not push.called
         return
     line, = shared
     assert line['type'] == 'notify' and line['metadata']['failure_id'] == 'turn:' + tid
     assert 'turn_id' not in line['metadata'] and '_web_push_' not in str(line)
     assert all(secret not in str(line) for secret in (sid, question['id'], 'A question', 'private detail'))
+    assert line['metadata'].get('failure_next_step') == ('models' if case.startswith('model_') else None)
     if case == 'disabled':
         assert '模型网关' in line['text'] and line['text'].endswith('话题里有消息没有发出。')
     else:
-        assert line['text'] == "Couldn't start. Something you sent in a topic was not sent."
+        assert line['text'] == "Couldn't start. A message in a topic was not sent."
     assert [r['id'] for e, r in published if e == 'message.new' and r.get('type') == 'notify'] == [line['id']]
     assert [call.args[0]['id'] for call in push.call_args_list] == [line['id']]
     with engine.connect() as conn:
