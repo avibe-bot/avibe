@@ -4122,19 +4122,12 @@ def test_builtin_reconcile_records_generation_and_applies_a_changed_snapshot(
             "models": [{"id": existing}],
         }
     }
-    from unittest.mock import patch
-    from core.handlers.model_hub import service as hub_service
-
     applies = []
     original_apply = service._apply_builtin_reconcile
 
     def apply(config, snapshots):
         applies.append(tuple(snapshots))
-        # One admission menu per generation, even when it contains many rows.
-        with patch.object(hub_service, "_builtin_model_ids", wraps=hub_service._builtin_model_ids) as menu:
-            changed = original_apply(config, snapshots)
-            menu.assert_called_once_with("claude")
-            return changed
+        return original_apply(config, snapshots)
 
     monkeypatch.setattr(service, "_builtin_snapshots", lambda _backends: snapshot)
     monkeypatch.setattr(service, "_apply_builtin_reconcile", apply)

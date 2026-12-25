@@ -199,7 +199,7 @@ def test_signing_in_again_keeps_what_was_chosen_and_dates_only_what_the_cli_list
 
 
 @pytest.mark.parametrize("native", VENDORS, indirect=True)
-def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native):
+def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatch):
     service, backend = native.service, native.backend
     config = service._clone_config(service.store.load())
     [source], agent = config.sources, config.agents[backend]
@@ -213,7 +213,13 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native):
     asyncio.run(service._save_config(config))
     before = _menu(service, backend)
 
-    native.cli.lists("typed-by-hand", "taken-off-the-menu", "taken-off-the-source")
+    # models.dev knowing the guess is no reason either; a name its vendor retired stays out wherever it is read.
+    described = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    service.models_dev_catalog = lambda: {VENDORS[backend]: {"models": {"an-earlier-releases-guess": described}}}
+    retired = service._withdrawn_builtin_model_ids
+    monkeypatch.setattr(service, "_withdrawn_builtin_model_ids", lambda of: retired(of) | {"retired-by-its-vendor"})
+
+    native.cli.lists("typed-by-hand", "taken-off-the-menu", "taken-off-the-source", "retired-by-its-vendor")
     asyncio.run(service.refresh_source(SOURCE))
     asyncio.run(service.backfill_subscription_models())
 
@@ -253,31 +259,47 @@ def test_an_answer_that_arrives_after_another_sign_in_is_dropped(native):
 
 
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
-def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native):
+def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native, monkeypatch):
     service, asked, withdrawn = native.service, [], []
+    config = service._clone_config(service.store.load())
+    config.sources.append(replace(config.sources[0], id="src_native0002", vendor="openai", protocol="openai_responses"))
+    asyncio.run(service._save_config(config))
+    monkeypatch.setattr(service, "native_source_ready", lambda *_: True)
 
-    async def silence(*_):
-        asked.append(True)
+    async def silence(backend, _source_id):
+        asked.append(backend)
         try:
             await asyncio.Event().wait()
         finally:
-            withdrawn.append(True)
+            withdrawn.append(backend)
 
     service.ask_source_cli = silence
 
+    class Login(OAuthAdapter):
+        async def start_reauth(self, *args, **kwargs):
+            # Until the sign-in holds the credential, nobody else may ask for it.
+            assert withdrawn == ["claude"]
+            with pytest.raises(ModelHubError):
+                await service._discover(service.store.load().sources[0])
+            return await super().start_reauth(*args, **kwargs)
+
     async def meanwhile():
         asking = asyncio.create_task(service.refresh_source(SOURCE))
-        while not asked:
+        other = asyncio.create_task(service.refresh_source("src_native0002"))
+        while len(asked) < 2:
             await asyncio.sleep(0.01)
         await asyncio.wait_for(service._mutation_lock.acquire(), timeout=1)
         service._mutation_lock.release()
-        service.native_oauth_adapter = OAuthAdapter()
+        service.native_oauth_adapter = Login()
         await asyncio.wait_for(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}), timeout=5)
         with pytest.raises(ModelHubError):
             await asking
+        assert not other.done()  # The other CLI's listing is none of this sign-in's business.
+        other.cancel()
+        await asyncio.wait({other})
 
     asyncio.run(meanwhile())
-    assert withdrawn == [True]
+    assert asked == ["claude", "codex"] and withdrawn == ["claude", "codex"]
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

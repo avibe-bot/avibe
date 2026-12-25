@@ -1084,7 +1084,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         # Asks the CLI behind a native Source for its models; the controller, which may start that CLI, installs it.
         self.ask_source_cli: Callable[[BackendName, str], Awaitable[list[str]]] | None = None
-        self._native_asks: set[asyncio.Future[list[str]]] = set()
+        self._native_asks: dict[asyncio.Future[list[str]], BackendName] = {}
+        self._native_sign_ins: list[BackendName] = []
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -2102,17 +2103,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """Ask the CLI that runs this Source's turns, under the gate that admits those turns."""
 
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
+        if backend in self._native_sign_ins:
+            raise ModelHubError("discovery_failed", status=502)
 
         async def listing() -> list[str]:
             ready = self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source)
             return await self.ask_source_cli(backend, source.id) if ready else []
 
         ask = asyncio.ensure_future(listing())
-        self._native_asks.add(ask)
+        self._native_asks[ask] = backend
         try:
             await asyncio.wait({ask})
         finally:
-            self._native_asks.discard(ask)
+            del self._native_asks[ask]
             if not ask.done():
                 ask.cancel()
                 await asyncio.wait({ask})
@@ -2123,14 +2126,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if ask.cancelled() or error is not None or not ask.result():
             raise ModelHubError("discovery_failed", status=502)
         return [DiscoveredModel(id=model_id) for model_id in ask.result()]
-
-    async def _withdraw_native_asks(self) -> None:
-        """A sign-in goes before a listing: both need the CLI's credential lease."""
-
-        if asks := tuple(self._native_asks):
-            for ask in asks:
-                ask.cancel()
-            await asyncio.wait(asks)
 
     def _guess_native_models(
         self, source: ModelHubSourceConfig,
@@ -5221,8 +5216,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
         listed = [model.id for model in discovered]
-        described = await asyncio.to_thread(self._models_dev_descriptions, listed, fetch_catalog=False)
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[asked.vendor])
+        described = await asyncio.to_thread(self._models_dev_descriptions, listed, fetch_catalog=False)
+        withdrawn = await asyncio.to_thread(self._withdrawn_builtin_model_ids, backend)
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
@@ -5231,8 +5227,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise ModelHubError("discovery_failed", status=502)  # Another sign-in's answer.
             overrides = self._merge_discovered_models(source, discovered)
             agent = config.agents[backend]
-            known = {row.id for row in agent.models}.union(
-                agent.removed_model_ids, (row.id for row in source.models if row.retired))
+            known = withdrawn.union(
+                agent.removed_model_ids, (row.id for row in agent.models), (row.id for row in source.models if row.retired))
             added = [
                 candidate[0] for model_id in listed
                 if source.id in agent.sources.order and model_id not in known
@@ -5940,7 +5936,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else {}
                 ),
             },
-            claude_builtin_ids=_builtin_model_ids("claude"),
         )
         if admitted is None:
             return None
@@ -5979,7 +5974,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     "reasoning_efforts": reasoning_efforts,
                     **protocol_payload(model_id),
                 },
-                claude_builtin_ids=_builtin_model_ids("claude"),
             )
             if admitted is None:
                 continue
@@ -6071,7 +6065,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     "display_name": source_label,
                     "reasoning_efforts": source_efforts,
                 },
-                claude_builtin_ids=_builtin_model_ids("claude"),
             )
             in_list.append(
                 {
@@ -6516,7 +6509,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return changed
 
     def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str]]:
-        sources = {source.id: source for source in config.sources if source.kind == "subscription"}
+        # A native Source's stored rows include guesses; its CLI's answer fills the menu (_refresh_native_source).
+        sources = {
+            source.id: source for source in config.sources
+            if source.kind == "subscription" and source.supply_channel == "hub"
+        }
         for backend in _NATIVE_VENDOR_BACKENDS.values():
             agent = config.agents[backend]
             if agent.mode != "hub":
@@ -6776,11 +6773,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         backend: BackendName,
         model_id: str,
     ) -> str | None:
-        return backend_model_admission_error(
-            backend,
-            model_id,
-            claude_builtin_ids=_builtin_model_ids("claude"),
-        )
+        return backend_model_admission_error(backend, model_id)
 
     @staticmethod
     def _parse_expected_suppliers(
@@ -6891,9 +6884,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig,
         snapshots: Mapping[str, Mapping[str, Any]],
     ) -> list[BackendName]:
-        # All rows in this reconciliation use the same bundled admission
-        # menu. Reload it on the next pass, not once per model.
-        claude_builtin_ids = _builtin_model_ids("claude")
         changed: list[BackendName] = []
         for backend in ("claude", "codex"):
             agent = config.agents[backend]
@@ -6912,7 +6902,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         "display_name": display_name,
                         "reasoning_efforts": reasoning_efforts,
                     },
-                    claude_builtin_ids=claude_builtin_ids,
                 )
                 if admitted is not None:
                     snapshot.append(admitted)
@@ -7665,10 +7654,26 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
+        source = self._source(self.store.load(), source_id)
+        if source.supply_channel != "native_cli":
+            return await self._reauth_subscription(source_id)
+        # A sign-in goes before a listing, since both need this CLI's credential lease: withdraw the one that runs and
+        # let none start until the sign-in holds the lease. Not under the lock, for a CLI takes a moment to end.
+        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[source.vendor])
+        self._native_sign_ins.append(backend)
+        try:
+            if asks := [ask for ask, asked in self._native_asks.items() if asked == backend]:
+                for ask in asks:
+                    ask.cancel()
+                await asyncio.wait(asks)
+            return await self._reauth_subscription(source_id)
+        finally:
+            self._native_sign_ins.remove(backend)
+
+    async def _reauth_subscription(self, source_id: str) -> dict:
         from core.backend_restart import NativeMigrationBlockedError
         from vibe.native_oauth_store import NativeOAuthError
 
-        await self._withdraw_native_asks()
         try:
             await await_owned_task(asyncio.create_task(
                 prepare_takeover_reauthentication(self, source_id),
