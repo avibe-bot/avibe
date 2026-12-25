@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
+    probeShowPageAccess: vi.fn(),
     getSessionBootstrap: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
@@ -130,6 +131,8 @@ vi.mock('./useShowPageAnnotation', () => ({
     setMode: vi.fn(),
   }),
 }));
+
+vi.mock('./ShowPageLaunchControl', () => ({ ShowPageLaunchControl: () => null }));
 
 vi.mock('./Composer', () => ({
   Composer: (props: ComposerProps) => {
@@ -438,6 +441,42 @@ describe('ChatPage transcript hydration', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    { order: 'before', early: true },
+    { order: 'after', early: false },
+  ])('reads a chat without a Show Page, told so $order the chat itself has loaded', async ({ early }) => {
+    window.dispatchEvent(new Event('keydown')); // Somebody is there.
+    mocks.realInbox = true;
+    mocks.authorizationCapabilities.can_use_show_pages = true;
+    document.hasFocus = () => true;
+    mocks.api.connectWorkbenchEvents.mockImplementation(() => () => {});
+    mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+    mocks.api.listInbox.mockResolvedValue({ sessions: [], next_cursor: null, unread_by_session: { 'session-new': 1 } });
+    mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {} });
+    const access = deferred<unknown>();
+    mocks.api.probeShowPageAccess.mockReturnValue(access.promise);
+    const settle = () => act(async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const answers = [
+      () => access.resolve({ status: 'denied', access: null }),
+      () => bootstrap.resolve(bootstrapPayload('session-new')),
+    ];
+    render(
+      <WorkbenchInboxProvider>
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+        </MemoryRouter>
+      </WorkbenchInboxProvider>,
+    );
+    await settle();
+    for (const answer of early ? answers : answers.reverse()) {
+      answer();
+      await settle();
+    }
+    expect(mocks.api.markSessionRead).toHaveBeenCalledExactlyOnceWith('session-new', undefined, { handleError: false });
   });
 
   it('waits for a new count or a read elsewhere before marking a chat read again after the write is refused', async () => {

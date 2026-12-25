@@ -2064,6 +2064,10 @@ class MessageHandler(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too. The message
+                        # is used up either way: a Stop that met a Turn must not become the Agent's next input.
+                        await self._say_stop_came_late(context, successor_running=result["successor_running"] is True)
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
