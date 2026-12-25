@@ -507,6 +507,9 @@ async def test_checkpoint_and_tail_reads_use_bounded_searches_without_temp_sort(
             assert "ix_agent_events_turn_sequence_id (turn_id=?)" in plan, plan
             assert "ix_session_turns_session_outcome (session_id=? AND terminal_outcome=?)" in plan, plan
             plan = plan.replace("SCAN e VIRTUAL TABLE", "", 1)
+            # A retained original seeks its four possible children by key, and reads only their own event lists.
+            assert "SEARCH r USING INDEX sqlite_autoindex_message_deliveries_1 (id=?)" in plan, plan
+            plan = plan.replace("SCAN a VIRTUAL TABLE", "")
             assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)
             continue
         assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)
