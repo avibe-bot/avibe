@@ -141,7 +141,7 @@ function focusBySelectorOrFallback(
       return;
     }
   }
-  root.querySelector<HTMLElement>(fallbackSelector)?.focus();
+  root.querySelector<HTMLElement>(fallbackSelector)?.focus({ preventScroll: true });
 }
 
 // Per-history-entry phone list scroll position so Back from a card restores the exact spot.
@@ -577,7 +577,7 @@ export function ContactsPage({
       const currentPath = `${location.pathname}${location.search}`;
       if (targetPath === currentPath) return;
       if (!detailOpen) {
-        if (triggerSelector) listTriggerSelectorRef.current = triggerSelector;
+        listTriggerSelectorRef.current = triggerSelector ?? null;
         if (!isDesktop) savePhoneScroll();
       }
       const state = nextCardHistoryState();

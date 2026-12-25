@@ -63,9 +63,11 @@ export type FriendsRefusalContext =
   | 'withdraw'
   | 'remove';
 
-// Strip Unicode bidi overrides/isolates/marks, zero-width characters, and visually empty filler
-// characters (such as Hangul Filler U+3164 or Braille Blank U+2800) so blank-looking names count as none.
-const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\u2800\u3164\uFEFF\uFFA0]/g;
+// Strip Unicode bidi overrides/isolates/marks and zero-width characters from stranger text.
+const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Visually empty filler characters (Hangul Filler U+3164/U+115F/U+1160/U+FFA0, Braille Blank U+2800)
+// stripped from names ONLY (never from letter body text) so blank-looking names count as none.
+const VISUALLY_EMPTY_NAME_CHARS_RE = /[\u115F\u1160\u2800\u3164\uFFA0]/g;
 // Strip quotation marks from stranger-provided names so they cannot close surrounding 「…」 / “…” frames.
 const STRANGER_NAME_QUOTES_RE = /[「」『』“”„"]/g;
 const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -78,14 +80,16 @@ export function sanitizeDisplayText(raw: string): string {
   return raw.replace(UNSAFE_DISPLAY_CHARS_RE, '');
 }
 
-/** Sanitize a stranger-provided display name: strip bidi/zero-width marks and framing quotes. */
+/** Sanitize a stranger-provided display name: strip bidi/zero-width marks, visually empty fillers, and framing quotes. */
 export function sanitizeStrangerName(raw: string): string {
-  return sanitizeDisplayText(raw).replace(STRANGER_NAME_QUOTES_RE, '');
+  return sanitizeDisplayText(raw)
+    .replace(VISUALLY_EMPTY_NAME_CHARS_RE, '')
+    .replace(STRANGER_NAME_QUOTES_RE, '');
 }
 
 /** First grapheme uppercase for a friend/request monogram tile. */
 export function monogramInitial(text: string): string {
-  const trimmed = sanitizeDisplayText(text).trim();
+  const trimmed = sanitizeStrangerName(text).trim();
   if (!trimmed) return '?';
   return Array.from(trimmed)[0]?.toUpperCase() ?? '?';
 }

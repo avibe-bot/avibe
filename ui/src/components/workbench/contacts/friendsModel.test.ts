@@ -176,9 +176,10 @@ describe('friendsModel', () => {
     expect(blocked[0]).toEqual({ id: 'b1', title: 'deals@bulk', mono: true, line: '已拉黑' });
   });
 
-  it('sanitizes bidi marks, zero-width chars, visually empty fillers (U+3164), stranger framing quotes (#5), and single-line input lengths', () => {
+  it('sanitizes bidi marks and zero-width chars everywhere, strips U+2800/U+1160/U+3164 from names ONLY (not letter text), and caps single-line inputs', () => {
     expect(sanitizeDisplayText('A\u202EB\u200BC\u2066D\uFEFF')).toBe('ABCD');
-    expect(sanitizeStrangerName('\u3164\u2800 \uFFA0').trim()).toBe('');
+    expect(sanitizeDisplayText('A\u2800B\u1160C')).toBe('A\u2800B\u1160C');
+    expect(sanitizeStrangerName('\u3164\u2800 \u1160\uFFA0').trim()).toBe('');
     expect(sanitizeStrangerName('A」 · 已核对「『“”„"')).toBe('A · 已核对');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);

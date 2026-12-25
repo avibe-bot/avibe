@@ -11,6 +11,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import i18n from '@/i18n';
 import { createFakeFriendsServer, type FakeQuietLetter } from '@/lib/__fixtures__/friendsServer';
 import { createFakePartnerMailboxServer } from '@/lib/__fixtures__/partnerMailboxServer';
+import { APP_SHELL_SCROLL_ID } from '@/lib/mobileProjectsListMemory';
 import type { BotCardAddress, WorkbenchEventHandlers } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
@@ -402,7 +403,8 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(await screen.findByText('还没有交给奶酪包。')).toBeTruthy();
     expect((screen.getByRole('button', { name: '交给奶酪包' }) as HTMLButtonElement).disabled).toBe(false);
 
-    // #1 + #4: 200 with broken body on hand_over when letter was actually removed on server -> re-read sees 409 changed -> button dead + 「这封信已经不在不提醒的信里了。」!
+    // #1 + #4: 200 with broken body on hand_over when letter was actually removed on server ->
+    // re-read sees 409 changed -> button dead, 「这封信已经不在不提醒的信里了。」, and NO auto-delete line!
     friendsServer.setState({
       quietLetters: friendsServer.getState().quietLetters!.filter((l) => l.id !== 'ql_1'),
     });
@@ -410,6 +412,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(screen.getByRole('button', { name: '交给奶酪包' }));
     expect(await screen.findByText('这封信已经不在不提醒的信里了。')).toBeTruthy();
     expect((screen.getByRole('button', { name: '交给奶酪包' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(/什么都不做/)).toBeNull();
 
     // Back arrow from oldest letter leads directly to the list!
     fireEvent.click(screen.getByRole('button', { name: '不提醒的信' }));
@@ -555,6 +558,242 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     renderContacts({ initialEntry: '/contacts?view=quiet', letters: true });
     expect(await screen.findByText('这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。')).toBeTruthy();
     expect(screen.queryByText('这里没有信。')).toBeNull();
+  });
+
+  it('clears restoring mark when another device re-blocks during unblock refresh (R2 #2), keeps phone scroll when blocking a friend far down and going Back (R2 #3), and enforces plain-text/late-letter/first-error/no_partner guards (R2 #4)', async () => {
+    // R2 #2: unblock a blocked friend, hold the follow-up GET /api/mail/friends read,
+    // re-block that same friend on the server, release -> 「取消拉黑」 MUST be live (not stuck on 正在取消…)!
+    const reblockServer = createFakeFriendsServer({
+      initial: {
+        blocked: [
+          {
+            id: 'fr_cedar',
+            avibe: 'cedar',
+            address: 'ops@cedar',
+            name: 'Cedar 运维',
+            at: '2026-12-20T10:00:00Z',
+            was: 'friend',
+            quiet: 1,
+          },
+        ],
+      },
+    });
+    const mailboxServer = createFakePartnerMailboxServer({
+      available: true,
+      avibe: 'studio',
+      bots: [{ bot: 'release', open: true, names: [{ name: 'release', note: '', writes_from: true, since: '2026-12-01T00:00:00Z', closed_at: null, back_until: null, returns: true }] }],
+    });
+    wireServers(reblockServer, mailboxServer);
+
+    renderContacts({ initialEntry: '/contacts?blocked=fr_cedar', letters: true, isDesktop: true });
+    await waitFor(() => expect(screen.getByRole('button', { name: '取消拉黑' })).toBeTruthy());
+
+    // Hold the post-unblock GET /api/mail/friends BEFORE the server computes its response so
+    // another device re-blocking on the fake server is reflected when the read is released.
+    let resolveHeldList: (() => void) | null = null;
+    let enteredHeldList: (() => void) | null = null;
+    const heldListEntered = new Promise<void>((resolve) => {
+      enteredHeldList = resolve;
+    });
+    const baseImpl = apiFetchMock.getMockImplementation()!;
+    let interceptedOnce = false;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (!interceptedOnce && method === 'GET' && path === '/api/mail/friends') {
+        interceptedOnce = true;
+        enteredHeldList?.();
+        await new Promise<void>((resolve) => {
+          resolveHeldList = resolve;
+        });
+      }
+      return baseImpl(path, init);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
+    await heldListEntered;
+    expect((screen.getByRole('button', { name: '正在取消…' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Another device blocks the friend again before the refresh response is computed.
+    await reblockServer.client.blockFriend('fr_cedar');
+    await act(async () => {
+      resolveHeldList?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: '取消拉黑' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+
+    // R2 #3: Phone list scrolled far down -> open friend -> block -> Back:
+    // list stays at its scroll position and title takes focus with preventScroll: true!
+    cleanup();
+    const scrollServer = createFakeFriendsServer({
+      initial: {
+        friends: [
+          {
+            id: 'fr_far',
+            avibe: 'cedar',
+            address: 'ops@cedar',
+            name: 'Cedar 运维',
+            named: true,
+            remark: null,
+            since: '2026-12-20T09:00:00Z',
+            key_since: '2026-12-10',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [],
+            last: null,
+          },
+        ],
+      },
+    });
+    wireServers(scrollServer, mailboxServer);
+    mockIsDesktop = false;
+    const { container } = render(
+      <div id={APP_SHELL_SCROLL_ID} style={{ overflowY: 'auto' }}>
+        <MemoryRouter initialEntries={['/contacts']}>
+          <RouteSurfaceActiveContext.Provider value={true}>
+            <ApiContext.Provider
+              value={
+                {
+                  getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
+                  getBotCard: vi.fn(),
+                  connectWorkbenchEvents: vi.fn(() => () => {}),
+                } as unknown as ApiContextType
+              }
+            >
+              <InstanceAuthorizationContext.Provider
+                value={{
+                  remote: false,
+                  instanceKind: 'personal',
+                  instanceRole: 'owner',
+                  capabilities: OWNER_INSTANCE_CAPABILITIES,
+                  letters: true,
+                }}
+              >
+                <BotsContext.Provider
+                  value={{
+                    bots: BOTS,
+                    loaded: true,
+                    listed: true,
+                    rosterReadOrder: 1,
+                    limit: { count: 1, max: 10 },
+                    mainUnavailable: null,
+                    botForHandle: (h) => BOTS.find((b) => b.handle === h),
+                    botForSession: (s) => BOTS.find((b) => b.session_id === s),
+                    displayName: (b) => b.display_name || b.handle,
+                    holdOrder: () => () => {},
+                    refresh: vi.fn().mockResolvedValue(undefined),
+                  }}
+                >
+                  <Routes>
+                    <Route path="/contacts" element={<ContactsPage />} />
+                    <Route path="/contacts/:handle" element={<ContactsPage />} />
+                  </Routes>
+                  <LocationSpy />
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </div>,
+    );
+    await waitFor(() => expect(screen.getByText('Cedar 运维')).toBeTruthy());
+    const scrollEl = container.querySelector<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`)!;
+    scrollEl.scrollTop = 640;
+    const titleEl = container.querySelector<HTMLElement>('[data-contacts-title]')!;
+    const focusSpy = vi.spyOn(titleEl, 'focus');
+
+    fireEvent.click(screen.getByRole('button', { name: /Cedar 运维/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '拉黑' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '取消拉黑' })).toBeTruthy());
+    // Go Back to list: friend row is gone (moved to blocked), title gets preventScroll focus and scroll stays 640!
+    fireEvent.click(screen.getByTestId('sys-back'));
+    await waitFor(() => expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true }));
+    expect(scrollEl.scrollTop).toBe(640);
+
+    // R2 #4 (i) + (ii) + (iii) + (iv):
+    // (iii) Failed FIRST read of /api/mail/quiet never says 「这里没有信。」.
+    cleanup();
+    const guardServer = createFakeFriendsServer({
+      initial: {
+        blocked: [
+          {
+            id: 'fr_cedar',
+            avibe: 'cedar',
+            address: 'ops@cedar',
+            name: 'Cedar 运维',
+            at: '2026-12-20T10:00:00Z',
+            was: 'friend',
+            quiet: 1,
+          },
+        ],
+        quietLetters: [
+          {
+            id: 'ql_plain',
+            senderId: 'fr_cedar',
+            avibe: 'cedar',
+            address: 'ops@cedar',
+            name: 'Cedar 运维',
+            to: { bot: 'release', name: '发布负责人' },
+            at: '2026-12-24T14:50:00Z',
+            verified: true,
+            first: true,
+            subject: 'Check https://evil.example',
+            text: 'Plain text https://evil.example <img src="https://evil.example/x.png" /> [link](https://evil.example)',
+            gone_at: '2027-01-23T14:50:00Z',
+            gone_on: '2027-01-23',
+          },
+        ],
+      },
+    });
+    wireServers(guardServer, mailboxServer);
+    guardServer.queueRefusal('quiet', { error: 'later' });
+    renderContacts({ initialEntry: '/contacts?view=quiet', letters: true, isDesktop: false });
+    expect(await screen.findByText('暂时读不到不提醒的信，稍后再试。')).toBeTruthy();
+    expect(screen.queryByText('这里没有信。')).toBeNull();
+
+    // Retry succeeds -> list loads.
+    fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
+    await waitFor(() => expect(document.querySelector('[data-quiet-open-sender="fr_cedar"]')).toBeTruthy());
+
+    // (ii) Late letter response dropped after user leaves the letter!
+    const heldLetter = guardServer.pauseNext('letter');
+    fireEvent.click(document.querySelector('[data-quiet-open-sender="fr_cedar"]')!);
+    await heldLetter.entered;
+    fireEvent.click(screen.getByRole('button', { name: '不提醒的信' }));
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
+    await act(async () => {
+      heldLetter.release();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-quiet-letter-frame]')).toBeNull();
+    expect(document.querySelector('[data-quiet-open-sender="fr_cedar"]')).toBeTruthy();
+
+    // (i) Plain-text frame: zero <a> and zero <img> inside kept letter!
+    fireEvent.click(document.querySelector('[data-quiet-open-sender="fr_cedar"]')!);
+    const frame = await waitFor(() => {
+      const el = document.querySelector('[data-quiet-letter-frame]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(frame.querySelectorAll('a')).toHaveLength(0);
+    expect(frame.querySelectorAll('img')).toHaveLength(0);
+    expect(frame.textContent).toContain('https://evil.example');
+
+    // (iv) no_partner disables the hand-over button and says why!
+    guardServer.queueRefusal('hand_over', { error: 'no_partner' });
+    fireEvent.click(screen.getByRole('button', { name: '交给发布负责人' }));
+    expect(await screen.findByText('发布负责人已经不是伙伴了，不能交给它。')).toBeTruthy();
+    expect((screen.getByRole('button', { name: '交给发布负责人' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('shows read-only open addresses (copy & share, zero mutations, zero /api/mail/* calls) for managers/viewers when card.addresses is present, and nothing when absent', async () => {

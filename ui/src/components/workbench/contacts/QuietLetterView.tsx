@@ -11,8 +11,10 @@ import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { LETTERS_POST_DEADLINE_MS } from '@/components/workbench/letters/lettersWire';
 import type { QuietLetter } from '@/components/workbench/letters/quietMailApi';
 import type { QuietActionResult, QuietLetterResult } from '@/components/workbench/letters/useQuietMail';
+import { withApiDeadline } from '@/lib/apiFetch';
 
 import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
@@ -77,6 +79,7 @@ export function QuietLetterView({
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
 
   const reqSeqRef = useRef(0);
+  const recheckAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const onLoadRef = useRef(onLoadLetter);
   const onOpenQuietBoxRef = useRef(onOpenQuietBox);
@@ -92,6 +95,8 @@ export function QuietLetterView({
     return () => {
       mountedRef.current = false;
       reqSeqRef.current += 1;
+      recheckAbortRef.current?.abort();
+      recheckAbortRef.current = null;
     };
   }, []);
 
@@ -144,6 +149,8 @@ export function QuietLetterView({
     return () => {
       reqSeqRef.current += 1;
       controller.abort();
+      recheckAbortRef.current?.abort();
+      recheckAbortRef.current = null;
     };
   }, [initialLetter, letterId, reloadNonce]);
 
@@ -236,8 +243,15 @@ export function QuietLetterView({
       return;
     }
     const checkSeq = reqSeqRef.current;
+    recheckAbortRef.current?.abort();
+    const controller = new AbortController();
+    recheckAbortRef.current = controller;
     try {
-      const checkRes = await loader(targetId);
+      const checkRes = await withApiDeadline(
+        LETTERS_POST_DEADLINE_MS,
+        controller.signal,
+        (signal) => loader(targetId, signal),
+      );
       if (!mountedRef.current || checkSeq !== reqSeqRef.current) return;
       if (checkRes.ok) {
         setState({ id: targetId, letter: checkRes.data, status: 'ready' });
@@ -257,6 +271,10 @@ export function QuietLetterView({
       }
     } catch {
       if (!mountedRef.current || checkSeq !== reqSeqRef.current) return;
+    } finally {
+      if (recheckAbortRef.current === controller) {
+        recheckAbortRef.current = null;
+      }
     }
     setActionErrorState({
       id: targetId,
@@ -409,7 +427,9 @@ export function QuietLetterView({
             </p>
           ) : null}
 
-          <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>
+          {!isLetterGone ? (
+            <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>
+          ) : null}
         </div>
       ) : (
         <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>

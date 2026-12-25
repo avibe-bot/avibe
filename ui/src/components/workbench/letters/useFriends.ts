@@ -1,6 +1,6 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 
 import { LettersApiError } from './lettersWire';
 
@@ -69,27 +69,13 @@ export function useFriends() {
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
-  // Blocked friends (`was === 'friend'`) stay in `blocked` with a restoring mark after unblock
-  // until the follow-up `GET /api/mail/friends` replaces the snapshot, avoiding a "not found" flash.
-  const [restoringBlockedIds, setRestoringBlockedIds] = useState<ReadonlySet<string>>(() => new Set());
+  // Remember the exact blocked-entry object (not its id) while restoring a blocked friend:
+  // holds only while `blocked` still contains that exact object reference, so a fresh snapshot
+  // (including another device re-blocking the friend) immediately clears the restoring state.
+  const [restoringBlockedEntries, setRestoringBlockedEntries] = useState<readonly LetterBlockedEntry[]>([]);
 
   const live = snapshot?.available === true ? snapshot : null;
-  const activeRestoringBlockedIds = enabled ? restoringBlockedIds : new Set<string>();
   const blockedList = live ? live.blocked : EMPTY_BLOCKED;
-
-  useEffect(() => {
-    if (restoringBlockedIds.size === 0) return;
-    const stillBlocked = new Set(blockedList.map((b) => b.id));
-    let changed = false;
-    const next = new Set<string>();
-    for (const id of restoringBlockedIds) {
-      if (stillBlocked.has(id)) next.add(id);
-      else changed = true;
-    }
-    if (changed) {
-      queueMicrotask(() => setRestoringBlockedIds(next));
-    }
-  }, [blockedList, restoringBlockedIds]);
 
   const actWithTimeout = useCallback(
     async <TData,>(
@@ -280,39 +266,39 @@ export function useFriends() {
   );
   const unblockFriend = useCallback(
     async (id: string) => {
-      let wasFriend = false;
+      const currentEntry = blockedList.find((b) => b.id === id) ?? null;
+      const restoringEntry = currentEntry?.was === 'friend' ? currentEntry : null;
       const res = await actWithTimeout(
         { dedupeKey: `unblock:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
         () => defaultFriendsClient.unblockFriend(id),
         (prev) => {
-          const target = prev.blocked.find((b) => b.id === id);
-          if (target?.was === 'friend') {
-            wasFriend = true;
-            // Keep the blocked friend in place while the post-unblock GET replaces it with the friend entry.
+          if (restoringEntry && prev.blocked.includes(restoringEntry)) {
+            // Keep that exact blocked-friend object in place until the next snapshot replaces it.
             return prev;
           }
           return { ...prev, blocked: removeById(prev.blocked, id) };
         },
       );
-      if (res.ok && wasFriend) {
-        setRestoringBlockedIds((prev) => {
-          if (prev.has(id)) return prev;
-          const next = new Set(prev);
-          next.add(id);
-          return next;
-        });
+      if (res.ok && restoringEntry) {
+        setRestoringBlockedEntries((prev) =>
+          prev.includes(restoringEntry) ? prev : [...prev.slice(-19), restoringEntry],
+        );
       }
       return res;
     },
-    [actWithTimeout],
+    [actWithTimeout, blockedList],
   );
   const isRestoringBlocked = useCallback(
-    (id: string): boolean => activeRestoringBlockedIds.has(id),
-    [activeRestoringBlockedIds],
+    (id: string): boolean => {
+      if (!enabled || restoringBlockedEntries.length === 0) return false;
+      const entry = blockedList.find((b) => b.id === id);
+      return entry !== undefined && restoringBlockedEntries.includes(entry);
+    },
+    [blockedList, enabled, restoringBlockedEntries],
   );
   const isPending = useCallback(
-    (id: string): boolean => pendingMarks.has(idMark(id)) || activeRestoringBlockedIds.has(id),
-    [activeRestoringBlockedIds, pendingMarks],
+    (id: string): boolean => pendingMarks.has(idMark(id)) || isRestoringBlocked(id),
+    [isRestoringBlocked, pendingMarks],
   );
 
   return {
