@@ -79,10 +79,10 @@ from modules.agents.runtime_generations import (
     RuntimeGenerationSet,
     RuntimeUnitStopping,
 )
+from modules.agents import native_quota
 from vibe.codex_config import (
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
-    codex_credential_identity,
 )
 from vibe.codex_launch_environment import codex_interpreter_path_fallback
 from vibe.codex_launch_failure import CodexLaunchError
@@ -712,6 +712,14 @@ class CodexAgent(BaseAgent):
                     config=inputs.hub_config,
                 )
                 bind_launch(request.context, launch)
+            identity = inputs.identity.get("credential") if inputs.identity.get("subscription") else None
+            if not native_quota.admit(request.context, identity):
+                from core.native_dispatch_phase import mark_prewrite_input_retired
+
+                mark_prewrite_input_retired(request.context, "native_binding_changed")
+                self._event_handler._release_stream_turn(request.context)
+                await self._remove_ack_reaction(request)
+                return
             binding = await self._acquire_generation(request.working_path, launch, inputs=inputs)
             bindings.append(binding)
             await self._move_session_to(binding.generation, request)
@@ -2200,6 +2208,7 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
+        credential, subscribed = native_quota.codex_identity(Path(codex_home).expanduser(), env, codex_config.extra_args)
         return _LaunchInputs(
             hub_config=hub_config,
             binary=binary,
@@ -2208,7 +2217,7 @@ class CodexAgent(BaseAgent):
             identity={
                 "epoch": self._runtime_epoch,
                 "binary": self._binary_identity(binary, env),
-                "credential": codex_credential_identity(Path(codex_home).expanduser()),
+                "credential": credential, "subscription": subscribed,
                 # A directory deleted and re-created under the same path leaves
                 # a running app-server in a dead inode (#561).
                 "cwd": [cwd, self._cwd_inode(cwd)],
@@ -4922,6 +4931,10 @@ class CodexAgent(BaseAgent):
         if callable(snapshot_generated_images):
             snapshot_generated_images(thread_id, request.base_session_id)
         turn_params["input"] = self._build_input(request)
+        windows = getattr(transport, "quota_windows", None)
+        if windows is not None:
+            request.context._codex_window_start = (windows.epoch, time.monotonic())
+            request.context._codex_window_reset = None
         mark_backend_dispatch_attempted(request.context)
         try:
             resp = await transport.send_request("turn/start", turn_params)
@@ -5135,6 +5148,13 @@ class CodexAgent(BaseAgent):
             if runtime is not None:
                 self._touch_runtime(runtime)
             self._touch_session_activity(request.base_session_id)
+        if runtime is not None and method in ("error", "turn/completed"):
+            from .quota_windows import refused_turn
+
+            if (tid := refused_turn(method, params)) and self._turn_registry.is_active_turn(tid):
+                windows = getattr(runtime.transport, "quota_windows", None)
+                if windows is not None:
+                    windows.attach(request.context)
         await self._event_handler.handle_notification(method, params, request)
         if runtime is not None and method == "turn/completed":
             # A turn that ends on a retiring generation may be its last work.

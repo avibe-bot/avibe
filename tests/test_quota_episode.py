@@ -42,11 +42,11 @@ def _manager(engine):
     return manager
 
 
-async def _accept(gate, sid, person=None):
+async def _accept(gate, sid, person=None, *, backend="vibey"):
     context = _context(sid)
     spec = context.platform_specific
-    spec["agent_session_target"].update(agent_backend="vibey", id=sid)
-    spec["agent_backend"] = "vibey"
+    spec["agent_session_target"].update(agent_backend=backend, id=sid)
+    spec["agent_backend"] = backend
     if person:
         request = DeliveryRequest(session_id=sid, priority="p3", content=person)
         turn = (await gate.deliver(request, context=context)).turn_id
@@ -58,10 +58,14 @@ async def _accept(gate, sid, person=None):
         with gate._engine.connect() as conn:
             attempt = store.get_turn(conn, turn)["start_attempt_id"]
             row = store.get_delivery(conn, obs.delivery_id)
-            spec.update(store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"])
+            if backend in ("claude", "codex"):
+                gate._prepare_turn_dispatch(context, store.get_turn(conn, turn), [row])
+                spec = context.platform_specific
+            else:
+                spec.update(store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"])
         assert gate._fence_outage_trial_native_start(turn, attempt)
     spec.update(turn_token=turn, agent_runtime_turn_token="rt-" + turn)
-    await gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id="rt-" + turn)
+    await gate.schedule_native_start(context, backend=backend, runtime_key="base", runtime_turn_id="rt-" + turn)
     with gate._engine.connect() as conn:
         assert store.get_turn(conn, turn)["state"] == "active"
     return context, turn

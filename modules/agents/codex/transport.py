@@ -152,6 +152,9 @@ class CodexTransport:
         # Ordered notification queue
         self._notify_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self._notify_task: Optional[asyncio.Task[None]] = None
+        from .quota_windows import Windows
+
+        self.quota_windows = Windows()
         self._notify_inflight = 0
         self._stop_requested = False
         self._closed_event = asyncio.Event()
@@ -179,6 +182,7 @@ class CodexTransport:
         self._stop_requested = False
         self._closed_event.clear()
         self._stderr_tail.clear()
+        self.quota_windows.observe("account/updated", {})
         cmd = (
             [self._binary, "--dangerously-bypass-approvals-and-sandbox"]
             + ["app-server"]
@@ -614,7 +618,12 @@ class CodexTransport:
         # Notification (no id, has method)
         if method:
             if self._notification_cb:
-                # Queue to preserve ordering instead of fire-and-forget
+                # Timestamp on receipt, but apply only in pipe order: an update
+                # queued behind a refusal cannot supply that refusal's reset.
+                if method == "account/rateLimits/updated" and isinstance(params, dict):
+                    from time import monotonic
+
+                    params = {**params, "_received_at": monotonic()}
                 self._notify_queue.put_nowait((method, params))
             return
 
@@ -628,6 +637,8 @@ class CodexTransport:
                 self._notify_inflight += 1
                 try:
                     assert self._notification_cb is not None
+                    if method in ("account/updated", "account/rateLimits/updated"):
+                        self.quota_windows.observe(method, params)
                     await self._notification_cb(method, params)
                 except Exception:
                     logger.exception("Error in notification handler for %s", method)

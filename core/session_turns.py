@@ -7392,9 +7392,9 @@ class SessionTurnManager:
 
             route = await self._run_off_loop(read_route)
             inactive_wait = route is None and deliveries[0].get("dedupe_key") == f"quota:{session_id}"
-            if inactive_wait or (route is not None and (
-                not await self._outage_binding_matches(session_id, route)
-                or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)
+            wait = quota.native_wait(deliveries[0])
+            if inactive_wait or quota.deferred(deliveries[0], False) or (route is not None and (
+                not await self._trial_eligible(session_id, route, wait)
             )):
                 await self._terminalize_durable_turn_async(
                     turn_id, "not_written", settled_by="pre_write_failure",
@@ -7511,6 +7511,8 @@ class SessionTurnManager:
         """Hydrate a durable Turn's routing context from its initial Deliveries: its source and text."""
 
         delivery = deliveries[0]
+        if wait := quota.native_wait(delivery):
+            resolved._native_quota_trial = wait
         delivery_payload = self._hydrate_delivery_batch_context(resolved, deliveries)
         resolved.platform_specific["turn_token"] = str(turn["id"])
         resolved.platform_specific["delivery_start_attempt_id"] = str(turn["start_attempt_id"])
@@ -11965,7 +11967,7 @@ class SessionTurnManager:
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
-                if self._stop_fences_wait(row) or (defer_quota and delivery_store.is_quota_row(row)):
+                if self._stop_fences_wait(row) or quota.deferred(row, defer_quota):
                     continue
                 if not delivery_store.is_session_outage_head(conn, row):
                     continue  # Never make an unobservable row the global gate.
@@ -12039,7 +12041,8 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             marker = quota.pending(conn, session_id)
-            if marker and (not replacement or replacement == route):
+            if marker and (not replacement or replacement == route or quota.deferred(marker, False)
+                           or quota.native_wait(marker).get("native_channel") == "direct"):
                 return  # Unresolved, archived and direct are not a model switch.
             if (replacement and marker and marker["state"] == "queued"
                     and delivery_store.outage_route(conn, marker) == route):
@@ -12090,7 +12093,9 @@ class SessionTurnManager:
                 or delivery_store.outage_route(conn, head) != route):
                 return None
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
-            if not verified and delivery_store.is_quota_row(head) and delivery_store.quota_trial_deferred(conn, route):
+            if delivery_store.is_quota_row(head) and quota.deferred(
+                head, not verified and delivery_store.quota_trial_deferred(conn, route),
+            ):
                 return None
             if delivery_store.outage_trial_slots(conn, route, verified=verified):
                 return None
@@ -12157,12 +12162,48 @@ class SessionTurnManager:
             return unresolved
         return await hub.held_trial_matches_route(*selected, route=route)
 
+    def _end_switched_native_wait(self, observation):
+        sid = observation.session_id
+        with run_update_event_transaction(self._sqlite_engine()) as conn:
+            reserve_write_lock(conn)
+            owner = quota.pending(conn, sid)
+            if (not owner or owner["state"] != "queued" or owner["id"] != observation.delivery_id
+                    or owner["version"] != observation.delivery_version or self._stop_fences_wait(owner)
+                    or delivery_store.active_turn(conn, sid) or quota.deferred(owner, False)):
+                return
+            self._retire_delivery_not_written(conn, sid, owner["id"], reason="native_binding_changed")
+        quota_notices.publish(self._sqlite_engine(), owner["id"], retired_only=True)
+
+    async def _trial_eligible(self, sid, route, wait) -> bool:
+        if wait.get("native_channel") == "direct":
+            return await quota.native_selection(self.controller, sid, route, "direct") is True
+        return (await self._outage_binding_matches(sid, route)
+                and await self.controller.model_hub_service.route_eligible_for_held_trial(*route))
+
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""
         route = observation.outage_route
         if route is None or self._defer_for_pending_terminal(observation.session_id):
             return False
-        if not await self._outage_binding_matches(observation.session_id, route):
+
+        def observe():
+            with self._sqlite_engine().connect() as conn:
+                head = (delivery_store.get_delivery(conn, observation.delivery_id)
+                        if str(observation.delivery_id).startswith("~quota_") else None)
+                return head, delivery_store.quota_trial_deferred(conn, route)
+
+        owner, spaced = await self._run_off_loop(observe)
+        channel = quota.native_wait(owner or {}).get("native_channel")
+        direct = channel == "direct"
+        if channel:
+            if quota.deferred(owner, False):
+                return False
+            selected = await quota.native_selection(self.controller, observation.session_id, route, channel)
+            if selected is False:
+                await self._run_off_loop(partial(self._end_switched_native_wait, observation))
+            if not selected:
+                return False
+        if not direct and not await self._outage_binding_matches(observation.session_id, route):
             replacement = None
             if await self.has_quota_wait(observation.session_id):
                 replacement = await quota.selected_route(self.controller, observation.session_id)
@@ -12170,24 +12211,18 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
-        # After checking for a model switch, a sleeping quota head needs only
-        # one keyed route read, not a walk of every other waiting Session.
-        def deferred() -> bool:
-            with self._sqlite_engine().connect() as conn:
-                return delivery_store.quota_trial_deferred(conn, route)
-
-        spaced = await self._run_off_loop(deferred)
-        if spaced and str(observation.delivery_id).startswith("~quota_"):
-            return False
-        hub = self.controller.model_hub_service
-        if not await hub.route_eligible_for_held_trial(*route):
+        if not direct and ((owner and quota.deferred(owner, spaced))
+                           or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)):
             return False
         generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])
+            if (quota.native_wait(candidate).get("native_channel") == "direct") != direct:
+                continue
             if sid not in binding_cache:
-                binding_cache[sid] = await self._outage_binding_matches(sid, route)
+                binding_cache[sid] = (await quota.native_selection(self.controller, sid, route, "direct") if direct
+                                      else await self._outage_binding_matches(sid, route))
             if binding_cache[sid]:
                 if candidate["id"] != observation.delivery_id:
                     return False
