@@ -47,6 +47,85 @@ def old_dir(bot):
     return f"/Users/former-user/sample/home/bots/{bot.handle}"
 
 
+def test_old_chat_wins_even_after_interrupted_maintenance_and_downgrade(bots, monkeypatch):
+    from storage.session_reclaim import SESSION_SETTINGS_OVERRIDE_KEY
+
+    main = bots.ensure_main_bot()
+    bots.store.update(main.agent.name, model="old", reasoning_effort="low")
+    second = bots.create_bot(display_name="Peer", model="peer", reasoning_effort="high")
+    # A previous release left a removed model, an intentional null effort, and an inheriting chat.
+    change(bots, main, model="gone", reasoning_effort=None, metadata_json=json.dumps({
+        "kind": "main", "speed": "fast", SESSION_SETTINGS_OVERRIDE_KEY: ["reasoning_effort"], "keep": 1,
+    }))
+    change(bots, second, model=None, reasoning_effort=None, metadata_json='{"kind":"bot"}')
+    cancel = Event()
+    repair = maintenance._repair_one
+
+    def stop_after_one(*args):
+        repair(*args)
+        cancel.set()
+
+    with bots.engine.connect() as conn:
+        assert sessions.get_session(conn, main.session_id)["model"] == "gone"
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, "_repair_one", stop_after_one)
+        maintenance.repair_existing_bot_sessions(cancel)
+    agent = bots.store.get_main_bot_agent()
+    assert (agent.model, agent.reasoning_effort) == ("gone", None)
+    assert row(bots, second.session_id)["model"] is None
+    maintenance.repair_existing_bot_sessions(Event())
+    merged = row(bots, second.session_id)
+    assert (merged["model"], merged["reasoning_effort"]) == ("peer", "high")
+    with bots.engine.connect() as conn:
+        session = sessions.get_session(conn, main.session_id)
+        assert (session["model"], session["reasoning_effort"], session["speed"], session["metadata"]["keep"]) == (
+            "gone", None, "fast", 1,
+        )
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, "try_admitted_sqlite_writer", lambda: pytest.fail("second pass wrote"))
+        maintenance.repair_existing_bot_sessions(Event())
+    change(bots, second, model="older-binary")
+    maintenance.repair_existing_bot_sessions(Event())
+    assert bots.store.get_by_id(second.agent.id).model == "older-binary"
+    # A settings-only edit on the older version did not change what chat ran on.
+    with bots.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agents SET model='old-settings', reasoning_effort='high' WHERE id=?", (main.agent.id,))
+    maintenance.repair_existing_bot_sessions(Event())
+    agent = bots.store.get_main_bot_agent()
+    assert (agent.model, agent.reasoning_effort) == ("gone", None)
+
+
+def test_seed_cannot_replace_a_chat_choice_before_the_first_maintenance_pass(bots):
+    main = bots.ensure_main_bot()
+    change(bots, main, model="  chat  ", reasoning_effort="   ")
+    agent = bots.store.update(main.agent.name, model="seed", reasoning_effort="high", only_if_model_unset=True)
+    assert (agent.model, agent.reasoning_effort) == ("chat", None)
+    assert row(bots, main.session_id)["model"] == "chat"
+
+
+def test_first_turn_materialization_and_retired_route_notify_after_commit(bots, monkeypatch):
+    from storage import sessions_service
+
+    bot = bots.create_bot(display_name="Writer")
+    service = sessions_service.SQLiteSessionsService(paths.get_sqlite_state_path())
+    changes = []
+
+    def capture(handle):
+        changes.append((handle, bots.store.require(bot.agent.name).model, row(bots, bot.session_id)["model"]))
+
+    monkeypatch.setattr(sessions_service, "publish_bots_changed", capture)
+    try:
+        assert service.materialize_agent_session_route(bot.session_id, model="one", reasoning_effort="high")
+        assert service.succeed_retired_session_route(bot.session_id, expected_route={"model": "one"},
+                                                     model=("one", "two"), reasoning_effort=("high", "low"))
+        assert not service.succeed_retired_session_route(bot.session_id, expected_route={"model": "one"},
+                                                         model=("one", "stale"))
+    finally:
+        service.close()
+    assert changes == [(bot.handle, "one", "one"), (bot.handle, "two", "two")]
+    assert bots.store.require(bot.agent.name).reasoning_effort == "low"
+
+
 def test_start_repairs_every_bot_and_next_turn_uses_current_home(bots, monkeypatch, capsys, in_process_cli_control):
     from core.runtime_activation import RuntimeActivationRegistry
     from core.scheduled_tasks import ScheduledTaskService

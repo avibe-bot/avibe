@@ -100,6 +100,12 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
     return instant.astimezone(timezone.utc), str(row_id or "")
 
 
+BOT_PROFILE_EVENT = "bot_profile_changed"
+# Like stop: IDs, these transcript-only rows can be excluded using the
+# covering inbox indexes, without parsing message bodies for every Session.
+BOT_PROFILE_ID_PREFIX = "bot-profile:"
+
+
 def _new_message_id() -> str:
     """Time-sortable message id.
 
@@ -724,6 +730,7 @@ def search_messages(
     include_archived: bool = False,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
+    authorization_context=None,
     hidden_session_ids: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Global message-content search, grouped by session.
@@ -772,8 +779,15 @@ def search_messages(
     effective_limit = min(max(int(limit), 1), 200)
     # Search is narrower than the inbox. Project archive is independent of
     # session archive; legacy scopes without settings remain enabled.
+    from storage import project_access_service, topic_list_setting
+    context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
+    visibility = project_access_service.history_visibility(context)
+    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
+        from storage.models import scopes
+        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
+        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
     access = [
-        agent_sessions.c.visibility == "foreground",
+        visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
     ]
     if not include_archived:
@@ -1266,6 +1280,8 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
+    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+        payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:
         payload["context_seq"] = context_seq
@@ -1623,6 +1639,7 @@ def activity_message_filter(types, table=messages):
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
     return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+                c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
@@ -2445,6 +2462,7 @@ def list_inbox_sessions(
         query = query.where(msg.c.type.in_(bindparam(
             "type", types, expanding=True, literal_execute=True, unique=True,
         )))
+        query = query.where(msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"))
         if types == INBOX_ACTIVITY_TYPES:
             query = query.where(msg.c.id.not_like("stop:%"))
         if input_only:
@@ -2676,6 +2694,7 @@ def list_inbox_sessions(
     candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
                         older.c.metadata_json).where(
         older.c.session_id == page.session_id,
+        older.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
         _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
     ).correlate(limited_sessions)
     if platform is not None:

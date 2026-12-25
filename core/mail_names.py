@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import re
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_bots_in
@@ -107,8 +107,18 @@ def mailbox(conn: Connection, bot: str) -> dict:
     ]}
 
 
-def list_mailboxes(conn: Connection) -> list[dict]:
-    return [mailbox(conn, bot) for bot in _bots(conn)]
+def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict]:
+    """One count across writers, excluding old pairings, local retries and settled mail."""
+    from core.mail import _now
+
+    box, letters = mail_outbox.c, mail_letters.c
+    counts = select(letters.from_bot, func.count()).select_from(mail_outbox).join(
+        mail_letters, letters.id == box.row_id).where(
+            box.backend_origin == origin, box.local_instance_id == instance_id, box.state == "accepted",
+            box.accepted_at > (_now() - timedelta(days=14)).isoformat(),
+        ).group_by(letters.from_bot)
+    sent = dict(conn.execute(counts).all())
+    return [dict(mailbox(conn, bot), sent_open=sent.get(bot, 0)) for bot in _bots(conn)]
 
 
 def suggest(conn: Connection, bot: str) -> str:

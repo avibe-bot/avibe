@@ -217,9 +217,11 @@ def test_hfr_283_archive_run_cancellations_wake_runtime_consumers(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize('target', [None, 'previous-turn', 'legacy'])
 def test_session_archive_delegates_terminal_mutation_to_controller(
     monkeypatch,
     tmp_path,
+    target,
 ):
     from storage.db import create_sqlite_engine
     from storage.projects_service import create_project
@@ -254,6 +256,10 @@ def test_session_archive_delegates_terminal_mutation_to_controller(
         try:
             with engine.begin() as conn:
                 session = sessions_service.archive_session(conn, session_id)
+                if target == 'legacy':
+                    session.pop('archive_turn_id')
+                else:
+                    session['archive_turn_id'] = target
         finally:
             controller_call_active = False
         return {
@@ -268,12 +274,14 @@ def test_session_archive_delegates_terminal_mutation_to_controller(
         events.append("archive")
         return original_archive(conn, actual_session_id)
 
-    async def _noop(*args, **kwargs):
-        return None
+    cancels = []
+
+    async def _cancel(sid, **kwargs):
+        cancels.append((sid, kwargs))
 
     monkeypatch.setattr(internal_client, "archive_session", _archive_via_controller)
     monkeypatch.setattr(sessions_service, "archive_session", _archive)
-    monkeypatch.setattr(ui_server, "_archive_cancel_turn", _noop)
+    monkeypatch.setattr(internal_client, "cancel_dispatch", _cancel)
 
     client = app.test_client()
     response = client.delete(
@@ -283,6 +291,9 @@ def test_session_archive_delegates_terminal_mutation_to_controller(
 
     assert response.status_code == 200
     assert events == ["controller", "archive"]
+    assert 'archive_turn_id' not in response.get_json()
+    expected = {} if target == 'legacy' else {'archive_turn_id': target}
+    assert cancels == ([] if target is None else [(session_id, expected)])
     with engine.connect() as conn:
         assert workbench_sessions_service.get_session(conn, session_id)["status"] == "archived"
 
@@ -405,6 +416,9 @@ def test_archive_http_rpc_waits_for_accepted_durable_outcome(monkeypatch, tmp_pa
     assert outcomes[0].status_code == (404 if failure else 200)
     with engine.connect() as conn:
         assert sessions.get_session(conn, session_id)["status"] == ("active" if failure else "archived")
+    if not failure:
+        duplicate = asyncio.run(controller.archive_session(session_id))
+        assert duplicate['archive_turn_id'] is None
 
 
 @pytest.mark.parametrize("session_kind", ["missing", "reserved", "archived"])

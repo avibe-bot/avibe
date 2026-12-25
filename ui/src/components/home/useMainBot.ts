@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useApi, type SessionSpeed, type VibeAgentBrief, type WorkbenchSession, type WorkbenchSessionUpdate } from '../../context/ApiContext';
 import { isBackend } from '../../lib/backendAccent';
@@ -61,17 +61,34 @@ export function useMainBotRoute(enabled: boolean): MainBotRoute {
       // The main Bot's own read, which creates the Bot and its conversation on first use: on a
       // fresh instance the home can ask before anything else has.
       api.getMainSession().catch(() => null),
-      api.listVibeAgents({ includeDisabled: false }).catch(() => null),
+      api.listVibeAgents({ includeDisabled: false, cache: false }).catch(() => null),
     ]);
     const row = main?.session ?? null;
     if (row) installFromServer((prev) => (isCurrent() ? row : prev));
     if (list) setAgents(list.agents);
   }, [api, gate, installFromServer]);
 
+  const scheduledReadRef = useRef(false);
+  const scheduleRead = useCallback(() => {
+    gate.invalidate();
+    if (scheduledReadRef.current) return;
+    scheduledReadRef.current = true;
+    queueMicrotask(() => {
+      scheduledReadRef.current = false;
+      void read();
+    });
+  }, [gate, read]);
+
   const readable = enabled && surfaceActive;
   useEffect(() => {
-    if (readable) queueMicrotask(() => void read());
-  }, [readable, read]);
+    if (!readable) return;
+    queueMicrotask(() => void read());
+    return api.connectWorkbenchEvents?.({
+      onConnected: scheduleRead,
+      onBotsChanged: ({ handle }) => { if (handle === 'main') scheduleRead(); },
+      onSessionActivity: (data) => { if (data.session_id === MAIN_BOT_SESSION_ID && data.event === 'updated') scheduleRead(); },
+    });
+  }, [api, readable, read, scheduleRead]);
 
   const send = useCallback(async ({ changes, gate: writeGate, group }: Write, sessionId: string) => {
     const finish = writeGate.beginMutation();

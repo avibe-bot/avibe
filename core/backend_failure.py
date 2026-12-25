@@ -243,7 +243,7 @@ def _model_hub_failure(
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller)),
+            render_turn_outcome_copy(projection, _controller_language(controller), include_reset_time=False),
             projection.local_error_detail,
             projection,
         )
@@ -505,9 +505,6 @@ async def emit_backend_failure(
         and hub_failure[0] is not None
         and hub_failure[2].quota_notice is not None
         and not getattr(controller, "shutdown_requested", False)
-        and resolve_context_platform(
-            routed_delivery_context(context), fallback_platform=getattr(controller, "primary_platform", None),
-        ) == "avibe"
     ):
         quota_notice = hub_failure[2].quota_notice
         quota_meta: dict[str, Any] = {
