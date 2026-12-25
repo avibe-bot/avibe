@@ -63,6 +63,10 @@
       "type": "boolean",
       "description": "True only when the adapter may send cache_ttl as a provider-specific request option."
     },
+    "responses_reasoning": {
+      "enum": ["part", "parts"],
+      "description": "A declared Responses Source takes plaintext reasoning as one reasoning_text object or an array. Absent by default."
+    },
     "google_subscription": { "type": "boolean" },
     "developer_instructions_wire": {
       "type": "boolean",

@@ -38,6 +38,7 @@ export type BlockedListRowModel = {
   id: string;
   title: string;
   mono: boolean;
+  aside?: string;
   line: string;
 };
 
@@ -62,8 +63,11 @@ export type FriendsRefusalContext =
   | 'withdraw'
   | 'remove';
 
-// Strip Unicode bidi overrides/isolates/marks and zero-width characters from untrusted display strings.
-const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Strip Unicode bidi overrides/isolates/marks and zero-width characters from stranger text.
+const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Visually empty filler characters (Hangul Filler U+3164/U+115F/U+1160/U+FFA0, Braille Blank U+2800)
+// stripped from names ONLY (never from letter body text) so blank-looking names count as none.
+const VISUALLY_EMPTY_NAME_CHARS_RE = /[\u115F\u1160\u2800\u3164\uFFA0]/g;
 // Strip quotation marks from stranger-provided names so they cannot close surrounding 「…」 / “…” frames.
 const STRANGER_NAME_QUOTES_RE = /[「」『』“”„"]/g;
 const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -76,14 +80,16 @@ export function sanitizeDisplayText(raw: string): string {
   return raw.replace(UNSAFE_DISPLAY_CHARS_RE, '');
 }
 
-/** Sanitize a stranger-provided display name: strip bidi/zero-width marks and framing quotes. */
+/** Sanitize a stranger-provided display name: strip bidi/zero-width marks, visually empty fillers, and framing quotes. */
 export function sanitizeStrangerName(raw: string): string {
-  return sanitizeDisplayText(raw).replace(STRANGER_NAME_QUOTES_RE, '');
+  return sanitizeDisplayText(raw)
+    .replace(VISUALLY_EMPTY_NAME_CHARS_RE, '')
+    .replace(STRANGER_NAME_QUOTES_RE, '');
 }
 
 /** First grapheme uppercase for a friend/request monogram tile. */
 export function monogramInitial(text: string): string {
-  const trimmed = sanitizeDisplayText(text).trim();
+  const trimmed = sanitizeStrangerName(text).trim();
   if (!trimmed) return '?';
   return Array.from(trimmed)[0]?.toUpperCase() ?? '?';
 }
@@ -132,7 +138,50 @@ export function sortFriendsForList(friends: readonly LetterFriend[]): LetterFrie
 }
 
 /**
- * Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
+ * Whole local calendar days remaining until a kept letter's deletion moment.
+ * Prefers the exact UTC ISO `gone_at` (converted to the reader's local calendar day) and
+ * falls back to bare calendar date `gone_on`.
+ */
+export function daysUntilExpiry(
+  goneAt: string | null | undefined,
+  goneOn: string | null | undefined,
+  now: number,
+): number | null {
+  if (goneAt) {
+    const parsed = new Date(goneAt.trim());
+    if (!Number.isNaN(parsed.getTime())) {
+      const targetDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      const today = new Date(now);
+      const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+      const diffDays = Math.round((targetDay.getTime() - startOfToday.getTime()) / 86_400_000);
+      return diffDays > 0 ? diffDays : null;
+    }
+  }
+  return daysUntilLocalDate(goneOn, now);
+}
+
+/**
+ * Whole calendar days remaining until a bare `YYYY-MM-DD` expiry date in the reader's local zone,
+ * or `null` when the date cannot be parsed or is already today/past.
+ */
+export function daysUntilLocalDate(dateStr: string | null | undefined, now: number): number | null {
+  if (!dateStr) return null;
+  const match = BARE_DATE_RE.exec(dateStr.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const target = new Date(year, month - 1, day);
+  if (target.getFullYear() !== year || target.getMonth() !== month - 1 || target.getDate() !== day) {
+    return null;
+  }
+  const today = new Date(now);
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const diffDays = Math.round((target.getTime() - startOfToday.getTime()) / 86_400_000);
+  return diffDays > 0 ? diffDays : null;
+}
+
+/** Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
  * A bare calendar date is interpreted as a local calendar day (never UTC midnight).
  * Includes the year when the date is in a different calendar year from `now`.
  */
@@ -190,10 +239,12 @@ export function resolvePartnerDisplayName(
   serverName: string | null | undefined,
   resolveBotName: (handle: string) => string,
 ): string {
+  // The roster's name first: it is the one the list shows, also for the main
+  // partner, whose unnamed row the server can only call by its handle.
+  const fromRoster = handle ? resolveBotName(handle) : '';
+  if (fromRoster && fromRoster !== handle) return fromRoster;
   const fromServer = serverName ? sanitizeDisplayText(serverName).trim() : '';
-  if (fromServer) return fromServer;
-  if (!handle) return '';
-  return resolveBotName(handle);
+  return fromServer || fromRoster;
 }
 
 export function resolveActorPartnerName(
@@ -356,17 +407,25 @@ export function buildFriendAndSentRows(
   ];
 }
 
-/** Blocked strangers stand under their verified address (`deals@bulk`), never under a self-claimed name. */
+/**
+ * Blocked entries: a blocked stranger (`was !== 'friend'`) stands strictly under its verified address
+ * (`deals@bulk`), never under a self-claimed name; a blocked friend shows its sanitized name or address.
+ */
 export function buildBlockedRows(
   blocked: readonly LetterBlockedEntry[],
   t: TFunction,
 ): BlockedListRowModel[] {
-  return blocked.map((entry) => ({
-    id: entry.id,
-    title: entry.address,
-    mono: true,
-    line: t('contacts.mailFriends.blocked.rowLine'),
-  }));
+  return blocked.map((entry) => {
+    const friendName =
+      entry.was === 'friend' && entry.name ? normalizeSingleLine(sanitizeStrangerName(entry.name)) : '';
+    return {
+      id: entry.id,
+      title: friendName || entry.address,
+      mono: !friendName,
+      aside: friendName ? entry.avibe : undefined,
+      line: t('contacts.mailFriends.blocked.rowLine'),
+    };
+  });
 }
 
 /**
@@ -389,16 +448,12 @@ export function buildPartnerDealings(
       ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
       : '';
     const rel = formatRelativeTimestamp(match.last, t, now);
-    const line = rel
-      ? t('contacts.card.dealingLineWithTime', {
-          address: friend.address,
-          count: match.letters,
-          time: rel,
-        })
-      : t('contacts.card.dealingLine', {
-          address: friend.address,
-          count: match.letters,
-        });
+    // A friend without a name already has its address as the title.
+    const keys = trimmedName
+      ? (['contacts.card.dealingLineWithTime', 'contacts.card.dealingLine'] as const)
+      : (['contacts.mailFriends.card.dealingLettersWithTime', 'contacts.mailFriends.card.dealingLetters'] as const);
+    const values = { address: friend.address, count: match.letters };
+    const line = rel ? t(keys[0], { ...values, time: rel }) : t(keys[1], values);
     rows.push({
       friendId: friend.id,
       name: trimmedName || friend.address,
@@ -482,7 +537,10 @@ export function formatFriendsRefusal(
         : t('contacts.mailFriends.refusal.limit');
     }
     case 'confirm':
-      return t('contacts.mailFriends.add.confirmKeyChanged');
+      return [
+        refusal.other_avibe && t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: refusal.other_avibe }),
+        refusal.key_changed_on && t('contacts.mailFriends.add.confirmKeyChanged'),
+      ].filter(Boolean).join('\n');
     case 'changed':
       return t('contacts.mailFriends.refusal.changed');
     case 'not_paired':

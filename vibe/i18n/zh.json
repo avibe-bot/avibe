@@ -189,6 +189,11 @@
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。"
+    }
+  },
   "mcp": {
     "configure_owned_only": "仅 Avibe 管理的服务器支持配置。",
     "discovery_failed": "MCP 发现失败；请检查服务器配置后重试。"
@@ -2408,6 +2413,9 @@
     "compactRestartFailed": "离线压缩重启失败。",
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
+  },
+  "contextReturned": {
+    "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
   },
   "partnerTopic": {
     "notSent": "话题里有消息没有发出。",

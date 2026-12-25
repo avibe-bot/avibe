@@ -72,9 +72,10 @@ export type WorkbenchSession = {
    *  ``sessionReadOnlyReason``). Optional because payloads cached by an older client
    *  predate the field; the server always sends it. */
   visibility?: 'foreground' | 'background' | 'system' | 'topic';
-  /** The handle of the partner who answers here (``visibility: 'topic'``): the chat runs
-   *  nothing itself, so nothing about running can be chosen or stopped in it. */
+  /** The handle of the partner who answers here (``visibility: 'topic'``). */
   partner?: string | null;
+  /** In a topic: the partner's own Session, whose Turn, queue and model this room shows. */
+  person_id?: string | null;
   pinned: boolean;
   /** Live agent-runtime status driving the sidebar dot: idle (gray) /
    *  running (green) / failed (red). Distinct from the lifecycle ``status``. */

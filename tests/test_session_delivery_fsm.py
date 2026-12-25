@@ -11375,8 +11375,9 @@ def test_fifo_probes_read_an_admitted_layout_without_the_released_fifo_index(man
         assert delivery_store.ordering_head(conn, "ses_fsm")["id"] == first
         assert delivery_store.claimable_fifo_head(conn, "ses_fsm")["id"] == first
         assert [row["id"] for row in delivery_store.claimable_fifo_prefix(conn, "ses_fsm")] == [first, second]
-    # Unpinned on every layout: a session seek, never a scan.
-    assert plans and all("(session_id=?" in plan and "INDEXED BY" not in statement for plan, statement in plans), plans
+    # Unpinned on every layout: a session seek, never a scan. Two indexes hold state and session as equals.
+    assert plans and all("SCAN " not in plan and ("(session_id=?" in plan or "(state=? AND session_id=?" in plan)
+                         and "INDEXED BY" not in statement for plan, statement in plans), plans
     # The refused pinned statement leaves an open write transaction usable.
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET dispatch_text = 'edited' WHERE id = ?", (second,))

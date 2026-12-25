@@ -1,0 +1,99 @@
+"""A Session is a person, a room is where words stand.
+
+A partner is one Session with many rooms. Its main chat is the room whose id is
+the Session's own; a topic is any further one. Resolve both once, at the door,
+and hand each reader the one it asks for: the person owns memory, Turns and the
+queue; the room owns the shown words, title, draft and readers.
+
+An input is remembered by the person and shown in the room. In the main chat
+that is one Message. In a topic the remembered one carries ``TOPIC_INPUT`` in
+its id, which keeps it out of the main chat; the shown one has the plain id,
+the only one a page ever sees.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy import select
+from sqlalchemy.engine import Connection
+
+from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
+from storage.models import message_deliveries
+
+TOPIC_INPUT = "topic:"
+
+
+@dataclass(frozen=True)
+class Place:
+    room: str
+    #: None when the partner is gone: the room is still read, but nobody hears it.
+    person: str | None
+
+    @property
+    def topic(self) -> str | None:
+        """What a Delivery records: only a room other than the main chat has a name of its own."""
+        return self.room if self.room != self.person else None
+
+
+def place(conn: Connection, address: str) -> Place:
+    return Place(address, person_of(conn, address) if is_partner_topic(address) else address)
+
+
+def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None:
+    """The permanent Session of the partner who answers here, under its present handle. ``gone``: also when removed."""
+    row = conn.exec_driver_sql(
+        """SELECT a.id, 'ses_' || json_extract(a.metadata_json, '$.bot.handle') FROM agent_sessions t
+           JOIN agents a ON a.id = json_extract(t.metadata_json, '$.partner_agent_id')
+           WHERE t.id = ? AND t.visibility = 'topic'""", (topic,)).first()
+    if not row or not row[1]:
+        return None
+    return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+
+
+def queue_of(conn: Connection, room: str) -> str | None:
+    """The Session whose queue holds what was said here. A removed partner's still does, so the words stay to read."""
+    return person_of(conn, room, gone=True) if is_partner_topic(room) else room
+
+
+def topics_of(conn: Connection, person: str) -> list[str]:
+    agent = visible_bot_session_agent_id(conn, person)
+    return conn.exec_driver_sql(
+        """SELECT id FROM agent_sessions WHERE visibility = 'topic'
+           AND json_extract(metadata_json, '$.partner_agent_id') = ? ORDER BY id""", (agent,)).scalars().all() if agent else []
+
+
+def topics_of_turn(conn: Connection, turn_id: str) -> list[str]:
+    """Every topic whose words this Turn took, or was about to take."""
+    d = message_deliveries.c
+    rows = conn.execute(select(d.id, d.room_id, d.dedupe_key).where(
+        d.turn_id == turn_id, d.id.like(TOPIC_INPUT + "%")).order_by(d.turn_position)).mappings()
+    return list(dict.fromkeys(topic for row in rows if (topic := topic_of(row))))
+
+
+def turns_of_topic(conn: Connection, topic: str, limit: int = 100) -> list[str]:
+    """The latest Turns that took words from here, found through the shown words and their Deliveries."""
+    return conn.exec_driver_sql(
+        """SELECT d.turn_id FROM (SELECT id FROM messages WHERE session_id = ? AND type = 'user'
+                                  ORDER BY created_at DESC, id DESC LIMIT ?) shown
+           CROSS JOIN message_deliveries d ON d.id = ? || shown.id
+           WHERE d.turn_id IS NOT NULL GROUP BY d.turn_id""", (topic, limit, TOPIC_INPUT)).scalars().all()
+
+
+def room_of(delivery) -> str:
+    return delivery.get("room_id") or delivery["session_id"]
+
+
+def topic_of(delivery) -> str | None:
+    """The topic of an input, also of one taken in before Deliveries named it: then its key does."""
+    if delivery.get("room_id") or not delivery["id"].startswith(TOPIC_INPUT):
+        return delivery.get("room_id")
+    topic = (delivery.get("dedupe_key") or "").partition(":avibe::channel::")[2].partition(":")[0]
+    return topic if is_partner_topic(topic) else None
+
+
+def shown_id(message_id: str) -> str:
+    return message_id.removeprefix(TOPIC_INPUT)
+
+
+def heard_id(room: str, message_id: str) -> str:
+    return TOPIC_INPUT + message_id if is_partner_topic(room) and not message_id.startswith(TOPIC_INPUT) else message_id

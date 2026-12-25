@@ -311,7 +311,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, canManage: canManageBots, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, botForHandle, canManage: canManageBots, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -333,23 +333,25 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // ``!readOnly`` twice over: useSessionActions already yields an empty list for a
   // read-only session, and the withdrawal is re-stated here so this header cannot
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
-  const botActions: SessionActionDescriptor[] = conversationBot && writable && canManageBots
+  // What the partner's main chat offers about the partner, every topic with it offers.
+  const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
+  const botActions: SessionActionDescriptor[] = partner && writable && canManageBots
     ? [
         {
           id: 'profile',
           group: 'organize',
           icon: Pencil,
           label: t('bots.conversation.editProfile'),
-          onSelect: () => openBotProfile({ kind: 'edit', handle: conversationBot.handle }),
+          onSelect: () => openBotProfile({ kind: 'edit', handle: partner.handle }),
         },
         {
           id: 'details',
           group: 'organize',
           icon: EyeOff,
           label: t('bots.conversation.hideDetails'),
-          checked: conversationBot.hide_details,
+          checked: partner.hide_details,
           onSelect: () => {
-            void setHideDetails(conversationBot.handle, !conversationBot.hide_details).then((saved) => {
+            void setHideDetails(partner.handle, !partner.hide_details).then((saved) => {
               if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
             });
           },

@@ -29,6 +29,7 @@ from .classification import machine_codes_name_model, names_model_refusal
 from .config_store import ModelHubError
 from .evidence_rules import LearnedEvidence
 from .hosted_admission import HostedContent
+from .provenance import has_readable_provider_detail
 from .hosted_executor import (
     ExecutorCall,
     ExecutorCallRefused,
@@ -111,7 +112,7 @@ def _executor_failure(outcome: RawCallOutcome | None, say: Callable[..., str], *
             outcome.error_code,
         ) if part
     )
-    if outcome.upstream_detail:
+    if has_readable_provider_detail(outcome.upstream_detail):
         detail = f"{detail}: {outcome.upstream_detail}" if detail else outcome.upstream_detail
     if svc.classify_outcome(replace(outcome, stream_started=False)).reason == "server_error":
         # An overload or server error is transient: the provider did not refuse the call.

@@ -7,7 +7,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, show_pages
 from storage.settings_service import upsert_scope
 from tests.test_member_management_parity import management_http  # noqa: F401
-from tests.test_partner_topics import partner, topic  # noqa: F401
+from tests.test_partner_topics import _answer, partner, topic  # noqa: F401
 from tests.test_session_archive import NOW, _insert_def, _insert_run
 from tests.test_topic_list import _chat, _create, _restrict
 from vibe.sse_broker import broker
@@ -91,15 +91,12 @@ def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(managemen
 
 
 def test_archived_topic_keeps_a_late_answer_after_partner_removal(management_http, topic, partner, monkeypatch):
-    from core import partner_topics
-
     sid, pid = topic
     owner = management_http('owner')
     path = f'/api/sessions/{sid}'
     assert owner('DELETE', path).get_json()['status'] == 'archived'
     with get_cached_sqlite_engine().begin() as conn:
-        _, _, reply = partner_topics._answer(conn, sid, 'ses_research', [], 'Late answer', native='late-test')
-        answer = reply['id']
+        answer = _answer(conn, sid)
     partner[1].remove_bot(partner[0].handle)
     [row] = owner('GET', URL).get_json()['rows']
     assert row['id'] == sid and row['partner'] == 'research' and row['restorable']

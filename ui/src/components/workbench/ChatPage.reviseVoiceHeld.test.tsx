@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type {
@@ -230,9 +230,11 @@ vi.mock('./useShowPageAnnotation', () => ({
 }));
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 
-const BOT_SESSION = 'ses_bot_pm';
+let room = testRoom('main', 'ses_bot_pm');
+let BOT_SESSION = room.id;
 
 const defaultAgents: VibeAgentBrief[] = [
   {
@@ -277,6 +279,7 @@ const makeSession = (): WorkbenchSession => ({
   updated_at: '2026-12-22T07:00:00Z',
   last_active_at: '2026-12-22T07:00:00Z',
   metadata: { kind: 'bot' },
+  ...room.fields,
 });
 
 const makeBotMsg = (revision: number, text: string): WorkbenchMessage => ({
@@ -310,7 +313,10 @@ function postedMessageBodies(): Array<{ text: string; metadata: Record<string, u
     .map(([, init]) => JSON.parse((init as { body: string }).body) as { text: string; metadata: Record<string, unknown> });
 }
 
-describe('ChatPage + real Composer revise-latest voice held_revision', () => {
+describeInRooms('ChatPage + real Composer revise-latest voice held_revision', ['main', 'topic'], 'ses_bot_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, () => {
   beforeAll(async () => {
     await DeferredMentionEditor.preload();
   });

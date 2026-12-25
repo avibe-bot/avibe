@@ -17,20 +17,23 @@ _SWITCH = 'experimental.speaks_by_send.'
 
 def _ready() -> bool:
     try:
-        from core.speech import _main, speak, spoken
+        from core.speech import _say, speak, spoken
         from storage.job_watch_privacy import owner_command
         from core.speech_route import send_room
         from storage.agent_messages import speech_stamp
         from storage.message_deliveries import quiet_end
     except ImportError:
         return False
-    return all(callable(f) for f in (_main, speak, spoken, send_room, speech_stamp, quiet_end, owner_command))
+    return all(callable(f) for f in (_say, speak, spoken, send_room, speech_stamp, quiet_end, owner_command))
 
 
 def in_use(conn: Connection) -> bool:
     """The last marked Turn can outlive its partner's switch."""
+    from storage import topic_list_setting
     from storage.message_deliveries import live_turn_predicate
 
+    if topic_list_setting.enabled(conn):
+        return True
     switches = select(state_meta.c.value_json).where(state_meta.c.key.op('GLOB')(_SWITCH + '*'))
     with conn.execute(switches) as rows:
         if any(_enabled(raw) for raw in rows.scalars()):
@@ -54,24 +57,51 @@ def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
     key = _SWITCH + session_id
     if bool(enabled_switches(conn, {key})) == enabled:
         return
-    switch = {'enabled': enabled}
-    m = messages.c
-    prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')))
-    if enabled and conn.scalar(prior.limit(1)) is not None:
+    # A partner that speaks by send because of its topics has been told for that while.
+    switch = {'enabled': enabled, **{key: value for key, value in _saved(conn, session_id)[2].items() if key == 'topics'}}
+    if enabled and _showed_finals(conn, session_id):
         switch['pending'] = uuid4().hex
     values = dict(value_json=json.dumps(switch), updated_at=turn_now_iso())
     conn.execute(insert(state_meta).values(key=key, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
-def snapshot(conn: Connection, session_id: str, backend: str) -> str:
+def _saved(conn, session_id):
+    from storage.topic_list_setting import decode
+
+    raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _SWITCH + session_id))
+    return raw, raw is not None and _enabled(raw), decode(raw)
+
+
+def snapshot(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> str:
+    """Where topics are on, every partner speaks by send: a final message could not say which room it is for.
+
+    ``topic``: the Turn opens with words that waited in one while topics were switched off. They are answered there.
+    """
+    from storage import topic_list_setting
+
     if backend == 'vibey' and is_bot_session_id(session_id):
-        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _SWITCH + session_id))
-        if raw and _enabled(raw) and is_bot_session(conn, session_id) and _ready():
-            pending = json.loads(raw).get('pending')
+        topics = topic_list_setting.settings(conn)
+        _, on, saved = _saved(conn, session_id)
+        if (on or topic or topics.get('enabled') is True) and is_bot_session(conn, session_id) and _ready():
+            # Each time topics come on, a partner whose finals were shown until then is told once.
+            generation = topics.get('generation') or 'initial'
+            pending = saved.get('pending') if on else generation if saved.get('topics') != generation else None
             if isinstance(pending, str) and pending:
                 return json.dumps({'speaks_by_send': True, 'pending': pending})
             return '{"speaks_by_send":true}'
     return '{}'
+
+
+def chosen(conn: Connection, session_id: str) -> bool:
+    """Whether this partner is to speak by send: by its own switch, or because topics are on."""
+    from storage import topic_list_setting
+
+    return _saved(conn, session_id)[1] or topic_list_setting.enabled(conn)
+
+
+def speaks(conn: Connection, session_id: str) -> bool:
+    """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
+    return snapshot(conn, session_id, 'vibey') != '{}'
 
 
 def take_transition(conn: Connection, turn: dict) -> dict:
@@ -81,14 +111,25 @@ def take_transition(conn: Connection, turn: dict) -> dict:
     facts = _json_object(turn['terminal_evidence_json'])
     if facts.get('speaks_by_send') is not True or not facts.get('pending'):
         return {}
-    s = state_meta.c
-    raw = conn.scalar(select(s.value_json).where(s.key == _SWITCH + turn['session_id']))
-    if not raw or not _enabled(raw) or json.loads(raw).get('pending') != facts['pending']:
+    s, sid = state_meta.c, turn['session_id']
+    raw, on, saved = _saved(conn, sid)
+    if on:
+        if saved.get('pending') != facts['pending']:
+            return {}
+        taken = conn.execute(update(state_meta).where(s.key == _SWITCH + sid, s.value_json == raw).values(
+            value_json=func.json_remove(s.value_json, '$.pending'), updated_at=turn_now_iso()))
+        return {'speaking_transition': True} if taken.rowcount else {}
+    if saved.get('topics') == facts['pending']:
         return {}
-    taken = conn.execute(update(state_meta).where(
-        s.key == _SWITCH + turn['session_id'], s.value_json == raw,
-    ).values(value_json=func.json_remove(s.value_json, '$.pending'), updated_at=turn_now_iso()))
-    return {'speaking_transition': True} if taken.rowcount else {}
+    values = dict(value_json=json.dumps({'enabled': False, 'topics': facts['pending']}), updated_at=turn_now_iso())
+    conn.execute(insert(state_meta).values(key=_SWITCH + sid, **values).on_conflict_do_update(index_elements=['key'], set_=values))
+    return {'speaking_transition': True} if _showed_finals(conn, sid) else {}
+
+
+def _showed_finals(conn, session_id) -> bool:
+    m = messages.c
+    prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')))
+    return conn.scalar(prior.limit(1)) is not None
 
 
 def first_input(conn: Connection, message_id: str) -> bool:
@@ -136,7 +177,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
 def private_question(conn: Connection, turn_id: str) -> str | None:
     """The topic message this work answers, also through a Retry or a wait for the quota."""
     from storage import message_deliveries as store, quota_continuations
-    from storage.quota_episode import topic_question
+    from storage.rooms import shown_id
 
     turns, seen = [turn_id], set()
     while turns and len(seen) < 9:
@@ -153,11 +194,19 @@ def private_question(conn: Connection, turn_id: str) -> str | None:
             if detached := store.get_delivery(conn, initial):
                 rows.insert(0, detached)
         for row in rows:
-            if row['id'].startswith(store.TOPIC_INPUT):
-                return topic_question(conn, row)
+            if row['room_id']:
+                return shown_id(row['id'])
             turns.append((store.failure_retry_binding(row) or {}).get('source_turn_id'))
             turns += [cut.get('cut_turn_id') for cut in quota_continuations.cuts(row)]
     return None
+
+
+def live_marked(conn: Connection, session_id: str) -> bool:
+    """Whether words can still be answered where they were said. True when no Turn runs: the next one will."""
+    from storage.message_deliveries import active_turn
+
+    turn = active_turn(conn, session_id)
+    return turn is None or marked(conn, turn['id'])
 
 
 def run_outcome(conn: Connection, run_id: str) -> dict | None:

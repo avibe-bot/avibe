@@ -416,22 +416,21 @@ class SQLiteTranscriptStore:
             active_model = model
             alt_models = [model]
             if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
-                from core.agent_input import has_unnumbered_topic_header, stamp_main_room_number
+                from core.agent_input import stamp_room_number
+                from core.bots import bot_handle_for_session_id
+                from storage import room_numbers
+                from storage.rooms import room_of, shown_id
 
-                if has_unnumbered_topic_header(active_message, session_id):
-                    try:
-                        from storage import room_numbers
+                try:
+                    room = room_of(delivery_store.get_delivery(conn, message_id) or {"session_id": session_id})
+                    number = room_numbers.number_for(conn, room, shown_id(message_id))
+                except Exception:
+                    import logging
 
-                        number = room_numbers.number_for(conn, session_id, message_id)
-                    except Exception:
-                        import logging
-
-                        logging.getLogger(__name__).warning(
-                            "Could not read room number for %s", message_id, exc_info=True
-                        )
-                        number = None
-                    if type(number) is int and number > 0:
-                        active_message = stamp_main_room_number(active_message, session_id, number)
+                    logging.getLogger(__name__).warning("Could not read room number for %s", message_id, exc_info=True)
+                else:
+                    active_message = stamp_room_number(message, bot_handle_for_session_id(room) or room, number)
+                    if active_message is not message:
                         active_model = _canonical(
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                         )
@@ -582,12 +581,6 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
-        earlier_media = None
-        if superseded and 'file://' in display_text.casefold():
-            from core.workbench_media import prepare_reply_media
-
-            earlier_media = await asyncio.to_thread(prepare_reply_media, display_text)
-
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
@@ -605,10 +598,6 @@ class SQLiteTranscriptStore:
 
             hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
             kind = 'assistant' if private or hidden else resolved_type
-            if private and superseded and not hidden and kind != resolved_type:
-                if earlier_media is not None:
-                    row_metadata_for_write['topic_media'] = earlier_media
-                row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,
@@ -786,7 +775,7 @@ class SQLiteTranscriptStore:
             if view.reset is not None and reset_seq == seq - 1:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
-                    return {"ok": True, "changed": False, "message": existing}
+                    return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
             from storage import message_revisions, person_stop, quota_continuations, quota_episode
@@ -806,10 +795,7 @@ class SQLiteTranscriptStore:
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
                 summarizer=None, usage=None, reset_seq=seq,
             )
-            message = messages_service.append(
-                conn, scope_id=None, session_id=session_id, platform="avibe", author="system",
-                message_type="notify", text=notice, metadata={"event": "conversation_reset"},
-            )
+            message = _divider(conn, session_id, notice)
             self._append_event(
                 conn, session_id, "compaction", _payload("compaction", payload), None,
                 created_at=message["created_at"],
@@ -817,7 +803,7 @@ class SQLiteTranscriptStore:
             )
             from storage.session_digest import invalidate
             invalidate(conn, session_id)
-            return {"ok": True, "changed": True, "message": message}
+            return {"ok": True, "changed": True, "message": message, "topics": _divide_topics(conn, session_id, notice)}
 
         return await self._write(session_id, work)
 
@@ -1303,6 +1289,33 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     return _event_entry(first["session_id"], first)
 
 
+def _divider(conn: Connection, room: str, notice: str, **facts: Any) -> dict[str, Any]:
+    return messages_service.append(
+        conn, scope_id=None, session_id=room, platform="avibe", author="system",
+        message_type="notify", text=notice, metadata={"event": "conversation_reset", **facts},
+    )
+
+
+def last_line(conn: Connection, topic: str) -> dict[str, Any] | None:
+    """What stands last in a topic."""
+    last = conn.scalar(select(messages.c.id).where(messages.c.session_id == topic, messages_service._in_chat(messages)).order_by(
+        messages_service.transcript_order_value(messages).desc(), messages.c.id.desc()).limit(1))
+    return messages_service.get_message(conn, last, session_id=topic) if last else None
+
+
+def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
+    """The dividing line of each of the partner's topics, and whether it is new: nothing said since needs no second."""
+    from storage import message_revisions, rooms
+
+    lines = []
+    for topic in rooms.topics_of(conn, session_id):
+        message_revisions.clear_head(conn, topic)  # Forgotten words are not the partner's to change any more.
+        line = last_line(conn, topic)
+        known = line is not None and line["metadata"].get("event") == "conversation_reset"
+        lines.append((line if known else _divider(conn, topic, notice), not known))
+    return lines
+
+
 def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: str) -> dict[str, Any] | None:
     """Return the divider for a still-empty cut, including cuts written by older clients."""
     # Reset writes the divider and checkpoint with exactly the same timestamp.
@@ -1375,7 +1388,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
         {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
     ).scalar() or after
     rows = conn.execute(
-        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, messages)
+        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, message_deliveries.c.room_id, messages)
         .join(messages, messages.c.id == message_deliveries.c.message_id)
         .where(
             message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "steer",
@@ -1401,6 +1414,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
             author="user", source="user", message_type="agent_initiated", text=row["content_text"],
             message_kind=delivery_store.message_kind_from_metadata(metadata),
             content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
+            room_id=row["room_id"],
         )
         delivery_store.insert_delivery(
             conn, delivery_id=f"{original_id}~reset", session_id=session_id, priority="p3", state="queued",

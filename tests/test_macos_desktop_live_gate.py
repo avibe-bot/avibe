@@ -114,6 +114,63 @@ def test_osascript_fails_loudly_on_nonzero_returncode() -> None:
     assert exc.value.detail == {"step": "cycle_1_trigger", "returncode": 1, "stderr": "syntax error (-2741)", "stdout": ""}
 
 
+@pytest.mark.parametrize("response_status", [403, 503])
+def test_ipc_setup_keeps_http_status_without_echoing_a_failed_reply(response_status):
+    csrf = mock.Mock(status=200)
+    csrf.read.return_value = b'{"csrf_token":"csrf-placeholder"}'
+    refused = mock.Mock(status=response_status)
+    refused.read.return_value = b"not JSON: response-placeholder"
+    with mock.patch.object(gate, "HTTPConnection") as connection:
+        connection.return_value.getresponse.side_effect = [csrf, refused]
+        with pytest.raises(gate.GateError) as exc:
+            gate._local_request("POST", "/api/models/sources", {"key": "request-placeholder"}, ipc_setup=True)
+    assert exc.value.code == "ipc_source_setup"
+    assert exc.value.detail == {"method": "POST", "path": "/api/models/sources", "status": response_status, "reason": "http"}
+    refused.read.assert_not_called()
+    assert connection.return_value.request.call_count == 2  # CSRF, then exactly one write.
+
+
+def test_ipc_setup_stops_at_csrf_failure_and_reports_only_that_request():
+    with mock.patch.object(gate, "HTTPConnection") as connection:
+        connection.return_value.getresponse.return_value.status = 401
+        with pytest.raises(gate.GateError) as exc:
+            gate._local_request("PUT", "/api/models/agents/vibey/models", {}, ipc_setup=True)
+    assert exc.value.detail == {"method": "GET", "path": "/api/csrf-token", "status": 401, "reason": "http"}
+    assert connection.return_value.request.call_count == 1
+
+
+@pytest.mark.parametrize("status,reason", [(None, "timeout"), (200, "invalid_json")])
+def test_ipc_setup_distinguishes_no_response_from_malformed_success(status, reason):
+    with mock.patch.object(gate, "HTTPConnection") as connection:
+        response = connection.return_value.getresponse
+        if status is None:
+            response.side_effect = TimeoutError("transport-placeholder")
+        else:
+            response.return_value.status = status
+            response.return_value.read.return_value = b"response-placeholder"
+        with pytest.raises(gate.GateError) as exc:
+            gate._local_request("GET", "/api/models/sources", ipc_setup=True)
+    assert exc.value.detail == {"method": "GET", "path": "/api/models/sources", "status": status, "reason": reason}
+
+
+def test_ipc_setup_waits_for_both_startup_dependencies_before_configuring_the_source():
+    helper = {"id": "avault", "installed": True, "status": "ready"}
+    engine = {"id": "model-hub-engine", "installed": True, "status": "ready"}
+    request = mock.Mock(side_effect=[(200, {"deps": deps}) for deps in ([helper], [engine], [engine, helper])])
+    with mock.patch.object(gate, "time", wraps=gate.time) as clock:
+        clock.sleep.return_value = None
+        gate._wait_ipc_dependencies(request)
+    assert request.call_args_list == [mock.call("GET", "/api/dependencies?id=avault&id=model-hub-engine")] * 3
+
+
+def test_ipc_setup_cannot_continue_after_dependency_timeout():
+    request = mock.Mock(return_value=(200, {"deps": [{"id": "avault", "installed": True, "status": "ready"}]}))
+    with mock.patch.object(gate, "time") as clock, pytest.raises(gate.GateError) as exc:
+        clock.monotonic.side_effect = [0, 999]
+        gate._wait_ipc_dependencies(request)
+    assert exc.value.detail == {"method": "GET", "path": "/api/dependencies", "status": 200, "reason": "engine_not_ready"}
+
+
 def test_main_persists_error_detail_on_gate_error_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ev_dir = tmp_path / "ev"
     env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": gate.intel_smoke.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/master", "RUNNER_TEMP": str(tmp_path), "MACOS_GATE_TARGET_TAG": "gh-v3.2.15rc13"}

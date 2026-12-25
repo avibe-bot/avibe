@@ -12,7 +12,7 @@ import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { isConversationResetNotice } from './chatMessageTypes';
+import { isContextReturnedNotice, isConversationResetNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
 import {
@@ -490,7 +490,7 @@ function visibleTranscriptBlocks(
 ): string[] {
   const row = chatRowKind(message);
   if (row.kind === 'harness' && (!showHarnessMessages || isUnshownInput(message))) return [];
-  if (row.kind === 'notify' && isConversationResetNotice(message)) return [];
+  if (row.kind === 'notify' && (isConversationResetNotice(message) || isContextReturnedNotice(message))) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
   }
