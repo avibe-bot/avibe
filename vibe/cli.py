@@ -6405,11 +6405,11 @@ def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
     named = (getattr(args, "topic", None) or "").strip()
     if not named and not is_bot_session_id(session_id):
         return {}
-    caller = caller_context_from_env()
+    begun = _vault_caller_metadata().get("message_id")
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
-            return _card_topic(conn, session_id, named, caller.message_id if caller else None)
+            return _card_topic(conn, session_id, named, begun)
     finally:
         engine.dispose()
 

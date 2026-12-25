@@ -200,7 +200,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
         with engine.connect() as conn, conn.begin_nested():
-            requester.update(cli._card_topic(conn, args.session_id, (args.topic or "").strip(), args.begun))
+            requester.update(cli._card_topic(
+                conn, args.session_id, (getattr(args, "topic", None) or "").strip(), getattr(args, "begun", None)))
             if provision_request_id is not None:
                 vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode="fetch")
             record_meta = vault_service.get_secret_record_meta(
