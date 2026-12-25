@@ -73,7 +73,7 @@ def record(conn: Connection, turn: Row) -> None:
 
 
 #: The quiet word a reader sees where a person's Stop ended a Turn. The row holds no sentence: each page words it
-#: in its reader's language. ``vibe/message_types.json`` does not list it yet, so no page, search, Inbox or push reads it.
+#: in its reader's language. Only a transcript shows it: no search, Inbox, unread count or push reads it.
 STOPPED_TYPE = "turn_stopped"
 
 

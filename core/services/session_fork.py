@@ -50,15 +50,15 @@ ACTIVE_SOURCE_RUN_STATUSES = ("pending", "queued", "processing", "running")
 INPUT_TURN_MESSAGE_TYPES = tuple(message_type for _, message_type in INPUT_TURN_AUTHOR_TYPES)
 _CONDITIONAL_TERMINAL_TYPES = types_with("terminalWhenEvents")
 _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
-# Muted ``interim`` narration is a copy of process log, not a Turn boundary, so
-# it never becomes the anchor a fork resumes from.
+# Muted ``interim`` narration is a copy of process log and a quiet line only says how
+# a Turn ended. Neither is a Turn boundary, so a fork never resumes from one.
 _FORK_ANCHOR_TYPES = tuple(
     dict.fromkeys(
         (
             *(
                 message_type
                 for message_type in types_with("transcript")
-                if spec_for(message_type)["render"] != "muted"
+                if spec_for(message_type)["render"] not in {"muted", "quiet"}
             ),
             *(
                 message_type

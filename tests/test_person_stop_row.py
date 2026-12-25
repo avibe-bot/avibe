@@ -1,4 +1,4 @@
-"""A person's Stop leaves one quiet row for the page; nothing else reads it, and it never holds up the Stop."""
+"""A person's Stop leaves one quiet row in the transcript; nothing else reads it, and it never holds up the Stop."""
 
 import asyncio
 import json
@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from core.backend_failure_retry import has_newer_work
+from core.services.session_fork import _latest_source_message_anchor
 from storage import message_deliveries as store, messages_service, person_stop
 from storage.agent_activity_service import list_turn_groups
 from storage.models import messages, session_turns, state_meta
@@ -25,16 +26,20 @@ def _rows(conn):
     return conn.execute(select(messages).where(messages.c.type == person_stop.STOPPED_TYPE)).mappings().all()
 
 
-def _visible(conn, sid):
+def _transcript(conn, sid):
+    return messages_service.list_session_messages(
+        conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES, tail=True)["messages"]
+
+
+def _elsewhere(conn, sid):
     return (
-        messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES, tail=True),
         messages_service.unread_counts_by_session(conn), messages_service.get_inbox_session(conn, sid),
         messages_service.search_messages(conn, query="primary"), list_turn_groups(conn, session_id=sid),
-        store.turn_last_reply(conn, conn.scalar(select(session_turns.c.id))),
+        store.turn_last_reply(conn, conn.scalar(select(session_turns.c.id))), _latest_source_message_anchor(conn, sid),
     )
 
 
-def test_one_row_that_no_released_reader_shows(managers):
+def test_one_row_that_only_the_transcript_shows(managers):
     gate, _, engine, _, _ = managers
     tid, _ = asyncio.run(_activate(gate))
     with engine.begin() as conn:
@@ -44,11 +49,13 @@ def test_one_row_that_no_released_reader_shows(managers):
         for late in ("completed", "canceled"):  # A second or late ending, also what recovery would write.
             assert not store.terminalize_turn(conn, tid, outcome=late, settled_by="stopped", evidence_kind="late")["changed"]
         row, = _rows(conn)
-        shown = _visible(conn, SID)
+        elsewhere, shown = _elsewhere(conn, SID), _transcript(conn, SID)
         assert not has_newer_work(conn, turn)
         conn.execute(messages.delete().where(messages.c.id == row["id"]))
-        assert _visible(conn, SID) == shown
-    assert person_stop.STOPPED_TYPE not in {*types_with("transcript"), *types_with("searchable"), *types_with("webPush")}
+        # The page draws it last. Search, unread, Inbox, steps, the last reply and a fork's anchor never see it.
+        assert shown[-1]["id"] == row["id"] and shown[:-1] == _transcript(conn, SID)
+        assert _elsewhere(conn, SID) == elsewhere
+    assert person_stop.STOPPED_TYPE not in {*types_with("searchable"), *types_with("inboxActivity"), *types_with("webPush")}
     assert (row["session_id"], row["author"], row["scope_id"]) == (SID, "system", None)
     # No sentence to show, search or hand to a model, and no place in its context.
     assert row["content_text"] is None and row["content_json"] == "{}" and row["context_seq"] is None
