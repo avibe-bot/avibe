@@ -1,0 +1,213 @@
+// Quiet-mail API client, wire types, and strict response parsing matching
+// `pages-api.md` ("Block a friend, and the letters nobody is told about") and `core/mail_quiet.py`.
+// Code-only: zero user-facing copy.
+import {
+  COMMON_REFUSAL_CODES,
+  fetchLettersJson,
+  isRecord,
+  LettersApiError,
+  nonEmptyStr,
+  nullableStr,
+  parseItems,
+  parseLettersRefusal,
+  parseUnavailableReason,
+  postLettersJson,
+  strOrEmpty,
+  wholeNonNegInt,
+  type CommonLettersRefusalCode,
+  type LettersUnavailableReason,
+  type SimpleRefusal,
+} from './lettersWire';
+
+export type QuietSenderReason = 'blocked';
+
+export interface QuietPartnerRef {
+  bot: string;
+  name: string;
+}
+
+export interface QuietSender {
+  /** Entry id of the blocked friend (also passed to `/api/mail/friends/unblock`). */
+  id: string;
+  avibe: string;
+  address: string;
+  name: string | null;
+  to: QuietPartnerRef[];
+  letters: number;
+  last: string;
+  reason: QuietSenderReason;
+  newest: string;
+}
+
+export interface QuietSnapshot {
+  available: boolean;
+  reason?: LettersUnavailableReason;
+  count: number;
+  senders: QuietSender[];
+}
+
+export interface QuietLetter {
+  id: string;
+  address: string;
+  name: string | null;
+  to: QuietPartnerRef;
+  at: string;
+  verified: boolean;
+  first: boolean;
+  subject: string;
+  text: string;
+  more: number;
+  /** Next older kept letter from the same sender (by `(date, id)`), or `null` at the last one. */
+  older: string | null;
+  /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
+  gone_at: string | null;
+  gone_on: string;
+}
+
+const QUIET_SIMPLE_REFUSAL_CODES = [
+  ...COMMON_REFUSAL_CODES,
+  'no_partner',
+  'invalid_request',
+] as const;
+
+type QuietSimpleRefusalCode = (typeof QUIET_SIMPLE_REFUSAL_CODES)[number] | CommonLettersRefusalCode;
+const QUIET_SIMPLE_SET: ReadonlySet<string> = new Set(QUIET_SIMPLE_REFUSAL_CODES);
+
+export type QuietRefusal = SimpleRefusal<QuietSimpleRefusalCode | 'forbidden' | 'unknown'>;
+
+export class QuietMailApiError extends LettersApiError<QuietRefusal> {
+  constructor(status: number, refusal: QuietRefusal, message?: string, noServerAnswer = false) {
+    super(
+      status,
+      refusal,
+      message ?? `Quiet mail request refused: ${refusal.error} (${status})`,
+      'QuietMailApiError',
+      noServerAnswer,
+    );
+  }
+}
+
+export type QuietMailClient = ReturnType<typeof createQuietMailClient>;
+
+const makeError = (status: number, refusal: QuietRefusal, message?: string, noServerAnswer = false) =>
+  new QuietMailApiError(status, refusal, message, noServerAnswer);
+
+export function parseQuietPartnerRef(raw: unknown): QuietPartnerRef | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? { bot: trimmed, name: trimmed } : null;
+  }
+  if (!isRecord(raw)) return null;
+  const bot = nonEmptyStr(raw.bot);
+  if (!bot) return null;
+  const name = nonEmptyStr(raw.name) ?? bot;
+  return { bot, name };
+}
+
+export function parseQuietSender(raw: unknown): QuietSender | null {
+  if (!isRecord(raw)) return null;
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  const address = nonEmptyStr(raw.address);
+  const newest = nonEmptyStr(raw.newest);
+  const letters = wholeNonNegInt(raw.letters);
+  // Unknown reason is drawn as nothing (`pages-api.md` top rule).
+  if (!id || !avibe || !address || !newest || letters === null || letters <= 0 || raw.reason !== 'blocked') {
+    return null;
+  }
+  const to = parseItems(raw.to, parseQuietPartnerRef);
+  if (to.length === 0) return null;
+  return {
+    id,
+    avibe,
+    address,
+    name: nullableStr(raw.name),
+    to,
+    letters,
+    last: strOrEmpty(raw.last),
+    reason: 'blocked',
+    newest,
+  };
+}
+
+export function parseQuietSnapshot(raw: unknown): QuietSnapshot | null {
+  if (!isRecord(raw)) return null;
+  if (raw.available === false) {
+    const reason = parseUnavailableReason(raw.reason);
+    return {
+      available: false,
+      ...(reason !== undefined ? { reason } : {}),
+      count: 0,
+      senders: [],
+    };
+  }
+  const count = wholeNonNegInt(raw.count);
+  if (count === null || !Array.isArray(raw.senders)) return null;
+  return {
+    available: true,
+    count,
+    senders: parseItems(raw.senders, parseQuietSender),
+  };
+}
+
+export function parseQuietLetter(raw: unknown): QuietLetter | null {
+  if (!isRecord(raw)) return null;
+  if (raw.available === false) return null;
+  const id = nonEmptyStr(raw.id);
+  const address = nonEmptyStr(raw.address);
+  const to = parseQuietPartnerRef(raw.to);
+  const more = wholeNonNegInt(raw.more);
+  const goneOn = nonEmptyStr(raw.gone_on);
+  if (!id || !address || !to || more === null || !goneOn) return null;
+  return {
+    id,
+    address,
+    name: nullableStr(raw.name),
+    to,
+    at: strOrEmpty(raw.at),
+    verified: raw.verified === true,
+    first: raw.first === true,
+    subject: strOrEmpty(raw.subject),
+    text: strOrEmpty(raw.text),
+    more,
+    older: nullableStr(raw.older),
+    gone_at: nullableStr(raw.gone_at),
+    gone_on: goneOn,
+  };
+}
+
+export function parseQuietRefusal(status: number, body: unknown): QuietRefusal {
+  return parseLettersRefusal<QuietRefusal>(status, body, QUIET_SIMPLE_SET);
+}
+
+async function getParsed<T>(path: string, parse: (raw: unknown) => T | null, signal?: AbortSignal): Promise<T> {
+  const { status, body } = await fetchLettersJson(path, signal ? { signal } : undefined, makeError, parseQuietRefusal);
+  const parsed = parse(body);
+  if (!parsed) throw makeError(status, { error: 'later' }, `Invalid response from ${path}`, true);
+  return parsed;
+}
+
+async function postParsed<T>(
+  path: string,
+  payload: Record<string, unknown>,
+  parse: (raw: unknown) => T | null,
+  signal?: AbortSignal,
+): Promise<T> {
+  const { status, body } = await postLettersJson(path, payload, makeError, parseQuietRefusal, signal);
+  const parsed = parse(body);
+  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`, true);
+  return parsed;
+}
+
+export function createQuietMailClient() {
+  return {
+    getQuiet: (signal?: AbortSignal) => getParsed('/api/mail/quiet', parseQuietSnapshot, signal),
+    getLetter: (id: string, signal?: AbortSignal) =>
+      getParsed(`/api/mail/quiet/letter?id=${encodeURIComponent(id)}`, parseQuietLetter, signal),
+    handOver: async (id: string) => {
+      await postParsed('/api/mail/quiet/hand_over', { id }, (raw) => (isRecord(raw) ? true : null));
+    },
+  };
+}
+
+export const defaultQuietMailClient = createQuietMailClient();
