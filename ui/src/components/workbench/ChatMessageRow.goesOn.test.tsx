@@ -59,7 +59,7 @@ describe('ChatMessageRow: the Session goes on after a failed run', () => {
 
   it.each([
     ['zh', '前面有一轮出错中断了，接着做没做完的。'],
-    ['en', 'An earlier run broke off with an error. Going on with what was still open.'],
+    ['en', 'An earlier run broke off. Finishing what was still open.'],
   ] as const)('says so in one quiet line, never in the words meant for the Agent (%s)', (lng, sentence) => {
     const { container } = render(
       <I18nextProvider i18n={makeI18n(lng)}>

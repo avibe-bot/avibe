@@ -7261,7 +7261,7 @@
         "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
         "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
         "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled.",
-        "goesOn": "An earlier run broke off with an error. Going on with what was still open."
+        "goesOn": "An earlier run broke off. Finishing what was still open."
       },
       "agentFallback": "agent"
     },
