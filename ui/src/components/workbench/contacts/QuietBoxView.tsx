@@ -320,7 +320,7 @@ export function QuietBoxView({
                 <div className="flex min-h-8 items-center gap-2 pl-13">
                   <span
                     className={cn(
-                      'min-w-0 flex-1 text-xs leading-relaxed',
+                      'min-w-0 flex-1 text-pretty text-xs leading-relaxed',
                       sender.reason === 'new_key' || sender.reason === 'outside_posing' ? 'text-gold-ink' : 'text-muted',
                     )}
                   >
