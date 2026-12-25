@@ -165,8 +165,7 @@ def _require_show_dispatch_authority(conn: Any, place: rooms.Place, context: Any
     from vibe.authorization import InstanceAuthorizationError
 
     try:
-        # In a topic: who may write there, to the partner who answers there.
-        if place.person is None or (place.topic and not project_access_service.can_chat_session(conn, context, place.topic)):
+        if place.person is None:
             raise LookupError(place.room)
         workbench_sessions_service.require_session_turn_authority(
             conn, place.person, authorization_context=context
@@ -248,6 +247,10 @@ class ShowSessionEventStore:
                 # events (which dispatch as new agent work) into an archived session.
                 if session["status"] == "archived":
                     raise ShowSessionEventError("Agent session is archived.", code="session_archived")
+                place = rooms.place(conn, session_id)
+                # Every event on the page of a topic stands in that topic, also one that wakes nobody.
+                if place.topic and not project_access_service.can_chat_session(conn, access_context, place.topic):
+                    raise ShowSessionEventError("Agent session not found.", code="session_not_found")
                 existing = _existing_event_payload(
                     conn,
                     event_id=event_id,
@@ -265,7 +268,6 @@ class ShowSessionEventStore:
                     )
                     return existing
 
-                place = rooms.place(conn, session_id)
                 if show_event_request_requests_dispatch(payload):
                     _require_show_dispatch_authority(conn, place, access_context)
 

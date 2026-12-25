@@ -6417,7 +6417,7 @@ def _vault_cli_session_id(args, *, caller_env=None) -> str | None:
 def _add_show_page_owner_arg(parser) -> None:
     owner = parser.add_mutually_exclusive_group()
     owner.add_argument("--session-id", help="Agent Session ID for the Show Page.")
-    owner.add_argument("--topic", dest="session_id", metavar="TOPIC", help="The Show Page of this topic of yours (top...) instead of your main chat's")
+    owner.add_argument("--topic", metavar="TOPIC", help="The Show Page of this topic of yours (top...) instead of your main chat's")
 
 
 def _add_vault_topic_arg(parser) -> None:

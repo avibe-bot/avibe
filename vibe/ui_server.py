@@ -5397,12 +5397,13 @@ async def _wait_for_project_session_access_loss(
 
 
 def _show_page_resource_access_allowed(context: Any, session_id: str) -> bool:
-    """§3.2 ``/show`` admission: the Instance Viewer role alone. A partner's topic is its Owner's."""
+    """§3.2 ``/show`` admission: the Instance Viewer role alone. A partner's topic is its Owner's, while topics are on."""
 
     if is_partner_topic(session_id):
-        from storage.project_access_service import partner_topic_owner
+        from core.show_pages import show_page_rights
 
-        return partner_topic_owner(context)
+        with _projects_engine().connect() as conn:
+            return show_page_rights(conn, session_id, context)[0]
     return context is not None and context.has_role("viewer")
 
 
@@ -18470,6 +18471,7 @@ def _show_annotation_capability(
     author: dict[str, str] | None,
     page: ShowPage,
     public_share_id: str | None = None,
+    context: Any,
 ) -> bool:
     """Return whether this request may write and dispatch Show annotations.
 
@@ -18480,6 +18482,9 @@ def _show_annotation_capability(
     event pipeline.
     """
     if author is None or page.visibility == VISIBILITY_OFFLINE:
+        return False
+    # A mark on the page of a partner's topic is said in that topic, also on a page that everybody may read.
+    if is_partner_topic(page.session_id) and not _show_page_resource_access_allowed(context, page.session_id):
         return False
     if public_share_id is not None:
         return page.visibility == VISIBILITY_PUBLIC and page.share_id == public_share_id
@@ -20609,6 +20614,7 @@ async def serve_private_show_page(session_id, asset_path):
     can_annotate = _show_annotation_capability(
         author=show_author,
         page=page,
+        context=authorization_context,
     )
     # §3.2: /show reads admit every Instance Viewer, but the route forwards
     # mutation methods straight to Show Runtime — keep Viewers read-only.
@@ -21251,6 +21257,7 @@ async def serve_public_show_page(share_id, asset_path):
             author=author,
             page=page,
             public_share_id=share_id,
+            context=await asyncio.to_thread(_show_public_editor_context),
         ) if not limited_guest else False
         response = _show_me_response(
             author,
@@ -21296,6 +21303,7 @@ async def serve_public_show_page(share_id, asset_path):
             author=author,
             page=page,
             public_share_id=share_id,
+            context=write_context,
         )
         if not can_annotate:
             return jsonify({"ok": False, "code": "public_show_events_forbidden"}), 403

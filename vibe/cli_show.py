@@ -266,11 +266,13 @@ def _show_session_id(args, *, help_command: str) -> str:
     from vibe import cli
     from core.show_pages import require_show_page_room
 
-    session_id = cli._resolve_caller_session_id(args, help_command=help_command)
+    topic = (getattr(args, "topic", None) or "").strip()
+    session_id = topic or cli._resolve_caller_session_id(args, help_command=help_command)
     store = _load_show_page_store(read_only=True)
     try:
         with store.engine.connect() as conn:
-            require_show_page_room(conn, session_id)
+            caller = cli._default_session_id_from_caller(cli.caller_context_from_env())
+            require_show_page_room(conn, session_id, caller=caller, topic=bool(topic))
     finally:
         store.close()
     return session_id

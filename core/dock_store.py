@@ -201,6 +201,17 @@ def visible_builtin_ids(*, user_context: Any = None) -> tuple[str, ...]:
     return _visible_builtin_ids(_resource_context(user_context))
 
 
+def _closed_to(session_ids: list[str], user_context: Any, db_path: Path | None) -> set[str]:
+    """Pinned pages of topics this reader may not read: not the Owner, or topics are off."""
+    if not session_ids:
+        return set()
+    store = ShowPageStore(db_path)
+    try:
+        return store.closed_to(session_ids, user_context)
+    finally:
+        store.close()
+
+
 def _filter_dock_for_access(
     doc: dict[str, Any],
     *,
@@ -208,8 +219,11 @@ def _filter_dock_for_access(
     db_path: Path | None,
 ) -> dict[str, Any]:
     visible_builtins = _visible_builtin_ids(user_context)
+    closed = _closed_to([pin["session_id"] for pin in doc["pins"]], user_context, db_path)
+    if closed:
+        doc = {**doc, "pins": [pin for pin in doc["pins"] if pin["session_id"] not in closed]}
     if user_context.is_instance_owner:
-        if len(visible_builtins) == len(BUILTIN_DOCK_IDS):
+        if not closed and len(visible_builtins) == len(BUILTIN_DOCK_IDS):
             return doc
         return _reconcile(doc["order"], doc["pins"], builtin_ids=visible_builtins)
     store = ShowPageStore(db_path)
@@ -234,7 +248,7 @@ def _require_show_page_management(
 ) -> None:
     # Dock pin/unpin/reorder require the Instance Owner or the Show Page
     # management capability represented by its ACL.
-    if user_context.is_instance_owner or not session_ids:
+    if not session_ids or (user_context.is_instance_owner and not _closed_to(sorted(session_ids), user_context, db_path)):
         return
     store = ShowPageStore(db_path)
     try:
