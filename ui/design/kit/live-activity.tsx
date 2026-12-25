@@ -5,6 +5,11 @@
 // What a card shows (owner decision 2026-11-20): the Avibe mark, the session title, the Agent's display
 // name, one of five states, and times. Never message text, tool names, file paths, or the instance name.
 // The title and name are written on the phone when tracking starts; pushes carry only the state.
+//
+// A partner's card (proposed 2026-12-25) says one thing: the partner is at work. That is a fact about the
+// partner, not about one answer, so its card has no clock and no total, names the partner alone, and is
+// gone, with no last picture, once the partner has stopped working. What needs the person or was done
+// by the person still stands as a card: 等你处理, 中断了, 已停止.
 import type { ReactNode } from 'react';
 import { Check, Clock3, Hand, Square, X } from 'lucide-react';
 import clsx from 'clsx';
@@ -31,6 +36,8 @@ export interface TurnActivity {
   took?: string;
   /** Past its stale date: the last confirmed state and when it was confirmed. */
   staleSince?: string;
+  /** A partner's conversation: no clock, no total, and no card once the partner has stopped working. */
+  partner?: boolean;
 }
 
 function Mark({ size = 'size-7' }: { size?: string }) {
@@ -61,6 +68,20 @@ function useTurnCopy() {
         status: t('可能不是最新', 'May be out of date'),
         detail: t(`${a.staleSince} 后没有更新`, `Since ${a.staleSince}`),
       };
+    }
+    if (a.partner) {
+      // No duration anywhere, and 「中断了」 where an Agent's Turn says 「没有完成」. A partner has no `done`.
+      switch (a.phase) {
+        case 'working':
+        case 'done':
+          return { status: t('正在忙', 'At work'), detail: t('轻点打开对话', 'Tap to open') };
+        case 'needsYou':
+          return { status: t('等你处理', 'Needs you'), detail: t('去 Avibe 回应', 'Open Avibe') };
+        case 'failed':
+          return { status: t('中断了', 'Interrupted'), detail: t('打开 Avibe 查看原因', 'Open Avibe to see why') };
+        case 'stopped':
+          return { status: t('已停止', 'Stopped'), detail: t('轻点打开对话', 'Tap to open') };
+      }
     }
     switch (a.phase) {
       case 'working':
@@ -116,7 +137,7 @@ export function LiveActivityCard({ activity }: { activity: TurnActivity }) {
     <div className="flex items-start gap-3 rounded-3xl bg-card/90 p-4 text-card-foreground shadow-elevation-1 backdrop-blur">
       <Mark size="size-9" />
       <Heading activity={activity} />
-      {running && !activity.staleSince && (
+      {running && !activity.staleSince && !activity.partner && (
         <div className="pt-0.5 font-mono text-xl font-semibold tabular-nums leading-none">{activity.elapsed}</div>
       )}
     </div>
@@ -157,7 +178,8 @@ export function SpecimenSheet({ children }: { children: ReactNode }) {
 
 /** The compact island: Avibe on the left, time or outcome on the right. */
 export function IslandCompact({ activity }: { activity: TurnActivity }) {
-  const running = activity.phase === 'working' && !activity.staleSince;
+  // A partner at work shows the green dot where an Agent's Turn shows its clock.
+  const running = activity.phase === 'working' && !activity.staleSince && !activity.partner;
   return (
     <div className="flex h-9 w-64 items-center justify-between rounded-full bg-island pr-3 pl-1.5">
       <Mark size="size-6" />
@@ -186,7 +208,7 @@ export function IslandExpanded({ activity }: { activity: TurnActivity }) {
     <div className="flex w-full items-start gap-3 rounded-4xl bg-island px-5 pt-4 pb-5 text-island-foreground">
       <Mark size="size-9" />
       <Heading activity={activity} onBlack />
-      {running && !activity.staleSince && <div className="pt-0.5 font-mono text-lg font-semibold tabular-nums">{activity.elapsed}</div>}
+      {running && !activity.staleSince && !activity.partner && <div className="pt-0.5 font-mono text-lg font-semibold tabular-nums">{activity.elapsed}</div>}
     </div>
   );
 }
