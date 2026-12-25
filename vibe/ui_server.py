@@ -3236,6 +3236,10 @@ async def enforce_instance_role_capabilities():
             raise InstanceAuthorizationError(minimum_role)
         require_instance_role(context, minimum_role)
     except InstanceAuthorizationError:
+        if request.method == 'POST' and request.path.endswith('/restore'):
+            resource = _project_access_resource(request.path)
+            if resource and resource[0] == 'session' and is_partner_topic(resource[1]):
+                return jsonify({'code': 'not_found'}), 404
         if _context_owner_path(request.path):
             return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
@@ -3540,7 +3544,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments', 'restore'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -13808,7 +13812,7 @@ async def sessions_update(session_id: str):
     payload = request.json or {}
     if is_partner_topic(session_id):
         if payload == {"status": "active"}:
-            return await _partner_topic_archive(session_id, False)
+            return await _restore_session(session_id, wrapped=False)
         if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
@@ -14058,6 +14062,10 @@ async def sessions_cli_activity(session_id: str):
 
 @app.route("/api/sessions/<session_id>/restore", methods=["POST"])
 async def sessions_restore(session_id: str):
+    return await _restore_session(session_id, wrapped=True)
+
+
+async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
     from vibe.sse_broker import broker
 
@@ -14078,7 +14086,7 @@ async def sessions_restore(session_id: str):
             "session_id": session_id, "event": "restored", "visibility": session["visibility"],
             "scope_id": session["scope_id"], "project_id": session["project_id"],
         })
-    return jsonify({"session": session})
+    return jsonify({"session": session} if wrapped else session)
 
 
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
@@ -14203,7 +14211,7 @@ async def _archive_publish_run_updates(
         )
 
 
-async def _partner_topic_archive(session_id: str, archived: bool):
+async def _partner_topic_archive(session_id: str):
     from storage.workbench_sessions_service import set_partner_topic_archived
     from vibe.sse_broker import broker
 
@@ -14211,14 +14219,14 @@ async def _partner_topic_archive(session_id: str, archived: bool):
 
     def commit():
         with _projects_engine().begin() as conn:
-            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+            return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
 
     try:
         session = await asyncio.to_thread(commit)
     except LookupError:
         return jsonify({"code": "not_found"}), 404
     broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
-                                        "event": "archived" if archived else "created"})
+                                        "event": "archived"})
     return jsonify(session)
 
 
@@ -14243,7 +14251,7 @@ async def sessions_archive(session_id: str):
     from vibe.sse_broker import broker
 
     if is_partner_topic(session_id):
-        return await _partner_topic_archive(session_id, True)
+        return await _partner_topic_archive(session_id)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(

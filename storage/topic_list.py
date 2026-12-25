@@ -185,13 +185,16 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
 
 
 def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
-    """Same visibility with either navigation setting. Only load work for this page."""
+    """Ordinary chats with either navigation setting; partner topics only for their Owner with topics on."""
     size = 0 if limit == "0" else _limit(limit)
     boundary = _cursor("archive", cursor or None)
     c = agent_sessions.c
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
-    filters = [c.status == "archived", c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID,
+    # Project read access to a live topic does not grant access to its archive.
+    topics = access.partner_topic_owner(context) and access.can_read_partner_topic(conn, context)
+    visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
+    filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
                sessions._not_bot_session(conn)]
     if context.can_manage_instance:
         filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
@@ -207,9 +210,10 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
         return {"total": total, "rows": [], "next": None}
     keys = [(0, at, sid) for sid, at in conn.execute(select(c.id, c.updated_at).where(*filters))]
     page = _page(keys, {}, "archive", size, boundary)
-    rows = {}
+    rows, partners = {}, {}
     for row in conn.execute(
         select(c.id, c.title, c.updated_at, scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled,
+               case((c.visibility == "topic", c.metadata_json)).label("topic_metadata"),
                sessions.archive_unfinished().label("unfinished"))
         .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
                      .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
@@ -217,7 +221,12 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     ):
         code = sessions.restore_blocker(conn, context, row.id, project_archived=row.enabled == 0, unfinished=row.unfinished)
         rows[row.id] = dict(id=row.id, title=row.title, archived_at=row.updated_at, project_id=row.native_id,
-                            project_name=row.display_name or row.native_id, restorable=code is None, code=code)
+                            project_name=row.display_name or row.native_id, restorable=code is None, code=code, partner=None)
+        if row.topic_metadata:
+            partners[row.id] = sessions._load_metadata(row.topic_metadata)
+    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta in partners.values()})
+    for sid, meta in partners.items():
+        rows[sid]["partner"] = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
     return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
 
 

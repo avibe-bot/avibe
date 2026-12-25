@@ -271,7 +271,9 @@ def _event(sid, *, context=None, kind="session.activity", **fields):
     return json.loads(projected)["data"] if projected else None
 
 
-def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner):
+def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner, monkeypatch):
+    from vibe.sse_broker import broker
+
     sid, pid = topic
     db = get_cached_sqlite_engine()
     owner = management_http("owner")
@@ -300,7 +302,16 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert moved["project_id"] is None and moved["pinned"]
     assert owner("DELETE", session).get_json()["status"] == "archived"
     assert owner("GET", f"{url}/row/{sid}").status_code == 404
-    assert owner("PATCH", session, payload={"status": "active"}).get_json()["status"] == "active"
+    with monkeypatch.context() as patch:
+        events = []
+        patch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+        restored = owner("PATCH", session, payload={"status": "active"}).get_json()
+        assert restored["status"] == "active" and restored["project_id"] is None
+        assert owner("POST", session + "/restore").get_json()["session"] == restored
+        [(kind, event)] = events
+        assert (kind, event["event"], event["session_id"]) == ("session.activity", "restored", sid)
+    assert restored["last_active_at"] == moved["sorted_at"]
+    moved["updated_at"] = restored["updated_at"]
     with db.connect() as conn:
         assert message_deliveries.get_draft(conn, sid)["text"] == "keep me"
         assert conn.scalar(select(agent_sessions.c.session_anchor).where(agent_sessions.c.id == sid)) == sid

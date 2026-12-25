@@ -814,9 +814,16 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
         raise LookupError("not_found")
+    if not archived:
+        current = get_session(conn, sid, authorization_context=authorization_context)
+        if current["status"] == "active":
+            return current
+        if current["project_id"] and not project_access_service.is_active_project(conn, current["project_id"]):
+            raise RestoreError("project_archived")
     conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid, agent_sessions.c.visibility == "topic").values(
-        status="archived" if archived else "active"))
-    return get_session(conn, sid, authorization_context=authorization_context)
+        status="archived" if archived else "active", updated_at=_utc_now_iso()))
+    session = get_session(conn, sid, authorization_context=authorization_context)
+    return session if archived else dict(session, restored=True)
 
 
 def create_session(
@@ -2609,6 +2616,10 @@ def restore_session(
     conn: Connection, session_id: str, *, authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reopen a chat, never its old work. Serialize with archive and other restores."""
+    if is_partner_topic(session_id):
+        if not project_access_service.partner_topic_owner(authorization_context):
+            raise LookupError("not_found")
+        return set_partner_topic_archived(conn, session_id, False, authorization_context=authorization_context)
     context = require_instance_role(authorization_context, "member")
     reserve_write_lock(conn)
     if session_id == WORKSPACE_NOTICE_SESSION_ID or is_bot_session(conn, session_id):
