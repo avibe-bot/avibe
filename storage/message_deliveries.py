@@ -2719,7 +2719,7 @@ def terminalize_turn(
                 with optional_step(conn):
                     from storage.person_stop import mark
 
-                    mark(conn, settled, accepted_inputs)
+                    mark(conn, settled)
             except StepFailed:
                 logging.getLogger(__name__).warning("Stop mark failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:

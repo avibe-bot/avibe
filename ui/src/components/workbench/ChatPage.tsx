@@ -1344,8 +1344,7 @@ export const ChatPage: React.FC = () => {
   sessionIdRef.current = sessionId;
   // A room of a partner shows its own words, but the work, the queue and the model are the partner's:
   // their events carry the id of its Session.
-  const personIdRef = useRef(sessionId);
-  personIdRef.current = session?.id === sessionId ? session?.person_id ?? sessionId : sessionId;
+  const personIdRef = useLatestRef(session?.id === sessionId ? session?.person_id ?? sessionId : sessionId);
   // The last known window of this chat, shown while its bootstrap is out (see
   // useChatSnapshot). It seeds the same state the bootstrap fills (the Session
   // row, can_chat, Agents, font size), so the chat renders fully formed and

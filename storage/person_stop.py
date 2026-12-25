@@ -120,7 +120,7 @@ def record(conn: Connection, turn: Row) -> None:
 STOPPED_TYPE = "turn_stopped"
 
 
-def mark(conn: Connection, turn: Row, inputs: list[Row]) -> None:
+def mark(conn: Connection, turn: Row) -> None:
     """Leave one row where the Turn ended, inside the winning terminal transaction.
 
     A partner tells what happens to it in its main chat only, whatever rooms the Turn had.
