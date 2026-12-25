@@ -450,8 +450,9 @@ export function SidebarTopics({
     scrollElementRef: listRef,
   });
 
-  const paging = useTopicPaging(topicList, hold);
-  const { forget: forgetPaging, loadMore } = paging;
+  // Unlike the phone's, the sidebar keeps what he brought in when he folds a Project, as it always did.
+  const paging = useTopicPaging(topicList, hold, undefined, activeSessionId);
+  const { loadMore } = paging;
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
@@ -476,10 +477,9 @@ export function SidebarTopics({
     (projectId: string) => {
       // Opening/closing a Project is adopted per-group by `useHeldTopicTree`
       // without disturbing waiting rows in the root or other Projects.
-      if (topicList.isOpen(projectId)) forgetPaging(projectId);
       topicList.toggle(projectId);
     },
-    [forgetPaging, topicList],
+    [topicList],
   );
 
   const handleReorderProjects = useCallback(

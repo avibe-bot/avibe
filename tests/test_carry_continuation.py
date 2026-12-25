@@ -311,6 +311,34 @@ def test_a_person_goes_first_and_a_stop_never_starts_another_continuation(caller
         assert not claim(h, conn)
 
 
+@pytest.mark.parametrize('settled_by,outcome', [
+    ('backend_refresh', 'canceled'), ('backend_refresh', 'failed'), ('backend_disabled', 'canceled'),
+])
+def test_refresh_returns_only_the_joined_letter_even_with_provider_evidence(callers, settled_by, outcome):
+    h = callers
+    starter, report = dispatch(h), dispatch(h, 'sesC')
+    turn = _accept(h, starter, finish=False)
+    _accept(h, report, into_turn=turn, finish=False)
+    with h.engine.begin() as conn:
+        assert store.terminalize_turn(
+            conn, turn, outcome=outcome, settled_by=settled_by, evidence_kind='terminal_result',
+            evidence={'output_provenance': {'error_kind': 'stalled', 'turn_id': turn}},
+        )['changed']
+        queued = store.list_queued(conn, 'sesB')
+        if settled_by == 'backend_disabled':
+            assert not queued
+            return
+        letter, = queued
+        assert letter['metadata']['turn_carry'] == 'refreshed'
+        assert store.turn_carry_line(queued) == (
+            'An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.'
+        )
+        successor = claim(h, conn)
+    accept(h, successor)
+    with h.engine.connect() as conn:
+        assert store.accepted_agent_run_ids_for_turn(conn, successor) == [report.id]
+
+
 def test_unconsumed_letter_returns_once_with_truthful_line(callers):
     h = callers
     run = dispatch(h)

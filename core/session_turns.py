@@ -3979,6 +3979,13 @@ class SessionTurnManager:
                 context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(
                     conn, deliveries[0]['session_id'], members, user_id=deliveries[0].get('message_id'),
                 )
+        context.topic_reply_facts = None
+        topic_batch = any(str(row.get('id') or '').startswith(delivery_store.TOPIC_INPUT) for row in deliveries)
+        if topic_batch:
+            with self._sqlite_engine().connect() as conn:
+                context.topic_reply_facts = revision_replies.execution_facts(
+                    conn, deliveries[0]['session_id'], deliveries, user_id=deliveries[0].get('message_id'), topics=True,
+                )
         attachments = [
             attachment
             for payload in payloads
@@ -4023,7 +4030,7 @@ class SessionTurnManager:
                     first=first,
                     speaks_by_send=True,
                 )
-            if (first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
+            if (not topic_batch and first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
                     and not context.platform_specific['bot_im_origins']):
                 context.room_ref = message_revisions.offer(
                     conn, leader['session_id'], leader_turn_id,
@@ -4210,6 +4217,7 @@ class SessionTurnManager:
             backend,
             session_id,
             expected_logical_turn_id=logical_turn_id,
+            include_interrupting=backend == "claude" and logical_turn_id in self._unknown_interrupts,
         )
 
     async def _steer(self, backend: str, request: SteerRequest):
@@ -6518,7 +6526,10 @@ class SessionTurnManager:
                     if request.person_stop and (
                         (current["control_state"] == "pending" and request.early_stop_unknown)
                         or (current["control_state"] == "reconciling" and (
-                            current_id in self._unknown_interrupts or early is not None
+                            # End frees the runtime itself. It must not first wait for the client
+                            # that has already left one interrupt unanswered.
+                            (current_id in self._unknown_interrupts and request.session_id not in self._end_queue_holders)
+                            or early is not None
                         ))
                     ):
                         # Reclaim an unclear interrupt for a fresh press, or
@@ -6814,11 +6825,14 @@ class SessionTurnManager:
 
     async def _signal_interrupt(
         self, session_id: str, runtime_turn: Turn | None, stop_context: MessageContext, *, caller_answers: bool = True,
+        person_turn_id: str | None = None,
     ) -> tuple[bool, bool]:
         if stop_context.platform_specific is None:
             stop_context.platform_specific = {}
         stop_context.platform_specific["suppress_stop_no_active_notice"] = True
         stop_context.platform_specific["report_interrupt_failure"] = not caller_answers
+        if person_turn_id in self._unknown_interrupts and session_id not in self._end_queue_holders:
+            stop_context.platform_specific["retry_interrupt_turn"] = person_turn_id
         stop_context.platform_specific.pop("stop_failure_reason", None)
         if runtime_turn is not None:
             self._close_turn_computer_use_admission(runtime_turn)
@@ -6831,13 +6845,13 @@ class SessionTurnManager:
             stopped, stop_error = False, True
         finally:
             stop_context.platform_specific.pop("report_interrupt_failure", None)
+            stop_context.platform_specific.pop("retry_interrupt_turn", None)
         if not stopped and runtime_turn is not None:
             runtime_turn.cancel_settled_by = None
         return stopped, stop_error
 
     def _definitive_interrupt_failure(self, tid: str | None, reason: str | None, error: bool) -> bool:
-        # Claude also says not_active when the first interrupt failed and
-        # further calls cannot reach the client. That is not a terminal.
+        # An ambiguous interrupt cannot turn a later absence into proof of settlement.
         return not error and (reason == "refused" or (reason == "not_active" and tid not in self._unknown_interrupts))
 
     async def _interrupt_durable_turn(
@@ -6859,6 +6873,7 @@ class SessionTurnManager:
             if not early and not unknown and not unavailable:
                 stopped, stop_error = await self._signal_interrupt(
                     session_id, runtime_turn, stop_context, caller_answers=person_stop or conversation_reset,
+                    person_turn_id=logical_turn_id if person_stop else None,
                 )
             if stopped:
                 self._unknown_interrupts.discard(logical_turn_id)
@@ -6924,6 +6939,8 @@ class SessionTurnManager:
                     "state": "waiting_terminal" if saved is not None else "reconciling",
                     "reason": None if saved is not None else "receipt_cas_lost",
                 }
+            if reason == "interrupt_failed" and durable_turn["backend"] == "claude" and durable_turn["state"] != "terminal":
+                self._unknown_interrupts.add(logical_turn_id)
             definitive = self._definitive_interrupt_failure(logical_turn_id, reason, stop_error)
             terminal_proven = definitive and reason == "not_active"
             fallback_state: str | None = None
@@ -15376,7 +15393,7 @@ class SessionTurnManager:
                     return None
             self._signaling_stops[tid] = target
             try:
-                stopped, error = await self._signal_interrupt(session_id, turn, context)
+                stopped, error = await self._signal_interrupt(session_id, turn, context, person_turn_id=tid)
                 if not stopped:
                     reason = (context.platform_specific or {}).pop("stop_failure_reason", None)
                     if not self._definitive_interrupt_failure(tid, reason, error):

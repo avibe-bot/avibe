@@ -873,6 +873,8 @@ async def handle_fast_cli_dispatch(
                             engine=stores.read_only_session_engine,
                         )
                     except Exception as exc:
+                        if sentence := cli._who_not_found(exc, args):
+                            return 200, {"version": FAST_CLI_VERSION, "exit_code": 1, "stdout": "", "stderr": f"{sentence}\n"}
                         return err_response(exc, help_command="vibe who --help")
                     return ok_json(data) if is_json else ok_text(f"{data}\n")
 

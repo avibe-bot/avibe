@@ -4673,7 +4673,13 @@ def _who_read_result(
     caller_context = caller_context_from_env(caller_env)
     caller = _default_session_id_from_caller(caller_context)
     target = args.session_id
+    address = getattr(args, "address", None)
+    query = getattr(args, "q", None)
     now = datetime.now(timezone.utc)
+    if address and (target or args.bot):
+        raise ValueError("Give ADDRESS, --bot, or --session-id, not more than one.")
+    if query is not None and query.strip() and (address or target or args.bot):
+        raise ValueError("--q cannot be used with an address, --bot, or --session-id.")
     if target and args.all:
         raise ValueError("--all cannot be used with --session-id.")
     owned_engine = engine is None
@@ -4690,6 +4696,8 @@ def _who_read_result(
                 payload = Roster(conn, caller, now).snapshot(
                     session_id=target,
                     handle=args.bot,
+                    address=address,
+                    query=query,
                     all_rows=args.all,
                 )
             finally:
@@ -4705,6 +4713,13 @@ def _who_read_result(
     if args.json:
         return True, _cli_payload("who", **payload)
     return False, render(payload)
+
+
+def _who_not_found(exc: Exception, args) -> str | None:
+    """The one plain sentence for an unknown address, the same from the running service and from here."""
+    if isinstance(exc, TaskCliError) and exc.code == "not_found" and not getattr(args, "json", False):
+        return str(exc)
+    return None
 
 
 def cmd_who(args) -> int:
@@ -4725,7 +4740,7 @@ def cmd_who(args) -> int:
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
         now = datetime.now(timezone.utc)
-        if target or args.bot or args.all:
+        if target or args.bot or args.all or getattr(args, "q", None):
             raise ValueError('vibe who set writes only the caller Session\'s own line.')
         if not caller:
             raise TaskCliError(
@@ -4772,6 +4787,9 @@ def cmd_who(args) -> int:
             print(render(payload))
         return 0
     except Exception as exc:
+        if not setting and (sentence := _who_not_found(exc, args)):
+            print(sentence, file=sys.stderr)
+            return 1
         if isinstance(exc, WhoNotFound):
             exc = TaskCliError(str(exc), code='not_found')
         _print_task_error(exc, help_command=help_command)
@@ -17336,20 +17354,62 @@ def build_parser(*, account_browser: bool = False):
     who = subparsers.add_parser(
         'who',
         help='What waits on you, what you dispatched, what you wait on',
+        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]',
+        description='ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER drops the number.',
         error_help_command='vibe who --help',
     )
-    who.add_argument('--all', action='store_true', help='Also list the Bots and every other Session live or active in the last 24 hours (at most 100)')
+    who.add_argument('--all', action='store_true', help='Without an address: also list Bots and Sessions live or active in the last 24 hours (at most 100); with a Bot: more matters and 24 hours of peers')
+    who.add_argument('--q', metavar='WORDS', help='Search visible Bots and Sessions active in the last 24 hours matching any of the words')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
     _add_json_flag(who)
     who_commands = who.add_subparsers(dest='who_command')
     who_set = who_commands.add_parser('set', help="Write this Session's own line",
-                                                                error_help_command='vibe who set --help')
+                                      error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
     own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
     own.add_argument('--clear', action='store_true', help='Remove the own line')
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+
+    who_read = VibeArgumentParser(
+        prog='vibe who',
+        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]',
+        error_help_command='vibe who --help',
+    )
+    who_read.add_argument('address', nargs='?', metavar='ADDRESS', help='Show one Bot (handle) or Session (id)')
+    who_read.add_argument('--all', action='store_true')
+    who_read.add_argument('--q', metavar='WORDS')
+    who_read_lookup = who_read.add_mutually_exclusive_group()
+    who_read_lookup.add_argument('--bot', metavar='HANDLE')
+    who_read_lookup.add_argument('--session-id', metavar='ID')
+    _add_json_flag(who_read)
+    who_read.set_defaults(who_command=None)
+
+    _who_base_parse = who.parse_known_args
+
+    def _who_parse_known_args(args=None, namespace=None):
+        tokens = list(args or ())
+        if '-h' in tokens or '--help' in tokens:
+            return _who_base_parse(tokens, namespace)
+        skip_next = False
+        first_pos = None
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in {'--bot', '--session-id', '--q'}:
+                skip_next = True
+                continue
+            if tok.startswith('-'):
+                continue
+            first_pos = tok
+            break
+        if first_pos == 'set':
+            return _who_base_parse(tokens, namespace)
+        return who_read.parse_known_args(tokens, namespace)
+
+    who.parse_known_args = _who_parse_known_args
 
     harness_parser = subparsers.add_parser(
         "harness",

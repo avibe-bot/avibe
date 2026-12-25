@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { useEffect, useState, type ReactNode } from 'react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
@@ -70,13 +70,13 @@ function Store({ groups: first, children }: { groups: Record<string, TopicGroup>
   return <TopicListContext.Provider value={store}>{children}</TopicListContext.Provider>;
 }
 
-const mount = (surface: ReactNode, groups: Partial<Record<string, TopicGroup>>) => render(
+const mount = (surface: ReactNode, groups: Partial<Record<string, TopicGroup>>, at = '/projects') => render(
   <InstanceAuthorizationContext.Provider
     value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES, topicList: true }}
   >
     <WorkbenchProjectsActionsContext.Provider value={{ isReorderingProjects: false } as unknown as WorkbenchProjectsActions}>
       <TopicUnreadContext.Provider value={{ of: () => 0, total: () => 9, beyond: () => 6, all: () => 9 }}>
-        <MemoryRouter initialEntries={['/projects']}>
+        <MemoryRouter initialEntries={[at]}>
           <Store groups={{ root: loaded(null, 0, 0), [CEDAR.id]: loaded(CEDAR.id, 0, 0), ...groups }}>{surface}</Store>
         </MemoryRouter>
       </TopicUnreadContext.Provider>
@@ -101,7 +101,7 @@ afterEach(cleanup);
 describe.each([
   ['phone', () => <TopicsHome />, 'projects.loadMore'],
   ['sidebar', () => <SidebarTopics onOpenSearch={() => {}} />, 'workbench.sessionsLoadMore'],
-])('the end of a place in the one list: %s', (_name, surface, label) => {
+])('the end of a place in the one list: %s', (name, surface, label) => {
   const button = () => screen.getByRole('button', { name: label });
 
   it('brings the next eight in place, one read after the other, until there are no more', () => {
@@ -155,7 +155,7 @@ describe.each([
     expect(now).not.toContain(`${CEDAR.id}_99`);
   });
 
-  it('starts anew when the Project was folded and is opened again', () => {
+  it(name === 'phone' ? 'starts anew when the Project was folded and is opened again' : 'keeps what he brought in when he folds the Project', () => {
     mount(surface(), { [CEDAR.id]: loaded(CEDAR.id, 38, 45) });
     fireEvent.click(button());
     expect(shown(CEDAR.id)).toHaveLength(16);
@@ -163,20 +163,44 @@ describe.each([
     fireEvent.click(head());
     expect(shown(CEDAR.id)).toHaveLength(0);
     fireEvent.click(head());
-    expect(shown(CEDAR.id)).toHaveLength(8);
+    expect(shown(CEDAR.id)).toHaveLength(name === 'phone' ? 8 : 16);
   });
 
   it('keeps the button after a read that failed, and asks again at his next tap', () => {
     mount(surface(), { [CEDAR.id]: loaded(CEDAR.id, 8, 45) });
     fireEvent.click(button());
-    const fail = () => act(() => probe.setGroup(CEDAR.id, (group) => ({ ...group, loadingMore: false })));
-    fail();
-    fail();
-    expect(loadMore.mock.calls.length).toBeLessThanOrEqual(2);
-    const before = loadMore.mock.calls.length;
+    act(() => probe.setGroup(CEDAR.id, (group) => ({ ...group, loadingMore: false })));
+    expect(loadMore).toHaveBeenCalledTimes(1);
     fireEvent.click(button());
-    expect(loadMore).toHaveBeenCalledTimes(before + 1);
+    expect(loadMore).toHaveBeenCalledTimes(2);
     answer(CEDAR.id, 45);
     expect(shown(CEDAR.id)).toHaveLength(16);
   });
+
+  it('asks for the next page once a place that was still being read has its first rows', () => {
+    mount(surface(), { [CEDAR.id]: { ...loaded(CEDAR.id, 8, 45), loading: true } });
+    fireEvent.click(button());
+    act(() => probe.setGroup(CEDAR.id, (group) => ({ ...group, loading: false, loadingMore: false })));
+    expect(loadMore).toHaveBeenCalledTimes(2);
+    answer(CEDAR.id, 45);
+    expect(shown(CEDAR.id)).toHaveLength(16);
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+});
+
+it('goes down to the chat he has open in the sidebar, counts on from there, and stays that long', () => {
+  let open!: (id: string) => void;
+  const Opener = () => {
+    const navigate = useNavigate();
+    useEffect(() => { open = (id) => navigate(`/chat/${id}`); });
+    return null;
+  };
+  mount(<><SidebarTopics onOpenSearch={() => {}} /><Opener /></>, { [CEDAR.id]: loaded(CEDAR.id, 38, 45) }, `/chat/${CEDAR.id}_30`);
+  expect(shown(CEDAR.id)).toHaveLength(31);
+  fireEvent.click(screen.getByRole('button', { name: 'workbench.sessionsLoadMore' }));
+  expect(loadMore).toHaveBeenCalledTimes(1);
+  answer(CEDAR.id, 45);
+  expect(shown(CEDAR.id)).toHaveLength(39);
+  act(() => open(`${CEDAR.id}_2`));
+  expect(shown(CEDAR.id)).toHaveLength(39);
 });

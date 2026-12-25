@@ -812,10 +812,11 @@ async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unk
     from tests.test_claude_receiver_result_settle import DeliveryReceipt, _build_agent, _ResultMessage
 
     gate, _, engine, _, starts = managers
-    await _active(gate, 'claude')
+    context = _context()
+    await _active(gate, 'claude', context=context)
     starts.clear()
     row = _row(gate, 'claude', SID, monkeypatch)
-    key, context = row['composite_key'], _context()
+    key = row['composite_key']
     agent = _build_agent([])
     agent._pending_requests[key] = [SimpleNamespace(context=context)]
     agent.emit_result_message = AsyncMock(return_value=DeliveryReceipt(None))
@@ -839,7 +840,7 @@ async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unk
         agent._receive_messages(client, SID, '/tmp', context, composite_key=key))
 
     async def stop(ctx):
-        request = SimpleNamespace(context=context, composite_session_id=key, stop_failure_reason=None)
+        request = SimpleNamespace(context=ctx, composite_session_id=key, stop_failure_reason=None)
         ok = await agent.handle_stop(request)
         ctx.platform_specific['stop_failure_reason'] = request.stop_failure_reason
         return ok
@@ -866,7 +867,7 @@ async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unk
         monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 3)
         again = await _press(gate, row)
         assert not again['ok'] and again['error'] == 'stop_failed', again
-        client.interrupt.assert_awaited_once()
+        client.interrupt.assert_awaited_once()  # End frees the runtime, it does not ask the silent client again
         reply = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
         assert reply.state == 'queued' and not starts
         ready.set()

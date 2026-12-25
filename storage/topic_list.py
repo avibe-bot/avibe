@@ -91,7 +91,8 @@ def _sentence(row, context: AuthorizationContext) -> dict | None:
         line = omit_mention_markers(line)
         if any(ch.isalnum() for ch in line):
             value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
-            if context.has_role("member") and type(body.get("revision")) is int and body["revision"] > 0:
+            from storage.revision_display import may_answer
+            if may_answer(context, row['id']) and type(body.get('revision')) is int and body['revision'] > 0:
                 value["revision"] = body["revision"]
             return value
     return None
