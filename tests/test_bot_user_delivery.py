@@ -336,6 +336,41 @@ def test_with_the_setting_on_an_unrelated_section_being_recovered_does_not_turn_
     assert _delivery(engine, response.get_json()["id"])["state"] == "accepted"
 
 
+def test_controller_read_before_queue_delete_cannot_start_withdrawn_send(isolated_state, tmp_path, monkeypatch):
+    """Hold the real internal wake between its read and the manager's writer."""
+    from vibe.ui_server import app
+
+    _, sid = _make_session(tmp_path, agent_backend="claude")
+    controller = _build_controller_double()
+    manager = controller.session_turns
+    submit = manager.submit
+    removed = []
+    started = []
+
+    def withdraw(key):
+        other = app.test_client()
+        return other.delete(f"/api/sessions/{sid}/queue/{key}", headers=csrf_headers(other, ORIGIN), base_url=ORIGIN)
+
+    async def after_read(session_id, context, text, **kwargs):
+        result = await asyncio.to_thread(withdraw, context.platform_specific["delivery_id"])
+        removed.append(result.get_json())
+        return await submit(session_id, context, text, **kwargs)
+
+    async def run(*args, **kwargs):
+        started.append(args)
+
+    monkeypatch.setattr(manager, "submit", after_read)
+    monkeypatch.setattr(manager, "_run", run)
+    monkeypatch.setattr("tests.test_bot_user_delivery._build_controller_double", lambda **kwargs: controller)
+    response, steers, _ = _send(sid, "withdraw before claim")
+    assert removed == [{"removed": True}]
+    assert response.status_code == 202 and response.get_json()["state"] == "retired"
+    assert not started and not steers
+    with create_sqlite_engine().connect() as conn:
+        assert not message_deliveries.recoverable_reservations(conn, sid)
+        assert message_deliveries.active_turn(conn, sid) is None
+
+
 def test_post_messages_returns_full_accepted_row_when_materialization_races_claimed_dispatch(
     isolated_state, tmp_path
 ):

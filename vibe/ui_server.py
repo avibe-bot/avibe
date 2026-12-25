@@ -16310,12 +16310,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
         row = message_deliveries.get_delivery(conn, message_id)
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
-        if row["state"] == "reserved":
-            removed = message_deliveries.is_web_composer_input(row) and message_deliveries.retire_reserved(
-                conn, session_id, message_id, reason="queue_remove",
-            )
-        elif row["state"] == "retired":
+        if row["state"] == "retired":
             removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+        elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
+            removed = message_deliveries.retire_reserved(conn, session_id, message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
