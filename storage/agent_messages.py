@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 from typing import Any
 
@@ -10,6 +11,27 @@ from sqlalchemy.engine import Connection
 
 from config.json_time import json_dumps
 from storage.background_turn_runs import enqueue_run_in_connection
+
+
+# Only the controller's admission worker sets this, never Run metadata.
+speech_call = ContextVar('speech_call', default=None)
+
+
+def speech_stamp(conn: Connection, sender: str, number: int) -> None:
+    if not (token := speech_call.get()):
+        return
+    from core.speech_route import live_shell
+
+    if binding := live_shell(token):
+        from storage import message_deliveries, turn_speech
+
+        tid, call = binding
+        if (sender == call.session_id and (message_deliveries.active_turn(conn, sender) or {}).get('id') == tid
+                and turn_speech.marked(conn, tid)):
+            if conn.exec_driver_sql('''UPDATE agent_messages SET sender_turn_id=?, call_seq=?
+                WHERE number=? AND sender_session_id=? AND room_message_id IS NULL''',
+                (tid, call.response_seq, number, sender)).rowcount != 1:
+                raise ValueError('message_run_conflict')
 
 
 class WrongAnswer(ValueError):
@@ -68,6 +90,7 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
             raise error
         raise ValueError("message_run_conflict")
     number = row.lastrowid
+    speech_stamp(conn, sender, number)
     metadata["message_number"] = number
     enqueue_run_in_connection(conn, {**values, "metadata_json": json_dumps(metadata)})
     return number

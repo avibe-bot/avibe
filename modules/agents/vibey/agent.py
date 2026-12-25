@@ -1073,7 +1073,7 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
+            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id, run.turn_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
             # A first binding can arrive after this Turn froze its tools and trust rule.
@@ -2292,13 +2292,25 @@ class VibeyAgent(BaseAgent):
         rendered = self.render_input(body, metadata)
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
-        if outcomes or (metadata and (metadata.harness_source or handoff)):
+        quotes_body = bool(metadata and metadata.quotes_body())
+        unnumbered_room = bool(
+            metadata and len(metadata.room_entries) == 1 and metadata.room_entries[0].number is None
+        )
+        if outcomes or unnumbered_room or (metadata and (metadata.harness_source or handoff or quotes_body)):
+            from core.agent_input import quote_forged_headers
             from storage.carry_members import RenderedInput
 
-            header = rendered.removesuffix(body)
-            return RenderedInput(tuple(content), header=header,
-                                 handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
-                                 body_text_block=bool(rendered or not images), files=tuple(outcomes))
+            rendered_body = quote_forged_headers(body) if quotes_body else body
+            header = rendered.removesuffix(rendered_body)
+            return RenderedInput(
+                tuple(content),
+                header=header,
+                handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
+                body_text_block=bool(rendered or not images),
+                files=tuple(outcomes),
+                quoted_body=quotes_body,
+                unnumbered_room_header=unnumbered_room,
+            )
         return UserMessage(content=tuple(content))
 
     def _committed_display(self, message: AssistantMessage, *, final: bool, replied: bool = False) -> str:
@@ -2896,17 +2908,31 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader(self, attempt_id: str) -> tuple[Optional[str], bool]:
-        """The steer Message id and whether its first Delivery is a Bot IM input."""
+    def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool]:
+        """The steer Message id and whether its first Delivery needs ``ReplyTool``."""
         if not attempt_id:
             return None, False
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id)
-        if not rows:
-            return None, False
-        # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
-        provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
-        return str(rows[0]["id"]), bool(provenance and provenance["platform_specific"].get("im_origin"))
+            if not rows:
+                return None, False
+            # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
+            provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
+            origin = provenance["platform_specific"].get("im_origin") if provenance else None
+            if not origin:
+                return str(rows[0]["id"]), False
+            if origin.get("platform") == "avibe":
+                from storage.agent_session_rows import is_partner_topic
+
+                if is_partner_topic(origin.get("channel_id")) and turn_id:
+                    try:
+                        from storage import turn_speech
+
+                        if turn_speech.marked(conn, turn_id):
+                            return str(rows[0]["id"]), False
+                    except Exception:
+                        logger.warning("Could not read speaks_by_send mark for steer Turn=%s", turn_id, exc_info=True)
+            return str(rows[0]["id"]), True
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

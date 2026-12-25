@@ -8,10 +8,10 @@ from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.optional_step import StepFailed, optional_step
-from vibe.message_types import types_with
 
 
-_SHOWN = frozenset(types_with('transcript')) - {'harness'}
+# Room addresses name words, not every line the transcript renders.
+WORD_TYPES = frozenset({'user', 'output', 'result'})
 
 
 def number_for(conn: Connection, room_session_id: str, message_id: str) -> int | None:
@@ -23,7 +23,7 @@ def number_for(conn: Connection, room_session_id: str, message_id: str) -> int |
 def record(conn: Connection, row: dict) -> None:
     """Called only after winning the Message insert or a visibility transition."""
     sid = row.get('session_id')
-    if (not sid or row['platform'] != 'avibe' or row['type'] not in _SHOWN
+    if (not sid or row['platform'] != 'avibe' or row['type'] not in WORD_TYPES
             or row['id'].startswith('topic:') or row.get('scope_id') is not None):
         return
     if not (is_partner_topic(sid) or is_bot_session_id(sid)):
@@ -77,7 +77,9 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
     by_id = {}
     for row in rows:
         room = sid or row.get('session_id')
-        if (row.get('type') != 'harness' and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
+        # Find supplies the room explicitly and filters before dropping type.
+        eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
+        if (eligible and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
                 and (is_bot_session_id(room) or is_partner_topic(room))):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:

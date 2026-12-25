@@ -1939,7 +1939,20 @@ class Agent:
             self._ctx.cancel,
             on_progress=progress,
         )
-        execution = asyncio.create_task(self._scope.call(lambda: tool.execute(call.arguments, ctx)))
+        async def execute():
+            from core.speech_route import ENV, shell_call
+
+            ctx.env.pop(ENV, None)
+            if (instance and getattr(self, '_speaks_by_send', False) and call.name in ('bash', 'powershell')):
+                from dataclasses import replace
+
+                if (call.arguments or {}).get('watch') is True:
+                    return await tool.execute(call.arguments, replace(ctx, env={**ctx.env, ENV: ''}))
+                with shell_call(ctx.env, self._ctx.turn_id, instance) as env:
+                    return await tool.execute(call.arguments, replace(ctx, env=env))
+            return await tool.execute(call.arguments, ctx)
+
+        execution = asyncio.create_task(self._scope.call(execute))
         update = None
         try:
             while not execution.done() or not updates.empty():

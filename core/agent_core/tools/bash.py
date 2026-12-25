@@ -365,6 +365,9 @@ class BashTool:
                 job_id, window, ctx.cancel, refresh if ctx.on_progress is not None else None
             )
 
+            if status is not None and status.state != "running" or ctx.cancel.cancelled:
+                from core.speech_route import release_shell
+                release_shell(ctx.env)
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
                 line = _stopped_line(self._jobs.stop_reason(job_id), timeout)
@@ -378,6 +381,8 @@ class BashTool:
             if ctx.cancel.cancelled:
                 await self._jobs.kill(job_id, reason=STOP_ABORTED)
                 return await stopped_result(output, ABORTED_LINE)
+            from core.speech_route import release_shell
+            release_shell(ctx.env)
             watch_id, handover_error = await self._hand_over(job_id)
             if watch_id is not None:
                 return await handover_result(output, watch_id)
