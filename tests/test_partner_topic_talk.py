@@ -939,21 +939,25 @@ async def _start_topic(gate, engine, sid, delivery):
 
 
 @pytest.mark.asyncio
-async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http):
-    from storage import quota_continuations as quota
+@pytest.mark.parametrize('marked', [False, True])
+async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http, marked):
+    from storage import quota_continuations as quota, turn_speech
     from tests.test_quota_episode import _manager, _fail, _accept
 
     engine, owner, wakes = talk
     main = "ses_main"
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == main).values(agent_backend="vibey", model="fixture-model"))
+        turn_speech.set_enabled(conn, main, marked)
     gate = _manager(engine)
     sid = create(owner, "main")
     send(owner, sid, "PrivateQuestion")
     context, tid = await _start_topic(gate, engine, main, wakes[0])
+    context.platform_specific['speaks_by_send'] = marked
     await _fail(gate, context, 0)
     with engine.connect() as conn:
         wait = quota.pending(conn, main)
+        assert bool(wait) is marked
     if not wait:
         got = management_http("member")("GET", "/api/sessions/ses_main/messages")
         assert got.status_code == 200 and not got.get_json()["messages"]
@@ -961,12 +965,17 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
         return
     from storage.agent_transcript import SQLiteTranscriptStore
     context, trial = await _accept(gate, main)
+    with engine.connect() as conn:
+        assert turn_speech.private_retry(conn, trial)
+        assert 'If that work is done by now, send nothing.' in store.get_turn(conn, trial)['dispatch_text']
     await SQLiteTranscriptStore(engine).append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
     gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
                                    evidence={"result_text": "PrivateAnswer to your question"})
     got = management_http("member")("GET", "/api/sessions/ses_main/messages")
-    assert got.status_code == 200 and "PrivateAnswer" not in got.text
-    assert wait is None
+    assert got.status_code == 200 and 'PrivateAnswer' not in got.text and 'PrivateQuestion' not in got.text
+    assert history(engine, sid) == [('user', 'PrivateQuestion')]
+    with engine.connect() as conn:
+        assert quota.pending(conn, main) is None
 
 
 @pytest.mark.asyncio

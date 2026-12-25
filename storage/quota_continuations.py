@@ -163,14 +163,14 @@ def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
 def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | None:
     """Called only after winning the terminal CAS, before carry/Run settlement."""
     accepted = [row for row in inputs if row["state"] == "accepted"]
-    from storage import quota_callers
+    from storage import quota_callers, turn_speech
 
     runs = quota_callers.candidates(conn, accepted)
     if not accepted or runs is None:
         return None
-    if all(row["id"].startswith(store.TOPIC_INPUT) for row in accepted):
-        # The answer is the owner's alone. A continuation would go on in the
-        # shared chat; the topic has its failure sentence instead.
+    marked = turn_speech.marked(conn, turn['id'])
+    if not marked and all(row['id'].startswith(store.TOPIC_INPUT) for row in accepted):
+        # Only a marked continuation keeps its final out of the shared chat.
         return None
     payloads = [store.execution_delivery_payload(conn, row) for row in accepted]
     first = payloads[0]
@@ -202,18 +202,16 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         # steer into a trial) also needs an answer, even after another retry.
         last = previous[-1]
         event["work_turn_id"] = last.get("work_turn_id") or last["cut_turn_id"]
-        if (owner or any(row["turn_role"] != "initial" for row in accepted)
-                or store.turn_has_unresolved_steer(conn, turn["id"])):
+        if not marked and (owner or any(row["turn_role"] != "initial" for row in accepted)
+                           or store.turn_has_unresolved_steer(conn, turn["id"])):
             event["unanswered"] = turn["id"]
-        elif last.get("unanswered"):
+        elif not marked and last.get("unanswered"):
             event["unanswered"] = last["unanswered"]
     # Do not turn a private reply into a cross-Session quote merely because
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
 
-    from storage import turn_speech
-
-    if turn_speech.private_retry(conn, turn['id']):
+    if marked and turn_speech.private_retry(conn, turn['id']):
         event['retry_owner_only'] = True
     if turn_took_person_input(conn, turn["id"]) or store.turn_has_unresolved_steer(conn, turn["id"]):
         event["quota_person_input"] = True
@@ -263,7 +261,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
     return owner["id"]
 
 
-def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> HarnessFact:
+def fact(cut: Row, available: datetime, callers: tuple[str, ...] = (), *, marked: bool = False) -> HarnessFact:
     at = format_harness_time(datetime.fromisoformat(cut["at"].replace("Z", "+00:00")).astimezone())
     source = " ".join(cut["source_label"].splitlines())
     parts = ["written output"] if cut["reply"] else []
@@ -279,8 +277,12 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> Harnes
     if parts:
         activity = "had " + (", ".join(parts[:-1]) + " and " if len(parts) > 1 else "") + parts[-1]
     position = "earlier" if cut.get("intervening_work") or cut.get("unanswered") else "last"
-    tail = ("Messages that came after it were cut too and are not answered yet." if cut.get("unanswered") else
-            "If that work is done by now, output only `<silent>reason</silent>`.")
+    if marked:
+        from core.speaking_texts import T22_QUOTA_CONTINUATION_DONE
+        tail = T22_QUOTA_CONTINUATION_DONE
+    else:
+        tail = ("Messages that came after it were cut too and are not answered yet." if cut.get("unanswered") else
+                "If that work is done by now, output only `<silent>reason</silent>`.")
     text = (
         f"Your {position} Turn was cut at {at}: the quota of {source} ran out before it finished. "
         f"Before the cut it {activity}. {tail}\n"
@@ -364,16 +366,24 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
     if not cut:
         store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
         return None
-    latest = cuts(owner)[-1]
+    from storage import turn_speech
+
+    history = cuts(owner)
+    latest = history[-1]
+    marked = turn_speech.snapshot(conn, owner['session_id'], cut['backend']) != '{}'
+    if not marked and any(event.get('retry_owner_only') for event in history):
+        store.retire_not_written(conn, owner['session_id'], owner['id'], reason='quota_participant_lost')
+        return None
     if work := latest.get("work_turn_id"):
         turn = store.get_turn(conn, work)
         ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
         if (turn and turn["session_id"] == owner["session_id"] and isinstance(ending, dict)
                 and ending.get("cause") == "quota_cut" and ending.get("turn_id") == work):
-            cut = {**ending, "intervening_work": cut["intervening_work"], "unanswered": _still_unanswered(conn, latest.get("unanswered"))}
+            cut = {**ending, "intervening_work": cut["intervening_work"],
+                   "unanswered": not marked and _still_unanswered(conn, latest.get("unanswered"))}
     from storage.quota_callers import callers
 
-    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner))
+    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner), marked=marked)
     return body(owner, value.model_text, value.display_text(language))
 
 
