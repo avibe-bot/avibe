@@ -832,11 +832,12 @@ def test_device_proofs_resolve_sealed_secret_before_writer_and_fail_closed_when_
 
 
 def test_mailboxes_and_friends_pin_custody_before_locks_and_report_later_when_locked(paired, monkeypatch):
-    from core import mail_names
     from core.mail import MailError, MailStore
     from storage.db import get_cached_sqlite_engine
     from vibe import mail_friends, mailboxes
     from vibe.authorization import AuthorizationContext
+
+    owner_ctx = AuthorizationContext(instance_role='owner')
 
     seal(paired)
     engine = get_cached_sqlite_engine()
@@ -868,9 +869,46 @@ def test_mailboxes_and_friends_pin_custody_before_locks_and_report_later_when_lo
             with mailboxes.owner_access(engine, AuthorizationContext(), write=False, history=False) as (conn, cfg):
                 mail_friends._book(conn, MailStore(engine, cfg), cfg)
         assert exc.value.code == 'later'
-        with pytest.raises(mail_names.Refused) as ref_exc:
-            with mailboxes.owner_access(engine, AuthorizationContext(), write=False, history=True) as (conn, cfg):
-                cloud, status = system.resolve_remote_access(cfg)
-                if status.error:
-                    raise mail_names.Refused('later', 503)
-        assert ref_exc.value.body['error'] == 'later'
+        assert mailboxes.request_mailbox(lambda: engine, owner_ctx, 'list', {}) == (
+            {'available': False, 'reason': 'later', 'avibe': None, 'bots': []},
+            200,
+        )
+
+
+def test_remote_access_logout_reports_503_and_clears_cookies_when_custody_locked(paired, monkeypatch):
+    from storage import device_proofs
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import remote_access, ui_server
+
+    paired.remote_access.vibe_cloud.instance_kind = 'personal'
+    paired.save()
+    base_url = paired.remote_access.vibe_cloud.public_url
+    host = base_url.split('://', 1)[1].split('/', 1)[0]
+    seal(paired)
+    system.invalidate_remote_access_cache()
+
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client, base_url)
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, 'opaque-session-token', domain=host)
+    client.set_cookie(device_proofs.COOKIE, 'a' * 43, domain=host)
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        response = client.post('/auth/logout', base_url=base_url, json={}, headers=headers)
+    assert response.status_code == 503
+    assert response.get_json() == {'ok': False, 'error': 'remote_logout_unavailable'}
+    set_cookies = '\n'.join(response.headers.getlist('Set-Cookie'))
+    assert f'{remote_access.SESSION_COOKIE_NAME}=' in set_cookies
+    assert f'{device_proofs.COOKIE}=' in set_cookies
+
+    # With no cookies presented, locked custody still answers 200 (nothing to revoke).
+    empty_client = ui_server.app.test_client()
+    empty_headers = csrf_headers(empty_client, base_url)
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        empty_resp = empty_client.post('/auth/logout', base_url=base_url, json={}, headers=empty_headers)
+    assert empty_resp.status_code == 200
+    assert empty_resp.get_json() == {'ok': True}

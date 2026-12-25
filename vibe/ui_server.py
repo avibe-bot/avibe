@@ -11735,20 +11735,23 @@ def remote_access_logout():
     from vibe import remote_access
 
     config = _load_remote_access_config()
-    proof = device_proofs.logout_target(config, request.cookies.get(device_proofs.COOKIE))
+    session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
+    proof_cookie = request.cookies.get(device_proofs.COOKIE)
+    custody_unavailable = bool(config is not None and resolve_remote_access(config)[1].error)
+    proof = None if custody_unavailable else device_proofs.logout_target(config, proof_cookie)
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
     identity = (
         remote_access.parse_session_identity(
             config,
-            request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+            session_cookie,
             allow_revoked=True,
         )
-        if config is not None
+        if config is not None and not custody_unavailable
         else None
     )
-    revocation_recorded = True
+    revocation_recorded = not (custody_unavailable and (session_cookie or proof_cookie))
     deferred = False
     signed_in = False
     if identity is not None:
@@ -20646,17 +20649,27 @@ async def _show_identity_callback_fields() -> dict[str, str]:
     return fields
 
 
-def _show_guest_lease(config: V2Config | None, share_id: str):
+def _show_guest_lease(
+    config: V2Config | None,
+    share_id: str,
+    *,
+    cookie_value: str | None = None,
+    request_host: str | None = None,
+):
     from core.show_pages import ShowPageError
     from vibe import show_identity
 
     if config is None:
         return None
+    if cookie_value is None:
+        cookie_value = request.cookies.get(show_identity.show_guest_cookie_name(share_id))
+    if request_host is None:
+        request_host = _effective_request_host()
     try:
         return show_identity.read_show_guest_lease(
             config,
-            request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
-            request_host=_effective_request_host(),
+            cookie_value,
+            request_host=request_host,
             expected_share_id=share_id,
         )
     except (ShowPageError, show_identity.ShowIdentityError):
@@ -20689,15 +20702,17 @@ async def complete_show_identity_login():
 
     if _auth_rate_limited():
         return _auth_rate_limit_response()
-    config = _load_remote_access_config()
+    config = await asyncio.to_thread(_load_remote_access_config)
     if config is None:
         return _show_identity_error_response("identity_unavailable", 503)
     try:
         fields = await _show_identity_callback_fields()
-        state = show_identity.read_show_identity_state(
+        callback_origin = _current_origin()
+        state = await asyncio.to_thread(
+            show_identity.read_show_identity_state,
             config,
             fields.get("state"),
-            callback_origin=_current_origin(),
+            callback_origin=callback_origin,
         )
         if "error" in fields:
             if fields["error"] not in {"identity_not_verified", "identity_unavailable"}:
@@ -20928,8 +20943,14 @@ async def serve_public_show_page(share_id, asset_path):
     )
     request._request.state.public_show_representation_varies = representation_candidate
     markdown_requested = _is_public_show_page_markdown_request(asset_path, request._request)
-    config = _load_remote_access_config()
-    lease = _show_guest_lease(config, share_id)
+    config = await asyncio.to_thread(_load_remote_access_config)
+    lease = await asyncio.to_thread(
+        _show_guest_lease,
+        config,
+        share_id,
+        cookie_value=request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
+        request_host=_effective_request_host(),
+    )
     request._request.state.public_show_representation_varies_cookie = lease is not None
     editor_admitted = False
     limited_authenticated = False
@@ -21079,10 +21100,12 @@ async def serve_public_show_page(share_id, asset_path):
                 if config is None:
                     return _show_identity_error_response("identity_unavailable", 503)
                 return_target = request.full_path if request.query_string else request.path
+                callback_origin = _current_origin()
                 try:
-                    authorization_url = show_identity.begin_show_identity_authorization(
+                    authorization_url = await asyncio.to_thread(
+                        show_identity.begin_show_identity_authorization,
                         config,
-                        callback_origin=_current_origin(),
+                        callback_origin=callback_origin,
                         share_id=share_id,
                         return_target=return_target,
                     )
