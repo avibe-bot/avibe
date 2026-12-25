@@ -14,7 +14,7 @@ describe('signs of life in this window', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     window.dispatchEvent(new Event('keydown'));
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
   const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
   it('counts as in use for a while after the last one, and no longer', () => {
@@ -64,7 +64,9 @@ describe('signs of life in this window', () => {
   });
 
   it.each([['/chat/ses1', false], ['/inbox', true]])('loaded at %s, takes the first chat that opens for one: %s', async (path, counts) => {
-    window.history.replaceState(null, '', path);
+    // The module comes with the first chat, so the address has moved on by then.
+    vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ name: `http://localhost${path}`, type: 'reload' } as unknown as PerformanceEntry]);
+    window.history.replaceState(null, '', '/chat/ses1');
     vi.resetModules();
     const fresh = await import('./signsOfLife');
     later(IN_USE_MS + 1);

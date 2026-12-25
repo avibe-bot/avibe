@@ -27,6 +27,9 @@ const moved = (event: PointerEvent) => {
   if (travelled) sign();
 };
 
+// How the page was loaded, and at which address: this module may come only later, with the first chat.
+const [navigation] = (globalThis.performance?.getEntriesByType?.('navigation') ?? []) as PerformanceNavigationTiming[];
+
 if (typeof window !== 'undefined') {
   const options = { capture: true, passive: true } as const;
   window.addEventListener('pointermove', moved, options);
@@ -36,12 +39,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pageshow', (event) => { if (event.persisted) sign(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sign(); });
   // Somebody has just opened this page, unless it loaded itself again (after an update, say).
-  const [navigation] = (performance.getEntriesByType?.('navigation') ?? []) as PerformanceNavigationTiming[];
   if (navigation?.type !== 'reload') lastSignAt = Date.now();
 }
 
 // The chat this page came up with, if it came up with one: the load has spoken for it.
-let loadedWithAChat = typeof window !== 'undefined' && window.location.pathname.startsWith('/chat/');
+let loadedWithAChat = /^https?:\/\/[^/]+\/chat\//.test(navigation?.name ?? globalThis.location?.href ?? '');
 
 /** A chat opens in this window. Somebody did that, also from a notification with nothing moving in the
  *  window itself; only the one the page loaded with may have come up by itself. */
