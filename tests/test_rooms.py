@@ -358,3 +358,43 @@ def test_a_removed_partner_leaves_the_topic_to_read(talk, partner):  # noqa: F81
     bots.set_bot(bot.agent.name, display_name='Again')
     send(owner, sid, 'back', 'two')
     assert wakes[-1]['session_id'] == bot.session_id
+
+
+@pytest.mark.asyncio
+async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  # noqa: F811
+    """The partner forgets what was said in all of them, wherever the reset was asked for."""
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    engine, owner, wakes = talk
+    other = create(owner, 'main')
+    rooms = {PERSON, here, other}
+    send(owner, here, 'Before')
+    tid = await begin(engine, wakes[0])
+    assert end(engine, tid, text='Done')
+    transcript = SQLiteTranscriptStore(engine)
+
+    def reset():
+        return transcript.reset_conversation(PERSON, notice='Conversation reset')
+
+    def lines(sid):
+        return [row for row in page(owner, sid)['messages'] if row['metadata'].get('event') == 'conversation_reset']
+
+    first = await reset()
+    assert first['changed'] and {line['session_id'] for line, new in first['topics'] if new} == rooms - {PERSON}
+    assert all(len(lines(sid)) == 1 for sid in rooms)
+    assert shown(owner, here)[0] == ('user', 'Before')  # The words stay to read.
+    again = await reset()
+    assert not again['changed'] and not any(new for _, new in again['topics'])
+
+    # Something is said in one room. The next line is drawn there, and not twice where nothing was.
+    wakes.clear()
+    send(owner, here, 'After', key='second')
+    tid = await begin(engine, wakes[0], 'turn_after')
+    assert end(engine, tid, text='Done again')
+    assert (await reset())['changed']
+    assert len(lines(here)) == 2 and len(lines(other)) == 1
+    body = {'ok': True, 'session_id': PERSON, 'message_id': lines(PERSON)[-1]['id'], 'reset_at': 'now',
+            'topics': {sid: {'session_id': sid, 'message_id': lines(sid)[-1]['id'], 'reset_at': 'now'} for sid in rooms - {PERSON}}}
+    monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
+    answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
+    assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}

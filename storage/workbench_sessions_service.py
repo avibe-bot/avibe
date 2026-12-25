@@ -166,6 +166,8 @@ def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
                                        "reasoning_effort", "agent_status", "native_session_id")}
     facts.update(assistant_history.session_label(row, metadata, assistant_history.binding_names(conn, [row])))
     speed = session_speed(metadata)
+    if metadata.get("context_edited") is True:
+        facts["context_edited"] = True
     # What became of its last Turn is told in the main chat alone. Here it is at work, or it is not.
     return {**facts, "speed": speed, "agent_status": "running" if facts["agent_status"] == "running" else "idle", "person_id": sid}
 

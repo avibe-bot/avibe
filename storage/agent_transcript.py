@@ -775,7 +775,7 @@ class SQLiteTranscriptStore:
             if view.reset is not None and reset_seq == seq - 1:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
-                    return {"ok": True, "changed": False, "message": existing}
+                    return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
             from storage import message_revisions, person_stop, quota_continuations, quota_episode
@@ -795,10 +795,7 @@ class SQLiteTranscriptStore:
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
                 summarizer=None, usage=None, reset_seq=seq,
             )
-            message = messages_service.append(
-                conn, scope_id=None, session_id=session_id, platform="avibe", author="system",
-                message_type="notify", text=notice, metadata={"event": "conversation_reset"},
-            )
+            message = _divider(conn, session_id, notice)
             self._append_event(
                 conn, session_id, "compaction", _payload("compaction", payload), None,
                 created_at=message["created_at"],
@@ -806,7 +803,7 @@ class SQLiteTranscriptStore:
             )
             from storage.session_digest import invalidate
             invalidate(conn, session_id)
-            return {"ok": True, "changed": True, "message": message}
+            return {"ok": True, "changed": True, "message": message, "topics": _divide_topics(conn, session_id, notice)}
 
         return await self._write(session_id, work)
 
@@ -1290,6 +1287,27 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     if hydrated is not first["content_json"]:
         first = {**first, "content_json": hydrated}
     return _event_entry(first["session_id"], first)
+
+
+def _divider(conn: Connection, room: str, notice: str) -> dict[str, Any]:
+    return messages_service.append(
+        conn, scope_id=None, session_id=room, platform="avibe", author="system",
+        message_type="notify", text=notice, metadata={"event": "conversation_reset"},
+    )
+
+
+def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
+    """The dividing line of each of the partner's topics, and whether it is new: nothing said since needs no second."""
+    from storage import rooms
+
+    lines = []
+    for topic in rooms.topics_of(conn, session_id):
+        last = conn.execute(select(messages.c.id).where(messages.c.session_id == topic).order_by(
+            messages.c.created_at.desc(), messages.c.id.desc()).limit(1)).scalar_one_or_none()
+        line = messages_service.get_message(conn, last, session_id=topic) if last else None
+        known = line is not None and line["metadata"].get("event") == "conversation_reset"
+        lines.append((line if known else _divider(conn, topic, notice), not known))
+    return lines
 
 
 def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: str) -> dict[str, Any] | None:

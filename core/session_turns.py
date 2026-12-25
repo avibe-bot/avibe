@@ -15913,9 +15913,15 @@ class SessionTurnManager:
             from core.inbox_events import bus
 
             message = result["message"]
-            if result["changed"]:
-                bus.publish("message.new", message)
-            return {"ok": True, "session_id": session_id, "message_id": message["id"], "reset_at": message["created_at"]}
+            for line, new in ((message, result["changed"]), *result["topics"]):
+                if new:
+                    bus.publish("message.new", line)
+
+            def receipt(line):
+                return {"session_id": line["session_id"], "message_id": line["id"], "reset_at": line["created_at"]}
+
+            topics = {line["session_id"]: receipt(line) for line, _ in result["topics"]}
+            return {"ok": True, **receipt(message), **({"topics": topics} if topics else {})}
         finally:
             self._resetting_conversations.remove(session_id)
             # Even an idempotent Reset may have briefly fenced a concurrent send.
