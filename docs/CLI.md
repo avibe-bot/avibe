@@ -141,10 +141,12 @@ linked titles and names. Without a caller Session (a person at a terminal) it
 shows the Bots and every live Session, as before.
 
 ```bash
-vibe who                      # your tree: what waits on you, what you dispatched, what you wait on
-vibe who --all                # the tree, then the Bots and every other Session live or active in the last 24 hours
-vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
-vibe who --session-id ses3eqbd6mtfe   # one Session with every field
+vibe who                      # your tree: what waits on you, open dispatches, active in the last 6 hours, what you wait on
+vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
+vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
+vibe who ses3eqbd6mtfe        # one Session with every field
+vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
+vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
 vibe who set - <<'MSG_END'                         # the same line, read from stdin
@@ -153,24 +155,30 @@ MSG_END
 vibe who set --clear
 ```
 
-A Session's `doing` is its own line when it has set one recently. Otherwise it
-is the goal: the first line of the message that started the Session or last
-redirected it. An own line is current until the Session has done three more Turns
-or two more hours of activity. After that the goal is shown again and the line is
-marked `possibly stale`. `last` is the first sentence of the latest reply.
-`waits` lists the Session's armed Watches and Tasks and the Sessions it
-dispatched that are still open. Text from conversations is redacted as in the
+A Session's `doing:` is its own line when it has set one recently. Otherwise it
+shows `last asked:` (one quoted, cut line of the message that started the Session
+or last redirected it, omitted when no message backs it). An own line is current until the Session has done three
+more Turns or two more hours of activity. After that `last asked:` is shown again
+and the line is marked `possibly stale`. `last` is the first sentence of the
+latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessions
+it dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
 
-`--bot` also lists dispatched Sessions that have answered but are still live or
-were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+`--bot HANDLE` and `--session-id ID` remain accepted as aliases for positional
+`ADDRESS` (an existing Session id shadows a Bot handle of the same spelling).
+A Bot card separates open/live dispatches (`dispatched, still open`) from idle
+peers active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
 open-matters index in `AGENTS.md`; one bullet can list several `name: target`
-entries separated by semicolons.
+entries separated by semicolons. `ADDRESS/NUMBER` drops `/NUMBER`. `--q WORDS`
+searches strictly the caller's visible projection across Bots and all Sessions
+active in the last 24 hours (title, `doing:`, `last asked:`, project, and Bot
+matters) — never latest replies, raw message history, or private topics.
 
 `--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
-`waiting_on` and `others`; `bots` and `sessions` (the old lists) come with
-`--all` or when there is no caller Session. Each Session row carries `backend`.
+`recent_dispatched`, `waiting_on` and `others`; `bots` and `sessions` (with
+`yours`, `live`, `recent_6h`, `recent`) come with `--all` or when there is no
+caller Session. Each Session row carries `backend`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
