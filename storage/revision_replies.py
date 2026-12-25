@@ -12,7 +12,7 @@ import logging
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, reserve_write_lock
 from storage.context_boundary import latest, stamp_message
 
 FACTS = '_revision_replies'
@@ -23,7 +23,7 @@ class ReservationFailed(RuntimeError):
 
 
 def admission(session_id: str, authority, held: object) -> Admission | None:
-    if not is_bot_session_id(session_id):
+    if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
         return None
     from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
@@ -90,8 +90,10 @@ class Admission:
               AND author_agent_id=? AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
         ''', (self.sid, self.generation, author, cut.event_id if cut else None)).mappings().first()
         if head:
-            high = _visible(conn, self.sid, head['message_id'], author, cut, pending=head['state'] == 'pending')
-            if high is not None:
+            target = message_revisions.display_target(conn, self.sid, head['message_id'])
+            high = message_revisions.visible_revision(target, author, cut, pending=head['state'] == 'pending')
+            if high is not None and (not is_partner_topic(self.sid)
+                                     or message_revisions.unanswered(conn, self.sid, target, cut)):
                 if high != (head['revision'] or 0):
                     raise ReservationFailed('Inconsistent revision head')
                 self.head = dict(head)
@@ -116,7 +118,7 @@ class Admission:
             return self.current
         return None
 
-    def freeze(self, conn: Connection, row: dict, answer) -> None:
+    def freeze(self, conn: Connection, row: dict, answer, *, topic_user=None) -> str | None:
         if not self.head and not self.target:
             return
         did = row['id']
@@ -152,6 +154,12 @@ class Admission:
                 newer_revision,frozen_revision,choice,answer_kind,state) VALUES (?,?,?,?,?,?,?,?,?,?)
         ''', (did, self.sid, mid, self.target, r, k if r and k > r else None, frozen,
               answer.choice if kind == 'choice' else None, kind, 'pending' if split else 'witness')))
+        if split and topic_user:
+            # In a topic the visible user row exists at admission, not when
+            # the Bot later accepts (and possibly merges) the Harness input.
+            return _successor(conn, dict(session_id=self.sid, message_id=mid, delivery_id=did, newer_revision=k),
+                              topic_user['created_at'], topic_user['id'])
+        return None
 
 
 def _restore(conn, sid, mid, source, did):
@@ -161,17 +169,17 @@ def _restore(conn, sid, mid, source, did):
     return message_revisions.change_display(conn, sid, mid, display, freeze=did)
 
 
-def _split(conn, sid, did):
+def _split(conn, sid, did, *, bot_sid=None):
     """Never use a split as evidence for a different Delivery, Bot, or branch."""
     row = conn.exec_driver_sql('''
         SELECT s.*,d.submitted_at,d.message_id AS user_id,d.state AS delivery_state
-        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id AND d.session_id=s.session_id
+        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id AND d.session_id=?
         WHERE s.delivery_id=? AND s.session_id=?
-    ''', (did, sid)).mappings().first()
+    ''', (bot_sid or sid, did, sid)).mappings().first()
     if not row:
         return None
     author = message_revisions.revision_author(conn, sid)
-    if not author:
+    if not author or (bot_sid and message_revisions.revision_author(conn, bot_sid) != author):
         return None
     cut = latest(conn, [(sid, None)])
     target = row['answered_message_id'] or row['message_id']
@@ -193,16 +201,23 @@ def member_keys(rows):
     return [row['id'] if delivery_admission_context(row).get(FACTS) is True else None for row in rows]
 
 
-def execution_facts(conn, sid, members, *, user_id=None):
+def execution_facts(conn, sid, members, *, user_id=None, topics=False):
     """Join only the admitted members, not a Session's changing latest reply."""
     from core.revision_reply_lines import first_line_quote
 
     result = []
-    for i, did in enumerate(members, 1):
-        if not isinstance(did, str):
-            continue
+    bot_sid = sid if topics else None
+    for i, member in enumerate(members, 1):
         try:
-            row = _split(conn, sid, did)
+            if topics:
+                from core.partner_topics import origin
+                sid = origin(member)
+                if not sid:
+                    continue
+            did = member['id'] if topics else member
+            if not isinstance(did, str):
+                continue
+            row = _split(conn, sid, did, bot_sid=bot_sid)
             if not row or row['user_id'] != user_id or not (row['answered_revision'] or row['frozen_revision']):
                 continue
             mid = row['answered_message_id'] or row['message_id']

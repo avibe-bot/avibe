@@ -3971,6 +3971,13 @@ class SessionTurnManager:
                 context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(
                     conn, deliveries[0]['session_id'], members, user_id=deliveries[0].get('message_id'),
                 )
+        context.topic_reply_facts = None
+        topic_batch = any(str(row.get('id') or '').startswith(delivery_store.TOPIC_INPUT) for row in deliveries)
+        if topic_batch:
+            with self._sqlite_engine().connect() as conn:
+                context.topic_reply_facts = revision_replies.execution_facts(
+                    conn, deliveries[0]['session_id'], deliveries, user_id=deliveries[0].get('message_id'), topics=True,
+                )
         attachments = [
             attachment
             for payload in payloads

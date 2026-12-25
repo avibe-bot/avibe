@@ -5,7 +5,7 @@ import logging
 
 from core import inbox_events
 from storage import context_visibility, messages_service
-from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.message_revisions import revision_author
 
 
 log = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consume
     """Re-read after commit; a rolled-back savepoint/deleted source must not announce a change."""
     try:
         with engine.connect() as conn, context_visibility.scope(conn, sid) as mask:
-            if not visible_bot_session_agent_id(conn, sid):
+            if not revision_author(conn, sid):
                 return
             record = conn.exec_driver_sql('''SELECT * FROM messages WHERE id=? AND session_id=? AND platform='avibe'
                 AND author='agent' AND type=?''', (mid, sid, 'output' if new else 'result')).mappings().first()

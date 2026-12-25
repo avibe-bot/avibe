@@ -3,12 +3,21 @@ from functools import cached_property
 import logging
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic
 from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
 
 FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision')
 PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', 'held_revision')
+
+
+def may_answer(context, sid):
+    if context is None:
+        return True  # internal projection; events are filtered again per reader
+    if is_partner_topic(sid):
+        from storage.project_access_service import partner_topic_owner
+        return partner_topic_owner(context)
+    return context.has_role('member')
 
 
 class Projection:
@@ -41,7 +50,7 @@ class Projection:
         values = {key: content.pop(key, None) for key in FIELDS}
         for key in PRIVATE:
             content.pop(key, None)
-        if not is_bot_session_id(sid):
+        if not (is_bot_session_id(sid) or is_partner_topic(sid)) or not may_answer(self.context, sid):
             return {}
         if kind == 'output':
             # Row identity survives switch and role changes; only the display
@@ -57,7 +66,7 @@ class Projection:
 
 
 def seen_candidates(context, sid, items):
-    if not isinstance(items, list) or not 0 < len(items) <= 20 or not is_bot_session_id(sid):
+    if not isinstance(items, list) or not 0 < len(items) <= 20 or not (is_bot_session_id(sid) or is_partner_topic(sid)):
         return []
     try:
         require_room_owner(context)
