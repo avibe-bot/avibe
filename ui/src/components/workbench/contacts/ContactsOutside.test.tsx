@@ -172,6 +172,11 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.queryByText(/打不开/)).toBeNull();
     for (const name of ['拉黑', '加进通讯录']) expect(screen.queryByRole('button', { name })).toBeNull();
     view.unmount();
+    letter('li+promo@acme.example', 'outside', { proof: 'failed', known: false }, { blockable: false });
+    const beside = open('/contacts?stranger=st_li%2Bpromo@acme.example');
+    expect(await screen.findByRole('button', { name: '加进通讯录' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
+    beside.unmount();
     letter('v@bad.example', 'virus', { proof: 'none', known: false }, { to: { bot: null, name: 'hr@studio' } });
     open('/contacts?letter=st_v@bad.example');
     expect(await screen.findByText('信里查出了病毒，附件已经去掉。也没有 hr 这个地址，可能写错了。')).toBeTruthy();

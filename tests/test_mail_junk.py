@@ -10,7 +10,7 @@ from core.mail_junk import JunkJudge, verdict
 from storage import models
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_outside import _contact, _last, post  # noqa: F401
-from tests.test_mail_people import _two
+from tests.test_mail_people import _plans, _two
 from tests.test_mail_strangers import _rows, _send, _pull, _wakes, shell  # noqa: F401
 
 
@@ -110,6 +110,19 @@ def test_one_stranger_never_takes_the_others_share(homes, post, judge):  # noqa:
     post(**{"from": "x@other.example"})
     judge.run()
     assert len(judge.asked) == 81 and judge.asked[-1]["sender"] == "x@other.example"
+
+
+def test_the_lane_reads_no_history(homes, post, judge):  # noqa: F811
+    post()
+
+    def look():
+        judge.scan(limit=8, occupied=frozenset(), cursor=None)
+        assert judge._next()[1] == "a-model"
+
+    plans = _plans(homes, look)
+    reads = [plan for plan in plans if "mail_" in plan]
+    assert len(reads) == 5 and "SCAN" not in str(reads) and "TEMP B-TREE" not in str(plans), plans
+    assert all("kind=?" in plan or "mail_letters USING" in plan and "(id=?)" in plan for plan in reads), plans
 
 
 def test_a_partner_without_a_model_costs_nothing(homes, post, judge):  # noqa: F811

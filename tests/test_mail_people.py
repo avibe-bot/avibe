@@ -11,6 +11,22 @@ def _people(homes):  # noqa: F811
     return [f for f in _two(homes)["friends"] if f.get("outside")]
 
 
+def _plans(homes, act):  # noqa: F811
+    """How SQLite reaches the rows of every read in ``act``."""
+    from sqlalchemy import event
+
+    engine, plans = homes.services["Two"].engine, []
+
+    def explain(conn, cursor, statement, parameters, context, many):
+        if statement.lstrip().startswith("SELECT") and "mail_" in statement and "state_meta" not in statement:
+            plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", explain)
+    act()
+    event.remove(engine, "before_cursor_execute", explain)
+    return plans
+
+
 def _two(homes, action="list", status=200, **data):  # noqa: F811
     return _api(homes, "Two", action, status, **data)
 
@@ -23,7 +39,7 @@ def test_he_adds_whoever_wrote_and_the_next_letter_wakes(homes, post):  # noqa: 
     assert (sender["address"], sender["name"], sender["reason"], sender["letters"], sender["outside"]) == (
         "li@acme.example", "Lee", "outside", 2, dict(proof="failed", known=False))
     letter = _two(homes, "stranger", id=sender["newest"])
-    assert letter["outside"] == dict(proof="failed", known=False) and letter["files"] == [] and letter["cut"] is False
+    assert letter["blockable"] is True and letter["outside"] == dict(proof="failed", known=False) and letter["files"] == [] and letter["cut"] is False
     assert _two(homes, "find", address="Li@acme.example") == dict(result="outside", address="Li@acme.example", name="Lee")
     entry = _two(homes, "add", address="li@acme.example")
     assert (entry["address"], entry["name"], entry["named"]) == ("li@acme.example", "Lee", False)
@@ -93,12 +109,16 @@ def test_a_blocked_person_has_no_card_and_nobody_blocks_him_through_a_posing_let
     post()
     post(proof="failed", from_name="Impostor")
     assert _two(homes, "block", 409, id=_last(homes).id)["error"] == "changed"
+    # The same person with a tag: a block means him.
+    post(proof="failed", from_name="Impostor", **{"from": "li+promo@acme.example"})
+    assert _two(homes, "stranger", id=_last(homes).id)["blockable"] is False
+    assert _two(homes, "block", 409, id=_last(homes).id)["error"] == "changed" and _two(homes)["blocked"] == []
     _two(homes, "block", id=entry["id"])
     for action, data in (("read", dict(bot="bob")), ("block", {}), ("edit", dict(name="x")), ("remove", {})):
         assert _two(homes, action, 409, id=entry["id"], **data)["error"] == "changed", action
 
 
-@pytest.mark.parametrize("sender", [None, "unknown@unknown.invalid", "Unknown@UNKNOWN.invalid"])
+@pytest.mark.parametrize("sender", [None, "unknown@unknown.invalid", "Unknown@UNKNOWN.invalid", "unknown+x@unknown.invalid"])
 def test_nobody_is_neither_known_nor_blocked(homes, post, sender):  # noqa: F811
     post(proof="none" if sender is None else "domain", **{"from": sender})
     sender, = _two(homes, "strangers")["senders"]
@@ -111,6 +131,8 @@ def test_what_a_partner_reads_goes_by_contacts_as_they_are_now(homes, shell, pos
     post(**{"from": "li@ACME.example"})
     number = shell("Two", "inbox", "--all")[1].split()[0]
     entry = _two(homes, "add", address="li@acme.example")
+    plans = _plans(homes, lambda: shell("Two", "inbox", "read", number))
+    assert "SCAN" not in str([plan for plan in plans if "mail_" in plan]), plans
     assert "and the address is in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
     _two(homes, "remove", id=entry["id"])
     assert "Ordinary mail from a stranger" in shell("Two", "inbox", "read", number)[1]
@@ -157,7 +179,7 @@ def test_without_our_switch_an_ordinary_address_is_none(homes):  # noqa: F811
     assert _two(homes, "find", 422, address="li@acme.example")["error"] == "invalid_address"
 
 
-@pytest.mark.parametrize("address", ["main@harbor.avibe.email", "a@b@c.example", "li@acme", "x y@acme.example", "unknown@unknown.invalid", "li@-a.example"])
+@pytest.mark.parametrize("address", ["main@harbor.avibe.email", "a@b@c.example", "li@acme", "x y@acme.example", "unknown@unknown.invalid", "unknown+x@unknown.invalid", "li@-a.example"])
 def test_what_is_no_ordinary_address(address):
     from core.mail_people import ordinary
 

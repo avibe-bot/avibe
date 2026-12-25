@@ -88,7 +88,7 @@ class ExchangeWork:
         self.stopped = False
         self._hint = self._handled = None
         self._friends = self._checked = None
-        self._due = 0.0
+        self._due = self._sweep_at = 0.0
         self._generation: str | None = None
         self._resume_pending = self._links_pending = False
         self._last_idle = 0.0
@@ -139,10 +139,11 @@ class ExchangeWork:
                 self._generation = generation
                 self._due = 0.0
                 self._resume_pending = True
-            if self.service is None or self.service.state != "ready":
+            ready = self.service is not None and self.service.state == "ready"
+            if not ready:
                 # After reset no pairing or mailbox may remain. Expire local
                 # history without starting the service or opening a key.
-                from core import mail, mail_files, mail_quiet
+                from core import mail, mail_quiet
                 now = mail._now()
                 marker = select(state_meta.c.value_json).filter_by(key="mail.exchange").scalar_subquery()
                 raw, due = conn.execute(select(marker, mail_quiet.due(now).exists())).one()
@@ -158,10 +159,15 @@ class ExchangeWork:
                     if self.stopped or not letters_released(conn):
                         return [], False
                     mail_quiet.expire(conn, mail._now())
-                mail_files.sweep(self.engine)
             except Exception as exc:
                 if not _is_sqlite_busy(exc):
                     raise
+        if not ready and not self.stopped and time.monotonic() >= self._sweep_at:
+            # A ready exchange does this itself. An interrupted receive leaves files that no expiry ever names.
+            from core import mail_files
+
+            mail_files.sweep(self.engine)
+            self._sweep_at = time.monotonic() + 3600
         if idle or self.stopped:
             return [], False
         if self.service is None:

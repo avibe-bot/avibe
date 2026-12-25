@@ -87,7 +87,8 @@ export interface QuietLetter {
   /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
   gone_at: string | null;
   gone_on: string;
-  outside?: OutsideFacts & LetterAttachments;
+  /** `blockable` false: a block would also block somebody he knows, whose address this is but for its tag. */
+  outside?: OutsideFacts & LetterAttachments & { blockable?: boolean };
 }
 
 const QUIET_SIMPLE_REFUSAL_CODES = [
@@ -199,7 +200,7 @@ export function parseQuietLetter(raw: unknown): QuietLetter | null {
   if (!id || !address || !to || more === null || !goneOn || !reason) return null;
   const outside = parseOutside(raw.outside);
   return {
-    ...(outside ? { outside: { ...outside, ...parseLetterAttachments(raw) } } : {}),
+    ...(outside ? { outside: { ...outside, ...parseLetterAttachments(raw), blockable: raw.blockable !== false } } : {}),
     id,
     address,
     name: nullableStr(raw.name),

@@ -121,7 +121,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if sender is not None:
         name, _, domain = sender.rpartition("@")
         # Our own word for "no usable sender" is nobody's address, whoever writes under it.
-        sender, proof = (None, "none") if sender.lower() == NOBODY else (f"{name}@{domain.lower()}", proof)
+        sender, proof = (None, "none") if person(sender) == NOBODY else (f"{name}@{domain.lower()}", proof)
     message_id = head["message_id"]
     if message_id is not None and (not isinstance(message_id, str) or not re.fullmatch(r"[\x21-\x7e]{1,255}", message_id)):
         raise ValueError
@@ -263,6 +263,10 @@ class OutsideStore:
         conn.execute(refs.insert().values(**self.scope, peer_instance_id=who, row_id=uid, wire_id=letter.message_id or uid))
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
+        if stranger == "outside" and not quiet:
+            from core import mail_junk
+
+            mail_junk.later(conn, uid, now)
         if wakes:
             mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         conn.execution_options(mail_friends_changed=True)

@@ -14,6 +14,7 @@ import type { QuietBoxKind, QuietLetter } from '@/components/workbench/letters/q
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import type { QuietActionResult, QuietLetterResult } from '@/components/workbench/letters/useQuietMail';
 import { withApiDeadline } from '@/lib/apiFetch';
+import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
@@ -234,6 +235,7 @@ export function QuietLetterView({
   const actionError = actionErrorState?.id === letter.id ? actionErrorState.message : null;
 
   const { outside } = letter;
+  const mayBlock = outside?.blockable !== false;
   const domain = letter.address.split('@').pop() ?? '';
   const senderName = (letter.name && sanitizeStrangerName(letter.name).trim()) || letter.address;
   const factsLine = outside
@@ -387,7 +389,7 @@ export function QuietLetterView({
         </div>
       ) : box === 'strangers' ? (
         <div className="flex flex-col gap-2 pt-1">
-          <div className="grid grid-cols-2 gap-2">
+          <div className={cn('grid gap-2', mayBlock && 'grid-cols-2')}>
             {outside ? (
               <Button
                 type="button"
@@ -402,14 +404,16 @@ export function QuietLetterView({
                 {t('contacts.mailFriends.strangers.add')}
               </Button>
             )}
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={!onBlockStranger || blocking}
-              onClick={() => void decide('block', onBlockStranger && (() => onBlockStranger(letter.id)))}
-            >
-              {t('contacts.mailFriends.strangers.block')}
-            </Button>
+            {mayBlock ? (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={!onBlockStranger || blocking}
+                onClick={() => void decide('block', onBlockStranger && (() => onBlockStranger(letter.id)))}
+              >
+                {t('contacts.mailFriends.strangers.block')}
+              </Button>
+            ) : null}
           </div>
           {actionError ? (
             <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
@@ -418,7 +422,7 @@ export function QuietLetterView({
             {outside && !onAddPerson ? null : (
               <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
             )}
-            <p>{t('contacts.mailFriends.strangers.blockHint')}</p>
+            {mayBlock ? <p>{t('contacts.mailFriends.strangers.blockHint')}</p> : null}
             <p>{autoDeleteLine}</p>
           </div>
         </div>

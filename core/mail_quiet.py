@@ -126,6 +126,12 @@ def read(conn, book, names, uid=None, *, strangers=False):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
+        facts = _facts(row)
+        if facts:
+            from core.mail_outside import NOBODY
+            from core.mail_people import holds
+
+            facts["blockable"] = row.peer_instance_id != NOBODY and not holds(conn, book.scope, row.peer_instance_id)
         same = (c.stranger if strangers else c.quiet) == (row.stranger if strangers else row.quiet)
         older = conn.execute(_current(book.scope, c.id, func.count().over(), box=box & same).where(
             c.peer_instance_id == row.peer_instance_id, tuple_(c.date, c.id) < (row.date, row.id),
@@ -134,7 +140,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
                     first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
                     older=older[0] if older else None, more=older[1] if older else 0,
-                    gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat(), **_facts(row))
+                    gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat(), **facts)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
@@ -193,7 +199,7 @@ def befriended(conn, scope, peer, now):
 
 
 def _block_stranger(conn, book, uid, now):
-    from core import mail_friends, mail_people
+    from core import mail_people
     from core.mail_friends import _friend, _put
     from core.mail_outside import NOBODY
 
@@ -202,10 +208,10 @@ def _block_stranger(conn, book, uid, now):
     if not row:
         raise mail.MailError("changed")
     if row.outside:
-        if row.from_addr == NOBODY:
+        if row.peer_instance_id == NOBODY:
             raise mail.MailError("invalid_request")  # Everybody without a usable address, not a person.
-        if mail_friends._entry(conn, book.scope, mail_people.KIND, row.from_addr.lower()):
-            raise mail.MailError("changed")  # Somebody may be posing as him. He himself is blocked on his card.
+        if mail_people.holds(conn, book.scope, row.peer_instance_id):
+            raise mail.MailError("changed")  # It would block somebody he knows. That is done on the card.
         mail_people.block(conn, book.scope, row.from_addr, json.loads(row.outside).get("name"), now)
         return _hush(conn, book.scope, row.peer_instance_id)
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")

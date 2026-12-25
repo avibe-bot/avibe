@@ -8,7 +8,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from core import mail, mail_failures, mail_files, mail_names
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records,
+    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    runtime_records,
 )
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
@@ -283,14 +284,15 @@ def arrived(conn, bot, *, address, after, now):
         c.read_at.is_(None), c.quiet.is_(None) | c.quiet.not_in(("blocked", "virus")), c.date > (now - _FRESH).isoformat(),
         numbers.c.number > (after or 0))
     items = []
-    for row in conn.execute(query.order_by(c.quiet.is_not(None), c.stranger.is_not(None), numbers.c.number.desc()).limit(10)):
+    rows = conn.execute(query.order_by(c.quiet.is_not(None), c.stranger.is_not(None), numbers.c.number.desc()).limit(11)).all()
+    for row in rows[:10]:
         item = _item(row, "junk" if row.quiet else "unread")
         if row.stranger:
             item["stranger"] = row.stranger
         if row.quiet:
             item["junk"] = row.quiet
         items.append(item)
-    return _ordered(dict(ok=True, items=items))
+    return _ordered(dict(ok=True, items=items, more=len(rows) > 10))
 
 
 def settle(engine, sid, bot, owed):
@@ -353,7 +355,9 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     answer = select(numbers.c.number).join_from(parent, numbers, parent.c.id == numbers.c.row_id).where(
         parent.c.message_id == c.in_reply_to, parent.c.peer_instance_id == c.peer_instance_id,
         parent.c.route == "outgoing", parent.c.from_bot == bot).scalar_subquery()
-    contact = select(work.c.id).where(work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
+        refs.c.local_instance_id == work.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
     bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):

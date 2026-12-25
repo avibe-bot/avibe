@@ -183,8 +183,21 @@ def test_the_files_go_also_when_the_last_mailbox_is_closed(homes, post, tmp_path
     with engine.begin() as conn:
         conn.execute(models.mail_names.update().values(closed_at="2026-12-26T00:00:00+00:00"))
     homes.relay.advance(31 * 86_400)
-    ExchangeWork(engine, None).scan(limit=1, occupied=frozenset(), cursor=None)
-    assert _rows(homes, "Two") == [] and not folder.exists()
+    # A receive that was interrupted: files, and no letter that names them.
+    orphan = tmp_path / "files" / "orphan"
+    orphan.mkdir()
+    os.utime(orphan, (time.time() - 7200,) * 2)
+    work = ExchangeWork(engine, None)
+    work.scan(limit=1, occupied=frozenset(), cursor=None)
+    assert _rows(homes, "Two") == [] and not folder.exists() and not orphan.exists()
+    # Once an hour, whether or not a letter is due.
+    orphan.mkdir()
+    os.utime(orphan, (time.time() - 7200,) * 2)
+    work.scan(limit=1, occupied=frozenset(), cursor=None)
+    assert orphan.exists()
+    work._sweep_at = 0.0
+    work.scan(limit=1, occupied=frozenset(), cursor=None)
+    assert not orphan.exists()
 
 
 def test_a_link_that_leads_elsewhere_says_so_in_words(homes, shell, post):  # noqa: F811
@@ -226,9 +239,14 @@ def test_a_wait_ends_with_a_code_also_in_junk(homes, shell, post, monkeypatch): 
     for _ in range(10):
         post(spam="fail", **{"from": "x@other.example"})
     post(virus="fail", **{"from": "y@other.example"})
-    lines = shell("Two", "inbox", "wait", "--after", after)[1].splitlines()
+    said = shell("Two", "inbox", "wait", "--after", after)[1]
+    assert "There are more; name the ADDRESS you wait for." in said and "--after" not in said
+    lines = said.splitlines()
     assert len(lines) == 11 and any(line.startswith("li@acme.example/") for line in lines) and "y@other" not in str(lines)
     assert shell("Two", "inbox", "wait", "--after", "0")[0] == 0
+    with pytest.raises(SystemExit) as wrong:
+        shell("Two", "inbox", "wait", "--after=-1")
+    assert wrong.value.code == 2
     homes.relay.advance(3700)
     assert shell("Two", "inbox", "wait")[0] == 75
     assert shell("Two", "inbox", "wait", "product")[0] == 1

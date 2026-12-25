@@ -140,7 +140,7 @@ def add_box_parsers(subparsers: Any) -> None:
                 )
                 sub.add_argument("address", nargs="?")
                 if verb == "wait":
-                    sub.add_argument("--after", type=int, metavar="NUMBER")
+                    sub.add_argument("--after", type=_letter_number, metavar="NUMBER")
                 sub.set_defaults(box_op=op)
         else:  # Gone. An Agent with a long memory is told the new command.
             sub = verbs["withdraw"] = VibeArgumentParser(
@@ -151,6 +151,12 @@ def add_box_parsers(subparsers: Any) -> None:
         p.parse_known_args = (
             lambda a=None, ns=None, _v=verbs, _b=base: _v[a[0]].parse_known_args(a[1:], ns) if a and a[0] in _v else _b(a, ns)
         )
+
+
+def _letter_number(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or len(text) > 18:
+        raise argparse.ArgumentTypeError("--after takes the number of a letter")
+    return int(text)
 
 
 def _name(addr: Any, *, cli: bool = True, letter: bool = False) -> str:
@@ -442,8 +448,10 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     address = _name(i["address"], cli=False, letter=True)
                     lies = f", in Junk: {_JUNK.get(i['junk'], 'it was taken for junk')}" if i.get("junk") else ", a stranger" if i.get("stranger") else ""
                     sys.stdout.write(f"{address}/{_pos(i['number'])}, {_local_time(i['at'])}{lies}\n")
-                sys.stdout.write("`vibe inbox read ADDRESS/NUMBER` prints one. Not what you wait for? Then wait on with "
-                                 f"--after {max(_pos(i['number']) for i in items)}.\n")
+                # Behind the highest number shown nothing is missed only if all of them are shown.
+                rest = ("There are more; name the ADDRESS you wait for." if response["payload"].get("more") else
+                        f"Not what you wait for? Then wait on with --after {max(_pos(i['number']) for i in items)}.")
+                sys.stdout.write(f"`vibe inbox read ADDRESS/NUMBER` prints one. {rest}\n")
                 return 0
         except internal_client.InternalServerUnavailable:
             away = "The Avibe service is not running."  # It may be in the middle of a restart.

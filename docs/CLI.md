@@ -1358,7 +1358,8 @@ vibe inbox wait '*@atlas.example'
   there is one, a stranger's or one in Junk included, never one of a blocked
   sender; exit 75 while there is none, so it can stand in a Watch as it is. When
   what came is not what it waits for, `--after NUMBER` waits on for what comes
-  after that letter.
+  after that letter. It prints ten at most, known senders first; if there are
+  more, it says so, and an `ADDRESS` narrows it.
 
 ### `vibe outbox`
 

@@ -2,6 +2,7 @@
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -648,17 +649,17 @@ export function OutsidePersonScene({ proof = 'domain' }: { proof?: 'domain' | 'n
   );
 }
 
-/** The one dialog for addresses, with an ordinary one typed in. */
+/** The one dialog for addresses, with an ordinary one typed in. What the look-up says comes from `fixtures.api`. */
 export function AddOutsideScene() {
-  const { d } = useDraftWords();
+  const { findFriend, addFriend, addPerson } = useFriends();
   return (
     <AddFriendDialog
       open
       initialAddress="li@acme.example"
       onOpenChange={() => {}}
-      onFindFriend={async (address) => ({ ok: true, data: { result: 'outside', address, name: d('李工', 'Lee') } })}
-      onAddFriend={noopAsync}
-      onAddPerson={noopAsync}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+      onAddPerson={addPerson}
     />
   );
 }

@@ -60,6 +60,8 @@ const api = {
   ...(teamFixtures.api as Record<string, unknown>),
   '/api/config': { ...settingsConfig, language: undefined },
   ...exchangedLetters,
+  '/api/mail/friends': { cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [], ordinary: true },
+  '/api/mail/friends/find': { result: 'outside', address: 'li@acme.example', name: isEn ? 'Lee' : '李工' },
 };
 const fixtures: WorkbenchFixtures = workbenchFixtures(api, {
   ...teamFixtures,
@@ -105,7 +107,7 @@ const designFrames = frames([
   phoneFrame('outside-person', '通讯录 · 外面的人', <OutsidePersonScene />),
   phoneFrame('outside-person-no-proof', '通讯录 · 外面的人，域名不提供证明', <OutsidePersonScene proof="no_rule" />),
   // The dialog looks an address up half a second after the last key.
-  { ...phoneFrame('outside-add', '通讯录 · 加一个普通邮箱', <AddOutsideScene />), wait: 900 },
+  { ...phoneFrame('outside-add', '通讯录 · 加一个普通邮箱', <AddOutsideScene />), fixtures: { ...fixtures, letters: true }, wait: 1500 },
   phoneFrame('letter-from-friend', '通讯录 · 好友写来的一封信', <ExchangedLetterScene />),
   phoneFrame('letter-to-friend', '通讯录 · 伙伴写给好友的一封信', <ExchangedLetterScene at="xl_2" />),
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),

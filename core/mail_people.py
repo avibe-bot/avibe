@@ -21,7 +21,7 @@ _SOUND = ("domain", "no_rule")  # What a letter of a known address must be to co
 def ordinary(address: object) -> str | None:
     """The address as he may have typed it, if it is an ordinary one."""
     text = address.strip() if isinstance(address, str) else ""
-    return text if text.isascii() and text.lower() != NOBODY and domain_address(text) else None
+    return text if text.isascii() and domain_address(text) and person(text) != NOBODY else None
 
 
 def _sound(scope, address: str):
@@ -56,6 +56,11 @@ def known(conn, scope, address: str) -> dict | None:
         return None
     data = json.loads(row.payload_json)
     return dict(result="known", kind=kind, id=row.id, name=data.get("nickname") or data.get("name"))
+
+
+def holds(conn, scope, who: str) -> bool:
+    """Whether one of his entries is this person, under whatever tag."""
+    return any(person(slot) == who for slot in conn.scalars(select(work.c.slot).filter_by(**scope, kind=KIND)))
 
 
 def add(conn, scope, address: str, now, *, nickname=None, name=None, remark=None) -> dict:
