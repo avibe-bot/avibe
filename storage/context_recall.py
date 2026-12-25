@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import cache
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 
@@ -51,7 +52,7 @@ class Reader:
     #: What SQL may name, besides its own CTEs.
     PUBLIC = frozenset({'messages', 'agent_sessions', 'session_turns', 'session_digests', 'sessions', 'transcript', 'turns', 'digests'})
     #: For who manages the instance also cache use, Skill statistics and the steps of ordinary chats, of those he may read.
-    #: The steps of a partner are its Owner's, as on the page.
+    #: Their views read whole rows, which SQL itself never sees.
     FIGURES = frozenset({'_cache_rows', 'cache_requests', 'request_uploads', 'skill_events', 'tool_calls'})
     FIGURE_TABLES = frozenset({'skill_catalogs', 'skill_usage_daily'})
     #: Table: its columns that are shown as they are, those that are shown otherwise, and which rows.
@@ -116,6 +117,11 @@ class Recall:
             words = reader.words + (f" AND ({_FILTERS['messages']})" if self.mask else '')
             self.sources[None] = 'recall_' + secrets.token_hex(16)
             db.execute(f'CREATE TEMP VIEW {self.sources[None]} AS SELECT r.* FROM main.messages r WHERE {words}')
+            for table in ('messages', 'session_turns'):
+                columns = self._columns(table) if self.mask else 'r.*'
+                cut = f' AND ({_FILTERS[table]})' if self.mask else ''
+                self.sources[f'whole {table}'] = whole = 'recall_' + secrets.token_hex(16)
+                db.execute(f'CREATE TEMP VIEW {whole} AS SELECT {columns} FROM main.{table} r WHERE reader_may(r.session_id){cut}')
             for table, (shown, other, rows) in Reader.TABLES.items():
                 shown, columns = set(shown.split()), []
                 for _, name, *_ in db.execute(f'PRAGMA main.table_info({table})'):
@@ -130,14 +136,16 @@ class Recall:
             for table, predicate in _FILTERS.items():
                 if table in self.sources:
                     continue
-                columns = 'r.*'
-                if table == 'messages':
-                    columns = ','.join(
-                        'context_position(r.session_id,r.id,r.context_seq) AS context_seq' if name == 'context_seq'
-                        else 'r."' + name.replace('"', '""') + '"'
-                        for _, name, *_ in db.execute('PRAGMA main.table_info(messages)')
-                    )
-                self._view(table, f'SELECT {columns} FROM main.{table} r WHERE {predicate}')
+                self._view(table, f'SELECT {self._columns(table)} FROM main.{table} r WHERE {predicate}')
+
+    def _columns(self, table):
+        if table != 'messages':
+            return 'r.*'
+        return ','.join(
+            'context_position(r.session_id,r.id,r.context_seq) AS context_seq' if name == 'context_seq'
+            else 'r."' + name.replace('"', '""') + '"'
+            for _, name, *_ in self.db.execute('PRAGMA main.table_info(messages)')
+        )
 
     def _view(self, name, select):
         private = 'recall_' + secrets.token_hex(16)
@@ -153,7 +161,11 @@ class Recall:
             elif name == 'turns':
                 select = select.replace('FROM messages WHERE', f'FROM temp.{self.sources[None]} WHERE')
             elif name in Reader.FIGURES:
-                steps = r" AND session_id NOT LIKE 'ses\_%' ESCAPE '\'" if name == 'tool_calls' else ''
+                select = re.sub(r'\b(from|join)\s+(messages|session_turns)\b',
+                                lambda ref: f"{ref[1]} temp.{self.sources[f'whole {ref[2]}']}", select, flags=re.IGNORECASE)
+                # As ``agent_activity_service.private_steps``: a partner that speaks by sending keeps its steps for its Owner.
+                steps = r""" AND NOT (session_id LIKE 'ses\_%' ESCAPE '\' AND EXISTS (SELECT 1 FROM main.session_turns t
+                    WHERE t.id = turn_id AND json_extract(t.terminal_evidence_json, '$.speaks_by_send') = 1))""" if name == 'tool_calls' else ''
                 select = f'SELECT * FROM ({select}) WHERE reader_may(session_id){steps}'
             self._view(name, select)
         elif name == 'transcript':
