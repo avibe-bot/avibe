@@ -3747,7 +3747,7 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    fn rollback_dismiss_skips_disk_write_while_install_fs_lock_is_held() {
+    fn install_fs_lock_serializes_ready_cleanup_and_rollback_dismiss() {
         use avibe_runtime_host::update_rollback::{
             UpdateRollbackRecord, UpdateRollbackState, UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
         };
@@ -3758,13 +3758,15 @@ mod tests {
             .transition(UpdateRollbackState::RolledBack);
         store.write(&rec).unwrap();
 
-        let guard = super::update_install::install_fs_lock()
+        let guard = crate::update_install::install_fs_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        assert!(crate::update_install::install_fs_lock().try_lock().is_err());
         assert!(!mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
         assert_eq!(store.read().unwrap().unwrap().notified_at, None);
         drop(guard);
 
+        assert!(crate::update_install::install_fs_lock().try_lock().is_ok());
         assert!(mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
         assert!(store.read().unwrap().unwrap().notified_at.is_some());
     }
