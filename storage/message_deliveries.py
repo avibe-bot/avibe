@@ -4242,6 +4242,11 @@ def retire_not_written(
         or policy_for(str(delivery["state"])).run_cancel != "retire"
     ):
         return False
+    event: dict[str, Any] = {"kind": "retire", "reason": reason}
+    if stopped_by and reason == "agent_run_canceled_before_native_write":
+        if conn.scalar(text("SELECT 1 FROM agent_runs WHERE delivery_id=:id AND +source_kind='agent' "
+                            "AND 'session:'||source_actor=:actor"), {"id": delivery_id, "actor": stopped_by}):
+            event["sender_withdrew"] = True
     updated = cas_delivery(
         conn,
         delivery_id,
@@ -4262,9 +4267,7 @@ def retire_not_written(
             "current_attempt_opened_at": None,
             **({"snapshot_json": None, "dispatch_text": None} if withdrawn else {}),
         },
-        history_event={"kind": "retire", "reason": reason, **(
-            {"sender_withdrew": True} if reason == "agent_run_canceled_before_native_write" else {}
-        )},
+        history_event=event,
         inline_return=inline_return,
         stopped_by=stopped_by,
     )

@@ -90,17 +90,22 @@ def _fail_turn(conn):
 
 
 def test_retiring_one_replayed_member_keeps_only_its_sibling_with_the_response(engine):
+    from storage.models import agent_runs
     from tests.test_agent_transcript import _assistant, _user
 
     sid = 'ses_authority'
     with engine.begin() as conn:
         _batch(conn, ['left request', 'right request'], [[], []])
+        conn.execute(agent_runs.insert().values(
+            id='left-run', run_type='agent_run', status='running', session_id=sid, delivery_id='left',
+            source_kind='agent', source_actor='sesA', created_at='2026-12-25', updated_at='2026-12-25', metadata_json='{}',
+        ))
     transcript = SQLiteTranscriptStore(engine)
     asyncio.run(transcript.consume_input(sid, 'left', _user('left request\n\n---\n\nright request')))
     asyncio.run(transcript.append_response(sid, _assistant('noted'), final=False, turn_id='turn'))
     with engine.begin() as conn:
         _fail_turn(conn)
-        assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
+        assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry', stopped_by='session:sesA')
     [request] = [r.message for r in asyncio.run(transcript.load_for_run(sid)).entries if r.kind == 'input']
     [sibling, note] = request.content
     assert sibling.text.endswith('right request') and 'left request' not in sibling.text

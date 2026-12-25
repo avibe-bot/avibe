@@ -86,13 +86,12 @@ class CarryProjection:
                     row = replace(row, payload={k: v for k, v in row.payload.items() if k != "request"})
             if row.kind == "input" and row.row_id in self.occurrences:
                 if row.row_id not in self.replacements:
-                    message = self._survivor(row)
-                    if row.row_id in self.withdrawn:
-                        note = TextBlock('[A message was here. Its sender withdrew it after the work below had begun.]')
-                        blocks = message.content if message is not None and message is not row.message else ()
-                        message = UserMessage((*blocks, note))
-                    self.replacements[row.row_id] = message
+                    self.replacements[row.row_id] = self._survivor(row)
                 message = self.replacements[row.row_id]
+                if row.row_id in self.withdrawn:
+                    note = TextBlock('[A message was here. Its sender withdrew it after the work below had begun.]')
+                    blocks = message.content if message is not None and message is not row.message else ()
+                    message = UserMessage((*blocks, note))
                 if message is None:
                     continue
                 row = replace(row, message=message)
@@ -144,10 +143,9 @@ class CarryProjection:
 _CARRY_SQL = """
     SELECT d.id, d.message_id, m.context_seq, json_extract(e.value,'$.at') AS created,
         CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN (
-            WITH RECURSIVE copies(id,state) AS (
-                SELECT c.id,c.state UNION ALL
-                SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n
-                ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
+            WITH RECURSIVE copies(id,state) AS (SELECT c.id,c.state UNION ALL
+                SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n ON n.id=p.id||'~carry'
+                WHERE p.state='accepted' AND +n.session_id=:member
             ) SELECT coalesce(json_extract(r.delivery_history_json,'$.events[#-1].sender_withdrew'),0)
               FROM copies CROSS JOIN message_deliveries AS r ON r.id=copies.id WHERE copies.state='retired'
         ) END AS withdrawal

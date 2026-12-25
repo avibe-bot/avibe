@@ -68,33 +68,43 @@ def test_real_replay_keeps_only_requests_before_the_call(callers):
     assert len(plans) == 1 and any('SEARCH messages USING INDEX ix_messages_turn_id' in s for s in plans[0]), plans
 
 
-@pytest.mark.parametrize('sender', [True, False])
-def test_retirement_masks_the_request_but_not_in_a_preexisting_fork(callers, sender):
+@pytest.mark.parametrize('actor', ['session:sesA', 'session:sesC', 'person', None, 'invalid'])
+def test_retirement_masks_the_request_but_not_in_a_preexisting_fork(callers, actor):
     h = callers
     transcript = asked(h)
     mid = letter(h, transcript, 'sesA')
     response = asyncio.run(transcript.append_response(SID, _assistant('noted'), final=False, turn_id='asked'))
     fail(h, 'asked', 'invalid_request')
+    original = asyncio.run(transcript.load_for_run(SID)).entries[1].message
     with h.engine.begin() as conn:
         bound = response.context_seq
         mask = carry_projection.fork_mask(conn, SID, bound)
         assert mask == []
         _session(conn, 'branch', None, {'fork_source_session_id': SID, 'fork_source_context_seq': bound,
                                        'fork_source_carry_mask': mask})
-        if sender:
-            assert store.retire_for_run_cancellation(conn, SID, mid + '~carry')
+        if actor != 'invalid':
+            assert store.retire_for_run_cancellation(conn, SID, mid + '~carry', stopped_by=actor)
         else:
             assert store.retire_not_written(conn, SID, mid + '~carry', reason='invalid_input_before_fifo_claim')
         assert carry_projection.fork_mask(conn, SID, bound) == [mid]
     entries = asyncio.run(transcript.load_for_run(SID)).entries
-    if sender:
+    if actor == 'session:sesA':
         assert [r.row_id for r in entries] == ['question', mid, response.row_id]
         assert entries[1].message == _user('[A message was here. Its sender withdrew it after the work below had begun.]')
     else:
         assert [r.row_id for r in entries] == ['question', response.row_id]
-    assert [r.row_id for r in asyncio.run(transcript.load_for_preview('branch')).entries] == [
-        'question', mid, response.row_id,
-    ]
+    fork = asyncio.run(transcript.load_for_preview('branch')).entries
+    assert [r.row_id for r in fork] == ['question', mid, response.row_id]
+    assert fork[1].message == original
+
+
+def test_sender_withdrawal_without_a_later_response_leaves_no_note(callers):
+    transcript = asked(callers)
+    mid = letter(callers, transcript, 'sesA')
+    fail(callers, 'asked', 'invalid_request')
+    with callers.engine.begin() as conn:
+        assert store.retire_for_run_cancellation(conn, SID, mid + '~carry', stopped_by='session:sesA')
+    assert [r.row_id for r in asyncio.run(transcript.load_for_run(SID)).entries] == ['question']
 
 
 @pytest.mark.parametrize('released', [False, True])
