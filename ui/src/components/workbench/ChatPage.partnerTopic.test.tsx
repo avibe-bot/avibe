@@ -428,7 +428,7 @@ describe('a topic with a partner', () => {
     await screen.findByText('I looked.');
     openMenu();
     fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.reset' }));
-    expect(await screen.findByText('bots.conversation.resetConfirmBody')).toBeTruthy();
+    expect(await screen.findByText('bots.conversation.resetConfirmBodyTopics')).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.resetConfirmAction' })); });
     expect(mocks.apiFetch.mock.calls.some(([url]) => url === `/api/sessions/${TOPIC}/reset`)).toBe(true);
     await waitFor(() => expect(document.querySelector('[data-conversation-reset]')).toBeTruthy());
@@ -443,6 +443,10 @@ describe('a topic with a partner', () => {
     const line = document.querySelector('[data-context-returned]')!;
     expect(line.textContent).toBe('bots.conversation.returnedDivider');
     expect(line.getAttribute('role')).toBe('separator');
+    // It goes when a later return makes it untrue.
+    act(() => mocks.events!.onMessageUpdated({ id: 'r1', session_id: TOPIC, removed: true } as never));
+    expect(document.querySelector('[data-context-returned]')).toBeNull();
+    expect(screen.getByText('I looked.')).toBeTruthy();
   });
 
   it('follows the Turn, the queue and the model of the partner, told under the id of its Session', async () => {

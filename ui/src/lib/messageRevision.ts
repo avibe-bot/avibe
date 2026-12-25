@@ -128,6 +128,8 @@ export function applyMessageUpdateById(
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
   if (index < 0) return current;
+  // A line about the partner that is no longer true.
+  if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
   if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
   next[index] = incoming;

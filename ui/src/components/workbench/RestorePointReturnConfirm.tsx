@@ -27,6 +27,8 @@ export interface RestorePointReturnConfirmProps {
   open: boolean;
   variant: 'desktop' | 'phone';
   sessionId: string;
+  /** Who goes back: the partner, or the Session's title. */
+  name: string;
   point: RestorePointEntry | null;
   onOpenChange: (open: boolean) => void;
   onReturned: (result: RestorePointReturnResult, targetLabel: string) => void;
@@ -42,6 +44,7 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
   open,
   variant,
   sessionId,
+  name,
   point,
   onOpenChange,
   onReturned,
@@ -155,9 +158,12 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
           <div className="flex flex-col gap-2 text-sm leading-relaxed text-foreground">
             <p>
               {preview.messages_removed > 0
-                ? t('chat.restorePoints.confirmBodyLost', { count: preview.messages_removed })
+                ? t(`chat.restorePoints.${preview.topics_forgotten === null ? 'confirmBodyLost' : 'confirmBodyLostMain'}`, {
+                    count: preview.messages_removed,
+                  })
                 : t('chat.restorePoints.confirmBodyNoLost')}
             </p>
+            {Boolean(preview.topics_forgotten) && <p>{t('chat.restorePoints.confirmTopics', { name })}</p>}
             <p className="text-xs text-muted">
               {t('chat.restorePoints.confirmScopeNote')}
             </p>
@@ -200,7 +206,9 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
                   )}
                 >
                   {isUnticked && <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />}
-                  <span>{t('chat.restorePoints.confirmAutoSaveConsequence')}</span>
+                  <span>
+                    {t(`chat.restorePoints.${preview.topics_forgotten ? 'confirmAutoSaveConsequenceTopics' : 'confirmAutoSaveConsequence'}`, { name })}
+                  </span>
                 </span>
               </span>
             </button>

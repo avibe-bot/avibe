@@ -12,8 +12,9 @@ from core.agent_session_context import session_model_settings
 from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view
 from core.agent_core.tools.paths import run_to_end
-from storage import restore_points as store
+from storage import restore_points as store, rooms, topic_list_setting
 from storage.agent_session_rows import session_route_settings, session_speed
+from storage.context_return import topics_said_in
 from storage.context_versions import PointError, capture, decode, display_ids
 from storage.models import agents
 
@@ -87,13 +88,16 @@ def _read(conn, sid, point_id, busy):
     body = conn.exec_driver_sql("SELECT body FROM context_versions WHERE id=?", (version_id,)).scalar_one()
     document, entries = decode(version_id, body)
     tokens = messages_tokens(context_view(entries).messages)
-    disappearing = set(display_ids(conn, sid)).difference(document["display"])
+    # What was said in a topic stays there. The page says beside the count that the partner forgets it.
+    disappearing = {mid for mid in display_ids(conn, sid) if not mid.startswith(rooms.TOPIC_INPUT)}.difference(document["display"])
+    topics = topic_list_setting.enabled(conn) and rooms.topics_of(conn, sid)
     try:
         estimate = _estimate(conn, sid, tokens)
     except Exception:
         logger.warning("Restore point price unavailable")
         estimate = None
-    return {**result, "messages_removed": len(disappearing), "tokens": tokens, "cost_usd": estimate}
+    return {**result, "messages_removed": len(disappearing),
+            "topics_forgotten": len(topics_said_in(conn, sid, target["created_at"])) if topics else None, "tokens": tokens, "cost_usd": estimate}
 
 
 def _operate(engine, sid, action, point_id, label, busy):
@@ -173,8 +177,8 @@ async def _return_to_point(manager, sid, point_id, *, save_present, language="en
 
     result = await _fenced(
         manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present, notice=notice), returning=True)
-    for line in result.pop("topic_lines"):
-        bus.publish("message.new", line)
+    for event in result.pop("topic_events"):
+        bus.publish(*event)
     return result
 
 

@@ -14,7 +14,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
+import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
@@ -619,7 +619,7 @@ export const ChatPage: React.FC = () => {
   const topicListEnabled = useTopicListEnabled();
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
   const askedPartner = topicListEnabled && canManageBots
-    ? (partnerTopic ? topicPartner : mainChat ? botForSession(sessionId)?.handle ?? null : null)
+    ? (topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined)?.handle ?? null
     : null;
   const askedProjectId = partnerTopic ? session?.project_id ?? null : null;
   const askInNewSession = useCallback(
@@ -5160,13 +5160,8 @@ export const ChatPage: React.FC = () => {
   };
   const activeRestoreReturnToast =
     restoreReturnToast && restoreReturnToast.sessionId === session.id ? restoreReturnToast.message : null;
-  const restorePointsTitle = resolveSessionDisplayTitle({
-    sessionId: session.id,
-    title: session.title,
-    botForSession: (id) => (mainChat ? botForSession(id) : undefined),
-    botDisplayName,
-    fallback: t('chat.untitled'),
-  });
+  // The points are the partner's, also seen from a topic.
+  const restorePointsTitle = conversationBotName || session.title?.trim() || t('chat.untitled');
 
   return (
     // Fill the viewport so the transcript is the only scrolling region and
@@ -5471,6 +5466,7 @@ export const ChatPage: React.FC = () => {
           open={resetDialogOpen}
           onOpenChange={handleResetDialogOpenChange}
           botName={conversationBotName}
+          topics={topicListEnabled}
           busy={resetBusy}
           confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
           error={activeResetError}
