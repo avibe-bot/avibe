@@ -6606,6 +6606,7 @@ class SessionTurnManager:
             canceled = await self._cancel_prewrite_durable_turn(
                 request.session_id,
                 interrupt_target_id,
+                person_stop=bool(delivery_store.person_stop_origin(claimed_control)),
             )
             if delivery_id is not None:
                 return self._committed_delivery_result(
@@ -6648,6 +6649,8 @@ class SessionTurnManager:
         self,
         session_id: str,
         logical_turn_id: str | None,
+        *,
+        person_stop: bool,
     ) -> dict[str, Any]:
         """Cancel a live Turn that has definitive evidence of no native write."""
 
@@ -6663,7 +6666,7 @@ class SessionTurnManager:
 
         self._close_turn_computer_use_admission(projected)
         projected.cancel_settled_by = SETTLED_BY_STOPPED
-        mark_prewrite_user_stop(projected.context)
+        mark_prewrite_user_stop(projected.context, person=person_stop)
         projected.task.cancel()
         await asyncio.gather(projected.task, return_exceptions=True)
 

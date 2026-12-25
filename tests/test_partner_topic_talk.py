@@ -467,6 +467,7 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
 
 
 def test_person_stop_retires_unwritten_topic_privately(talk):
+    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
     from vibe.i18n import t
 
