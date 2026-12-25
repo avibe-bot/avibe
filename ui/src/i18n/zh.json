@@ -11196,7 +11196,7 @@
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {
-            "proven": "地址经过验证",
+            "proven": "确实是 {{domain}} 发出的",
             "unproven": "证明不了是 {{domain}} 发的",
             "posing": "用了{{name}}的地址，但没通过验证",
             "unchecked": "用了{{name}}的地址，但这次没法验证",

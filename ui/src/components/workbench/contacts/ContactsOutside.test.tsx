@@ -128,7 +128,7 @@ describe('ordinary mail in 通讯录', () => {
     };
     const atlas = await row('no-reply@atlas.example');
     expect(atlas.getByText('Atlas')).toBeTruthy();
-    expect(atlas.getByText('地址经过验证')).toBeTruthy();
+    expect(atlas.getByText('确实是 atlas.example 发出的')).toBeTruthy();
     expect((await row('x@odd.example')).getByText('证明不了是 odd.example 发的')).toBeTruthy();
     const posing = await row('li@acme.example');
     expect(posing.getByText('用了李工的地址，但没通过验证').className).toContain('text-gold-ink');

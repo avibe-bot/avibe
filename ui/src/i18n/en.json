@@ -11196,7 +11196,7 @@
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {
-            "proven": "Address verified",
+            "proven": "It does come from {{domain}}",
             "unproven": "Nothing proves that {{domain}} sent it",
             "posing": "Uses the address of {{name}}, but not verified",
             "unchecked": "Uses the address of {{name}}, but it could not be checked",
