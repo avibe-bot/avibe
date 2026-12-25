@@ -104,7 +104,7 @@ const TURN_CARRY_KEYS: Record<string, TranslationKey> = {
   stopped: 'chat.source.turnCarry.stopped',
   failed: 'chat.source.turnCarry.failed',
   failed_user: 'chat.source.turnCarry.failed_user',
-  worked: 'chat.source.turnCarry.worked',
+  refreshed: 'chat.source.turnCarry.refreshed',
 };
 
 // The line over an input a failed or stopped Turn handed to the next one
