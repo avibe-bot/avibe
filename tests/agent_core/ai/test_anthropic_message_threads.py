@@ -72,25 +72,69 @@ async def test_explicit_thread_refusal_uses_the_authorized_plain_wire_once(resul
         assert UNSUPPORTED not in repr(terminals)
 
 
+def test_thread_thinking_rules_match_packaged_engine_revision():
+    from importlib.resources import files
+
+    manifest = files("vibe").joinpath("model_hub_runtime/cliproxyapi_manifest.json")
+    assert json.loads(manifest.read_bytes())["source_sha"] == "50eb879092fdb1c27fe0a5ebb49d1610e32ffb96", (
+        "Compare _engine_adds_drop_block and the table below with isClaudePreservedThinkingModel, "
+        "claudeThinkingTypeAcceptsBlockBinding and applyClaudePreservedThinkingBindingDoc in "
+        "internal/runtime/executor/claude_executor_request.go before updating this SHA."
+    )
+
+
 @pytest.mark.parametrize(
-    "model", ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5-high", "claude-fable-5.2-high"]
+    "model, adaptive, enabled",
+    [
+        ("claude-opus-5-5", True, True),
+        ("claude-opus-5-5[1m]", True, True),
+        ("claude-opus-5-5-20261201", False, False),
+        ("claude-sonnet-5-5-high", True, False),
+        ("claude-haiku-5-5", True, False),
+        ("claude-haiku-5.5", True, False),
+        ("claude-fable-5-1", True, True),
+        ("claude-fable-5.1", True, True),
+        ("claude-fable-5-2", True, True),
+        ("claude-fable-5.2-high", True, True),
+        ("claude-opus-5-6", True, False),
+        ("claude-opus-5-6-20261201", True, False),
+        ("route/CLAUDE-OPUS-5-6[1m]", True, False),
+        ("claude-sonnet-5-6", True, False),
+        ("claude-sonnet-5-6-20261201", True, False),
+        ("claude-sonnet-5-6[1m]", True, False),
+        ("claude-opus-5.6", False, False),
+        ("claude-sonnet-5-60", False, False),
+        ("claude-latest", False, False),
+    ],
 )
-def test_signed_create_carries_engine_thinking_policy_into_delta(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("kind", ["adaptive", "enabled", "disabled"])
+@pytest.mark.parametrize("signed", [True, False])
+def test_signed_create_carries_engine_thinking_policy_into_delta(
+    tmp_path, monkeypatch, model, adaptive, enabled, kind, signed
+):
     import time
     from core.agent_core.ai import message_threads as mt
     from core.agent_core.ai._common import WireRequest
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ep = _request(model_id=model, source_id="test-source").endpoint
+    block = (
+        {"type": "thinking", "thinking": "fixture", "signature": "fixture"}
+        if signed else {"type": "text", "text": "ok"}
+    )
     history = [
-        {"role": "assistant", "content": [{"type": "thinking", "thinking": "fixture", "signature": "fixture"}]},
+        {"role": "assistant", "content": [block]},
         {"role": "user", "content": "previous"},
     ]
-    base = {"model": model, "stream": True, "messages": history, "thinking": {"type": "adaptive"}}
+    base = {"model": model, "stream": True, "messages": history, "thinking": {"type": kind}}
     wire = WireRequest("https://fixture.invalid/messages", {}, base)
     route = mt.route_key(ep, True)
     create = mt.prepare(wire, ep, True, None, route, None)
-    expected = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    pin = signed and {"adaptive": adaptive, "enabled": enabled, "disabled": False}[kind]
+    expected = {"type": kind}
+    if pin:
+        expected["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+    assert create.mode == "create" and create.pinned_drop_block is pin
     assert create.wire.body["thinking"] == expected
     answer = {"role": "assistant", "content": "ok"}
     parent = mt.Parent(
@@ -106,12 +150,10 @@ def test_signed_create_carries_engine_thinking_policy_into_delta(tmp_path, monke
     )
     follow = replace(wire, body={**base, "messages": [*history, answer, {"role": "user", "content": "next"}]})
     delta = mt.prepare(follow, ep, True, parent, route, None)
-    assert delta.mode == "continue" and delta.pinned_drop_block
+    assert delta.mode == "continue" and delta.pinned_drop_block is pin
     assert delta.wire.body["thinking"] == expected and delta.wire.body["messages"] == follow.body["messages"][-1:]
     assert mt.prepare(follow, ep, True, None, route, "ordinary_replay").wire.body is follow.body
-    assert (
-        mt.prepare(wire, ep, False, None, route, None).wire.body["thinking"] == base["thinking"] == {"type": "adaptive"}
-    )
+    assert mt.prepare(wire, ep, False, None, route, None).wire.body["thinking"] == base["thinking"] == {"type": kind}
 
 
 def test_parent_budget_uses_tokens_for_tools_system_and_appended_tool_result(monkeypatch, tmp_path):
