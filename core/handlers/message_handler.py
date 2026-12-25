@@ -1727,8 +1727,12 @@ class MessageHandler(BaseHandler):
         """Resolve stable sender facts without rendering execution context."""
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
+            from storage.message_deliveries import TOPIC_INPUT
+
             spec = context.platform_specific or {}
+            topic = str(spec.get('delivery_id') or '').startswith(TOPIC_INPUT)
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
+                                      voice=topic and is_voice_input(spec.get('message_metadata')),
                                       room_ref=getattr(context, 'room_ref', None))
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")

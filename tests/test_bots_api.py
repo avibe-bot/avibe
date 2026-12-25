@@ -283,7 +283,7 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     assert (tmp_path / "bots" / "cso" / "avatar.png").read_bytes() == served.content
 
     assert client.delete("/api/bots/main", headers=csrf_headers(client)).status_code == 409
-    counts = dict(tasks=0, watches=0, stopped_commands=0, groups=0, direct=0)
+    counts = dict(tasks=0, watches=0, stopped_commands=0, groups=0, direct=0, topics=0)
     assert client.get("/api/bots/cso/remove-preview").get_json() == {"ok": True, "counts": counts}
     removed = client.delete("/api/bots/cso", headers=csrf_headers(client))
     assert removed.get_json() == {"ok": True, "removed": "cso", "agent_name": "cso", "session_id": "ses_cso",

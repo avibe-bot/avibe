@@ -792,6 +792,22 @@ describe('NewTopicPage', () => {
       expect(mocks.createSessionForProject.mock.calls).toEqual([[null, { partner: 'product' }]]);
     });
 
+    it('sends a file to the partner, into the topic it begins, also without words', async () => {
+      const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+      mocks.composerAttachments = [{ localId: 'att_1', name: 'notes.txt', mime: 'text/plain', size: 5, status: 'ready', file } as ComposerAttachment];
+      renderNewTopic(['/projects', '/topics/new?with=product']);
+      fireEvent.click(await screen.findByTestId('send-btn'));
+
+      await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
+      const [{ value: created }] = mocks.createSessionForProject.mock.settledResults as { value: WorkbenchSession }[];
+      const [{ value: uploaded }] = mocks.uploadWorkbenchAttachment.mock.settledResults;
+      expect(mocks.createSessionForProject.mock.calls).toEqual([[null, { partner: 'product' }]]);
+      expect(mocks.uploadWorkbenchAttachment.mock.calls).toEqual([[created.id, file, 'att_1']]);
+      const [url, init] = mocks.apiFetch.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe(`/api/sessions/${created.id}/messages`);
+      expect(JSON.parse(init.body as string).content.attachments).toEqual([uploaded]);
+    });
+
     it('lets him write and send before the Agents are read: the partner needs none', async () => {
       stableApi.listVibeAgents.mockImplementationOnce(() => new Promise(() => {}));
       renderNewTopic(['/projects', '/topics/new?with=cso']);

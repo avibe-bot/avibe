@@ -2578,6 +2578,16 @@ def terminalize_turn(
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
     facts = evidence.pop("quota_cut", None)
+    if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
+        from storage.agent_session_rows import is_bot_session_id
+
+        # A topic can also join a direct Bot Turn by steer. Never retain a
+        # second copy of an ordinary answer, or rely on dispatcher routing.
+        if not is_bot_session_id(turn['session_id']) or not any(
+            row['id'].startswith(TOPIC_INPUT) for row in deliveries_for_turn(conn, turn_id)
+        ):
+            del evidence['topic_media_text']
+            evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
         outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
@@ -3976,7 +3986,7 @@ def recoverable_terminal_turn_agent_run_owners(
             CROSS JOIN message_deliveries d ON d.id = candidate_deliveries.delivery_id
             WHERE +d.state = 'accepted'
         )
-        SELECT t.id AS turn_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
+        SELECT t.id AS turn_id, t.initial_delivery_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
                t.terminal_evidence_json, t.terminal_at, agent_runs.id AS run_id
         FROM recoverable_turns
         CROSS JOIN session_turns t ON t.id = recoverable_turns.turn_id
@@ -3996,6 +4006,8 @@ def recoverable_terminal_turn_agent_run_owners(
             (
                 {
                     "id": turn_id,
+                    # Settlement keeps a private topic answer out of the Run by its start.
+                    "initial_delivery_id": row["initial_delivery_id"],
                     "terminal_outcome": row["terminal_outcome"],
                     "settled_by": row["settled_by"],
                     "terminal_evidence_kind": row["terminal_evidence_kind"],
