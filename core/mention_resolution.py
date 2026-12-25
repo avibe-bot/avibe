@@ -1001,6 +1001,9 @@ def enrich_message_rows_in_conn(
                 if kind == "session" and ref.get("session_id"):
                     sid = str(ref["session_id"]).strip()
                     session = resolved.sessions.get(sid)
+                    changed = True
+                    if session is None and is_partner_topic(sid):
+                        continue  # Not even its id: the topic is private to its owner.
                     if session is not None:
                         updated = {**ref, "title": session.title, "openable": True}
                     else:

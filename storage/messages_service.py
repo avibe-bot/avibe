@@ -1109,7 +1109,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    return True
+    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") != TOPIC_OPENED_EVENT
 
 
 @context_visibility.masked

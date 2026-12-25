@@ -2,28 +2,22 @@
 
 import asyncio
 from dataclasses import replace
-import json
-import sys
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from sqlalchemy import event, select
 
-from core import internal_server
 from core.bots import BotService
 from core.handlers.topics import topic_request
-from core.inbox_events import bus
 from core.topics import TopicStore
 from storage import message_deliveries as deliveries, migrations
 from storage.db import create_sqlite_engine
 from storage.models import agents, scope_settings, topic_messages
-from tests.test_avibe_rooms import OWNER, SID, reply
-from tests.test_cli_mutation_control_requests import _transport
+from tests.test_avibe_rooms import OWNER, SID
 from tests.test_im_bot_delivery import accept_start, app, store  # noqa: F401
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_topics import rooms, switch  # noqa: F401
-from vibe import api, cli, internal_client, ui_server
+from vibe import api, internal_client, ui_server
 from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
 from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
 

@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 import uuid
 
-from vibe.cli_send import _error, _local_dt, _read_words, _safe, refusal_text
+from vibe.cli_send import _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, refusal_text
 
 _HELP = {
     "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
@@ -69,6 +69,9 @@ _REFUSED = {
     "deadline_expired": "the service was too busy to take it in time.",
     "unsupported_operation": "the running Avibe service does not know this command yet. It will after its next restart; do not restart it for this.",
 }
+#: What is so whether or not an earlier request got through. Any other refusal may only be the second one's.
+_SURE = (_REFUSED.keys() | _CONTENT_REFUSAL_CODES | {"room_file_refused"}) - {
+    "service_unavailable", "deadline_expired", "unsupported_operation"}
 _UNKNOWN_YET = frozenset({"unsupported_operation", "invalid_control_request", "owner_only"})
 
 
@@ -262,7 +265,7 @@ def cmd_topic(args: Any) -> int:
         if response["execution"] != "execution_unknown":
             break
         response, asked = None, True
-    if response is None:
+    if response is None or (asked and response["exit_code"] and response["payload"].get("code") not in _SURE):
         if verb not in _NOT:
             return _error("No answer from the Avibe service. Try again.")
         return _error(f"Not certain: no clear answer came from the service. `vibe topic{'' if verb == 'new' else ' --all'}` shows how it stands.")

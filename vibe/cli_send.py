@@ -609,7 +609,7 @@ _UNCHANGED = {
     "empty": "the new text has no words to show.",
     "too_long": "the new text has {count} characters; the limit is {limit}.",
     "not_utf8": "the text is not UTF-8.",
-    "invalid_request": "say which message, for example product/50434.",
+    "invalid_request": "say which message, as in product/50434.",
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
@@ -634,9 +634,10 @@ def _change(args: argparse.Namespace) -> int:
     ref = args.address.strip()
     name, _, number = ref.partition("/")
     if args.extra or args.no_reply or args.when != "now" or (args.withdraw and args.text_file):
-        return _error(f"{refused}: give the message alone, for example {name}/50434.")
-    if not number:
-        return _error(f"{refused}: say which message, for example {name}/50434.")
+        return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
+    if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
+        example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
+        return _error(f"{refused}: say which message, as in {_safe(example)}.")
     if not _is_own_room(name):
         if args.withdraw:
             from vibe.cli_box import cmd_box, parse_withdraw_target

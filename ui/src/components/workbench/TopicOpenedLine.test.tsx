@@ -16,11 +16,11 @@ import { MessageRow } from './ChatMessageRow';
 
 afterEach(cleanup);
 
-const line = (reference: Record<string, unknown>): WorkbenchMessage => ({
+const line = (title?: string): WorkbenchMessage => ({
   id: 'bot-profile:msg_1', scope_id: null, session_id: 'ses_guancha', platform: 'avibe', author: 'system', type: 'notify',
   source: null, author_id: null, author_name: null, native_message_id: null, parent_native_message_id: null,
-  text: '开了新话题', content: { references: [{ kind: 'session', session_id: 'topk7m2x9qf4c', ...reference }] },
-  metadata: { event: 'topic_opened', topic_id: 'topk7m2x9qf4c' },
+  text: '开了新话题', content: { references: title ? [{ kind: 'session', session_id: 'topk7m2x9qf4c', title, openable: true }] : [] },
+  metadata: { event: 'topic_opened' },
   created_at: '2026-12-26T00:55:00Z', updated_at: '2026-12-26T00:55:00Z', delivered_at: null, read_at: null,
 } as unknown as WorkbenchMessage);
 
@@ -39,14 +39,14 @@ function show(message: WorkbenchMessage, lng: string) {
 }
 
 it.each([['zh', '开了新话题「画画 <b>」'], ['en', 'Opened a new topic: 画画 <b>']])('leads into the topic by its title (%s)', (lng, text) => {
-  const row = show(line({ title: '画画 <b>', openable: true }), lng);
+  const row = show(line('画画 <b>'), lng);
   expect(row?.textContent).toContain(text);
   expect(screen.getByRole('link', { name: '画画 <b>' }).getAttribute('href')).toBe('/chat/topk7m2x9qf4c');
   expect(row?.querySelector('svg')).toBeNull();
 });
 
 it('names nothing to somebody who may not read the topic, and stands alone among notices', () => {
-  const message = line({ openable: false });
+  const message = line(); // The server gives him no reference.
   expect(show(message, 'zh')?.textContent).toMatch(/^开了新话题\d/);
   expect(screen.queryByRole('link')).toBeNull();
   expect(isFoldableNoticeRow(message)).toBe(false);

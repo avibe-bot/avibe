@@ -7,7 +7,7 @@ from sqlalchemy.engine import Engine
 from core.im_reply import Refused
 from core.topics import TopicStore, publish_topic_message
 from storage.rooms_setting import topics_enabled
-from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
+from vibe.authorization import require_room_owner
 
 
 def _unavailable(engine: Engine) -> str | None:

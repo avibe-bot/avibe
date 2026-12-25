@@ -153,7 +153,6 @@ async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, manage
     from core.agent_core.messages import ToolCallBlock
     from core.agent_core.tools.read import ReadTool
     from modules.agents.base import AgentRequest
-    from storage import message_deliveries as store
     from tests.agent_core.fakes import assistant
     from tests.test_partner_topic_talk import _as_agent
 

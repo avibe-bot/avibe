@@ -640,7 +640,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     ("im_not_editable", "this Turn has input from a chat app, and what you said in the main chat may stand there too.", True),
     ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", False),
     ("invalid_text", "the new text has 30001 characters; the limit is 30000.", False),
-    ("invalid_request", "say which message, for example product/50434.", False),
+    ("invalid_request", "say which message, as in product/50434.", False),
     ("service_unavailable", "the Avibe service did not accept the request.", False),
     ("a_later_code", "a_later_code", False),
 ])
@@ -665,11 +665,12 @@ def test_a_change_that_got_no_answer_may_be_asked_again(invoke):
 
 
 @pytest.mark.parametrize("argv, stdin, answer", [
-    (("--edit", "product"), "x", "Not changed: say which message, for example product/50434."),
+    (("--edit", "product"), "x", "Not changed: say which message, as in product/50434."),
     (("--edit", "topk7m2x9qf4c/7"), " ", "Not changed: there is no text. Give it on standard input or with --text-file."),
     (("--edit", "sesr3l8q5w2n7/7"), "x", "Not changed: a message to a Bot or a Session cannot be changed. "
                                          "While it is unread, vibe send --withdraw sesr3l8q5w2n7/7 takes it back."),
-    (("--withdraw", "topk7m2x9qf4c/7", "--no-reply"), "", "Not withdrawn: give the message alone, for example topk7m2x9qf4c/50434."),
+    (("--withdraw", "topk7m2x9qf4c/7", "--no-reply"), "", "Not withdrawn: give the message alone, as ADDRESS/NUMBER."),
+    (("--withdraw", "50415"), "", "Not withdrawn: say which message, as in ADDRESS/50415."),
     (("--withdraw", "sesr3l8q5w2n7/x"), "", "Not withdrawn: invalid message number: 'sesr3l8q5w2n7/x'."),
 ])
 def test_a_change_refused_before_anybody_is_asked(invoke, argv, stdin, answer):

@@ -15,7 +15,6 @@ import pytest
 from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_input import (
     VOICE_INPUT_LINE,
-    VOICE_INPUT_LINE,
     SPEAKING_TRANSITION_LINE,
     AgentInputMetadata,
     RoomInputEntry,

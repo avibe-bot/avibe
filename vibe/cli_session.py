@@ -862,11 +862,17 @@ def _session_update(args, invocation: _ServiceInvocation):
             caller_env=invocation.caller_env,
         )
         if is_partner_topic(session_id):
-            verb = "move" if "scope_id" in updates else "archive" if "visibility" in updates else "title"
-            rest = {"move": " --project NAME", "title": f" {cli.shlex.quote(updates.get('title') or 'short title')}"}.get(verb, "")
+            now = []
+            if "title" in updates:
+                now.append(f"title {session_id} {cli.shlex.quote(updates['title'].strip() or 'short title')}")
+            if "scope_id" in updates:
+                now.append(f"move {session_id} {'--project NAME' if updates['scope_id'] else '--no-project'}")
+            if "visibility" in updates:
+                now.append(f"{'restore' if updates['visibility'] == 'foreground' else 'archive'} {session_id}")
             raise cli.TaskCliError(
-                f"{session_id} is a topic, not a Session", code="use_vibe_topic",
-                hint=f"This is now: vibe topic {verb} {session_id}{rest}", help_command="vibe topic --help",
+                f"{session_id} is a topic, not a Session", code="use_vibe_topic", help_command="vibe topic --help",
+                hint="This is now: " + "; ".join(f"vibe topic {command}" for command in now) if now
+                else "It has no model, effort or speed of its own: those of the Bot who answers there count in all its topics.",
             )
         route_menu = None
         route_backend = ""

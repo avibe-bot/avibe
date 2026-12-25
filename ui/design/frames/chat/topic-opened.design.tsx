@@ -14,13 +14,13 @@ const [main] = team;
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 
-const opened = (id: string, minutes: number, reference: Record<string, unknown>) => ({
+const opened = (id: string, minutes: number, title?: string) => ({
   ...botMessage('ses_main', id, 'agent', pick('开了新话题', 'Opened a new topic'), minutes),
   author: 'system' as const,
   source: null,
   type: 'notify',
-  content: { references: [{ kind: 'session' as const, session_id: 'topk7m2x9qf4c', ...reference }] },
-  metadata: { event: 'topic_opened', topic_id: 'topk7m2x9qf4c' },
+  content: { references: title ? [{ kind: 'session' as const, session_id: 'topk7m2x9qf4c', title, openable: true }] : [] },
+  metadata: { event: 'topic_opened' },
 });
 
 const conversation = (...lines: ReturnType<typeof opened>[]) => ({
@@ -44,8 +44,8 @@ export default frames([
     status: 'shipped',
     route: '/chat/ses_main',
     fixtures: conversation(
-      opened('m_opened', 3, { title: pick('画画', 'Drawing'), openable: true }),
-      opened('m_opened_private', 2, { openable: false }),
+      opened('m_opened', 3, pick('画画', 'Drawing')),
+      opened('m_opened_private', 2),
     ),
     render: consolePage(withChatProviders(<Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>)),
   },
@@ -56,10 +56,8 @@ export default frames([
     height: 844,
     status: 'shipped',
     route: '/chat/ses_main',
-    fixtures: conversation(opened('m_opened', 3, {
-      title: pick('给孩子画的十二张节气小卡片，从立春开始', 'Twelve little cards of the seasons for the children, from the first day of spring'),
-      openable: true,
-    })),
+    fixtures: conversation(opened('m_opened', 3,
+      pick('给孩子画的十二张节气小卡片，从立春开始', 'Twelve little cards of the seasons for the children, from the first day of spring'))),
     render: () => <PhoneConversation />,
   },
 ]);

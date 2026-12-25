@@ -5,6 +5,7 @@ it stands on top of his list, unread, with that partner's first words, and the a
 """
 import asyncio
 import io
+import json
 import re
 import sys
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.caller_context import CallerContext
+from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
 from core.speech_route import ENV, shell_call
 from storage import topic_list_setting
@@ -204,22 +206,67 @@ async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaki
 
 
 @pytest.mark.asyncio
-async def test_the_same_request_opens_one_topic_and_a_later_shell_none(talk, vibe, speaking, monkeypatch):  # noqa: F811
+async def test_a_repeated_request_opens_one_topic_and_a_shell_that_outlives_its_call_none(talk, vibe, monkeypatch):  # noqa: F811
     from vibe import topic_cli
 
-    monkeypatch.setattr(topic_cli.uuid, 'uuid4', lambda: SimpleNamespace(hex='a' * 32))
-    first = await vibe('topic', 'new', '--title', 'T', words='x')
-    assert await vibe('topic', 'new', '--title', 'T', words='x') == first
+    def key(letter):
+        monkeypatch.setattr(topic_cli.uuid, 'uuid4', lambda: SimpleNamespace(hex=letter * 32))
+
+    new = ('topic', 'new', '--title', 'T')
+    tid, _, _, call = await _call(talk)
+    with shell_call({}, tid, call) as env:
+        monkeypatch.setenv(ENV, env[ENV])
+        key('a')
+        first = await vibe(*new, words='x')
+        assert first.startswith('Opened ') and await vibe(*new, words='x') == first
+    # The call is over. What it said is still found by its key; nothing new is said in its name.
+    assert await vibe(*new, words='x') == first
+    key('b')
+    assert (await vibe(*new, words='x')).startswith('Not opened: a command in the background cannot speak')
     assert (await vibe('topic')).count('"T"') == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('then', ['unavailable', 'timeout', 'unknown'])
+async def test_a_stopped_turn_opens_nothing(talk, vibe, speaking):  # noqa: F811
+    engine, _, _ = talk
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET control_mode='stop_only', control_state='waiting_terminal'")
+    assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: this Turn was stopped.'
+    assert '"T"' not in await vibe('topic')
+
+
+@pytest.mark.asyncio
+async def test_the_quiet_line_tells_nobody_else_which_topic_it_is(talk, vibe, speaking, published):  # noqa: F811
+    from storage import messages_service
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    engine, _, _ = talk
+    topic = re.search(r'top\w{10}', await vibe('topic', 'new', '--title', '画画', words='x'))[0]
+    live = next(data for name, data in published if name == 'message.new' and data['type'] == 'notify')
+
+    def seen(context):
+        with engine.connect() as conn:
+            saved = messages_service.list_session_messages(conn, session_id='ses_main', authorization_context=context)
+        return [json.dumps(saved), ui_server._workbench_payload_for_delivery(
+            context, 'message.new', json.dumps({'type': 'message.new', 'data': live}))]
+
+    viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v', instance_access_source='invitation')
+    assert all('topic_opened' in text and topic not in text for text in seen(viewer))
+    assert all(topic in text for text in seen(instance_owner_context()))
+    with engine.connect() as conn:  # The page leaves the line out of find, so the server counts no hit there.
+        assert not messages_service.find_in_session(
+            conn, session_id='ses_main', query='Opened', authorization_context=instance_owner_context())['matches']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('then', ['unavailable', 'timeout', 'unknown', 'busy'])
 async def test_an_opening_without_an_answer_is_never_called_refused(vibe, monkeypatch, then):
     """The first request may have opened it before the service went away. Saying no would bring a second topic."""
     lost = internal_client.InternalServerTimeout()
     answers = [lost, {'unavailable': internal_client.InternalServerUnavailable(), 'timeout': lost,
-                      'unknown': {'execution': 'execution_unknown', 'exit_code': 1, 'payload': {'ok': False}}}[then]]
+                      'unknown': {'execution': 'execution_unknown', 'exit_code': 1, 'payload': {'ok': False}},
+                      'busy': failure('deadline_expired', 'busy')}[then]]
     keys = []
 
     def ask(payload, **_):
@@ -256,5 +303,11 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
         (['outbox', 'withdraw', 'product/50415'], 'Not withdrawn: this is now `vibe send --withdraw product/50415`.'),
     ):
         assert await vibe(*argv, words='x') == answer
-    old = await vibe('session', 'update', '--session-id', speaking, '--title', 'Voice cards', '--if-untitled')
-    assert f"This is now: vibe topic title {speaking} 'Voice cards'" in old
+    for argv, answer in (
+        (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards'"),
+        (['--visible'], f'This is now: vibe topic restore {speaking}'),
+        (['--hidden'], f'This is now: vibe topic archive {speaking}'),
+        (['--scope-id', 'none'], f'This is now: vibe topic move {speaking} --no-project'),
+        (['--model', 'claude-opus-5-6'], 'those of the Bot who answers there count in all its topics.'),
+    ):
+        assert answer in await vibe('session', 'update', '--session-id', speaking, *argv)
