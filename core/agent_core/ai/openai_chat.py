@@ -740,8 +740,13 @@ def tool_reasoning_history(payload: Mapping[str, Any], *, other_account: bool) -
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return None
-    effort = payload.get("reasoning_effort")
-    active = isinstance(effort, str) and effort.strip().lower() not in {"", "none", "off", "disabled", "0", "false"}
+    # Both opted-in vendors think by default. Off/disabled can survive only in the route, not the body.
+    effort = payload.get("reasoning_effort", getattr(payload, "routing_effort", None))
+    thinking = payload.get("thinking")
+    active = not (
+        (isinstance(effort, str) and effort.strip().lower() in {"none", "off", "disabled", "0", "false"})
+        or (isinstance(thinking, Mapping) and thinking.get("type") == "disabled")
+    )
     history = None
     for index, row in enumerate(messages):
         if not isinstance(row, dict) or row.get("role") != "assistant":

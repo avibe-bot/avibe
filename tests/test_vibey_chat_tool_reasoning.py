@@ -14,6 +14,7 @@ from core.agent_core.messages import (
 )
 from core.agent_core.tools.base import ToolSpec
 from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.request import ModelHubRequest
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.vibey.models import selection_from_hop
@@ -26,7 +27,8 @@ from tests.test_model_hub_vibey_consumer import _body, _vibey_service
 @pytest.mark.parametrize("vendor", ["deepseek", "kimi"])
 @pytest.mark.parametrize("old,effort", [
     (Origin("anthropic", "anthropic", "claude"), "high"), (Origin("openai", "openai_responses", "gpt"), "high"),
-    (Origin("gemini", "google", "gemini"), "high"), (None, "high"), (None, None), (None, "none"),
+    (Origin("gemini", "google", "gemini"), "high"), (Origin("anthropic", "anthropic", "claude"), None),
+    (None, "high"), (None, None), (None, "none"),
 ])
 async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, vendor, old, effort):
     target = _source("src_target0001", "Target", vendor=vendor, protocol="openai_chat")
@@ -42,7 +44,7 @@ async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, ven
         attempts.append(request)
         if source_id != target.id:
             return InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error"))
-        if any(m.get("tool_calls") and not m.get("reasoning_content") for m in request["messages"]):
+        if effort != "none" and any(m.get("tool_calls") and not m.get("reasoning_content") for m in request["messages"]):
             return InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, source_id=source_id, status=400,
                                          code="invalid_request_error", message="reasoning_content required"))
         return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=source_id), (_body("openai_chat", True),))
@@ -65,6 +67,8 @@ async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, ven
             AssistantMessage((ThinkingBlock("private tool", signature="reasoning_content"), ToolCallBlock("call_1", "read")),
                              previous, "tool_use", source_identity=identity),
             ToolResultMessage("call_1", "read", (TextBlock("done"),)),
+            AssistantMessage((ToolCallBlock("call_2", "read"),), previous, "tool_use", source_identity=identity),
+            ToolResultMessage("call_2", "read", (TextBlock("more"),)),
         )
         request = ModelRequest(endpoint, "system", messages, (ToolSpec("read", "Read", {"type": "object"}),), 128, effort)
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -73,27 +77,38 @@ async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, ven
         assert isinstance(events[-1], Done), events[-1]
         assert len(attempts) == (1 if old else 2)
         if not old:
-            assert [m["reasoning_content"] for m in attempts[0]["messages"] if m["role"] == "assistant"] == [
-                "private plain", "private tool",
+            assert [m.get("reasoning_content") for m in attempts[0]["messages"] if m["role"] == "assistant"] == [
+                "private plain", "private tool", None,
             ]
         sent = attempts[-1]["messages"]
         assert "private" not in json.dumps(sent)
         assert sent[1]["content"] == checkpoint
         assert sent[2] == {"role": "assistant", "content": "starting", **({} if old else {"reasoning_content": " "})}
-        assert sent[-2]["reasoning_content"] == " "
-        assert sent[-2]["tool_calls"][0]["id"] == sent[-1]["tool_call_id"] == "call_1"
+        assert attempts[-1].get("reasoning_effort") == effort
+        assert sent[-4]["reasoning_content"] == " "
+        assert sent[-4]["tool_calls"][0]["id"] == sent[-3]["tool_call_id"] == "call_1"
+        assert sent[-2]["tool_calls"][0]["id"] == sent[-1]["tool_call_id"] == "call_2"
+        if effort == "none":
+            assert "reasoning_content" not in sent[-2]
+        else:
+            assert sent[-2]["reasoning_content"] == " "
     finally:
         await gateway.close()
 
 
-@pytest.mark.parametrize("effort", [None, "none", "off", "disabled", "0", "false", "high"])
-def test_only_missing_tool_reasoning_is_filled_and_retries_keep_the_original_body(effort):
+@pytest.mark.parametrize("settings,route", [
+    ({}, None), ({"reasoning_effort": "none"}, None), ({"reasoning_effort": "off"}, None),
+    ({"reasoning_effort": "disabled"}, None), ({"reasoning_effort": "0"}, None),
+    ({"reasoning_effort": "false"}, None), ({"reasoning_effort": "high"}, None),
+    ({"thinking": {"type": "disabled"}}, None), ({}, "off"),
+])
+def test_only_missing_tool_reasoning_is_filled_and_retries_keep_the_original_body(settings, route):
     call = {"role": "assistant", "tool_calls": [{"id": "one"}, {"id": "two"}]}
     own = {**call, "reasoning_content": "  own thought  "}
-    payload = {"messages": [call, own], "reasoning_effort": effort}
+    payload = ModelHubRequest({"messages": [call, own], **settings}, protocol="openai_chat", routing_effort=route)
     original = json.dumps(payload)
     result = tool_reasoning_history(payload, other_account=False)
-    if effort == "high":
+    if not route and settings in ({}, {"reasoning_effort": "high"}):
         assert result == [{**call, "reasoning_content": " "}, own]
     else:
         assert result is None
