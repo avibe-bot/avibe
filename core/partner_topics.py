@@ -224,14 +224,14 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     match = [did for did in inputs if did in pending]
     if not native and not match:
         return None
-    lang = pending[match[0]][1] if match else 'en'
+    lang = meta['language'] = pending[match[0]][1] if match else meta.get('language', 'en')
     for did in match:
         del pending[did]
     status = 'running' if pending else 'idle'
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
-        if failed and match and (quota_notice or person_stopped):
+        if failed and (match or native) and (quota_notice or person_stopped):
             from vibe.i18n import t
 
             error = True
@@ -299,6 +299,24 @@ def _heard(conn, did):
         message_deliveries, message_deliveries.c.message_id == messages.c.id).where(message_deliveries.c.id == did))
 
 
+def _worked_on(conn, turn):
+    """Whether the partner began another tool after its last `reply`. What it says at the end is then news he has not
+    read; after a `reply` alone it is a closing remark."""
+    from core.tool_activity import private_topic_reply
+    from storage.payload_blobs import hydrate_tool_result
+
+    m = messages.c
+    # By the Turn's own index. Naming the Session here makes SQLite walk its whole history instead.
+    for mid in conn.scalars(select(m.id).where(
+            literal_column(MESSAGE_TURN_ID_SQL) == turn['id'], m.author == 'agent',
+            m.context_seq.is_not(None)).order_by(m.context_seq.desc())).all():
+        raw = conn.scalar(select(m.content_json).where(m.id == mid))
+        content = json.loads(hydrate_tool_result(conn, raw))['model']['message']['content']
+        if calls := [block for block in content if block['type'] == 'tool_call']:
+            return not all(private_topic_reply(call['name'], call['arguments']) for call in calls)
+    return True
+
+
 def settle(conn, turn, rows):
     rooms = addressed(rows)
     if not rooms:
@@ -328,9 +346,16 @@ def settle(conn, turn, rows):
             _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text,
                                  prepared=json.loads(earlier.media) if earlier.media else None))
             inputs = inputs - heard
-        _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
-                             buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'),
-                             quota_notice=quota_notice, person_stopped=person_stopped), push=not person_stopped)
+        last = dict(failed=failed, silent=silent, buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'),
+                    quota_notice=quota_notice, person_stopped=person_stopped)
+        change = _answer(conn, sid, turn['session_id'], inputs, text, **last)
+        native = f'end:{turn["id"]}'
+        if (not change and not silent and (failed or text.strip()) and len(rooms) == 1
+                and deliveries.topic_only(conn, turn['id']) and _worked_on(conn, turn)
+                and not messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native)):
+            # A first word struck off his question; it must not swallow the result.
+            change = _answer(conn, sid, turn['session_id'], (), text, native=native, **last)
+        _defer(conn, change, push=not person_stopped)
 
 
 def publish(engine, change):
