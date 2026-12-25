@@ -197,6 +197,12 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         "episode_turn_id": (cuts(owner)[0]["episode_turn_id"] if owner else
                             predecessor[0]["episode_turn_id"] if predecessor else turn["id"]),
     }
+    if (predecessor and turn["initial_delivery_id"] == accepted[0]["id"]
+            and all(row["turn_role"] == "initial" for row in accepted)
+            and cut["model_output_possible"] is False and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])
+            and not store.turn_has_unresolved_steer(conn, turn["id"])):
+        # An empty trial is not work. Name the Turn it tried to continue.
+        event["work_turn_id"] = predecessor[-1].get("work_turn_id") or predecessor[-1]["cut_turn_id"]
     # Do not turn a private reply into a cross-Session quote merely because
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
@@ -252,14 +258,22 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
 def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> HarnessFact:
     at = format_harness_time(datetime.fromisoformat(cut["at"].replace("Z", "+00:00")).astimezone())
     source = " ".join(cut["source_label"].splitlines())
-    activity = "written nothing"
-    if cut["reply"] or cut["model_output_possible"] or cut["tool_calls"] or cut["tool_results"]:
-        count = cut["tool_results"]
-        activity = f"written output and completed {count} tool call{'s' if count != 1 else ''}"
-    position = "earlier" if cut.get("intervening_failure") else "last"
+    parts = ["written output"] if cut["reply"] else []
+    done = cut["tool_results"]
+    if done:
+        parts.append(f"completed {done} tool call{'s' if done != 1 else ''}")
+    pending = max(0, cut["tool_calls"] - done)
+    if pending:
+        noun = "more" if done else "tool call" if pending == 1 else "tool calls"
+        unknown = "result is" if pending == 1 else "results are"
+        parts.append(f"started {pending} {noun} whose {unknown} not known")
+    activity = "may have begun to write" if cut["model_output_possible"] else "had written nothing"
+    if parts:
+        activity = "had " + (", ".join(parts[:-1]) + " and " if len(parts) > 1 else "") + parts[-1]
+    position = "earlier" if cut.get("intervening_work") else "last"
     text = (
         f"Your {position} Turn was cut at {at}: the quota of {source} ran out before it finished. "
-        f"Before the cut it had {activity}.\n"
+        f"Before the cut it {activity}. If that work is done by now, end without a visible reply.\n"
         f"The route is available again since {format_harness_time(available.astimezone())}."
     )
     for caller in callers:
@@ -296,19 +310,22 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
         return None
     if cut.get("quota_delivery_id") != owner["id"]:
         return None
-    # A failed Turn changes which Turn we describe, not who is waiting. A
-    # completed or canceled one ends the wait. Never claim alongside live work.
-    # Compare insertion order: later failures must not mask an intervening end.
-    later = conn.scalar(text("""SELECT MAX(later.terminal_outcome IS NOT 'failed') FROM session_turns AS cut
+    # Only a person's Stop supersedes an unused wait. Ordinary accepted work
+    # changes the description, never the owner. Empty trials are not new work.
+    anchor = latest.get("work_turn_id") or turn["id"]
+    later = conn.scalar(text("""SELECT MAX(CASE
+            WHEN later.terminal_outcome IS NULL THEN 2
+            WHEN later.terminal_outcome='canceled' AND later.settled_by='stopped'
+                AND json_extract(later.terminal_evidence_json,'$.ending.cause')='person_stop' THEN 2
+            WHEN later.start_receipt_outcome='accepted' AND later.initial_delivery_id NOT GLOB '~quota_*' THEN 1
+            ELSE 0 END) FROM session_turns AS cut
         CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
-        WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
-        AND later.initial_delivery_id NOT LIKE :topic
-        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL)
-    """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%"})
-    if later:
+        WHERE cut.id=:tid AND cut.session_id=:sid AND later.rowid > cut.rowid AND later.session_id=:sid
+        AND later.initial_delivery_id NOT LIKE :topic AND (:claim OR later.terminal_outcome IS NOT NULL)
+    """), {"tid": anchor, "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%"})
+    if later == 2:
         return None
-    # NULL means no intervening work; zero means only failures. Never persist this hint.
-    return turn, {**cut, "intervening_failure": later == 0}
+    return turn, {**cut, "intervening_work": later == 1}
 
 
 def current_cut(conn: Connection, owner: Row) -> Row | None:
@@ -323,6 +340,12 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
     if not cut:
         store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
         return None
+    if work := cuts(owner)[-1].get("work_turn_id"):
+        turn = store.get_turn(conn, work)
+        ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
+        if (turn and turn["session_id"] == owner["session_id"] and isinstance(ending, dict)
+                and ending.get("cause") == "quota_cut" and ending.get("turn_id") == work):
+            cut = {**ending, "intervening_work": cut["intervening_work"]}
     from storage.quota_callers import callers
 
     value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner))
