@@ -192,7 +192,8 @@ async def submit_wake(engine, trigger, sid, *, admitted=False):
         did = context.platform_specific['delivery_id']
     with engine.connect() as conn:
         row = store.get_delivery(conn, did)
-    assert row['state'] == 'queued'
+    # The partner is idle, so an ordinary wake is already being started; a private one from rc20 only waits.
+    assert row['state'] == 'queued' or (row['state'] == 'claimed' and not admitted)
     return row, controller.session_turns, context
 
 
