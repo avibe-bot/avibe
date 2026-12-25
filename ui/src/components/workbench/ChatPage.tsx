@@ -40,7 +40,7 @@ import { chatOpened, isWindowInUse, onSignOfLife } from '../../lib/signsOfLife';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
-import { isRetryInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
+import { isUnshownInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
 import { RestorePointsPanel } from './RestorePointsPanel';
@@ -4691,7 +4691,7 @@ export const ChatPage: React.FC = () => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
     // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.
     const strip = stripRows.filter(
-      (row) => !isSendingRow(row) && !(isRetryInput(row) && row.requires_explicit_retry !== true),
+      (row) => !isSendingRow(row) && !(isUnshownInput(row) && row.requires_explicit_retry !== true),
     );
     const visible = details.harnessMessages
       ? strip

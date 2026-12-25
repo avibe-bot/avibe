@@ -4,11 +4,10 @@ import { formatLocalClockTime } from '../../lib/relativeTime';
 
 const LINES = {
   turn_stopped: 'chat.endings.stopped',
-  failure_continuation: 'chat.source.turnCarry.goesOn',
 } as const;
 
 /** What became of the Session's work, in its main chat: one quiet centred line with its time, the same
- *  for each (ui/design: chat/endings, chat/goes-on). It offers nothing to do, and it is nobody's message. */
+ *  for each (ui/design: chat/endings). It offers nothing to do, and it is nobody's message. */
 export function QuietLine({ line, at }: { line: string; at?: string | null }) {
   const { t } = useTranslation();
   if (!(line in LINES)) return null;

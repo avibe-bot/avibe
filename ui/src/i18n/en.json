@@ -7379,8 +7379,7 @@
         "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
         "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
         "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
-        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled.",
-        "goesOn": "An earlier run broke off. Finishing what was still open."
+        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled."
       },
       "agentFallback": "agent"
     },

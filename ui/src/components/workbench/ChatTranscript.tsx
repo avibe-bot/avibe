@@ -10,7 +10,7 @@ import { useBots } from '../../context/BotsContext';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isRetryDoneFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
-import { isRetryInput } from '../../lib/chatTrigger';
+import { isUnshownInput } from '../../lib/chatTrigger';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
@@ -958,8 +958,8 @@ export const Transcript = memo(function Transcript({
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     const showDividerHere = !options?.omitUnreadDivider && unreadDividerMessageId === message.id;
     const authorMeta = rowAuthorMetaById.get(message.id);
-    if (isRetryInput(message)) {
-      // The notice's button says "Retried"; the input it admitted draws no row of its own.
+    if (isUnshownInput(message)) {
+      // Input for the Agent alone draws no row of its own, only the steps that hang on it.
       return (
         <>
           {showDividerHere && <UnreadDivider />}
