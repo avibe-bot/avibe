@@ -84,9 +84,11 @@
     "sessionForkUnavailable": "这个话题还没有可复刻的对话记录。",
     "sessionArchive": "归档话题",
     "archiveSession": {
-      "title": "永久归档此话题？",
-      "body": "话题「{{name}}」将被永久归档，且无法恢复。",
-      "noReclaim": "此话题没有关联的定时任务或 Watch。"
+      "permanent": {
+        "title": "永久归档此话题？",
+        "body": "话题「{{name}}」将被永久归档，且无法恢复。",
+        "noReclaim": "此话题没有关联的定时任务或 Watch。"
+      }
     },
     "sessionsLoading": "加载话题中…",
     "sessionsEmpty": "项目里还没有话题。",
@@ -181,8 +183,11 @@
   "chat": {
     "untitled": "未命名话题",
     "archived": {
+      "cannotRestore": "这个对话不能找回。",
+      "notFound": "这个对话已经不在了。",
       "sendBlocked": "该话题已归档，无法发送消息。",
-      "editBlocked": "该话题已归档，无法再修改。"
+      "editBlocked": "该话题已归档，无法再修改。",
+      "editBlockedReversible": "该话题已归档，归档期间无法修改。"
     },
     "selection": {
       "askInNew": "在新话题询问",
@@ -358,6 +363,9 @@
     "topicRouteChangedElsewhere": "这个 Telegram 话题的设置已在别处变更，已重新加载，请再选一次。",
     "placeTopic": "这个 Telegram 话题",
     "showMessageTypesSublineTopic": "Telegram 话题里能看到的过程"
+  },
+  "archived": {
+    "empty": "没有已归档的话题。"
   },
   "waits": {
     "subtitle": "伙伴和话题约好的事：到点叫醒，或等一件事发生。"

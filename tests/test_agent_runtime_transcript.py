@@ -497,9 +497,13 @@ async def test_checkpoint_and_tail_reads_use_bounded_searches_without_temp_sort(
     assert statements
     assert any("context_seq <" in sql for sql, _ in statements)  # predecessor seek as well as latest
     with engine.connect() as conn:
-        plans = [(sql, " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)))
+        plans = [(sql, [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)])
                  for sql, params in statements]
-    for sql, plan in plans:
+    for sql, steps in plans:
+        # Only the recursive queue is in memory. Its child lookup must still seek by primary key.
+        if "copies(id,state)" in sql:
+            steps = [s for s in steps if s not in {"SCAN CONSTANT ROW", "SCAN p", "SCAN copies"}]
+        plan = " ".join(steps)
         assert "SEARCH" in plan, (sql, plan)
         if "json_each(c.delivery_history_json" in sql:
             # The carry/continuation union now also seeks a checkpoint by Turn.

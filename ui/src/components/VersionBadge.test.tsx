@@ -2524,4 +2524,186 @@ describe('Windows pip self-update block contract', () => {
       vi.useRealTimers();
     }
   });
+
+  it('opens the update panel on rollback, keeps the notice across reload until dismissed, and dismisses via native IPC on close or skip', async () => {
+    let nativeRolledBackFrom: string | undefined = '3.2.15-rc.18';
+    let stateListener: ((event: { payload: DesktopUpdateState }) => void) | null = null;
+    const makeState = (phase: DesktopUpdateState['phase'] = 'checking', latest: string | null = null): DesktopUpdateState => ({
+      phase,
+      latest,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
+    });
+    desktopInvoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'desktop_update_state') return makeState('checking');
+      if (command === 'desktop_update_rollback_dismiss') {
+        nativeRolledBackFrom = undefined;
+        return undefined;
+      }
+      if (command === 'plugin:event|listen') return (args as { handler?: number } | undefined)?.handler ?? 1;
+      return undefined;
+    });
+    const first = renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {
+        invoke: desktopInvoke,
+        transformCallback: (cb: (event: { payload: DesktopUpdateState }) => void) => {
+          stateListener = cb;
+          return 1;
+        },
+      },
+      configurable: true,
+    });
+
+    const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    // Background startup check does not stack a second "Checking for updates..." box under the notice.
+    expect(screen.queryByText(i18n.t('update.status.checking'))).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_check');
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+    await vi.waitFor(() => expect(stateListener).not.toBeNull());
+
+    // Background startup check failing offline keeps the exact same single rollback notice line.
+    await act(async () => {
+      stateListener?.({ payload: makeState('error') });
+    });
+    expect(screen.getByText(notice)).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull();
+
+    // Reloading BEFORE closing still shows the notice because nobody acknowledged it yet.
+    first.unmount();
+    const second = renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(nativeRolledBackFrom).toBe('3.2.15-rc.18');
+
+    // Closing the popover invokes desktop_update_rollback_dismiss, stamping notified_at natively.
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }));
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+    expect(nativeRolledBackFrom).toBeUndefined();
+
+    // Remounting AFTER closing never reopens or repeats the notice.
+    second.unmount();
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    await screen.findByTitle('v3.2.15-rc.17');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it('dismisses the rollback notice natively when closing through Skip this version', async () => {
+    let nativeRolledBackFrom: string | undefined = '3.2.15-rc.18';
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'available',
+          latest: '3.2.15-rc.19',
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: '3.2.15-rc.18',
+          interactive: false,
+          ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
+        };
+      }
+      if (command === 'desktop_update_rollback_dismiss') {
+        nativeRolledBackFrom = undefined;
+      }
+      return undefined;
+    });
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+
+    const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('dashboard.skipUpdate') }));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_skip'));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_rollback_dismiss'));
+    expect(nativeRolledBackFrom).toBeUndefined();
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('shows the real check answer below the rollback notice after a manual Check and ignores hidden badges', async () => {
+    let phase: DesktopUpdateState['phase'] = 'current';
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase,
+          latest: null,
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: '3.2.15-rc.18',
+          interactive: false,
+          rolledBackFrom: '3.2.15-rc.18',
+        };
+      }
+      if (command === 'desktop_update_check') {
+        phase = 'error';
+        return undefined;
+      }
+      return undefined;
+    });
+
+    // A responsive-hidden badge (e.g. Settings mobile header at desktop width) must not auto-open or dismiss.
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { value: '3.2.15-rc.17', configurable: true });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { invoke: desktopInvoke, transformCallback: () => 1 },
+      configurable: true,
+    });
+    api.getVersion.mockResolvedValue({
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    const hidden = render(
+      <I18nextProvider i18n={i18n}>
+        <div style={{ display: 'none' }}><VersionBadge /></div>
+      </I18nextProvider>,
+    );
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+    hidden.unmount();
+
+    // Visible badge auto-opens; pressing Check reveals the real check-failed answer below the notice.
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.status.current'))).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_check'));
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    expect(screen.getByText(notice)).toBeTruthy();
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+  });
 });

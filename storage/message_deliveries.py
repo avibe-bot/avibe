@@ -35,7 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
-from storage import message_quotes, revision_replies
+from storage import message_quotes, revision_replies, turn_speech
 from storage.optional_step import StepFailed, optional_step
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
@@ -684,7 +684,7 @@ def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
     # A topic uses a Harness header to address replies, but the owner's word
-    # keeps its P1 slot after refusal and survives Stop before native write.
+    # keeps its P1 slot after refusal and follows personal Stop semantics.
     # Trust the admission record, never a sender label or Message metadata.
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     topic = snapshot.get("source") == "harness" and _owner_topic(row)
@@ -1165,7 +1165,7 @@ def insert_turn(
         "terminal_outcome": None,
         "settled_by": None,
         "terminal_evidence_kind": None,
-        "terminal_evidence_json": "{}",
+        "terminal_evidence_json": turn_speech.snapshot(conn, session_id, backend) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1394,6 +1394,7 @@ def cas_delivery(
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
     stopped_by: str | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1413,7 +1414,8 @@ def cas_delivery(
         next_values["priority"] = "p1"
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
-            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # A person's Stop of a proven unwritten start leaves an unsent input;
+            # archive, removal and old refusals do not.
             # The original POST handles its own refusal unless another request
             # already acknowledged this same reservation while the wake ran.
             refused = history_event.get("reason") in {
@@ -1422,7 +1424,7 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
-            if (refused or replayed) and is_web_composer_input(current):
+            if (person_stopped or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -1441,7 +1443,7 @@ def cas_delivery(
         revision_replies.transition(conn, current, values['state'], history_event or {})
     if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
         from core import partner_topics
-        partner_topics.retire(conn, current)
+        partner_topics.retire(conn, current, person_stopped=person_stopped)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -1592,6 +1594,7 @@ def activate_waiting_successor(
             "start_attempt_id": attempt_id,
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
+            "terminal_evidence_json": turn_speech.snapshot(conn, turn['session_id'], turn['backend']),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },
@@ -2239,9 +2242,10 @@ def materialize_start_acceptance(
             },
             history_event={
                 "kind": "start",
+                **(turn_speech.take_transition(conn, turn) if row['id'] == message_id else {}),
                 "attempt_id": turn.get("start_attempt_id"),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "turn_id": turn_id,
                 "outcome": "accepted",
                 "evidence": evidence,
@@ -2416,8 +2420,9 @@ def materialize_steer_acceptance(
             },
             history_event={
                 "kind": "steer",
+                **(turn_speech.take_transition(conn, target_turn) if row['id'] == message_id else {}),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "attempt_id": expected_attempt_id,
                 "turn_id": turn_id,
                 "outcome": "accepted",
@@ -2550,6 +2555,7 @@ def record_definitive_attempt(
     next_priority: str | None = None,
     next_turn_id: str | None = None,
     receipt: dict[str, Any] | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     delivery = get_delivery(conn, delivery_id)
     if delivery is None:
@@ -2584,6 +2590,7 @@ def record_definitive_attempt(
         expected_version=expected_version,
         expected_states=expected_states,
         values=values,
+        person_stopped=person_stopped,
         history_event={
             "kind": history_kind,
             "attempt_id": delivery.get("current_attempt_id"),
@@ -2758,6 +2765,12 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
+    "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
+    # An Agent canceled its Run, or nothing recorded who stopped it.
+    "stopped_unattributed": (
+        "The previous Turn was stopped. The messages below arrived during it. "
+        "Do not resume the stopped work unless one of them asks for it."
+    ),
     "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
@@ -2787,13 +2800,17 @@ TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
 )
 
 
-def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _batch_member(
+    conn: Connection, row: dict[str, Any], rows: list[dict[str, Any]], *, turn_id: str | None = None,
+) -> dict[str, Any]:
     if len(rows) > 1 and not continues_context(row):
         payload = delivery_payload(row)
         if payload['source'] == 'harness':
+            from storage import turn_speech
             from storage.carry_members import member_record
 
-            return {'carry_member': member_record(payload)}
+            marked = bool(turn_id and turn_speech.marked(conn, turn_id))
+            return {'carry_member': member_record(payload, speaks_by_send=marked)}
     return {}
 
 
@@ -2845,7 +2862,11 @@ def turn_carry_line(rows: Iterable[Mapping[str, Any]]) -> str | None:
 
 def _carry_reason(turn: dict[str, Any]) -> str | None:
     if turn.get("settled_by") in _STOP_SETTLEMENTS:
-        return "stopped"
+        ending = _json_object(turn.get("terminal_evidence_json")).get("ending")
+        by_person = {"cause": "person_stop", "at": turn.get("terminal_at"), "turn_id": turn["id"]}
+        return "stopped" if ending == by_person else "stopped_unattributed"
+    if turn.get("settled_by") == "backend_refresh":
+        return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
     # terminal result, a restart that found no runtime, a native terminal (#4010 review).
     if turn.get("terminal_outcome") == "failed":
@@ -3432,6 +3453,17 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
+def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
+    # A tool call is part of its assistant response. Its result alone may
+    # follow a later steer that the model never saw. Seek the Turn once;
+    # unary + keeps Session-wide indexes out of the max() query.
+    return conn.scalar(text(
+        'SELECT max(context_seq) FROM messages '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND +session_id = :session '
+        "AND +type IN ('assistant','output','result','error')"
+    ), {'turn': turn['id'], 'session': turn['session_id']}) or 0
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3496,6 +3528,7 @@ def carry_accepted_inputs(
     ordinary = (provider_failed and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
+    last_response = None
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3527,7 +3560,8 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
+            (not owns_outage_failure or reason in {"stopped", "stopped_unattributed", "refreshed"})
+            and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing
         # terminal result must not dispatch its other members a second time.
@@ -3565,6 +3599,18 @@ def carry_accepted_inputs(
             metadata = _json_object(snapshot.get("metadata_json"))
             retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
                         if ordinary and run_ids and depth <= 3 else None)
+            # Keep the request with the response it preceded, even on a real
+            # replay. A shared continuation fact is never the original request.
+            keep_request = False
+            if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
+                    and row['message_id'] and not continues_context(row)):
+                if last_response is None:
+                    last_response = _last_carry_response(conn, turn)
+                if last_response:
+                    seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
+                        messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
+                    ))
+                    keep_request = seq is not None and seq < last_response
             metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -3596,6 +3642,7 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
+                    **({'keep_request': True} if keep_request else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },

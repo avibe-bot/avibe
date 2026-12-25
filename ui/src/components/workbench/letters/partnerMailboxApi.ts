@@ -78,15 +78,21 @@ export type MailboxRefusal =
   | { error: 'name_invalid'; rule: MailboxNameInvalidRule };
 
 export class PartnerMailboxApiError extends LettersApiError<MailboxRefusal> {
-  constructor(status: number, refusal: MailboxRefusal, message?: string) {
-    super(status, refusal, message ?? `Mailbox request refused: ${refusal.error} (${status})`, 'PartnerMailboxApiError');
+  constructor(status: number, refusal: MailboxRefusal, message?: string, noServerAnswer = false) {
+    super(
+      status,
+      refusal,
+      message ?? `Mailbox request refused: ${refusal.error} (${status})`,
+      'PartnerMailboxApiError',
+      noServerAnswer,
+    );
   }
 }
 
 export type PartnerMailboxClient = ReturnType<typeof createPartnerMailboxClient>;
 
-const makeError = (status: number, refusal: MailboxRefusal, message?: string) =>
-  new PartnerMailboxApiError(status, refusal, message);
+const makeError = (status: number, refusal: MailboxRefusal, message?: string, noServerAnswer = false) =>
+  new PartnerMailboxApiError(status, refusal, message, noServerAnswer);
 
 export function parsePartnerMailboxName(raw: unknown): PartnerMailboxName | null {
   if (!isRecord(raw)) return null;
@@ -146,7 +152,7 @@ export function parseMailboxRefusal(status: number, body: unknown): MailboxRefus
 async function postBotAction(path: string, payload: Record<string, unknown>): Promise<PartnerMailboxBot> {
   const { status, body } = await postLettersJson(path, payload, makeError, parseMailboxRefusal);
   const parsed = parsePartnerMailboxBot(body);
-  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`);
+  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`, true);
   return parsed;
 }
 
@@ -159,7 +165,7 @@ export function createPartnerMailboxClient() {
         makeError,
         parseMailboxRefusal,
       );
-      if (!isRecord(body)) throw makeError(status, { error: 'later' }, 'Invalid response from /api/mail/mailboxes');
+      if (!isRecord(body)) throw makeError(status, { error: 'later' }, 'Invalid response from /api/mail/mailboxes', true);
       return parsePartnerMailboxesSnapshot(body);
     },
     suggestName: async (bot: string, signal?: AbortSignal) => {

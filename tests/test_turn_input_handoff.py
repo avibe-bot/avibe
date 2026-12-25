@@ -15,13 +15,14 @@ from sqlalchemy import select
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, messages_service
-from storage.models import agent_runs, messages
+from storage.models import agent_runs, messages, session_turns
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
 
 STOP_LINE = (
     "The user stopped the previous Turn. The messages below arrived during it. "
     "Do not resume the stopped work unless one of them asks for it."
 )
+UNATTRIBUTED_STOP_LINE = STOP_LINE.replace("The user stopped the previous Turn.", "The previous Turn was stopped.")
 FAILED_LINE = "An earlier Turn ended with an error. The messages below may already have been handled."
 
 
@@ -220,7 +221,7 @@ def test_manager_stop_dispatches_surviving_reports_once(managers, cancel_one):
         queue = store.list_queued(conn, "ses_fsm")
     # The reports' own text, once; the approved line comes first among the Harness lines.
     assert [text for _, text in starts] == ["long work", expected], (observed, queue)
-    assert hints[-1][0] == STOP_LINE
+    assert hints[-1][0] == UNATTRIBUTED_STOP_LINE
 
 
 def test_pending_failed_steer_only_enters_recovery_context_on_its_own_admission(managers):
@@ -484,9 +485,17 @@ def test_claude_clear_takes_over_unanswered_stop_and_carries_the_report(managers
         assert _run_delivery(conn, "report") == report + "~carry"
 
 
-def test_a_stopped_turn_carries_what_other_sessions_sent_and_nothing_else(managers):
+@pytest.mark.parametrize("by_person", [True, False])
+def test_a_stopped_turn_carries_what_other_sessions_sent_and_nothing_else(managers, by_person):
+    """Only a person's recorded Stop is told as the user's; an Agent can cancel a Run too."""
     manager, _, engine, _, _ = managers
     turn_id, _ = asyncio.run(_activate(manager, text="selected work"))
+    if by_person:
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
+                control_mode="stop_only", control_state="waiting_terminal", control_receipt_outcome="accepted",
+                control_receipt_json='{"origin":"person_stop","kind":"stop_receipt"}',
+            ))
     first = _merge(manager, "first report")
     _merge(manager, "the person's own note", harness=False)
     _merge(manager, "second report")
@@ -510,9 +519,10 @@ def test_a_stopped_turn_carries_what_other_sessions_sent_and_nothing_else(manage
     # (``turn_carry``); the Agent reads the approved line as a Harness line. Nothing
     # rewrites the inputs' text, and the stopped work is in neither.
     assert shown.content_text == "first report\nsecond report"
-    assert json.loads(shown.metadata_json)["turn_carry"] == "stopped"
+    assert json.loads(shown.metadata_json)["turn_carry"] == ("stopped" if by_person else "stopped_unattributed")
     assert sent == "first report\nsecond report"
-    assert store.turn_carry_line([{"metadata": json.loads(shown.metadata_json)}]) == STOP_LINE
+    line = store.turn_carry_line([{"metadata": json.loads(shown.metadata_json)}])
+    assert line == (STOP_LINE if by_person else UNATTRIBUTED_STOP_LINE)
 
 
 @pytest.mark.parametrize("kind", ["auth", "rate_limit", "context_overflow", "invalid_request", None])

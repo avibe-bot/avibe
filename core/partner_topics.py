@@ -10,7 +10,7 @@ from core import topics, message_answers
 from core.agent_input import is_voice_input
 from core.im_reply import Refused
 from storage import message_deliveries as deliveries, messages_service, project_access_service as access
-from storage import topic_list, workbench_sessions_service as sessions
+from storage import message_revisions, revision_replies, topic_list, workbench_sessions_service as sessions
 from storage.agent_session_rows import is_bot_session, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
 from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, messages, message_deliveries
 
@@ -92,12 +92,23 @@ def send(engine, sid, context, payload, reader, author, language):
             cards = upload_cards(conn, sid, attachments)
             if len(cards) != len(attachments):
                 raise topic_list.ListError(400, 'unsupported_content')
-        if answer:
+        reply = revision_replies.admission(sid, context, metadata.get('held_revision'))
+        reply.unverified = True  # A failed optional lookup leaves only the owner's words.
+        with message_revisions.optional(conn, invalidate=sid):
+            reply.generation = message_revisions.writer_generation(conn)
+            reply.load(conn, answer.request_id if answer else None)
+            reply.unverified = False
+        if answer and not reply.unverified:
             target_row = messages_service.get_message(conn, answer.request_id, session_id=sid)
-            options = (target_row or {}).get('content', {}).get('quick_replies') or []
-            if ((answer.revision and answer.revision != message_answers.revision(options)) or
-                    not messages_service.set_quick_reply_chosen(conn, sid, answer.request_id, text)):
+            current = (target_row or {}).get('content', {})
+            display = reply.answer_display(answer.request_id)
+            options = (display or current).get('quick_replies') or []
+            if current.get('quick_reply_chosen') is not None:
                 raise Refused('invalid_answer')
+            if (answer.revision and answer.revision != message_answers.revision(options)) or text not in options:
+                if not display or reply.held or reply.current['revision'] <= 1:
+                    raise Refused('invalid_answer')
+                reply.unverified = True
         title = session['title'] or (topics.auto_title(text) if text else _attachment_title(cards))
         facts = {'_web_push_user_key': reader, 'client_message_id': metadata.get('client_message_id')}
         if voice:
@@ -114,8 +125,16 @@ def send(engine, sid, context, payload, reader, author, language):
         delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
                                             attachments=attachments, voice=voice)
         now = deliveries.turn_now_iso()
-        if answer:
-            row['_answered'] = messages_service.get_message(conn, answer.request_id, session_id=sid)
+        with message_revisions.optional(conn, invalidate=sid) as effects:
+            successor = reply.freeze(conn, delivery, answer, topic_user=row)
+            if successor:
+                effects['_successor'] = messages_service.get_message(conn, successor, session_id=sid)
+                effects['_answered'] = messages_service.get_message(conn, reply.target, session_id=sid)
+        row.update(effects)
+        if answer and not reply.unverified:
+            if not reply.held or reply.held == reply.current or row.get('_successor'):
+                messages_service.set_quick_reply_chosen(conn, sid, answer.request_id, text)
+                row['_answered'] = messages_service.get_message(conn, answer.request_id, session_id=sid)
         path = '$.pending_inputs."' + delivery['id'] + '"'
         meta = func.json_set(agent_sessions.c.metadata_json, path, func.json(json.dumps([row['id'], language])))
         if invite and not title:
@@ -211,7 +230,7 @@ def _quota_notice(turn, cut):
 
 
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, quota_notice=None, person_stopped=False):
+            prepared=None, quota_notice=None, person_stopped=False, answer_to=None):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -236,6 +255,7 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
+        parsed = None
         if failed and (match or native) and (quota_notice or person_stopped):
             from vibe.i18n import t
 
@@ -258,24 +278,19 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
+            source='agent', metadata={'author_agent_id': agent, **({'answer_to': answer_to} if answer_to else {})},
             text=body, content=content, native_message_id=native)
+        message_revisions.topic_receipt(conn, row, parsed)
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(update)
     return sid, status, row
 
 
 def reply(conn, call, sid, receipt, text, reply_to, *, prepared=None):
-    turn = conn.scalar(select(func.json_extract(messages.c.metadata_json, '$.turn_id')).where(
-        messages.c.id == call.response_id, messages.c.session_id == call.session_id))
-    rows = deliveries.deliveries_for_turn(conn, turn) if turn else []
-    if reply_to and not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid,
-                                                                messages.c.native_message_id == reply_to)):
-        raise Refused('unknown_reply_to')
-    inputs = {did for did in addressed(rows).get(sid, ()) if (_heard(conn, did) or call.response_seq) < call.response_seq}
-    change = _answer(conn, sid, call.session_id, inputs, text, native=receipt['message_id'], prepared=prepared)
-    if not change:
-        raise Refused('not_bound')
-    return change
+    from core.speech import speak
+
+    key = 'reply:' + json.dumps([call.response_id, call.tool_call_id], separators=(',', ':'))
+    return speak(conn, call, sid, reply_to, text, key, native=receipt['message_id'], prepared=prepared)
 
 
 def _defer(conn, change, *, retired=None, push=True):
@@ -283,10 +298,10 @@ def _defer(conn, change, *, retired=None, push=True):
         conn.info[PENDING].append((*change, retired, push))
 
 
-def retire(conn, row):
+def retire(conn, row, *, person_stopped=False):
     if sid := origin(row):
-        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True):
-            _defer(conn, change, retired=row['id'])
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, person_stopped=person_stopped):
+            _defer(conn, change, retired=row['id'], push=not person_stopped)
 
 
 def _said(conn, turn):
@@ -375,7 +390,8 @@ def _publish(engine, sid, status, row, retired=None, push=True):
 
     if retired:
         publish_accepted(engine, retired)
-    message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
+    if status is not None:
+        message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
     if not row:
         return
     message_mirror._publish_session_message(row)

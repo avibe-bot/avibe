@@ -1110,6 +1110,66 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
         ]
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_person_stop_before_write_preserves_one_resend_per_delivery(isolated_state, tmp_path, unknown):
+    """MESSAGE-DELIVERY-022: two clients repeat the same unsent text and file."""
+    import asyncio
+
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from vibe.ui_server import app
+
+    _, sid = _make_session(tmp_path, agent_backend="codex")
+    client = app.test_client()
+    base = f"/api/sessions/{sid}"
+    text = "> quoted words\n\nplease check"
+    content = {"attachments": [{"token": "photo1", "url": "url1"}]}
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock()
+
+    async def dispatch(payload):
+        with engine.begin() as conn:
+            row = message_deliveries.get_delivery(conn, payload["user_message_id"])
+            tid = message_deliveries.new_turn_id()
+            message_deliveries.claim_start_batch(
+                conn, turn_id=tid, session_id=sid, backend="codex",
+                deliveries=[row], dispatch_text=row["dispatch_text"],
+            )
+            if unknown:
+                assert message_deliveries.mark_start_unknown(
+                    conn, tid, expected_version=message_deliveries.get_turn(conn, tid)["version"],
+                    receipt={"reason": "lost_receipt"},
+                )
+        return {"status_code": 202, "body": {"ok": True}}
+
+    def submit(page, key):
+        response = page.post(base + "/messages", headers=csrf_headers(page), json={
+            "text": text, "content": content, "metadata": {"client_message_id": key},
+        })
+        assert response.status_code in (200, 202)
+        return response.get_json()["id"]
+
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)) as wake:
+        first = submit(client, "first")
+        with patch.object(manager, "_publish_queue_update") as update_queue:
+            assert asyncio.run(manager.cancel(sid, person_stop=True))["ok"]
+        update_queue.assert_any_call(sid)
+        manager._run.assert_not_awaited()
+        with engine.connect() as conn:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid))
+        [item] = client.get(base + "/queue").get_json()["queued"]
+        assert item["id"] == first and item["unconfirmed"]
+        assert bool(item.get("unsent")) is not unknown
+        assert item["text"] == text and item["content"]["attachments"] == content["attachments"]
+        second = submit(client, "resend:" + first)
+        assert second != first and submit(app.test_client(), "resend:" + first) == second
+        assert wake.await_count == 2
+        assert client.delete(base + "/queue/" + first, headers=csrf_headers(client)).get_json()["removed"]
+        assert not client.get(base + "/queue").get_json()["queued"]
+
+
 def test_recycled_client_id_distinguishes_logical_content(isolated_state, tmp_path):
     from vibe.ui_server import app
 

@@ -605,13 +605,15 @@ class CodexAgent(BaseAgent):
                     if binding is not None:
                         await binding.release()
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str) -> bool:
+    async def _record_model_hub_native_failure(
+        self, context: Any, diagnostic: str, *, error_kind: str | None = None,
+    ) -> bool:
         router = getattr(self.controller, "model_hub_runtime", None)
         recorder = getattr(router, "record_native_failure", None)
         if not callable(recorder):
             return False
         try:
-            return bool(await recorder(context, diagnostic))
+            return bool(await recorder(context, diagnostic, error_kind=error_kind))
         except Exception:
             logger.warning("Failed to record Model Hub native cooldown", exc_info=True)
             return False
@@ -1310,9 +1312,10 @@ class CodexAgent(BaseAgent):
             return False
 
         transport = self.transport_for_session(request.base_session_id)
-        if not transport or not transport.is_alive:
+        if transport is None:
             request.stop_failure_reason = "runtime_unavailable"
             return False
+        process = getattr(transport, "_process", None)
 
         # Recorded BEFORE the RPC. Codex answers an interrupt with a
         # ``turn/completed`` notification the event worker may process while this
@@ -1322,10 +1325,19 @@ class CodexAgent(BaseAgent):
         # receipt, so the race can no longer swallow it.
         self._user_stopped_turn_ids.add(turn_id)
         try:
-            await transport.send_request(
-                "turn/interrupt",
-                {"threadId": thread_id, "turnId": turn_id},
-            )
+            if not transport.is_alive:
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
+            try:
+                await transport.send_request(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                )
+            except Exception as exc:
+                if transport.is_alive and not isinstance(exc, ConnectionError):
+                    raise
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
             interrupted_request = self._event_handler.clear_pending(turn_id)
             stopped_by_user = self.consume_user_stop_intent(turn_id)
             if interrupted_request and stopped_by_user:
@@ -1364,6 +1376,19 @@ class CodexAgent(BaseAgent):
             # caller itself may be cancelled while the RPC is in flight. Never
             # let either path leave a stale turn id in this long-lived agent.
             self._user_stopped_turn_ids.discard(turn_id)
+
+    @staticmethod
+    async def _lost_interrupt_reason(process: asyncio.subprocess.Process | None) -> str:
+        # EOF can precede the child exit callback. Only the captured child's
+        # return code proves the Turn cannot continue, never a broken pipe.
+        if process is None:
+            return "interrupt_failed"
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        return "not_active" if process.returncode is not None else "interrupt_failed"
 
     def consume_user_stop_intent(self, turn_id: str) -> bool:
         """Claim the /stop intent for ``turn_id``; True for the first claimer only.

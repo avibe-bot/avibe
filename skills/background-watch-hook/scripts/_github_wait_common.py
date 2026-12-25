@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import math
@@ -11,11 +12,13 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from contextvars import ContextVar
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Generic, TypeVar
 
 
@@ -29,6 +32,15 @@ RETRY_EXIT_CODE = 75
 # always exit through `no_event()` rather than returning the bare code.
 NO_EVENT_EXIT_CODE = 64
 NO_EVENT_MARKER = "avibe-watch: no-event"
+# Managed stateless polling contract shared with ``core.watch_protocol``: when
+# ``POLL_WAIT_ENV == "1"``, a waiter with durable on-disk cursors may emit a
+# whole stderr line ``avibe-watch: poll-wait <seconds>`` and exit 75 instead of
+# holding Python processes in memory between polls.
+POLL_WAIT_ENV = "AVIBE_WATCH_POLL_WAIT"
+POLL_WAIT_PREFIX = "avibe-watch: poll-wait "
+HTTP_CACHE_VERSION = 1
+HTTP_CACHE_MAX_ENTRIES = 64
+HTTP_CACHE_MAX_JSON_BYTES = 2 * 1024 * 1024
 # `vibe watch` names the watch a waiter is a cycle of here. A waiter that keeps
 # per-watch state on disk should own that state by this id, so two identically
 # configured watches cannot silently share one file. Absent for a manual run.
@@ -332,29 +344,155 @@ class ResponseCache:
     polling indefinitely for free instead of re-downloading its whole history
     every interval.
 
-    The cache lives for one waiter process. A 304 is only useful while the body it
-    stands for is still in memory, so it is deliberately not persisted; the
-    savings across cycles come from the cursor state file, which keeps the
-    ``since`` filters narrow enough that a fresh fetch is small.
+    Stateless managed waiters optionally persist only the entries touched in the
+    latest cycle via ``load_file`` / ``save_file`` so cross-cycle polls keep 304
+    revalidation after releasing the waiter process between intervals.
     """
 
-    __slots__ = ("_entries", "revalidated", "downloaded")
+    __slots__ = ("_entries", "_touched", "revalidated", "downloaded")
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[str, Any]] = {}
+        self._touched: set[str] = set()
         self.revalidated = 0
         self.downloaded = 0
 
     def etag_for(self, url: str) -> str | None:
         entry = self._entries.get(url)
-        return entry[0] if entry is not None else None
+        if entry is not None:
+            self._touched.add(url)
+            return entry[0]
+        return None
 
     def store(self, url: str, etag: str, payload: Any) -> None:
         self._entries[url] = (etag, payload)
+        self._touched.add(url)
+
+    def evict(self, url: str) -> None:
+        self._entries.pop(url, None)
+        self._touched.discard(url)
 
     def payload_for(self, url: str) -> Any:
         entry = self._entries.get(url)
         return _MISSING if entry is None else entry[1]
+
+    def load_file(
+        self,
+        path: Path | None,
+        *,
+        owner: str | None = None,
+        token_fingerprint: str | None = None,
+    ) -> None:
+        """Load persisted ETag entries for this watch/token; ignore any cache fault."""
+        if path is None:
+            return
+        try:
+            if path.stat().st_size > HTTP_CACHE_MAX_JSON_BYTES:
+                return
+            with gzip.open(path, "rb") as gz:
+                raw = gz.read(HTTP_CACHE_MAX_JSON_BYTES + 1)
+            if len(raw) > HTTP_CACHE_MAX_JSON_BYTES:
+                return
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict) or data.get("version") != HTTP_CACHE_VERSION:
+            return
+        if data.get("owner") != (owner or "") or data.get("token_fingerprint") != (token_fingerprint or ""):
+            return
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return
+        for url, pair in list(entries.items())[:HTTP_CACHE_MAX_ENTRIES]:
+            if isinstance(url, str) and isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str):
+                self._entries[url] = (pair[0], pair[1])
+
+    def save_file(
+        self,
+        path: Path | None,
+        *,
+        owner: str | None = None,
+        token_fingerprint: str | None = None,
+    ) -> None:
+        """Atomically persist only ETag entries touched in this cycle (best effort)."""
+        if path is None:
+            return
+        candidates: list[tuple[int, str, list[Any]]] = []
+        for url in self._touched:
+            entry = self._entries.get(url)
+            if entry is None:
+                continue
+            pair = [entry[0], entry[1]]
+            try:
+                size = len(json.dumps({url: pair}, separators=(",", ":")).encode("utf-8"))
+            except Exception:
+                continue
+            candidates.append((size, url, pair))
+        if not candidates:
+            self.remove_file(path)
+            return
+        # Keep smallest touched entries first when a mega-PR overflows the cache
+        # byte budget so small endpoints (/pulls/N, /reactions, /runs) still get 304.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        header_overhead = len(
+            json.dumps(
+                {
+                    "version": HTTP_CACHE_VERSION,
+                    "owner": owner or "",
+                    "token_fingerprint": token_fingerprint or "",
+                    "entries": {},
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        kept: dict[str, list[Any]] = {}
+        budget = HTTP_CACHE_MAX_JSON_BYTES - header_overhead
+        for size, url, pair in candidates:
+            if len(kept) >= HTTP_CACHE_MAX_ENTRIES:
+                break
+            if size > budget:
+                continue
+            kept[url] = pair
+            budget -= size
+        if not kept:
+            self.remove_file(path)
+            return
+        try:
+            encoded = json.dumps(
+                {
+                    "version": HTTP_CACHE_VERSION,
+                    "owner": owner or "",
+                    "token_fingerprint": token_fingerprint or "",
+                    "entries": kept,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(encoded) > HTTP_CACHE_MAX_JSON_BYTES:
+                self.remove_file(path)
+                return
+            compressed = gzip.compress(encoded, compresslevel=1)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(compressed)
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def remove_file(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
     def summary(self) -> str:
         total = self.revalidated + self.downloaded
@@ -384,6 +522,8 @@ def github_get(url: str, token: str | None, *, cache: ResponseCache | None = Non
                 response_etag = response.headers.get("ETag")
                 if response_etag:
                     cache.store(url, response_etag, payload)
+                else:
+                    cache.evict(url)
             return payload
     except urllib.error.HTTPError as err:
         if err.code == NOT_MODIFIED_STATUS and cache is not None:
@@ -413,7 +553,10 @@ def github_graphql(query: str, variables: dict[str, Any], token: str) -> dict[st
         # GraphQL can throttle a query inside HTTP 200. Do not accept partial
         # data or turn unrelated permission/schema errors into infinite retries.
         if isinstance(errors, list) and all(
-            isinstance(e, dict) and (e.get("type") == "RATE_LIMITED" or "secondary rate limit" in str(e.get("message", "")).lower())
+            isinstance(e, dict) and (
+                e.get("type") in {"RATE_LIMIT", "RATE_LIMITED"}
+                or "secondary rate limit" in str(e.get("message", "")).lower()
+            )
             for e in errors
         ):
             limited = _quota_error(200, response.headers, secondary=any(

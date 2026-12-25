@@ -90,19 +90,22 @@ async function shoot(frame, t) {
     }
     // Real pointer clicks, so components that open on pointerdown open, and a focus a click moves
     // draws no keyboard ring.
-    // A step may type instead (`{ fill, text }`): one edit replacing the field's value.
+    // A step may type instead (`{ fill, text }`) or hover (`{ hover }`, e.g. to reveal a row's ⋯ before clicking it).
     for (const step of frame.click ?? []) {
-      const spec = typeof step === 'string' ? step : step.fill;
+      const action = typeof step === 'string' ? 'click' : 'fill' in step ? 'fill' : 'hover';
+      const spec = typeof step === 'string' ? step : 'fill' in step ? step.fill : step.hover;
       // `{t:<key>}` is copy in the frame's language, resolved by the page.
       let target = spec;
       for (const [token, key] of spec.matchAll(/\{t:([^}]+)\}/g)) {
         target = target.replace(token, await page.evaluate((k) => window.__DESIGN__.t(k), key));
       }
-      const acted = await (typeof step === 'string'
+      const acted = await (action === 'click'
         ? page.click(target, { timeout: 5_000 })
-        : page.fill(target, step.text, { timeout: 5_000 })).then(() => true, () => false);
-      if (!acted) return failure(`nothing to ${typeof step === 'string' ? 'click' : 'fill'} for ${target}`);
-      await page.waitForTimeout(300);
+        : action === 'fill'
+          ? page.fill(target, step.text, { timeout: 5_000 })
+          : page.hover(target, { timeout: 5_000 })).then(() => true, () => false);
+      if (!acted) return failure(`nothing to ${action} for ${target}`);
+      await page.waitForTimeout(action === 'hover' ? 150 : 300);
       await page.evaluate(() => window.__DESIGN__.quiet());
       // A click that starts a timed transition (a screen handoff) is waited out like a timed read.
       if (frame.wait) {

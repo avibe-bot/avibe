@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin
-from sqlalchemy import literal_column, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.engine import Engine
 
 from modules.agents.catalog import AGENT_BACKENDS
@@ -97,6 +97,7 @@ logger = logging.getLogger(__name__)
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
     """Has this Turn accepted a direct human message without already replying?"""
     from storage import message_deliveries as deliveries
+    from storage.agent_session_rows import is_bot_session
     from storage.models import MESSAGE_TURN_ID_SQL, messages
 
     if context.platform != "avibe" and (context.platform_specific or {}).get("is_dm") is not True:
@@ -106,16 +107,15 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
         with engine.connect() as conn:
             if not turn_took_person_input(conn, turn_id):
                 return False
-            # A reply superseded by a steer is already committed before its emit
-            # runs. Check that row too, so delivery timing cannot cause a retry.
-            if deliveries.turn_last_reply(conn, turn_id) or conn.execute(
-                select(messages.c.id).where(
+            # A superseded reply is committed before emit. The delivered Run copy
+            # has no transcript position, so it cannot answer a later steer.
+            last = conn.scalar(
+                select(func.max(messages.c.context_seq)).where(
                     literal_column(f"({MESSAGE_TURN_ID_SQL})") == turn_id,
                     messages.c.type.in_(("result", "output")),
                     messages.c.context_seq.is_not(None),
-                ).limit(1)
-            ).first():
-                return False
+                )
+            )
             # Like privacy, ownership is existential: a Harness start or steer
             # does not cancel a reply owed to a person who joined the Turn.
             for delivery in deliveries.deliveries_for_turn(conn, turn_id):
@@ -127,7 +127,13 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                     and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
                     and payload["text"].strip()
                 ):
-                    return True
+                    if is_bot_session(conn, delivery["session_id"]):
+                        return last is None and not deliveries.turn_last_reply(conn, turn_id)
+                    if last is None:
+                        return True
+                    heard = conn.scalar(select(messages.c.context_seq).where(messages.c.id == delivery["message_id"]))
+                    if heard is None or last <= heard:
+                        return True
             return False
 
     return await asyncio.to_thread(requires_reply)
@@ -3133,6 +3139,8 @@ class ConsolidatedMessageDispatcher:
         - ``"normal"`` (default): delivered / persisted / streamed as usual.
         - ``"process"``: an intermediate ``assistant`` row that stays in the
           process log only and is never promoted to a Web ``interim`` bubble.
+        - ``"unfinished"``: an answer that broke off as its Turn ended; its Web
+          ``interim`` bubble is kept however short it is.
         - ``"silent"``: settles the dot + releases the SSE waiter for a terminal
           ``result``, then returns WITHOUT delivering, persisting, or streaming.
           Used when lifecycle settlement must not add another visible bubble,

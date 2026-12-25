@@ -68,6 +68,55 @@ def test_bot_replaces_agent_and_its_overrides(store, scope):
         assert switched["require_bind"] is False
 
 
+@pytest.fixture
+def room_updates(store, monkeypatch):
+    """An open card must see the committed count on its first refetch, not just on reload."""
+    from core.im_reply import bound_room_counts
+
+    events = []
+
+    def refetch(handle):
+        with store._service.engine.connect() as conn:
+            counts = bound_room_counts(conn, [handle])[handle]
+        events.append((handle, counts['groups'], counts['direct']))
+
+    monkeypatch.setattr('core.inbox_events.publish_bots_changed', refetch)
+    return events
+
+
+@pytest.mark.parametrize('scope', [CHANNEL, DM])
+def test_room_changes_refresh_each_affected_bot_after_commit(store, scope, room_updates):
+    with BotService() as bots:
+        bots.create_bot(display_name='Other', handle='other')
+    groups, direct = (0, 1) if scope == DM else (1, 0)
+    patch(scope, enabled=True, routing={'bot_handle': 'main'})
+    assert room_updates == [('main', groups, direct)]
+    room_updates.clear()
+    patch(scope, bot='main', routing={'bot_handle': 'main'})
+    with pytest.raises(ScopeBotUnavailableError):
+        patch(scope, bot='main', routing={'bot_handle': 'missing'})
+    assert not room_updates
+    patch(scope, bot='main', routing={'bot_handle': 'other'})
+    assert room_updates == [('main', 0, 0), ('other', groups, direct)]
+    room_updates.clear()
+    patch(scope, enabled=False)
+    patch(scope, enabled=True)
+    patch(scope, bot='other', routing={'bot_handle': None})
+    assert room_updates == [('other', 0, 0), ('other', groups, direct), ('other', 0, 0)]
+
+
+def test_room_updates_cover_code_binding_and_parent_deletion(store, room_updates):
+    code = store.create_bind_code().code
+    assert store.bind_user_with_code('new', 'New', code, platform='telegram')[0]
+    assert room_updates == [('main', 0, 1)]
+    patch(CHANNEL, enabled=True, routing={'bot_handle': 'main'})
+    patch(TOPIC, enabled=True)
+    assert room_updates[-1] == ('main', 2, 1)
+    room_updates.clear()
+    assert api.delete_channel_scope('telegram', 'chat', user_context=OWNER)['ok']
+    assert room_updates == [('main', 0, 1)]
+
+
 def test_invalid_and_lapsed_bot_bindings_never_resolve_as_agents(store):
     with BotService() as bots:
         bot = bots.create_bot(display_name="Receiver", handle="receiver")

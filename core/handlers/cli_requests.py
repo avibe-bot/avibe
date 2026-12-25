@@ -446,7 +446,12 @@ async def handle_control_request(
             args.send_address = address
             args.later = request.arguments.get('later', False)
         elif request.operation == "agent.run":
-            args = _agent_run_arguments(request.arguments)
+            arguments = dict(request.arguments)
+            if 'speech_call' in arguments:
+                token = arguments.pop('speech_call')
+                if not isinstance(token, str) or not 0 < len(token) <= 8192:
+                    raise ValueError('Invalid Agent Run arguments')
+            args = _agent_run_arguments(arguments)
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
@@ -564,13 +569,28 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
                     return failure("deadline_expired", "Control request expired before execution"), None
+                if request.operation == 'message.send':
+                    from core.speech_route import send_room
+                    try:
+                        room = send_room(controller, request)
+                    except Exception:
+                        # A commit may already have landed. Never serialize SQL parameters or tool text.
+                        return failure('execution_unknown', 'execution_unknown', execution='execution_unknown'), None
+                    if room is not None:
+                        return result(room), None
                 agent_store = controller.vibe_agent_store
                 request_store = controller.scheduled_task_service.request_store
-                response, callback_session_id = cli._enqueue_agent_run(
-                    args, caller_env=request.caller_env, invocation_cwd=request.cwd,
-                    agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
-                    hub_agent_reader=_bound_hub_agent_reader(controller, loop),
-                )
+                from storage.agent_messages import speech_call
+
+                token = speech_call.set(request.arguments.get('speech_call'))
+                try:
+                    response, callback_session_id = cli._enqueue_agent_run(
+                        args, caller_env=request.caller_env, invocation_cwd=request.cwd,
+                        agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
+                        hub_agent_reader=_bound_hub_agent_reader(controller, loop),
+                    )
+                finally:
+                    speech_call.reset(token)
                 return result(response), (authority, request_store, callback_session_id)
         except SendConfirmationLost:
             return failure("execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
@@ -853,6 +873,8 @@ async def handle_fast_cli_dispatch(
                             engine=stores.read_only_session_engine,
                         )
                     except Exception as exc:
+                        if sentence := cli._who_not_found(exc, args):
+                            return 200, {"version": FAST_CLI_VERSION, "exit_code": 1, "stdout": "", "stderr": f"{sentence}\n"}
                         return err_response(exc, help_command="vibe who --help")
                     return ok_json(data) if is_json else ok_text(f"{data}\n")
 

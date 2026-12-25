@@ -115,9 +115,29 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
     with engine.connect() as conn:
         cut = quota.current_cut(conn, quota.pending(conn, SID))
         value = quota.fact(cut, datetime.fromisoformat(cut["at"].replace("Z", "+00:00")), ("ses_caller",))
-        assert "written output and completed 1 tool call." in value.model_text
+        assert "had completed 1 tool call and started 1 more whose result is not known." in value.model_text
         assert value.model_text.endswith("#<ses_caller> is still waiting for the result of this work.")
         assert "private arguments" not in value.model_text
+
+
+@pytest.mark.parametrize("reply,calls,results,possible,activity", [
+    (True, 2, 2, True, "had written output and completed 2 tool calls"),
+    (True, 0, 0, True, "had written output"),
+    (False, 1, 1, True, "had completed 1 tool call"),
+    (False, 0, 0, True, "may have begun to write"),
+    (False, 0, 0, False, "had written nothing"),
+    (True, 2, 1, True, "had written output, completed 1 tool call and started 1 more whose result is not known"),
+    (False, 1, 0, False, "had started 1 tool call whose result is not known"),
+    (True, 2, 0, False, "had written output and started 2 tool calls whose results are not known"),
+])
+def test_cut_note_reports_only_recorded_work(reply, calls, results, possible, activity):
+    from datetime import datetime, timezone
+
+    cut = {"at": "2026-12-25T00:00:00Z", "source_label": "Fixture", "reply": reply,
+           "tool_calls": calls, "tool_results": results, "model_output_possible": possible}
+    first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
+    assert first.endswith(f"Before the cut it {activity}. If that work is done by now, output only `<silent>reason</silent>`.")
+    assert second.startswith("The route is available again since ")
 
 
 def test_quota_cut_hints_at_a_fresh_delivery_scan(managers):
@@ -648,7 +668,7 @@ def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, 
         label = harness_label(spec)
         rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
         assert rendered.splitlines()[0] == "[Harness: continuation after a quota stop]"
-        assert "written output and completed 0 tool calls." in row["dispatch_text"]
+        assert "may have begun to write." in row["dispatch_text"]
         assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
     other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")
     with engine.connect() as conn:
@@ -686,16 +706,16 @@ def test_session_stop_beats_stale_recovery_before_native_write(managers, claim_f
         assert not store.active_turn(conn, SID)
 
 
-@pytest.mark.parametrize("change", ["served", "reclassified", "later_success", "later_failure"])
+@pytest.mark.parametrize("change", ["served", "reclassified", "later_stop"])
 def test_claim_rechecks_actual_ending_before_render(managers, change):
     gate, other, engine, _, starts = managers
     source, _ = asyncio.run(_activate(gate))
     _cut(gate, source)
     observation = _observe(other)
-    if change.startswith("later_"):
+    if change == "later_stop":
         later, _ = asyncio.run(_activate(other, text="separate work"))
-        outcome = "completed" if change == "later_success" else "failed"
-        other._terminalize_durable_turn(later, outcome, settled_by="result", evidence_kind="terminal_result")
+        other._terminalize_durable_turn(later, "canceled", settled_by="stopped", evidence_kind="runtime_gone",
+                                        evidence={"origin": "person_stop"})
     else:
         with engine.begin() as conn:
             values = {"terminal_outcome": "completed"} if change == "served" else {"terminal_evidence_json": "{}"}
@@ -851,7 +871,9 @@ def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     with engine.connect() as conn:
         row = quota.pending(conn, SID)
         assert [item["cut_turn_id"] for item in quota.cuts(row)] == [first, second]
-        assert "the quota of Replacement ran out" in row["dispatch_text"]
+        assert row["dispatch_text"].startswith("Your earlier Turn was cut at ")
+        assert "the quota of Fixture ran out" in row["dispatch_text"]
+        assert "Messages that came after it were cut too and are not answered yet." in row["dispatch_text"]
         assert "written nothing." in row["dispatch_text"]
 
 
@@ -872,9 +894,87 @@ def test_cut_order_is_shared_by_notice_and_admission(managers, case):
             stamp = '2001' if case == 'later_clock_behind' else '2099'
             conn.execute(session_turns.update().where(session_turns.c.id == later['id']).values(
                 created_at=f'{stamp}-01-01T00:00:00.000000Z'))
-        expected = not case.startswith('later')
-        assert bool(quota.current_ending(conn, wait, for_notice=True)) is expected
-        assert bool(quota.current_cut(conn, wait)) is expected
+        assert quota.current_ending(conn, wait, for_notice=True)
+        assert quota.current_cut(conn, wait)
+    trial = _claim(gate, _observe(gate))
+    with engine.connect() as conn:
+        position = "earlier" if case.startswith("later") else "last"
+        assert store.get_turn(conn, trial)["dispatch_text"].startswith(f"Your {position} Turn was cut at ")
+
+
+@pytest.mark.parametrize("cause", ["backend_refresh", "backend_disabled", "agent_run_canceled", "stopped", "replaced", "restart"])
+async def test_non_person_interruption_of_other_work_keeps_the_wait(managers, cause):
+    gate, restarted, engine, _, _ = managers
+    first, _ = await _activate(gate)
+    _cut(gate, first)
+    other, _ = await _activate(gate, text="other question")
+    if cause == "restart":
+        restarted._active_identity = lambda *_: None
+        await restarted.recover_durable_delivery_state(SID, service_restart=True)
+        gate = restarted
+    else:
+        gate._terminalize_durable_turn(other, "canceled", settled_by=cause, evidence_kind="terminal_result")
+    with engine.connect() as conn:
+        assert store.get_turn(conn, other)["terminal_outcome"] in {"failed", "canceled"}
+        assert quota.current_ending(conn, quota.pending(conn, SID), for_notice=True)
+    seen = _observe(gate)
+    trial = _claim(gate, seen)
+    assert trial and not _claim(gate, seen)
+    with engine.connect() as conn:
+        assert store.get_turn(conn, trial)["dispatch_text"].startswith("Your earlier Turn was cut at ")
+
+
+@pytest.mark.parametrize("path", ["network", "twice", "restart", "completed", "stop"])
+async def test_intervening_failures_keep_the_original_wait_until_recovery_or_explicit_end(managers, path):
+    from storage import messages_service
+    from tests.test_quota_retry_completion import _accept
+    from tests.test_turn_input_handoff import _end, _notice
+
+    gate, restarted, engine, _, starts = managers
+    first, _ = await _activate(gate)
+    with engine.begin() as conn:
+        notice = _notice(conn, first)
+    _cut(gate, first)
+    seen = _observe(gate)
+    for i in range(2 if path == "twice" else 1):
+        other, _ = await _activate(gate, text=f"other question {i}")
+        assert not _claim(gate, seen)
+        with engine.begin() as conn:
+            failure = _notice(conn, other)
+            _end(conn, other, kind="network", notice=False)
+            content = messages_service.get_message(conn, notice["id"])["content"]
+            assert content["quota_continuation"]["id"] == seen.delivery_id
+            assert content["quota_notice"]["waiting"]
+            assert "quota_continuation" not in messages_service.get_message(conn, failure["id"])["content"]
+            with conn.begin_nested() as attempt:
+                assert reserve_failure_retry(conn, failure)["id"] != seen.delivery_id
+                attempt.rollback()
+    if path == "restart":
+        gate = restarted
+        await gate.recover_durable_delivery_state()
+        seen = _observe(gate)
+    elif path == "completed":
+        done, _ = await _activate(gate, text="finish")
+        gate._terminalize_durable_turn(done, "completed", settled_by="result", evidence_kind="terminal_result")
+    elif path == "stop":
+        assert (await gate.cancel(SID, person_stop=True))["ok"]
+    before = len(starts)
+    trial = _claim(gate, seen)
+    assert not _claim(gate, seen)
+    if path == "stop":
+        assert not trial
+    else:
+        assert trial
+        with engine.begin() as conn:
+            accepted = store.get_turn(conn, trial)
+            assert accepted["initial_delivery_id"] == seen.delivery_id
+            assert accepted["dispatch_text"].startswith("Your earlier Turn was cut at ")
+            _accept(conn, trial)
+            store.terminalize_turn(conn, trial, outcome="completed", settled_by="result", evidence_kind="terminal_result")
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID) and not store.active_turn(conn, SID)
+        assert "quota_continuation" not in messages_service.get_message(conn, notice["id"])["content"]
+    assert len(starts) == before
 
 
 async def test_clock_step_during_previous_turn_does_not_retire_due_wait(managers):

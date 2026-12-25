@@ -5275,7 +5275,7 @@ class ScheduledTaskService:
         if failure_only and status not in {"failed", "canceled"}:
             return None
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)
-        private_message = private_turn_result_message(status) if privacy is not TurnResultPrivacy.SHAREABLE else None
+        private_message = private_turn_result_message(status, privacy) if privacy is not TurnResultPrivacy.SHAREABLE else None
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):

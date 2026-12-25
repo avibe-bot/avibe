@@ -125,17 +125,17 @@ def _argv(example: str) -> list[str]:
 
 def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     """Every `vibe` command the roster, mention, and Bot sections teach is a live caller: an example parses, a bare
-    command name is a real command, a flag "Handing out work" names on its own is a `vibe agent run` flag, and a
-    `--bot` example carries no flag `--bot` refuses."""
+    command name is a real command, a flag "Handing out work" names on its own is a `vibe agent run` flag, and
+    messages to a Bot or an existing Session go through `vibe send`."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=_MAIN)
     text = blocks["harness-agents-prompt"] + "".join(t for module, t in blocks.items() if module.startswith("bot-"))
     fragments = re.findall(r"`(--[a-z][^`]*)`", blocks["bot-harness-prompt"])
     examples = re.findall(r"`(vibe [^`]+)`", text) + [f"vibe agent run {f}" for f in fragments if " " in f]
-    assert any("--bot" in example for example in examples)
+    assert "vibe send sesabc1234567 <<'MSG_END'" in examples and not any("--bot" in example for example in examples)
     # Fresh-Session dispatches name `--title` (the roster's example, the Bot block's flag list): both must parse.
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
-    assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 2
+    assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 1
     assert "vibe who --all" in examples and "vibe who set '<line>'" in examples
     refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()

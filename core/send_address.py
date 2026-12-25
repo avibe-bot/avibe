@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class SendAddress:
     name: str
-    answers: int | None = None
+    answers: int | str | None = None
 
     def target(self, conn: Connection) -> dict[str, str]:
         """Choose the existing Agent Run flag; its normal admission checks still apply."""
@@ -125,8 +125,26 @@ def send_arguments(arguments: dict) -> tuple[str, dict]:
         if arguments['later'] is not True or 'queue' in arguments:
             raise ValueError('Invalid Agent Run arguments')
         arguments = {k: v for k, v in arguments.items() if k != 'later'} | {'queue': False}
+    if 'speech_call' in arguments or 'operation_key' in arguments:
+        key, call = arguments.get('operation_key'), arguments.get('speech_call')
+        if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)
+                or not isinstance(call, str) or not 0 < len(call) <= 8192):
+            raise ValueError("Invalid Agent Run arguments")
+        arguments = {k: v for k, v in arguments.items() if k not in ('operation_key', 'speech_call')}
     if (arguments.keys() != {"address", "message", "queue", "no_reply"}
             or not isinstance(arguments["address"], str) or not isinstance(arguments["message"], str)
             or type(arguments["queue"]) is not bool or type(arguments["no_reply"]) is not bool):
         raise ValueError("Invalid Agent Run arguments")
     return arguments["address"], {key: arguments[key] for key in ("message", "queue", "no_reply")}
+
+
+def room_address(value: str, handle: str) -> SendAddress | None:
+    """Only a partner's own handle or the reserved topic namespace can mean speech."""
+    from storage.agent_session_rows import is_partner_topic
+
+    name, slash, suffix = value.strip().partition('/')
+    if name != handle and not is_partner_topic(name):
+        return None
+    if slash and re.fullmatch(r'(?:r?msg_)[a-zA-Z0-9_-]+', suffix):
+        return SendAddress(name, suffix)
+    return parse_address(value)

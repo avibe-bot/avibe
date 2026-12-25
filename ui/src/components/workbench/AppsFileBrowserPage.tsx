@@ -142,7 +142,23 @@ const LONG_PRESS_MOVE_PX = 8;
 // /api/files/*. ui/design: apps/file-browser/*.
 export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: string; params?: Record<string, unknown> }> = ({ windowed = false, params: launchParams }) => {
   const location = useLocation();
-  const params = useMemo(() => launchParams ?? (!windowed && location.state && typeof location.state === 'object' ? { ...location.state, launchRequestId: location.key } : undefined), [launchParams, location.key, location.state, windowed]);
+  const queryPath = useMemo(() => {
+    if (windowed) return null;
+    const raw = new URLSearchParams(location.search).get('path');
+    return raw && raw.trim() ? raw : null;
+  }, [location.search, windowed]);
+  const params = useMemo(
+    () =>
+      launchParams ??
+      (!windowed
+        ? location.state && typeof location.state === 'object'
+          ? { ...location.state, ...(queryPath ? { path: queryPath } : {}), launchRequestId: queryPath ? `${location.key}:${queryPath}` : location.key }
+          : queryPath
+            ? { path: queryPath, launchRequestId: `${location.key}:${queryPath}` }
+            : undefined
+        : undefined),
+    [launchParams, location.key, location.state, queryPath, windowed],
+  );
   const { t } = useTranslation();
   const launchApp = useAppLaunch('file-browser');
   const routerNavigate = useNavigate();
@@ -203,8 +219,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
 
   const navSeq = useRef(0);
   const navigate = useCallback(
-    (path: string) => {
+    (path: string, { clearSearch = false }: { clearSearch?: boolean } = {}) => {
       const seq = ++navSeq.current;
+      if (clearSearch) setQuery('');
       setLoading(true);
       setError(null);
       clearSelection();
@@ -230,7 +247,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     const path = typeof params?.path === 'string' ? params.path : params?.rootDir;
     if (!key || key === handledLaunch.current || typeof path !== 'string') return;
     handledLaunch.current = key;
-    navigate(path);
+    navigate(path, { clearSearch: true });
   }, [navigate, params]);
 
   useEffect(() => {

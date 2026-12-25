@@ -112,10 +112,12 @@ Task 和还没结束的派发）。Session 写成 `#<session-id>`，伙伴写成
 正在运行的 Session。
 
 ```bash
-vibe who                      # 你的树：谁在等你、你派出了什么、你在等什么
-vibe who --all                # 这棵树，加上伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
-vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Session
-vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
+vibe who                      # 你的树：谁在等你、进行中的派发、最近 6 小时活跃过的 Session、你在等什么
+vibe who product              # 一个伙伴：它手上的事、进行中的派发以及最近 6 小时活跃过的协作 Session
+vibe who product --all        # 同上，展开最多 100 项事项及最近 24 小时活跃过的协作 Session
+vibe who ses3eqbd6mtfe        # 一个 Session 的全部字段
+vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Session 中按关键词查找（匹配任意词）
+vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
 vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
 vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
@@ -124,19 +126,22 @@ MSG_END
 vibe who set --clear
 ```
 
-`doing` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示目标：开启或者最近改变
-这个 Session 方向的那条消息的第一行。自己写的一行在之后三个 Turn 内、或者两小时的活动内
-算有效；超出后改回显示目标，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
+`doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
+截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
+改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
 的方式脱敏。
 
-`--bot` 还会列出已经回复、但仍在运行或最近 6 小时（`--all` 为 24 小时）活跃过的它派出的
-Session。事项来自伙伴 `AGENTS.md` 里的未结事项索引；一条列表项里可以用分号写多个
-`name: target`。
+`--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
+id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
+（`--all` 为 24 小时）活跃过但已回复的协作 Session 分节列出。事项来自伙伴 `AGENTS.md` 里的
+未结事项索引；一条列表项里可以用分号写多个 `name: target`。`ADDRESS/NUMBER` 会忽略 `/NUMBER`。`--q WORDS`
+只搜索可见伙伴和最近 24 小时活跃的所有可见 Session 的投影字段（标题、`doing:`、`last asked:`、
+项目和伙伴事项），不扫描最近回复、原始消息历史，也不会触及私密话题内容。
 
-默认视图的 `--json` 返回 `you`、`waiting_on_you`、`dispatched`、`waiting_on` 和 `others`；
-旧的 `bots` 和 `sessions` 列表只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带
-`backend`。
+默认视图的 `--json` 返回 `you`、`waiting_on_you`、`dispatched`、`recent_dispatched`、
+`waiting_on` 和 `others`；`bots` 和 `sessions`（含 `yours`、`live`、`recent_6h`、`recent`）
+只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带 `backend`。
 
 `vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
 伙伴命令一样，`vibe who` 只对实例的 Owner 开放。
@@ -367,6 +372,7 @@ Agent 用它回忆当前 Session 或其他 Session 里之前做过的事。
 ```bash
 vibe data query --sql "select session_id, title, excerpt(text, '报税') from digests where text like '%报税%' order by last_active_at desc" --format text
 vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc" --format text
+vibe data query --sql "select session_id, at, role, text from transcript where number = 50431" --format text
 vibe data query --sql "select started_at, input, reply from turns where session_id = 'sesk8m4q2p7x' order by started_at" --format text
 vibe data query --sql "select session_id, title from sessions where parent_session_id = 'sesk8m4q2p7x'"
 vibe data query --sql "select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'"
@@ -384,7 +390,7 @@ vibe data query --sql-file query.sql --limit 50
 | --- | --- | --- |
 | `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。 |
 | `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。 |
-| `transcript` | `session_id`、`at`、`role`、`kind`、`text`、`turn_id`、`message_id` | 所有有正文的消息，`at` 是送达时间。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`。 |
+| `transcript` | `session_id`、`at`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number` | 所有有正文的消息，`at` 是送达时间。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
 | `request_uploads` | `request_id`、`session_id`、`turn_id`、`at`、`purpose`、`successful_wires` | Vibey 适配器已完成的 HTTP POST，包括没有会话的调用。展开 JSON 数组可按实际服务 Source 汇总请求体字节数；`NULL` 表示未知。仅含上传回执的记录不参与缓存统计。 |
@@ -841,7 +847,7 @@ vibe inbox read product/50414
   shown. Add an ADDRESS or --q to narrow it.`）。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
-  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed.]`；已过
+  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
 
@@ -868,8 +874,9 @@ vibe outbox withdraw product/50415
 
 ### `vibe agent run`
 
-直接运行一个 Agent。Run 默认异步，并且不会创建持久化任务定义。只有终端需要等待完成时才使用
-`--sync`。
+在新建或 fork 的 Session 里让一个 Agent 做一件事。Run 默认异步，并且不会创建持久化任务定义。
+只有终端需要等待完成时才使用 `--sync`。给伙伴或已有 Session 发消息请用
+[`vibe send`](#vibe-send)；这里的 `--bot` 和 `--session-id` 作用相同，仍然可用。
 
 此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。
 
@@ -879,17 +886,10 @@ Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
-The export finished. Share the summary.
-MSG_END
-vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message-file - <<'MSG_END'
-Review the new login flow for security risks.
-MSG_END
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
+vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
@@ -930,7 +930,7 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。`--sync` 会用结束后的
 Run 记录替换它；旧记录中的 callback 字段仍可读取。
 
-成功结果不再自动回传。目标输入会告诉它如何用 `vibe agent run` 向发送方汇报，但发送方
+成功结果不再自动回传。目标输入会告诉它如何用 `vibe send` 向发送方汇报，但发送方
 是接收方自己派出的 Session 时省略这行提示。目标处理消息但没有写回，且空闲、没有待办
 工作时，Avibe 会向发送方发一次已读回执，保留最后一条回复的格式和最多 30,000 个字符，
 超出时提示用 `vibe data query` 查看完整对话。已启用的 Watch、待处理的 Task 或未闭合的
@@ -938,7 +938,8 @@ Run 记录替换它；旧记录中的 callback 字段仍可读取。
 向调用方 Session 发送未完成通知。
 
 信息告知可在已有 `--session-id` 或 `--bot` 消息上加 `--no-reply`：接收方看到
-`[No reply needed.]`，这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
+`[No reply needed. If you do not do it, tell the sender.]`
+（不是从 Session 发出时只有 `[No reply needed.]`），这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
 它不禁用失败通知，不能与 `--sync` 或新建/fork Session 一起使用。
 
 `--callback`、`--callback-session-id` 和 `--no-callback` 仍然接受，但不改变行为；stderr

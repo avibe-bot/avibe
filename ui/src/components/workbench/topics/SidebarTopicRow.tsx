@@ -101,7 +101,7 @@ function SidebarTopicRenameEditor({
  * A topic row in the desktop sidebar (ui/design: topics/one-list/desktop-main):
  * one line (18px face with running/failed dot, title, passive pin mark, unread count —
  * no time, no sentence). All numbers share one 8px right column (`pr-2`) with closed
- * Projects and 「全部 N 个 ›」. On fine-pointer hover, keyboard focus, or open menu,
+ * Projects. On fine-pointer hover, keyboard focus, or open menu,
  * `⋯` (20×20, 6px from right edge) replaces the right-edge marks in place without
  * shifting layout or hiding the count from screen readers; coarse-pointer/no-hover
  * devices (iPad) omit `⋯` and open the sheet via long press.

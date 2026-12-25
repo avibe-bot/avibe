@@ -5,6 +5,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import i18n from '@/i18n';
+import { applyTopicListCopySync, preloadTopicListCopy } from '@/i18n/topicList';
 import '@/index.css';
 // The app build makes every product stylesheet global: one a component imports applies to every
 // surface, including ones that use its classes without importing it. A frame document loads only
@@ -49,6 +50,8 @@ async function boot() {
   // One document draws one frame (the canvas puts each in its own iframe), so its API
   // fixtures are in place before any provider can fetch.
   designNetwork.setResponses(apiResponses(shown?.fixtures));
+  // With the topic list on, the pages speak of topics, as the app does before it draws them.
+  if (shown?.fixtures?.topicList && (await preloadTopicListCopy(i18n))) applyTopicListCopySync(true, i18n);
   for (const [key, text] of Object.entries(shown?.fixtures?.copy ?? {})) i18n.addResource(lang, 'translation', key, text[lang]);
   designNetwork.setSockets(shown?.fixtures?.sockets);
   designNetwork.setStream(shown?.fixtures?.stream);
