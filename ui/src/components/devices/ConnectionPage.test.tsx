@@ -404,9 +404,12 @@ describe('ConnectionPage · the domain', () => {
     expect(screen.queryByText('改名后')).toBeNull();
   });
 
-  it('allows taking back a held two-letter retired name while still rejecting other two-letter names', async () => {
+  it('allows taking back a held short retired name (ab, a-b) while still rejecting other short names', async () => {
     vi.spyOn(devicesApi, 'address').mockResolvedValue(address({
-      retired: [{ hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] }],
+      retired: [
+        { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
+        { hostname: 'a-b-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
+      ],
     }));
     const preview = vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
       confirmationId: 'conf-ab', hostname: 'ab-app.avibe.bot', isReturn: true, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [],
@@ -414,12 +417,19 @@ describe('ConnectionPage · the domain', () => {
     mount('/settings/remote-access/connection/address');
 
     const input = await screen.findByRole('textbox', { name: '新名称' });
-    fireEvent.change(input, { target: { value: 'xy' } });
-    expect(screen.getByText('至少 3 个字符')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
+    for (const shortName of ['xy', 'x-y']) {
+      fireEvent.change(input, { target: { value: shortName } });
+      expect(screen.getByText('至少 3 个字符')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
+    }
+
+    // Typing held `a-b` passes and switches the CTA to take back.
+    fireEvent.change(input, { target: { value: 'a-b' } });
+    expect(screen.queryByText('至少 3 个字符')).toBeNull();
+    expect(screen.getByRole('button', { name: '拿回这个名字' }).hasAttribute('disabled')).toBe(false);
 
     // Clicking the held two-letter take-back chip enables submitting without triggering the 3-char error.
-    fireEvent.click(screen.getByRole('button', { name: /ab/ }));
+    fireEvent.click(screen.getByRole('button', { name: /\bab\b/ }));
     expect(screen.queryByText('至少 3 个字符')).toBeNull();
     const takeBack = screen.getByRole('button', { name: '拿回这个名字' });
     expect(takeBack.hasAttribute('disabled')).toBe(false);

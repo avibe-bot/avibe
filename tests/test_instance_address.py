@@ -672,24 +672,26 @@ def test_a3_ineligible_instances_are_refused_without_asking_avibe_bot(address, c
     assert instance_address.describe()["eligible"] is False
 
 
-@pytest.mark.parametrize("prefix", ["", "a", "ab", "-ab", "ab-", "UPPER", "a" * 47, "has.dot", None, 5])
+@pytest.mark.parametrize("prefix", ["", "a", "ab", "a-b", "x-1", "1-2", "-ab", "ab-", "UPPER", "a" * 47, "has.dot", None, 5])
 def test_invalid_prefixes_are_refused_locally(address, prefix):
     with pytest.raises(instance_address.AddressError) as refused:
         instance_address.preview(prefix, ("loopback",))
     assert refused.value.code == "invalid_prefix" and refused.value.status == 400
 
 
-def test_held_two_letter_prefix_can_be_taken_back_in_preview(address):
+@pytest.mark.parametrize("held", ["ab", "a-b"])
+def test_held_short_prefix_can_be_taken_back_in_preview(address, held):
     plane, _ = address
-    plane.cleanup["ab-app.avibe.bot"] = RELEASE
-    result = instance_address.preview("ab", ("loopback",))
+    plane.cleanup[f"{held}-app.avibe.bot"] = RELEASE
+    result = instance_address.preview(held, ("loopback",))
     assert result["ok"] is True
-    assert result["hostname"] == "ab-app.avibe.bot"
+    assert result["hostname"] == f"{held}-app.avibe.bot"
     assert result["is_return"] is True
-    # Another two-letter name that is NOT held by this instance is still refused.
-    with pytest.raises(instance_address.AddressError) as refused:
-        instance_address.preview("xy", ("loopback",))
-    assert (refused.value.status, refused.value.code) == (400, "invalid_prefix")
+    # Another short name that is NOT held by this instance is still refused.
+    for other in ("xy", "x-y"):
+        with pytest.raises(instance_address.AddressError) as refused:
+            instance_address.preview(other, ("loopback",))
+        assert (refused.value.status, refused.value.code) == (400, "invalid_prefix")
 
 
 # --- B1, C1, C2, C4, F1-F3: the switch ---------------------------------------------------

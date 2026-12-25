@@ -13,21 +13,23 @@ export const DOMAIN_NAME_HELD_MIN = 2;
 export const DOMAIN_NAME_MAX = 46;
 
 /** The first rule `name` breaks, or null when avibe.bot can take it. An empty name breaks none:
- *  the field says nothing yet, and nothing can be pressed. `allowHeld` permits taking back a
- *  person's own held two-character name. */
+ *  the field says nothing yet, and nothing can be pressed. For a new name, at least 3 characters
+ *  must remain without hyphens; `allowHeld` permits taking back a person's own held name (such as
+ *  a two-character or `a-b` name). */
 export function domainNameProblem(name: string, allowHeld = false): DomainNameProblem | null {
   if (!name) return null;
   if (!/^[a-z0-9-]+$/.test(name)) return 'characters';
   if (name.length < (allowHeld ? DOMAIN_NAME_HELD_MIN : DOMAIN_NAME_MIN)) return 'short';
   if (name.length > DOMAIN_NAME_MAX) return 'long';
   if (name.startsWith('-') || name.endsWith('-')) return 'hyphenEnds';
+  if (!allowHeld && name.replace(/-/g, '').length < DOMAIN_NAME_MIN) return 'short';
   // The shape reserved for internationalized names (`xn--`).
   if (name.slice(2, 4) === '--') return 'doubleHyphen';
   return null;
 }
 
-/** A name avibe.bot can take: 3–46 lowercase letters, digits and hyphens (2–46 when taking back
- *  an already-held name), not starting or ending with a hyphen, and no `--` in the third and
- *  fourth places. Anything else is never checked. */
+/** A name avibe.bot can take: 3–46 lowercase letters, digits and hyphens with at least 3 letters
+ *  or digits (2–46 when taking back an already-held name), not starting or ending with a hyphen,
+ *  and no `--` in the third and fourth places. Anything else is never checked. */
 export const validDomainName = (name: string, allowHeld = false) =>
   Boolean(name) && domainNameProblem(name, allowHeld) === null;

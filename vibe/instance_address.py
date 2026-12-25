@@ -112,12 +112,14 @@ def hostname_for_prefix(prefix: str) -> str:
 
 def _valid_prefix(prefix: Any, *, allow_held: bool = False) -> bool:
     # avibe.bot's rule for a new prefix (avibe-bot-backend lib/claims/prefix.ts):
-    # 3–46 chars for a new name, 2–46 for taking back an own held two-letter name;
+    # 3–46 chars with at least 3 letters/digits (hyphens do not count) for a new
+    # name, 2–46 for taking back an own held name (e.g. ``ab`` or ``a-b``);
     # also, ``<prefix>-app`` must not read as an IDNA label (``xx--``).
     pattern = _HELD_PREFIX if allow_held else _PREFIX
     return (
         isinstance(prefix, str)
         and pattern.fullmatch(prefix) is not None
+        and (allow_held or len(prefix.replace("-", "")) >= 3)
         and f"{prefix}-app"[2:4] != "--"
         and is_managed_name(hostname_for_prefix(prefix))
     )

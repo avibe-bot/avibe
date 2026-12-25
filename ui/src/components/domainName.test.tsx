@@ -25,9 +25,13 @@ describe('domainNameProblem', () => {
     ['小明', 'characters'],
     ['m', 'short'],
     ['ab', 'short'],
+    ['a-b', 'short'],
+    ['x-1', 'short'],
+    ['1-2', 'short'],
     ['a'.repeat(47), 'long'],
     ['-max', 'hyphenEnds'],
     ['max-', 'hyphenEnds'],
+    ['ab-', 'hyphenEnds'],
     ['ab--cd', 'doubleHyphen'],
     ['xn--max', 'doubleHyphen'],
   ])('%s → %s', (name, problem) => {
@@ -35,11 +39,13 @@ describe('domainNameProblem', () => {
     expect(validDomainName(name)).toBe(problem === null);
   });
 
-  it('allows a held two-character name only when allowHeld is true, without relaxing other rules', () => {
-    expect(domainNameProblem('ab')).toBe('short');
-    expect(validDomainName('ab')).toBe(false);
-    expect(domainNameProblem('ab', true)).toBeNull();
-    expect(validDomainName('ab', true)).toBe(true);
+  it('allows a held short name (ab, a-b) only when allowHeld is true, without relaxing other rules', () => {
+    for (const held of ['ab', 'a-b']) {
+      expect(domainNameProblem(held)).toBe('short');
+      expect(validDomainName(held)).toBe(false);
+      expect(domainNameProblem(held, true)).toBeNull();
+      expect(validDomainName(held, true)).toBe(true);
+    }
     expect(domainNameProblem('a', true)).toBe('short');
     expect(domainNameProblem('-a', true)).toBe('hyphenEnds');
     expect(domainNameProblem('ab--cd', true)).toBe('doubleHyphen');
@@ -74,6 +80,7 @@ describe('DomainField', () => {
     ['max well', 'invalid'],
     ['m', 'short'],
     ['ab', 'short'],
+    ['a-b', 'short'],
     ['a'.repeat(47), 'long'],
     ['max-', 'hyphenEnds'],
     ['ab--cd', 'doubleHyphen'],

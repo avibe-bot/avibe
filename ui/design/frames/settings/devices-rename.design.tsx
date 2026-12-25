@@ -98,6 +98,7 @@ const designFrames = frames([
   frame('form-take-back-short', '更改域名 · 等待期内自己持有的 2 字符旧名字：可直接拿回', WIDE,
     { address: address({ retired: [heldShort] }), rename: { step: 'form', name: 'ab' } }),
   frame('form-taken', '更改域名 · 名字拿不到：只说不可用，下面收起', MID, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
+  frame('form-taken-390', '更改域名 · 名字拿不到 · 390 宽', { width: 390, height: 900 }, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
   frame('form-limit', '更改域名 · 账号持有的名字到上限：数字和日期来自 avibe.bot，下面收起', MID,
     { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
   frame('form-limit-phone', '到上限的拒绝 · 375 宽', PHONE,
