@@ -1730,7 +1730,18 @@ def create_app(
     @app.post("/internal/dispatch_async")
     async def _dispatch_async(request: Request) -> Any:
         """Admit one already-persisted Delivery on the controller loop."""
+        from storage.db import _is_sqlite_busy
 
+        try:
+            return await _dispatch_persisted(request)
+        except Exception as exc:
+            if _is_sqlite_busy(exc):
+                # Recheck durable owners, not the original HTTP request: the
+                # reservation may already have advanced when the write failed.
+                manager._schedule_delivery_recovery_recheck()
+            raise
+
+    async def _dispatch_persisted(request: Request) -> Any:
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
