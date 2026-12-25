@@ -2649,7 +2649,11 @@ def terminalize_turn(
             evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
-        outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
+        outcome == "canceled" and turn["start_receipt_outcome"] == "accepted"
+        and (settled_by == "stopped" or (
+            settled_by == "adapter_not_active" and evidence_kind == "stop_not_active"
+            and turn["control_receipt_outcome"] == "not_active"
+        ))
         and (
             (turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling") and person_stop_origin(turn))
             # With no runtime there is no interrupt receipt. A direct Stop may

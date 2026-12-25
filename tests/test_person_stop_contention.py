@@ -272,13 +272,109 @@ async def test_ambiguous_interrupt_does_not_prevent_release_when_runtime_is_gone
     assert tid not in manager._unknown_interrupts
 
 
-@pytest.mark.parametrize("retry", ["free", "busy", "recovery", "exited"])
-async def test_codex_retry_after_unclear_interrupt(managers, retry, monkeypatch):
+@pytest.mark.parametrize("behind", ["message", "task", "scan", "nothing", "non_person", "crash"])
+async def test_stopping_exited_codex_launches_the_claimed_successor_now(managers, monkeypatch, behind):
+    """HFR-002: releasing a dead program must not leave its successor waiting for a sweep."""
     from core.session_turns import SessionTurnManager
     from modules.agents.codex.agent import CodexAgent
+    from storage import person_stop
+    from tests.test_person_stop import _fact
+    from tests.test_person_stop_row import _rows
+    from tests.test_quota_retry_completion import _accept
+    from tests.test_workbench_stop_wait import _queue_task
 
-    manager, _, engine, other, starts = managers
+    manager, _, engine, _, starts = managers
     tid, ctx = await _activate(manager)
+    entered = asyncio.Event()
+
+    async def dispatch(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+    await SessionTurnManager._run(manager, SID, ctx, "primary", logical_turn_id=tid, durable_preallocated=True)
+    await asyncio.wait_for(entered.wait(), 3)
+    primary = manager.in_flight[SID].task
+    if behind == "task":
+        _queue_task(engine)
+        expected, text = "next-task", "Daily report"
+    elif behind != "nothing":
+        queued = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=_context())
+        assert queued.state == "queued"
+        expected, text = queued.delivery_id, "next"
+
+    agent = object.__new__(CodexAgent)
+    agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: "thread")
+    agent._turn_registry = SimpleNamespace(get_active_turn=lambda _: "native")
+    agent._user_stopped_turn_ids = set()
+    transport = SimpleNamespace(is_alive=False, _process=SimpleNamespace(returncode=1), send_request=AsyncMock())
+    agent.transport_for_session = lambda _: transport
+
+    signals = []
+
+    async def stop(_, request):
+        signals.append(request.context.platform_specific["turn_token"])
+        if behind == "crash":
+            await manager._terminalize_durable_turn_async(tid, "failed", settled_by="terminal_result")
+        return await agent.handle_stop(request)
+
+    _im_stop(manager, stop)
+    if behind == "scan":
+        launch = manager._launch_persisted_turn
+        observations = []
+
+        async def race(turn, *args):
+            # Race recovery before the successor has even installed its projection.
+            if not observations:
+                page, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+                observations.extend(page)
+                for item in page:
+                    await manager.recover_runtime_delivery_observation(item)
+            return await launch(turn, *args)
+
+        monkeypatch.setattr(manager, "_launch_persisted_turn", race)
+    try:
+        result = await manager.cancel(SID, person_stop=behind != "non_person", wait_for_interrupt=True)
+    finally:
+        if not primary.done():
+            primary.cancel()
+            await asyncio.gather(primary, return_exceptions=True)
+    transport.send_request.assert_not_awaited()
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+        marks = _rows(conn)
+        if behind == "crash":
+            assert row["terminal_outcome"] == "failed" and not marks
+            assert "ending" not in json.loads(row["terminal_evidence_json"])
+            return
+        assert result["ok"] and (row["terminal_outcome"], row["settled_by"]) == ("canceled", "adapter_not_active")
+        assert len(marks) == int(behind != "non_person")
+        owner = store.active_turn(conn, SID)
+        if behind == "nothing":
+            assert starts == [(tid, "primary")] and owner is None
+            return
+        assert owner["initial_delivery_id"] == expected and not owner["control_state"]
+        assert starts == [(tid, "primary"), (owner["id"], text)]
+        if behind == "scan":
+            assert [item.turn_id for item in observations] == [owner["id"]]
+    assert person_stop.native_context(engine, SID, owner["id"], "codex") == (
+        None if behind == "non_person" else _fact(row)
+    )
+    # A later recovery pass must not replay either the launch or the old Stop.
+    with engine.begin() as conn:
+        _accept(conn, owner["id"])
+    page, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+    for item in page:
+        await manager.recover_runtime_delivery_observation(item)
+    assert signals == [tid] and starts == [(tid, "primary"), (owner["id"], text)]
+
+
+@pytest.mark.parametrize("retry", ["free", "busy", "recovery"])
+async def test_codex_retry_after_unclear_interrupt(managers, retry):
+    from modules.agents.codex.agent import CodexAgent
+
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
     agent = object.__new__(CodexAgent)
     agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: "thread")
     agent._turn_registry = SimpleNamespace(get_active_turn=lambda _: "native")
@@ -295,36 +391,6 @@ async def test_codex_retry_after_unclear_interrupt(managers, retry, monkeypatch)
         return await agent.handle_stop(request)
 
     _im_stop(manager, stop)
-    if retry == "exited":
-        # HFR-002: a proven exit releases the runner. Even a recovery pass
-        # must not replay this Stop against the newly claimed message.
-        started = asyncio.Event()
-
-        async def dispatch(*args, **kwargs):
-            started.set()
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
-        await SessionTurnManager._run(manager, SID, ctx, "primary", logical_turn_id=tid, durable_preallocated=True)
-        await asyncio.wait_for(started.wait(), 3)
-        queued = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=_context())
-        assert queued.state == "queued"
-        transport.is_alive = False
-        transport._process = SimpleNamespace(returncode=1)
-        transport.send_request = AsyncMock()
-        assert (await manager.cancel(SID, person_stop=True, wait_for_interrupt=True))["ok"]
-        # The next change removes the wait for this ordinary recovery scan.
-        observations, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
-        for observation in observations:
-            await manager.recover_runtime_delivery_observation(observation)
-        transport.send_request.assert_not_awaited()
-        assert calls == [tid]
-        with engine.connect() as conn:
-            assert store.get_turn(conn, tid)["terminal_outcome"] == "canceled"
-            owner = store.active_turn(conn, SID)
-            assert owner["initial_delivery_id"] == queued.delivery_id and not owner["control_state"]
-            assert starts == [(tid, "primary"), (owner["id"], "next")]
-        return
     with other.connect() as lock:
         async def rpc(method, params):
             lock.rollback()
