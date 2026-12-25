@@ -757,6 +757,10 @@ class CodexAgentStopTests(unittest.IsolatedAsyncioTestCase):
         transport.send_request = exit_during_interrupt
         self.assertFalse(await agent.handle_stop(request))
         self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+        # A closed reader can strand the RPC while the child is still running.
+        transport._process = SimpleNamespace(returncode=None, wait=asyncio.Event().wait)
+        self.assertFalse(await asyncio.wait_for(agent.handle_stop(request), 2))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
         agent._event_handler.clear_pending.assert_not_called()
         agent._remove_ack_reaction.assert_not_awaited()
         # Nothing was stopped, so no later ending may inherit a stopped receipt.
