@@ -375,8 +375,8 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
         parser.parse_args(["send", "--help"])
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
-    assert "Send a message to a Bot or a Session of this Avibe, or a letter to a friend on another one. The text comes from standard input.\n" in on_help
-    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), qa@harbor (a friend on another Avibe), or product/50414 to answer that message\n" in on_help
+    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
+    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
 def test_inbox_combines_messages_and_letters_and_escapes_text(box_invoke):
@@ -1007,7 +1007,7 @@ def test_notices_closed_line_hidden_mail_and_use_letters_skill(capsys):
     assert not (root / "skills/use-mail/SKILL.md").exists()
     skill = (root / "skills/use-letters/SKILL.md").read_text(encoding="utf-8")
     assert "vibe mail" not in skill
-    assert "description: Write letters to friends on other Avibes and read theirs. The address looks like qa@harbor." in skill
+    assert "description: Write letters to Bots on other Avibes and read theirs. The address looks like qa@harbor." in skill
     assert "6 answers in a chain." in skill
 
     parser = cli.build_parser()

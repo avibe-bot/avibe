@@ -89,6 +89,7 @@ class Result:
     to_addr: str | None = None
     attempted_at: str | None = None
     answers_quiet: bool = False
+    stranger: bool = False
 
 
 class _NotWaiting(Exception):
@@ -106,6 +107,7 @@ _RECEIPT_WAIT = 5  # A friend that is there hands its receipt back in two to fou
 _MARKER = "mail.exchange"
 _SLOW = {State.ABSENT: 3600, State.REBIND: 900, State.OWNER: 900, State.AUTH: 600,
          State.KEYCHAIN: 300, State.CUSTODY: 120, State.UNPAIRED: 30, State.OFF: 30}
+_STRANGER_RETRY = 900
 
 
 def _now() -> float:
@@ -136,7 +138,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
             outcome = Outcome.UNKNOWN
     else:
         outcome = Outcome.UNKNOWN
-    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at, status.answers_quiet)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at, status.answers_quiet, status.stranger)
 
 
 @dataclass
@@ -720,6 +722,9 @@ class _Round:
                     self.store.declined(letter_id, dispatch)
                     if self.submission:
                         self.submission = replace(self.submission, attempted_at=dispatch.previous)
+                if dispatch and status.stranger:
+                    # Every try counts against the day's few, also one that avibe.bot failed.
+                    exc.retry_after = max(exc.retry_after, _STRANGER_RETRY)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.

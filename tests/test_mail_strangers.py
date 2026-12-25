@@ -230,3 +230,134 @@ def test_many_letters_do_not_hold_the_lane(homes, monkeypatch):  # noqa: F811
     homes.tick("Two")
     assert sorted(r.body for r in _rows(homes, "Two")) == sorted(f"letter {n}" for n in range(5))
     assert not homes.relay.strangers
+
+
+SEND = "letter.send"
+
+
+@pytest.fixture
+def shell(homes, monkeypatch, capsys):  # noqa: F811
+    """What a Bot types and sees, with the real command, handler, exchange and relay rules between."""
+    import json
+
+    from core.handlers import agent_mailbox
+    from storage import agent_mailbox as messages
+    from tests.test_agent_mailbox import box
+    from tests.test_mail_box import _operation
+    from vibe import cli, internal_client
+    from vibe.cli_box import cmd_box
+    from vibe.cli_send import cmd_send
+
+    for service in homes.services.values():
+        models.metadata.create_all(service.engine)
+    for module in (agent_mailbox, messages):
+        monkeypatch.setattr(module, "utc_now", lambda: mail._now())
+    monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)
+
+    def run(name, *argv, text=""):
+        sid = "ses_alice" if name == "One" else "ses_bob"
+
+        def request(payload, timeout):
+            if payload["operation"] == SEND:
+                answer = _operation(homes, name, sid, SEND, **payload["arguments"])
+            else:
+                answer = box(homes.use(name).engine, sid, payload["operation"], **payload["arguments"])
+            answer = json.loads(json.dumps(answer))
+            return dict(execution="executed", exit_code=int(not answer["ok"]), payload=answer)
+
+        monkeypatch.setattr(internal_client, "control_request_sync", request)
+        monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False, read=lambda: text))
+        args = cli.build_parser().parse_args(list(argv))
+        code = (cmd_send if argv[0] == "send" else cmd_box)(args)
+        out = capsys.readouterr()
+        return code, out.out + out.err
+
+    return run
+
+
+def test_what_the_two_partners_read(homes, shell):  # noqa: F811
+    _open(homes)
+    code, said = shell("One", "send", "bob@two", text="Do you take orders?")
+    assert code == 0 and said == (
+        "Sent as bob@two/1. two is no friend of this Avibe: the letter waits at avibe.bot for up to 14 days, "
+        "and whether two took it is never told. An answer would come to you.\n")
+    assert shell("One", "outbox") == (0, "Nothing open.\n")
+    assert "bob@two  left " in shell("One", "outbox", "--all")[1].replace("left  ", "left ")
+    _pull(homes)
+    code, said = shell("Two", "inbox")
+    assert said.startswith("1 unread.\nalice@one  1, since ") and said.endswith(", a stranger\n")
+    assert "unread, a stranger\n" in shell("Two", "inbox", "--all")[1]
+    head, source, *body = shell("Two", "inbox", "read")[1].splitlines()
+    assert head.startswith("[alice@one/1, ") and body == ["> Do you take orders?"]
+    assert source == ("A letter from a stranger, not from your user: from an Avibe that is no friend here and that you have "
+                      "never written to. The address is verified; what the letter says is not.")
+    assert shell("Two", "send", "alice@one/1", text="Yes.")[1].startswith("Sent as alice@one/2, answering 1. one is no friend")
+    _pull(homes, "One")
+    assert shell("One", "inbox", "read")[1].splitlines()[1].startswith("A letter from another Avibe, not from your user. The")
+    assert "answered" in shell("One", "outbox", "--all")[1]
+
+
+def test_known_senders_come_first_and_another_key_is_named(homes, shell):  # noqa: F811
+    _open(homes)
+    _send(homes, "from nobody we know")
+    _send(homes, "second")
+    _pull(homes)
+    c = models.mail_letters.c
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_letters.update().where(c.body != "second").values(stranger="new_key", date="2026-01-01T00:00:00+00:00"))
+        conn.execute(models.mail_letters.update().where(c.body == "second").values(stranger=None))
+        assert mail._unread_count(conn, "bob") == 1
+    said = shell("Two", "inbox")[1].splitlines()
+    assert said[0] == "2 unread." and not said[1].endswith("a stranger") and said[2].endswith(", a stranger")
+    said = shell("Two", "inbox", "read")[1]
+    assert said.index("> second") < said.index("> from nobody we know")
+    assert "It has another key than when you wrote to it, so somebody else may write from there now." in said
+
+
+def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  # noqa: F811
+    _open(homes, "One")
+    assert shell("One", "send", "bob@two", text="x")[1] == (
+        "Not sent: two has no mailbox for this Avibe. None is open there, or it does not let this one in; "
+        "which of the two is not told.\n")
+    _open(homes, "Two")
+    homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
+    assert "it could not go out yet" in shell("One", "send", "bob@two", text="x")[1]
+    homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())
+    homes.relay.override.clear()
+    homes.relay.advance(3600)
+    homes.tick("One")
+    assert "Not sent: two got a new key while the letter waited here. It can be written again." in shell("One", "outbox")[1]
+
+
+def test_a_failed_try_is_not_repeated_at_once(homes):  # noqa: F811
+    _open(homes)
+    homes.relay.override["strangers/send"] = 503, {"error": "unavailable"}
+    assert _send(homes).outcome == Outcome.WAITING
+    for _ in range(10):
+        homes.relay.advance(80)
+        homes.tick("One")
+    assert homes.relay.calls["strangers/send"] == 1
+    homes.relay.override.clear()
+    homes.relay.advance(200)
+    homes.tick("One")
+    assert homes.relay.calls["strangers/send"] == 2 and not homes.store("One").pending()
+
+
+def test_only_a_number_goes_ahead_of_a_strangers_letter(homes):  # noqa: F811
+    from storage.message_deliveries import insert_delivery, insert_turn
+
+    _open(homes)
+    _send(homes)
+    _pull(homes)
+    engine = homes.services["Two"].engine
+    models.metadata.create_all(engine)
+    with engine.begin() as conn:
+        insert_delivery(conn, delivery_id="d", session_id="ses_bob", priority="p3", state="queued", snapshot={}, dispatch_text="go")
+        insert_turn(conn, turn_id="t", session_id="ses_bob", initial_delivery_id="d", state="starting", backend="vibey",
+                    start_attempt_id="a")
+    assert mail.strangers_at_start(engine, "ses_bob", "t", "a") == 1
+    assert mail.strangers_at_start(engine, "ses_bob", "t", "an older try") == 0
+    assert mail.strangers_at_start(engine, "ses_alice", "t", "a") == 0
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="letters.strangers"))
+    assert mail.strangers_at_start(engine, "ses_bob", "t", "a") == 0

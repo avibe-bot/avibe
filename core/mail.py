@@ -22,7 +22,7 @@ from core import mail_failures, mail_names
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
+from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records, session_turns
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -180,7 +180,8 @@ def _history(conn: Connection, query, *, full: bool = False) -> list[Envelope]:
     status = {}
     c = mail_outbox.c
     for start in range(0, len(ids), 500):
-        receipts = conn.execute(select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at)
+        receipts = conn.execute(select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at,
+                                       func.coalesce(c.stranger, False))
                                 .where(c.row_id.in_(ids[start:start + 500])))
         status.update((r.row_id, Outgoing(*r)) for r in receipts)
     result = []
@@ -210,6 +211,11 @@ def _project(row) -> dict:
 
 def _unread():
     return and_(letters.c.read_at.is_(None), letters.c.quiet.is_(None))
+
+
+def _telling():
+    """Unread letters that wake their reader. A stranger's does not."""
+    return and_(_unread(), letters.c.stranger.is_(None))
 
 
 def _inbox(bot: str):
@@ -242,11 +248,25 @@ def numbered(bot, incoming, *, live=False):
 
 
 def _unread_count(conn: Connection, bot: str) -> int:
-    return conn.scalar(numbered(bot, True).where(_unread()).with_only_columns(func.count()))
+    return conn.scalar(numbered(bot, True).where(_telling()).with_only_columns(func.count()))
 
 
 def _has_unread(conn: Connection, bot: str) -> bool:
-    return bool(conn.scalar(numbered(bot, True).where(_unread()).limit(1)))
+    return bool(conn.scalar(numbered(bot, True).where(_telling()).limit(1)))
+
+
+def strangers_at_start(engine: Engine, session_id: str, turn: str, attempt: str) -> int:
+    """How many letters of strangers wait as this Turn starts. They woke nobody."""
+    bot = bot_handle_for_session_id(session_id)
+    if not bot:
+        return 0
+    with engine.connect() as conn:
+        t = session_turns.c
+        if not mail_names.strangers_released(conn) or not conn.scalar(select(t.id).filter_by(
+                id=turn, session_id=session_id, start_attempt_id=attempt)):
+            return 0
+        waiting = numbered(bot, True).where(_unread(), letters.c.stranger.is_not(None))
+        return conn.scalar(waiting.with_only_columns(func.count()))
 
 
 NOTICE_WAITING = "mail_notice_waiting"

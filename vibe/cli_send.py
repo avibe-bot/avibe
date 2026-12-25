@@ -27,10 +27,10 @@ example:
 
 _HELP_MAILBOX = _HELP.replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to a friend on another one.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
     "sesr3l8q5w2n7 (a Session), or product/50414",
-    "sesr3l8q5w2n7 (a Session), qa@harbor (a friend on another Avibe), or product/50414",
+    "sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414",
 )
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -400,7 +400,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     if fixed is not None:
         return _error(f"Not sent: {fixed}")
     if isinstance(code, str) and code in OUTCOME_SENTENCES:
-        sentence = outcome_sentence(code, str(base_addr))
+        sentence = outcome_sentence(code, str(base_addr), stranger=payload.get("stranger") is True)
         if sentence.startswith(("Not confirmed", "It is not known")):
             number = payload.get("number")
             if type(number) is int and number > 0:
@@ -464,7 +464,13 @@ def _send_letter(args: argparse.Namespace) -> int:
     shown = _shown_addr(payload.get("address") or args.address.strip().partition("/")[0])
     answers = payload.get("answers")
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
-    if outcome == "accepted":
+    if outcome == "accepted" and payload.get("stranger") is True:
+        avibe = shown.rpartition("@")[2]
+        line = (
+            f"{format_sent_echo(shown, number, answers=answers)} {avibe} is no friend of this Avibe: the letter waits at "
+            f"avibe.bot for up to 14 days, and whether {avibe} took it is never told. An answer would come to you."
+        )
+    elif outcome == "accepted":
         line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days."
     elif outcome == "taken":
         line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has it."

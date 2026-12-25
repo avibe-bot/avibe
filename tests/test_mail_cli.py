@@ -331,7 +331,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
         Outcome.NO_MAILBOX: (
             "Not sent: other has no mailbox for this Avibe. "
-            "None is open there, or it no longer lets this one in; which of the two is not told."
+            "None is open there, or it does not let this one in; which of the two is not told."
         ),
         Outcome.KEY_CHANGED: (
             "Not sent: other has a new key. "

@@ -1218,7 +1218,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
-  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  to answer that letter) sends a sealed letter to a Bot on another Avibe;
   `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
