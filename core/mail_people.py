@@ -60,7 +60,7 @@ def known(conn, scope, address: str) -> dict | None:
 
 def holds(conn, scope, who: str) -> bool:
     """Whether one of his entries is this person, under whatever tag."""
-    return any(person(slot) == who for slot in conn.scalars(select(work.c.slot).filter_by(**scope, kind=KIND)))
+    return who in {person(slot) for slot in conn.scalars(select(work.c.slot).filter_by(**scope, kind=KIND)).all()}
 
 
 def add(conn, scope, address: str, now, *, nickname=None, name=None, remark=None) -> dict:
