@@ -998,7 +998,9 @@ def remote_restart_refusal() -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return refused('remote_access_config_unavailable')
+        # The next start recovers a damaged config. Without sealed credentials it has nothing to lose.
+        from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
+        return refused('remote_access_config_unavailable') if REMOTE_ACCESS_SEALING_ENABLED else None
     if not cloud.enabled or not cloud.has_sealed_credentials():
         return None
     from vibe import api, system_secrets
@@ -1119,7 +1121,9 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
-            return None
+            from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
+            if REMOTE_ACCESS_SEALING_ENABLED:
+                return None
     requested_offline_action = arguments.get("offline_action")
     if requested_offline_action is not None:
         # Check capability BEFORE sending the restart RPC: an older service that

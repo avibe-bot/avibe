@@ -938,3 +938,42 @@ def test_remote_access_logout_reports_503_and_clears_cookies_when_custody_locked
         proof_only_resp = proof_only_client.post('/auth/logout', base_url=base_url, json={}, headers=proof_only_headers)
     assert proof_only_resp.status_code == 200
     assert f'{device_proofs.COOKIE}=' not in '\n'.join(proof_only_resp.headers.getlist('Set-Cookie'))
+
+
+@pytest.mark.parametrize('broken_text', ['', '[]', '{"mode": "self_host"'])
+def test_restart_allows_broken_config_while_sealing_is_default_off(tmp_path, monkeypatch, broken_text):
+    from vibe import restart_supervisor as rs
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    paths.ensure_data_dirs()
+    paths.get_config_path().write_text(broken_text, encoding='utf-8')
+    assert system.REMOTE_ACCESS_SEALING_ENABLED is False
+    assert rs.remote_restart_refusal() is None
+    with monkeypatch.context() as patch:
+        patch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
+        refusal = rs.remote_restart_refusal()
+    assert refusal is not None and refusal['reason'] == 'remote_access_config_unavailable'
+
+
+@pytest.mark.parametrize('patch_fn', [
+    lambda d: d.setdefault('ui', {}).__setitem__('setup_port', 'abc'),
+    lambda d: d.setdefault('platforms', {}).__setitem__('enabled', ['slack', 'unknown_platform']),
+])
+def test_restart_allows_one_bad_section_while_sealing_is_default_off(tmp_path, monkeypatch, patch_fn):
+    import json
+    from core.services.settings import load_config_or_default
+    from vibe import restart_supervisor as rs
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    paths.ensure_data_dirs()
+    load_config_or_default().save()
+    cfg_path = paths.get_config_path()
+    payload = json.loads(cfg_path.read_text(encoding='utf-8'))
+    patch_fn(payload)
+    cfg_path.write_text(json.dumps(payload), encoding='utf-8')
+    assert system.REMOTE_ACCESS_SEALING_ENABLED is False
+    assert rs.remote_restart_refusal() is None
+    with monkeypatch.context() as patch:
+        patch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
+        refusal = rs.remote_restart_refusal()
+    assert refusal is not None and refusal['reason'] == 'remote_access_config_unavailable'
