@@ -319,6 +319,7 @@ def test_mail_custody_races_are_not_unpairing(paired, monkeypatch, state, expect
     status = system.RemoteAccessCredentialStatus(state)
     exchange = SimpleNamespace(engine=SimpleNamespace(connect=nullcontext), stop=SimpleNamespace(is_set=lambda: False),
                                requires_lease=False)
+    monkeypatch.setattr(mail, 'letters_released', lambda conn: True)
     monkeypatch.setattr(mail, 'reset_in_progress', lambda: False)
     monkeypatch.setattr(mail, 'pairing_epoch', lambda cfg: 'epoch')
 
@@ -521,7 +522,8 @@ def test_mail_round_commit_classifies_sealed_session_rotation_as_unpaired(
     monkeypatch.setattr(mail_exchange, 'open_generation', lambda _conn: 'gen-1')
     monkeypatch.setattr(mail_exchange, 'pairing_retired', lambda _conn, **_kw: False)
     monkeypatch.setattr(mail_exchange, 'reset_in_progress', lambda: False)
-    monkeypatch.setattr(mail_exchange, 'PeerMailStore', lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(mail_exchange, 'PeerMailStore',
+                        lambda store, binding, label: SimpleNamespace(store=store, binding=binding, local_label=label))
     monkeypatch.setattr(mail_exchange, 'MailStore', lambda *_a, **_kw: SimpleNamespace())
     monkeypatch.setattr(mail_exchange._Marker, 'read', staticmethod(lambda *_a, **_kw: (None, False)))
     monkeypatch.setattr(mail_exchange, 'Relay', lambda *_a, **_kw: SimpleNamespace(deadline=None))
@@ -777,3 +779,98 @@ def test_credential_health_stays_within_three_state_contract_for_shipped_ui(pair
     remote_only = system.remote_health({'state': 'ok', 'affected_platforms': []})
     assert remote_only['state'] == 'ok' and remote_only['affected_platforms'] == []
     assert remote_only['remote_access'] == 'outside_gui_session'
+
+
+def test_device_proofs_resolve_sealed_secret_before_writer_and_fail_closed_when_locked(paired, monkeypatch):
+    from storage import device_proofs
+
+    paired.remote_access.vibe_cloud.instance_kind = 'personal'
+    paired.save()
+    plain_secret = paired.remote_access.vibe_cloud.session_secret
+    cookie = 'a' * 43
+    expected_target = device_proofs.logout_target(paired, cookie)
+    assert expected_target is not None
+
+    seal(paired)
+    sealed = V2Config.load(recover=False)
+    assert sealed.remote_access.vibe_cloud.session_secret == ''
+    assert device_proofs.logout_target(sealed, cookie) == expected_target
+
+    # observe() must resolve sealed session_secret BEFORE acquiring the SQLite writer lock.
+    seen_secret = []
+
+    @contextmanager
+    def fake_writer():
+        yield object()
+
+    def fake_observe(conn, cloud, identity, value, headers, callback, started):
+        seen_secret.append(cloud.session_secret)
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device_proofs, 'try_admitted_sqlite_writer', fake_writer)
+        patch.setattr(device_proofs, '_observe', fake_observe)
+        device_proofs.observe(
+            sealed.remote_access.vibe_cloud, {'_device_binding': 'b', 'sub': 'u', 'browser_session_id': 's', 'exp': 9999999999},
+            cookie, {}, callback=True, started=1,
+        )
+    assert seen_secret == [plain_secret]
+
+    # When custody is locked, both logout_target and observe fail closed without touching SQLite.
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        patch.setattr(device_proofs, 'try_admitted_sqlite_writer',
+                      lambda: (_ for _ in ()).throw(AssertionError('must not acquire SQLite writer when locked')))
+        assert device_proofs.logout_target(sealed, cookie) is None
+        assert device_proofs.observe(
+            sealed.remote_access.vibe_cloud, {'_device_binding': 'b', 'sub': 'u', 'browser_session_id': 's', 'exp': 9999999999},
+            cookie, {}, callback=True, started=1,
+        ) is None
+
+
+def test_mailboxes_and_friends_pin_custody_before_locks_and_report_later_when_locked(paired, monkeypatch):
+    from core import mail_names
+    from core.mail import MailError, MailStore
+    from storage.db import get_cached_sqlite_engine
+    from vibe import mail_friends, mailboxes
+    from vibe.authorization import AuthorizationContext
+
+    seal(paired)
+    engine = get_cached_sqlite_engine()
+    observed_lock_state = []
+    real_unseal = system._unseal
+
+    def checked_unseal(items):
+        observed_lock_state.append(config_file_locked())
+        return real_unseal(items)
+
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', checked_unseal)
+        patch.setattr(mailboxes, 'letters_released', lambda conn: True)
+        patch.setattr(mail_friends, 'pairing_retired', lambda *a, **kw: False)
+        with mailboxes.owner_access(engine, AuthorizationContext(), write=False, history=False) as (conn, cfg):
+            book = mail_friends._book(conn, MailStore(engine, cfg), cfg)
+            assert book is not None
+    assert observed_lock_state and all(locked is False for locked in observed_lock_state)
+
+    # Locked custody must report transient "later" instead of "not_paired".
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        patch.setattr(mailboxes, 'letters_released', lambda conn: True)
+        with pytest.raises(MailError) as exc:
+            with mailboxes.owner_access(engine, AuthorizationContext(), write=False, history=False) as (conn, cfg):
+                mail_friends._book(conn, MailStore(engine, cfg), cfg)
+        assert exc.value.code == 'later'
+        with pytest.raises(mail_names.Refused) as ref_exc:
+            with mailboxes.owner_access(engine, AuthorizationContext(), write=False, history=True) as (conn, cfg):
+                cloud, status = system.resolve_remote_access(cfg)
+                if status.error:
+                    raise mail_names.Refused('later', 503)
+        assert ref_exc.value.body['error'] == 'later'

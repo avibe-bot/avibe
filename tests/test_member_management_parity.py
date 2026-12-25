@@ -176,6 +176,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal/preview"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal"),
+    ("POST", "/api/remote-access/rebind/damaged-reset/preview"),
+    ("POST", "/api/remote-access/rebind/damaged-reset"),
     ("POST", "/api/remote-access/unbind/preview"),
     ("POST", "/api/remote-access/unbind/commit"),
     ("POST", "/api/remote-access/claims"),
@@ -535,7 +537,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Viewer archived chat list.
     # + 10 direct Owner friendship methods.
     # + 4 direct Owner quiet letter methods.
-    assert len(endpoints) == 528
+    # + 2 Owner-only damaged remote-access reset methods (local operator).
+    assert len(endpoints) == 530
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
