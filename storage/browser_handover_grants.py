@@ -7,7 +7,7 @@ from sqlalchemy import delete, insert, select, update
 from storage.models import agent_runs, device_channel_links, device_channel_observations, run_definitions, session_turns
 from storage.models import browser_handover_grants as grants
 from storage.models import browser_handover_successors as successors
-from storage.rooms import card_topic
+from storage.rooms import open_topic
 
 WATCH_CYCLE_KEY = "browser_watch_cycle_started_at"
 WATCH_SETTLED_CYCLE_KEY = "browser_watch_cycle_settled_at"
@@ -38,10 +38,11 @@ def active_for_device(conn, device_id):
 
 
 def active_for_session(conn, session_id, room=None):
-    """The live grants of a Session whose card stands in ``room``: a topic of its partner, or else its own chat."""
-    return [row for row in conn.execute(select(grants).where(
+    """The live grants of a Session: those whose card stands in ``room`` (a topic of its partner, or its own chat), or all."""
+    rows = conn.execute(select(grants).where(
         grants.c.session_id == session_id, grants.c.ended_reason.is_(None),
-    )).mappings() if (card_topic(conn, session_id, row["topic_id"]) or session_id) == (room or session_id)]
+    )).mappings().all()
+    return rows if room is None else [row for row in rows if (open_topic(conn, session_id, row["topic_id"]) or session_id) == room]
 
 
 def for_owner(conn, session_id, turn_id, *, live_only=False):

@@ -64,6 +64,57 @@ def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, 
     assert not cards(owner)
 
 
+
+@pytest.mark.parametrize('role', ['owner', 'member'])
+def test_a_card_is_put_into_a_topic_only_for_who_may_read_it(talk, ask, management_http, capsys, role):  # noqa: F811
+    """The partner works for whoever spoke to it. A topic he may not see is answered like one that is not there."""
+    from storage.vault_crypto import Sealed
+    from tests.vault_record_helpers import create_fixture_secret
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    engine, owner, _ = talk
+    here, foreign = create(owner, 'main'), create(owner)
+    who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
+                               instance_access_source='owner' if role == 'owner' else 'email')
+    refused = ['top0000000000', foreign, *([here] if role == 'member' else [])]
+    answers = set()
+    with invocation_authority(who):  # As ``main`` runs a command of a Turn that he began.
+        for topic in refused:
+            assert ask('A_KEY', '--topic', topic) != 0
+            answers.add(capsys.readouterr().err.replace(topic, 'TOPIC'))
+        assert len(answers) == 1 and 'room_not_found' in answers.pop()
+        if role == 'owner':
+            assert ask('A_KEY', '--topic', here) == 0 and set(cards(owner, here)) == {'A_KEY'}
+
+    # Nor by a request written by hand.
+    with engine.begin() as conn:
+        create_fixture_secret(conn, name='HAND_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
+    by_hand = management_http(role)
+
+    def post(topic):
+        return by_hand('POST', '/api/vault/requests/access', payload={
+            'name': 'HAND_KEY', 'session_id': PERSON, 'requester': {'session_id': PERSON, 'topic': topic}})
+
+    said = {(answer.status_code, answer.text) for answer in map(post, refused)}
+    assert len(said) == 1 and said.pop()[0] in (403, 409)
+    assert 'HAND_KEY' not in cards(owner)
+    if role == 'owner':
+        assert post(here).status_code == 200 and set(cards(owner, here)) == {'A_KEY', 'HAND_KEY'}
+
+
+def test_the_topics_of_a_project_put_away_keep_no_card(talk, ask, tmp_path):  # noqa: F811
+    from storage import projects_service
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))['id']
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': project}).get_json()['id']
+    assert ask('HERE_KEY', '--topic', here) == 0 and set(cards(owner, here)) == {'HERE_KEY'}
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project)
+    assert set(cards(owner, PERSON)) == {'HERE_KEY'} and ask('LATE_KEY', '--topic', here) != 0
+
+
 def test_a_handover_gets_its_topic_without_touching_older_ones(tmp_path):
     import sqlite3
     from pathlib import Path

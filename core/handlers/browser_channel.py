@@ -27,8 +27,9 @@ from storage import browser_handover as store, device_channel_registry as regist
 from storage import browser_handover_grants as grants, browser_handover_receipts as receipts, message_deliveries as deliveries
 from storage.models import browser_account_links, message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
+from storage.resource_access_service import resolve_resource_access_context
 from storage.rooms import card_topic
-from vibe.authorization import AuthorizationContext
+from vibe.authorization import AuthorizationContext, instance_owner_context
 from vibe.remote_access import accepted_link_account_context
 
 REQUEST_TTL = 5 * 60
@@ -1352,7 +1353,9 @@ def _store_offer(admission, caller, values, *, decision, scope):
         if not _active_session(db, caller.session_id):
             raise MobileError("target_changed", 409)
         topic = values["topic_id"]
-        if topic is not None and card_topic(db, caller.session_id, topic) is None:
+        # On whose behalf the partner asks: a topic he may not see is answered like one that is not there.
+        reader = resolve_resource_access_context(caller.resource_user_context or {}) if caller.is_remote else instance_owner_context()
+        if topic is not None and card_topic(db, reader, caller.session_id, topic) is None:
             raise MobileError("room_not_found", 404)
         name = admission.owner.instance_name or admission.owner.instance
         store.create(db, {**values, "instance_name": name,

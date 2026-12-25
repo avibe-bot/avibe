@@ -345,6 +345,19 @@ def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says()
     assert decide().intent == 'steer' and decide(next_turn=True).intent == 'queue'
 
 
+def test_the_first_words_name_a_topic_in_every_list(talk, monkeypatch):  # noqa: F811
+    from vibe.sse_broker import broker
+
+    _, owner, _ = talk
+    sid = create(owner, 'main')
+    told = []
+    monkeypatch.setattr(broker, 'publish', lambda kind, data: told.append((kind, data)))
+    send(owner, sid, 'First words', 'one')
+    send(owner, sid, 'Second words', 'two')
+    named = [data for kind, data in told if kind == 'session.activity' and data.get('event') == 'updated' and data.get('title')]
+    assert [(data['session_id'], data['title'], data['visibility']) for data in named] == [(sid, 'First words', 'topic')]
+
+
 def test_a_name_given_meanwhile_is_not_overwritten_by_the_first_words(talk, monkeypatch):  # noqa: F811
     from vibe import ui_server
 
