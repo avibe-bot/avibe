@@ -6764,11 +6764,12 @@
       "paused": "已暂停",
       "finished": "已结束"
     },
+    "commandSucceeded": "已成功",
     "runStatus": {
       "all": "全部",
       "queued": "排队中",
       "running": "运行中",
-      "succeeded": "已成功",
+      "succeeded": "跑完了",
       "failed": "已失败",
       "canceled": "已取消"
     },
@@ -7307,6 +7308,7 @@
     },
     "quotaNotice": {
       "plain": "{{source}} 额度已用完。",
+      "writeAgain": "{{line}}你的消息还没有得到回答，恢复后再发一次。",
       "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
       "waiting": "{{source}} 额度已用完，恢复后自动继续。",
       "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"
@@ -8942,6 +8944,7 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
+      "memberDoes": "可发起对话、触发工具并管理这个 Avibe。你单独限制的内容，界面上不会给对方看，但对方让 Agent 去查就能查到。",
       "reads": {
         "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。",
         "member": "对方能读到你和每位伙伴的主对话、所有 Show Page、所有项目，以及不在项目里的对话，包括以前的内容。"
@@ -10865,7 +10868,7 @@
         "noDealings": "还没有来往",
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
-        "keySince": "从 {{date}} 起没有变过",
+        "keySince": "从 {{date}}起没有变过",
         "keyStoppedShort": "它换了钥匙，信停了。",
         "sinceLabel": "好友",
         "addedByOwner": "{{date}}，你加的",

@@ -748,6 +748,8 @@ pub(crate) async fn handle_launch_failure(
         host: std::sync::Arc<RuntimeHost>,
         origin: Option<LoopbackOrigin>,
         data_dir: PathBuf,
+        #[cfg(target_os = "macos")]
+        swapped_bundle: Mutex<Option<PathBuf>>,
     }
     impl RollbackOps for DesktopRollbackOps {
         fn is_exiting(&self) -> bool {
@@ -805,12 +807,10 @@ pub(crate) async fn handle_launch_failure(
             version: &str,
             expected_bundle_runtime_id: Option<&str>,
         ) -> Result<SwapOutcome, String> {
-            super::update_install::rollback_and_restart(&self.app, backup, version, expected_bundle_runtime_id, || {
-                // On macOS the in-process swap already succeeded; on Windows the
-                // detached helper has not swapped yet, so Windows settles
-                // "rolled_back" only when the restored previous app reaches Ready.
-                #[cfg(target_os = "macos")]
-                {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = expected_bundle_runtime_id;
+                let current = super::update_install::swap_macos_rollback_bundle(backup, version, || {
                     let current = self.app.package_info().version.to_string();
                     settle_restarting_remote_for_target(&self.app, &current, Settlement::Failed("rolled_back"));
                     promote_startup_failed_remote_for_target(
@@ -819,8 +819,22 @@ pub(crate) async fn handle_launch_failure(
                         RemoteRequestPhase::Failed,
                         Some("rolled_back"),
                     );
-                }
-            })
+                })?;
+                *self.swapped_bundle.lock().unwrap_or_else(|e| e.into_inner()) = Some(current);
+                Ok(SwapOutcome::Swapped)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // On Windows the detached helper has not swapped yet, so Windows
+                // settles "rolled_back" only when the restored previous app reaches Ready.
+                super::update_install::rollback_and_restart(
+                    &self.app,
+                    backup,
+                    version,
+                    expected_bundle_runtime_id,
+                    || {},
+                )
+            }
         }
         fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
             let _fs_lock = super::update_install::install_fs_lock()
@@ -843,7 +857,18 @@ pub(crate) async fn handle_launch_failure(
         host: host.clone(),
         origin: LoopbackOrigin::parse(&status.origin).ok(),
         data_dir,
+        #[cfg(target_os = "macos")]
+        swapped_bundle: Mutex::new(None),
     };
+    #[cfg(target_os = "macos")]
+    let (decision, swapped_bundle) = tokio::task::spawn_blocking(move || {
+        let decision = run_rollback_if_eligible(&store, &current, trigger, &status_owned, backup_path.as_deref(), &ops);
+        let bundle = ops.swapped_bundle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        (decision, bundle)
+    })
+    .await
+    .unwrap_or((RollbackDecision::NotPending, None));
+    #[cfg(target_os = "windows")]
     let decision = tokio::task::spawn_blocking(move || {
         run_rollback_if_eligible(&store, &current, trigger, &status_owned, backup_path.as_deref(), &ops)
     })
@@ -854,6 +879,12 @@ pub(crate) async fn handle_launch_failure(
             shell
                 .diagnostics
                 .record("update.rollback", &[("decision", format!("{decision:?}"))]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if decision == RollbackDecision::RolledBack {
+        if let Some(bundle) = swapped_bundle {
+            super::restart_after_rollback(app.clone(), bundle);
         }
     }
     decision

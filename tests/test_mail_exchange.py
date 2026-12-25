@@ -93,9 +93,18 @@ class Homes:
         self.make_friends()
 
     def make_friends(self):
+        from core.mail_friends import Friends
+
         for name, peer in (("One", "Two"), ("Two", "One")):
-            with self.services[name].engine.begin() as conn:
-                _friend(conn, self.relay.keys[peer], Binding("https://backend.test", name))
+            mark = self.relay.keys[peer]
+            self.relay.marks[name] = {(peer, mark.key_id)}
+            state = self.relay.friends_state[name] = uid().replace("-", "")
+            binding = Binding("https://backend.test", name)
+            local = MailStore(self.services[name].engine)
+            with local.engine.begin() as conn:
+                _friend(conn, mark, binding)
+            book = Friends(PeerMailStore(local, binding, name.lower()))
+            assert book.synchronized(book.current(), state)
 
     def send(self, bot="bob"):
         return self.use("One").send("ses_alice", Address(bot, "two"), "subject", "private message")
@@ -524,13 +533,17 @@ def test_a3_malformed_inner_fields_are_not_ambiguous_leases(homes):
     homes.start()
     server = homes.relay
     key = server.keys["Two"].key_id
-    server.override["pull"] = 200, (f'{{"letters":[{{"id":"{uid()}","key_id":"{key}","lease_token":"{uid()}",'
+    sender = dict(instance_id="One", key_id=server.keys["One"].key_id)
+    state = server.friends_state["Two"]
+    server.override["pull"] = 200, (f'{{"friends_state":"{state}","letters":[{{"request":false,"sender":{json.dumps(sender)},'
+        f'"id":"{uid()}","key_id":"{key}","lease_token":"{uid()}",'
         f'"sealed":"x","sealed":"y","letter_id":"{uid()}"}}],"poll_after_seconds":30}}').encode()
     homes.tick("Two")
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1
-    base = dict(id=uid(), lease_token=uid(), key_id=key, sealed="x", letter_id=uid())
-    for rows in ([base, base], [dict(base, key_id=server.keys["One"].key_id)], [dict(base, lease_token=None)]):
-        server.override["pull"] = 200, dict(letters=rows, poll_after_seconds=30)
+    base = dict(id=uid(), lease_token=uid(), key_id=key, sealed="x", letter_id=uid(), request=False, sender=sender)
+    for rows in ([base, base], [dict(base, key_id=server.keys["One"].key_id)], [dict(base, lease_token=None)],
+                 [dict(base, request=True)], [dict(base, same_owner=False)], [dict(base, sender={})]):
+        server.override["pull"] = 200, dict(letters=rows, friends_state=state, poll_after_seconds=30)
         assert homes.tick("Two", restart=True) == State.RETRY
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1 and not server.calls["ack"]
 
@@ -680,7 +693,7 @@ def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
 
 def test_send_failure_certainty_is_exhaustive():
     certain = {Failure.INVALID, Failure.UNAUTHORIZED, Failure.FORBIDDEN, Failure.ABSENT, Failure.NO_MAILBOX,
-               Failure.METHOD, Failure.REBIND, Failure.STATE, Failure.REPLACE, Failure.KEY, Failure.FULL,
+               Failure.METHOD, Failure.REBIND, Failure.STATE, Failure.FRIENDS, Failure.REPLACE, Failure.KEY, Failure.FULL,
                Failure.NOTES, Failure.MEDIA, Failure.LIMIT}
     uncertain = {Failure.UNAVAILABLE, Failure.NETWORK, Failure.PROTOCOL}
     assert certain | uncertain == set(Failure)
@@ -972,8 +985,8 @@ def _hold_after_rotation(homes):
     identity.install_candidate(identity.create_candidate())
     del homes.relay.keys["One"], homes.relay.registered["One"]
     assert homes.tick("One", restart=True) == State.READY
+    homes.make_friends()  # The relay now routes only to the authorized sender pair.
     assert homes.send().outcome == Outcome.ACCEPTED
-    homes.make_friends()
     store = homes.store("Two")
     row, = homes.relay.rows.values()
     peer = homes.relay.keys["One"]
@@ -1473,6 +1486,7 @@ def test_bad_curve_cannot_pin_or_stall_retries(homes):
     relay.keys["Third"] = replace(old, instance_id="Third", label="third")
     relay.devices["Third"] = relay.registered["Third"] = uid()
     relay.global_bytes = 1024**3
+    relay.marks["Third"] = {("One", relay.keys["One"].key_id)}
     bad = homes.send()
     service = homes.use("One")
     with service.engine.begin() as conn:
@@ -1868,14 +1882,14 @@ def test_day_fourteen_is_expired_not_delivered(homes):
     row.next = row.expires
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
     key = server.keys["Two"].key_id
-    first, = relay.pull(key).letters
-    assert not relay.pull(key).letters
+    first, = relay.pull(key, server.friends_state["Two"]).letters
+    assert not relay.pull(key, server.friends_state["Two"]).letters
     server.advance(121)
-    last, = relay.pull(key).letters
+    last, = relay.pull(key, server.friends_state["Two"]).letters
     stale = relay.settle(key, [Receipt(first.id, first.lease_token, None)])
     assert stale == {first.id}
     server.advance(310)
-    assert not relay.pull(key).letters
+    assert not relay.pull(key, server.friends_state["Two"]).letters
     server.advance(120)
     assert relay.settle(key, [Receipt(last.id, last.lease_token, None)]) == {last.id}
     homes.tick("One")
@@ -1890,7 +1904,7 @@ def test_same_owner_repair_can_settle_while_withdrawn(homes):
     server = homes.relay
     key = server.keys["Two"].key_id
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
-    first, second = relay.pull(key).letters
+    first, second = relay.pull(key, server.friends_state["Two"]).letters
     relay.delete(relay.get().state)
     server.devices["Two"] = uid()
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)

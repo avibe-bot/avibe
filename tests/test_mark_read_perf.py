@@ -944,14 +944,17 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert len(reconciled) == 1
     assert any(s.strip().upper().startswith("UPDATE MESSAGES") for s in active_sql)
     # Active path with until_message_id:
-    # 1 anchor + 1 has_unread_for_mark_read + 2 before_target probes
-    # + 1 anchor + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 8 messages queries
+    # 1 anchor + 1 has_unread_for_mark_read + 1 before_target count (its probes are the arms of one statement)
+    # + 1 anchor + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 7 messages queries
     # (1 fused unread scan instead of 3 post-commit queries).
     active_messages_stmts = [
         s for s in active_sql if "FROM messages" in s or "UPDATE messages" in s
     ]
-    assert len(active_messages_stmts) == 8, active_messages_stmts
-    assert active_sql.index("BEGIN IMMEDIATE") < active_sql.index(active_messages_stmts[5])
+    assert len(active_messages_stmts) == 7, active_messages_stmts
+    assert active_messages_stmts[2].count("UNION ALL") == 1
+    # The writer lock is taken before the ID batch is read.
+    assert active_messages_stmts[4].startswith("SELECT messages.id")
+    assert active_sql.index("BEGIN IMMEDIATE") < active_sql.index(active_messages_stmts[4])
 
     # 3. Re-posting with the same until_message_id=m1["id"] is now a no-op even though
     #    m2 is still unread! Must acquire ZERO write locks and succeed while another writer holds BEGIN IMMEDIATE.
@@ -994,7 +997,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     ), repeat_sql
 
     # 4. Active mark-read WITHOUT until_message_id marks remaining m2:
-    #    1 has_unread + 2 before_target + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 6 messages queries.
+    #    1 has_unread + 1 before_target + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 5 messages queries.
     published.clear()
     reconciled.clear()
     active_no_until_sql: list[str] = []
@@ -1026,7 +1029,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     active_no_until_messages = [
         s for s in active_no_until_sql if "FROM messages" in s or "UPDATE messages" in s
     ]
-    assert len(active_no_until_messages) == 6, active_no_until_messages
+    assert len(active_no_until_messages) == 5, active_no_until_messages
 
     # 5. Unknown session still returns 404 with ZERO write statements.
     unknown_sql: list[str] = []
