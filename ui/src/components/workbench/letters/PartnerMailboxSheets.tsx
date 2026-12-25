@@ -812,7 +812,7 @@ function NameDetailSheetBody({
       </div>
 
       {confirmDeleteOpen && canDeleteName ? (
-        <div ref={confirmBoxRef} role="region" aria-labelledby={deleteTitleId} aria-describedby={deleteBodyId} className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
+        <div ref={confirmBoxRef} role="region" aria-labelledby={deleteTitleId} aria-describedby={deleteBodyId} className="flex flex-col gap-2 rounded-xl border border-edge bg-field px-3.5 py-3">
           <h3 id={deleteTitleId} ref={confirmTitleRef} tabIndex={-1} className="rounded break-words [overflow-wrap:anywhere] text-sm font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">
             {t('letters.mailbox.nameDetail.deleteConfirmTitle', { address: fullAddress })}
           </h3>
