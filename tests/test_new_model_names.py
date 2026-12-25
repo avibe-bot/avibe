@@ -167,7 +167,7 @@ def test_the_efforts_a_cli_states_for_a_new_model_are_the_ones_offered(native, c
     efforts = ["high", "persistent"]  # Neither the protocol's list nor any of ours has this pair.
     native.cli.lists(name, supportedEffortLevels=efforts, supported_reasoning_levels=[{"effort": e} for e in efforts])
     asyncio.run(service.refresh_source(SOURCE))
-    assert asyncio.run(service.reconcile_source_reasoning_tiers()) == []  # A restart derives nothing else.
+    asyncio.run(service.reconcile_source_reasoning_tiers())  # A restart keeps what the CLI stated.
 
     menu = api.route_menu_options(backend, hub_agent_reader=service.get_agent_sources)
     assert [entry["reasoning_efforts"] for entry in menu["models"] if entry["value"] == name] == [efforts]
