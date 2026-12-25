@@ -2,7 +2,7 @@
 // contract stays unit-testable without mounting a provider (see ApiErrorParse.test.ts);
 // ``handleApiError`` is the only place that turns these answers into side effects.
 
-/** Machine error codes whose HTTP 409 ``_coded_error_response``
+/** Machine error codes whose ``_coded_error_response``
  *  (``{ ok: false, code, message, error: { code, message } }``) already carries
  *  a server-localized, user-ready rejection sentence selected from ``Accept-Language``.
  *  Callers render ``message`` verbatim instead of feeding dynamic assistant names
@@ -13,10 +13,40 @@ export const CONFIGURED_ASSISTANT_SEND_ERROR_CODES: ReadonlySet<string> = new Se
   'agent_assistant_unavailable',
 ]);
 
-/** Extract a server-localized rejection ``{ code, message }`` for configured-assistant
- *  send refusals emitted by ``_coded_error_response`` (``{ ok: false, code, message,
- *  error: { code, message } }``), preserving both the machine code and the verbatim
- *  localized sentence. */
+/** Machine error codes returned by ``POST /api/sessions`` when starting a chat
+ *  outside a Project fails with a server-localized user-ready explanation. */
+export const ROOT_CHAT_START_ERROR_CODES: ReadonlySet<string> = new Set([
+  'root_chat_workdir_unavailable',
+  'root_chat_default_agent_missing',
+]);
+
+const SERVER_LOCALIZED_REJECTION_CODES: ReadonlySet<string> = new Set([
+  ...CONFIGURED_ASSISTANT_SEND_ERROR_CODES,
+  ...ROOT_CHAT_START_ERROR_CODES,
+]);
+
+/** True when a thrown ``ApiError`` (or duck-typed error) carries one of the
+ *  root-chat start refusal codes whose server sentence should be surfaced to the user. */
+export const isRootChatStartError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && ROOT_CHAT_START_ERROR_CODES.has(code);
+};
+
+/** Extract the server-localized message from a thrown ``ApiError`` when its
+ *  machine code belongs to ``SERVER_LOCALIZED_REJECTION_CODES``. */
+export const serverLocalizedRejectionMessage = (err: unknown): string | null => {
+  if (!err || typeof err !== 'object') return null;
+  const record = err as { code?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code.trim() : '';
+  if (!code || !SERVER_LOCALIZED_REJECTION_CODES.has(code)) return null;
+  const message = typeof record.message === 'string' ? record.message.trim() : '';
+  return message || null;
+};
+
+/** Extract a server-localized rejection ``{ code, message }`` for refusals emitted
+ *  by ``_coded_error_response`` (``{ ok: false, code, message, error: { code, message } }``),
+ *  preserving both the machine code and the verbatim localized sentence. */
 export const parseServerLocalizedRejection = (
   data: unknown,
 ): { code: string; message: string } | null => {
@@ -30,7 +60,7 @@ export const parseServerLocalizedRejection = (
     : typeof record.code === 'string'
       ? record.code.trim()
       : '';
-  if (!code || !CONFIGURED_ASSISTANT_SEND_ERROR_CODES.has(code)) return null;
+  if (!code || !SERVER_LOCALIZED_REJECTION_CODES.has(code)) return null;
   const rawMessage = typeof nestedError?.message === 'string'
     ? nestedError.message
     : typeof record.message === 'string'

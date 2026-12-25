@@ -66,7 +66,10 @@ export interface WorkbenchFixtures {
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;
+  /** Sessions under each project id (keyed by projectId). */
   sessionsByProject?: Record<string, WorkbenchSession[]>;
+  /** Standalone active sessions for the legacy "Not in a Project" group. */
+  unscopedSessions?: WorkbenchSession[];
   expandedProjects?: string[];
   /** Expanded projects whose first page of Sessions is still being read. */
   sessionsLoading?: string[];

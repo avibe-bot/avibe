@@ -21,6 +21,7 @@ import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/cont
 import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 import { ROOT, type TopicState } from '@/lib/topicList/state';
 import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
@@ -127,8 +128,13 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
     projectsLoaded: !fixtures.projectsLoading,
     projectsError: null,
     activate: () => () => {},
+    activateUnscoped: () => () => {},
     sessionsOf: (projectId: string) => ({
-      sessions: loading.has(projectId) ? null : fixtures.sessionsByProject?.[projectId] ?? [],
+      sessions: loading.has(projectId)
+        ? null
+        : projectId === UNSCOPED_SESSIONS_KEY
+          ? (fixtures.unscopedSessions ?? fixtures.sessionsByProject?.[projectId] ?? [])
+          : (fixtures.sessionsByProject?.[projectId] ?? []),
       loading: loading.has(projectId),
       loadingMore: loadingMore.has(projectId),
       cursor: more.has(projectId) ? 'more' : null,
