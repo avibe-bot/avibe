@@ -626,6 +626,14 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
       expect(btn.disabled).toBe(false);
     });
 
+    // Codex P2: if unblock succeeds and the follow-up GET /api/mail/friends fails,
+    // surface a retryable refresh error on the restoring card so the user can recover without reloading.
+    reblockServer.queueRefusal('list', { error: 'later' });
+    fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
+    expect(await screen.findByText('暂时读不到列表，先显示上次读到的内容。')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy());
+
     // R2 #3: Phone list scrolled far down -> open friend -> block -> Back:
     // list stays at its scroll position and title takes focus with preventScroll: true!
     cleanup();

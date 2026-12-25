@@ -22,6 +22,8 @@ export interface BlockedCardViewProps {
   pending?: boolean;
   /** True while a blocked friend is being restored and waiting for the refreshed list. */
   restoring?: boolean;
+  /** True when the follow-up friends refresh failed while restoring a blocked friend. */
+  refreshError?: boolean;
   /** True while the first friends read is still in flight. */
   loading?: boolean;
   /** True when the friends list has never loaded and failed to read (never claim "not found"). */
@@ -29,6 +31,7 @@ export interface BlockedCardViewProps {
   now: number;
   onOpenQuietBox?: (senderId: string) => void;
   onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
+  onRetryRefresh?: () => void;
   onBack?: () => void;
 }
 
@@ -37,11 +40,13 @@ export function BlockedCardView({
   quietCount,
   pending = false,
   restoring = false,
+  refreshError = false,
   loading = false,
   unreadError = false,
   now,
   onOpenQuietBox,
   onUnblock,
+  onRetryRefresh,
   onBack,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
@@ -179,6 +184,20 @@ export function BlockedCardView({
               ? t('contacts.mailFriends.blocked.unblocking')
               : t('contacts.mailFriends.blocked.unblock')}
           </Button>
+        </div>
+      ) : null}
+
+      {restoring && refreshError ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3 py-2 text-xs text-muted"
+        >
+          <span>{t('waits.loadError')}</span>
+          {onRetryRefresh ? (
+            <Button type="button" variant="ghost" size="xs" onClick={onRetryRefresh}>
+              {t('contacts.mailFriends.quiet.retry')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 

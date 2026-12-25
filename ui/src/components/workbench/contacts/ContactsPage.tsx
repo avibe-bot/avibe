@@ -1107,11 +1107,13 @@ export function ContactsPage({
           }
           pending={friendsState.isPending(targetId)}
           restoring={friendsState.isRestoringBlocked(targetId)}
+          refreshError={friendsState.refreshError}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
           now={now}
           onOpenQuietBox={(senderId) => openFriendsDetail({ kind: 'quiet', senderId })}
           onUnblock={handleUnblockFriend}
+          onRetryRefresh={() => void friendsState.refresh()}
           onBack={!isDesktop ? handleBackToList : undefined}
         />
       );
