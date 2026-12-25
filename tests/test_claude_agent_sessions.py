@@ -4713,6 +4713,71 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         agent.emit_result_message.assert_not_awaited()
         self.assertNotIn(composite_key, agent._pending_requests)
 
+    async def test_native_rejection_belongs_only_to_the_failed_claude_request(self):
+        from claude_agent_sdk.types import AssistantMessage, RateLimitEvent, RateLimitInfo
+        from modules.agents.native_failure import native_failure_for_context
+
+        stamp = int(datetime.now(timezone.utc).timestamp()) + 3600
+        for status, error, code, reset, succeeds, reason in (
+            ("rejected", "rate_limit", 429, stamp, False, "quota_exhausted"),
+            ("rejected", None, None, -1, False, "quota_exhausted"),
+            ("rejected", None, None, 10**30, False, "quota_exhausted"),
+            ("rejected", None, None, stamp, True, None),
+            ("allowed_warning", None, None, stamp, True, None),
+            ("allowed_warning", "rate_limit", None, stamp, False, "rate_limited"),
+            ("allowed", None, 429, None, False, "rate_limited"),
+            ("allowed", None, 503, None, False, "server_error"),
+            ("allowed", "server_error", None, None, False, "server_error"),
+            ("allowed", "billing_error", None, None, False, "unclassified_error"),
+        ):
+            with self.subTest(status=status, error=error, code=code, reset=reset, succeeds=succeeds):
+                controller = _StubController()
+                controller._get_session_key = lambda context: "avibe::project::p1"
+                controller.emit_agent_message = AsyncMock()
+                agent = ClaudeAgent(controller)
+                agent.emit_result_message = AsyncMock()
+                context = SimpleNamespace(user_id="U1", channel_id="C1", platform_specific={})
+                key = "session-1:/tmp/work"
+                target = SimpleNamespace(platform_specific={"turn_token": "T1"})
+                agent._pending_requests[key] = [SimpleNamespace(context=target)]
+                records = []
+
+                async def record(ctx, diagnostic, *, error_kind=None):
+                    records.append((error_kind, native_failure_for_context(ctx)))
+
+                agent.record_model_hub_native_failure = record
+
+                successor = SimpleNamespace(platform_specific={"turn_token": "T2"})
+
+                async def frames():
+                    info = RateLimitInfo(status=status, rate_limit_type="five_hour", resets_at=reset)
+                    yield RateLimitEvent(rate_limit_info=info, uuid="event", session_id="native-session")
+                    if error:
+                        yield AssistantMessage(content=[TextBlock(text="failed")], model="<synthetic>", error=error)
+                    yield type("ResultMessage", (), {
+                        "subtype": "success", "result": "OK" if succeeds else "failed",
+                        "is_error": not succeeds, "duration_ms": 1, "api_error_status": code,
+                    })()
+                    if succeeds:
+                        self.assertFalse(records)
+                        agent._pending_requests[key] = [SimpleNamespace(context=successor)]
+                        yield type("ResultMessage", (), {
+                            "subtype": "error", "result": "failed", "duration_ms": 1, "api_error_status": 429,
+                        })()
+
+                await agent._receive_messages(SimpleNamespace(receive_messages=frames), "session-1", "/tmp/work",
+                                              context, composite_key=key)
+                if succeeds:
+                    self.assertIsNone(native_failure_for_context(target))
+                    [(kind, fact)] = records
+                    self.assertEqual((kind, fact.turn_id, fact.reset_at), ("rate_limited", "T2", None))
+                else:
+                    [(kind, fact)] = records
+                    self.assertEqual(kind, reason)
+                    self.assertEqual((fact.backend, fact.turn_id, fact.reason), ("claude", "T1", reason))
+                    timed = reason == "quota_exhausted" and reset == stamp
+                    self.assertEqual(fact.reset_at, datetime.fromtimestamp(stamp, timezone.utc) if timed else None)
+
     async def test_result_is_error_fails_without_error_subtype(self):
         controller = _StubController()
         controller._get_session_key = lambda context: "avibe::project::p1"

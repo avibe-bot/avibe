@@ -2399,6 +2399,16 @@ class ClaudeAgent(BaseAgent):
                             self._schedule_completed_activity_flush(composite_key, context)
                         continue
 
+                    if type(message).__name__ == "RateLimitEvent":
+                        # This receiver outlives many Turns. Only a subsequent
+                        # failure of this same request can spend this evidence.
+                        pending = self._pending_requests.get(composite_key)
+                        if pending:
+                            info = getattr(message, "rate_limit_info", None)
+                            pending[0]._claude_rejected_window = (
+                                info if getattr(info, "status", None) == "rejected" else None
+                            )
+                        continue
                     if self.claude_client._is_skip_message(message):
                         continue
 
@@ -3860,6 +3870,7 @@ class ClaudeAgent(BaseAgent):
             context,
             composite_key,
             diagnostic,
+            message,
         )
         if handled_auth:
             return "auth"
@@ -3932,6 +3943,7 @@ class ClaudeAgent(BaseAgent):
             context,
             composite_key,
             diagnostic,
+            message,
         )
         return "auth" if handled_auth else "failure"
 
@@ -3940,7 +3952,10 @@ class ClaudeAgent(BaseAgent):
         context: MessageContext,
         composite_key: str,
         diagnostic: str,
+        message: Any,
     ) -> bool:
+        from modules.agents.native_failure import bind_native_failure, claude_failure_reason
+
         pending_requests = self._pending_requests.get(composite_key) or []
         pending_request = pending_requests[0] if pending_requests else None
         self._adopt_pending_turn_token(context, pending_request)
@@ -3950,7 +3965,11 @@ class ClaudeAgent(BaseAgent):
             diagnostic,
         )
         failure_context = getattr(pending_request, "context", context)
-        await self.record_model_hub_native_failure(failure_context, diagnostic)
+        kind = None
+        if pending_request is not None:
+            reason, reset = claude_failure_reason(message, getattr(pending_request, "_claude_rejected_window", None))
+            kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
+        await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
         handled_auth = await emit_backend_failure(
             self.controller,
             context,
