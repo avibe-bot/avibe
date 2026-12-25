@@ -2801,7 +2801,7 @@ describe('a hold the iOS App recognises', () => {
       await elapse(100);
       expect(hold.phase).toBe('listening');
       expect(hold.micStarting).toBe(false);
-      expect(hold.awaitingLive).toBe(false);
+      expect(hold.awaitingLive).toBe(true);
       expect(hold.captureState).toBe('no_sound');
       expect(hold.seconds).toBe(5);
       expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
@@ -2811,6 +2811,7 @@ describe('a hold the iOS App recognises', () => {
       expect(hold.seconds).toBe(7);
       await say({ phase: 'live', take: 'n-5s-live', surface: surfaceId() });
       expect(hold.phase).toBe('listening');
+      expect(hold.awaitingLive).toBe(false);
       expect(hold.captureState).toBe('live');
       expect(hold.seconds).toBe(7);
       await elapse(1_000);
@@ -2842,13 +2843,14 @@ describe('a hold the iOS App recognises', () => {
       await elapse(100);
       expect(hold.phase).toBe('locked');
       expect(hold.micStarting).toBe(false);
-      expect(hold.awaitingLive).toBe(false);
+      expect(hold.awaitingLive).toBe(true);
       expect(hold.captureState).toBe('no_sound');
       expect(hold.seconds).toBe(5);
       await elapse(2_000);
       expect(hold.seconds).toBe(7);
       await say({ phase: 'live', take: 'n-lock-7s', surface: surfaceId() });
       expect(hold.phase).toBe('locked');
+      expect(hold.awaitingLive).toBe(false);
       expect(hold.captureState).toBe('live');
       expect(hold.seconds).toBe(7);
       expect(native.impact).toHaveBeenCalledTimes(1);
@@ -2932,20 +2934,22 @@ describe('a hold the iOS App recognises', () => {
         expect(hold.phase).toBe('locked');
         expect(hold.micStarting).toBe(true);
 
-        // At 5.0 s from `recognised`, 5 s timer switches to drawing 4e and starts the clock.
+        // At 5.0 s from `recognised`, 5 s timer switches to drawing 4e and starts the clock; awaitingLive stays true (Rule 14).
         await elapse(4_700);
         expect(hold.phase).toBe('locked');
         expect(hold.micStarting).toBe(false);
+        expect(hold.awaitingLive).toBe(true);
         expect(hold.captureState).toBe('no_sound');
         expect(hold.seconds).toBe(5);
 
-        // At 5.5 s, adoption fails with `gone`; page starts replacement take already in `no_sound`.
+        // At 5.5 s, adoption fails with `gone`; page starts replacement take already in `no_sound` with awaitingLive still true.
         pipeline.startError = null;
         pipeline.startMs = 200;
         await elapse(500);
         await flush();
         expect(pipeline.takes).toHaveLength(2);
         expect(hold.phase).toBe('locked');
+        expect(hold.awaitingLive).toBe(true);
         expect(hold.captureState).toBe('no_sound');
         expect(hold.seconds).toBe(5);
 
@@ -2954,10 +2958,12 @@ describe('a hold the iOS App recognises', () => {
         // 4:30 warning (270 s from original `recognised`: 5.7 s elapsed + 264.5 s = 270.2 s).
         await elapse(264_500);
         expect(hold.phase).toBe('locked');
+        expect(hold.awaitingLive).toBe(true);
         expect(hold.seconds).toBe(270);
         // 5:00 cap (300 s from original `recognised`) closes the replacement microphone.
         await elapse(30_000);
         expect(hold.phase).toBe('idle');
+        expect(hold.awaitingLive).toBe(false);
         expect(hold.outcome).toBe('no-sound');
         expect(pipeline.takes[1].abort).toHaveBeenCalled();
       } finally {
@@ -3376,13 +3382,14 @@ describe('a hold the iOS App recognises', () => {
       expect(pendingResumed.abort).not.toHaveBeenCalled();
       expect(hold.phase).toBe('locked');
       expect(hold.micStarting).toBe(false);
-      expect(hold.awaitingLive).toBe(false);
+      expect(hold.awaitingLive).toBe(true);
       expect(hold.captureState).toBe('no_sound');
       await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('connection')));
       await flush();
       act(() => hold.sendLocked());
       await flush();
       expect(hold.phase).toBe('idle');
+      expect(hold.awaitingLive).toBe(false);
       expect(hold.outcome).toBe('no-sound');
       expect(pipeline.takes[0].detach).toHaveBeenCalledTimes(1);
       expect(pipeline.takes[0].abort).not.toHaveBeenCalled();

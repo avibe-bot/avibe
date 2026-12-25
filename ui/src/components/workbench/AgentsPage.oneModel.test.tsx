@@ -292,6 +292,8 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     // Before catalog answers (!effortsAnswered), Fast stays disabled.
     expect(speedBtn.disabled).toBe(true);
 
+    // A read that begins from here on is answered at once, not held for good.
+    deferCatalog = false;
     const resolvers = pendingCatalogResolvers.splice(0);
     expect(resolvers.length).toBeGreaterThan(0);
     act(() => {

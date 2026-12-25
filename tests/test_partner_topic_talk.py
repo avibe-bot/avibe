@@ -810,20 +810,40 @@ async def test_a_wait_of_the_main_chat_survives_a_topic_that_is_cut_too(talk, ma
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["during the private answer", "during the narration before a tool"])
 async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, management_http, tmp_path, published, when):
-    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
-
     engine, owner, wakes = talk
-    bot, bots = partner
+    bot, _ = partner
     sid = create(owner)
     send(owner, sid, "Zebrafink question")
-    delivery, = wakes
-    tid = start(engine, wakes)
-    writing, go = asyncio.Event(), asyncio.Event()
     doc = tmp_path / 'Zebrafink.txt'
     doc.write_text('private')
     private = 'Zebrafink is the private answer. ' * 10 + f'[download]({doc.as_uri()})'
     calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {"text": "Zebrafink confidential argument"}),)
-    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant(private, calls=calls))], [Done(assistant("Public answer for the member"))]], session_id=bot.session_id)
+    tid = await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant(private, calls=calls),
+                                      "Public answer for the member")
+    answer = history(engine, sid)[1][1]
+    assert answer.startswith("Zebrafink" if when.startswith("during the private") else "Public")
+    member = management_http("member")
+    if when.startswith('during the private'):
+        assert '[download](/api/media/' in answer and 'file://' not in answer
+        url = answer.split('](')[-1][:-1]
+        assert owner('GET', url).status_code == 200
+        assert member('GET', url).status_code == 404
+    seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
+    acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
+    assert seen.status_code == acts.status_code == 200
+    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
+    assert "Public answer for the member" in seen.text
+    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+
+
+async def steer_main_into_topic(engine, partner, tmp_path, wakes, initial, final):
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+
+    bot, bots = partner
+    delivery, = wakes
+    tid = start(engine, wakes)
+    writing, go = asyncio.Event(), asyncio.Event()
+    h = _Harness(engine, tmp_path, "avibe", [[Done(initial)], [Done(assistant(final))]], session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     real = h.provider.stream
     first = [True]
@@ -862,17 +882,4 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     await asyncio.wait_for(running, 10)
     with run_update_event_transaction(engine) as conn:
         store.terminalize_turn(conn, tid, outcome="completed", settled_by="done", evidence_kind="result", evidence=h.controller.terminal_evidence[-1])
-    answer = history(engine, sid)[1][1]
-    assert answer.startswith("Zebrafink" if when.startswith("during the private") else "Public")
-    member = management_http("member")
-    if when.startswith('during the private'):
-        assert '[download](/api/media/' in answer and 'file://' not in answer
-        url = answer.split('](')[-1][:-1]
-        assert owner('GET', url).status_code == 200
-        assert member('GET', url).status_code == 404
-    seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
-    acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
-    assert seen.status_code == acts.status_code == 200
-    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
-    assert "Public answer for the member" in seen.text
-    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+    return tid

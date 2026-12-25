@@ -8944,7 +8944,7 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can converse, trigger tools, and manage this Avibe. What you limit is not shown to them, but an Agent they ask can still find it.",
+      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
       "reads": {
         "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
         "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
