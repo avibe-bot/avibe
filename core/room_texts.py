@@ -36,11 +36,11 @@ vibe room withdraw product/50434
 }
 
 DONE = {
-    "rewritten": "Rewritten ({ref}). The user's chat shows the new text in its place; no notification was sent. A final message of this Turn would still be added below it; <silent>...</silent> adds none.",
+    "rewritten": "Rewritten ({ref}). The user's chat shows the new text in its place; no notification was sent. A final message of this Turn would still be added; <silent>...</silent> adds none.",
     "withdrawn": "Withdrawn ({ref}). Its text is off the user's chat; a notification already shown keeps the old words. A final message of this Turn would still be added; <silent>...</silent> adds none.",
 }
 REPLAYED = {
-    "rewritten": "Already made ({ref}); this run changed nothing. A final message of this Turn would still be added below it; <silent>...</silent> adds none.",
+    "rewritten": "Already made ({ref}); this run changed nothing. A final message of this Turn would still be added; <silent>...</silent> adds none.",
     "withdrawn": "Already withdrawn ({ref}); this run changed nothing. A final message of this Turn would still be added; <silent>...</silent> adds none.",
 }
 
@@ -48,9 +48,10 @@ REFUSED = {
     "not_partner": "Not changed. Only a partner's own Session can run vibe room.",
     "not_owner": "Not changed. This requires the instance owner's authority; a member's Turn cannot change a sent message.",
     "not_running": "Not changed. A partner can change a sent message only while its own Turn is running.",
-    "not_yours": "Not changed. There is no message of yours at {ref}. Use the address/number printed when you sent it.",
+    "stopped": "Not changed. This Turn was stopped.",
+    "not_yours": "Not changed. {ref} is not an available room message of yours that can be changed.",
     "frozen": "Not changed. A person has written in that room since, so that message can no longer be changed. What you write next is a new message.",
-    "superseded": "Not changed. {ref} is no longer the latest changeable message in that room. What you write next is a new message.",
+    "superseded": "Not changed. {ref} cannot be changed. What you write next is a new message.",
     "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
     "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
     "im_not_editable": "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed in it (topics still can). What you write next is a new message.",

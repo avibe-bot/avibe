@@ -88,7 +88,7 @@ def test_room_texts_match_product_literals_for_every_key():
     assert room_texts.DONE == {
         "rewritten": (
             "Rewritten ({ref}). The user's chat shows the new text in its place; no notification was sent. "
-            "A final message of this Turn would still be added below it; <silent>...</silent> adds none."
+            "A final message of this Turn would still be added; <silent>...</silent> adds none."
         ),
         "withdrawn": (
             "Withdrawn ({ref}). Its text is off the user's chat; a notification already shown keeps the old "
@@ -98,7 +98,7 @@ def test_room_texts_match_product_literals_for_every_key():
     assert room_texts.REPLAYED == {
         "rewritten": (
             "Already made ({ref}); this run changed nothing. "
-            "A final message of this Turn would still be added below it; <silent>...</silent> adds none."
+            "A final message of this Turn would still be added; <silent>...</silent> adds none."
         ),
         "withdrawn": (
             "Already withdrawn ({ref}); this run changed nothing. "
@@ -111,17 +111,13 @@ def test_room_texts_match_product_literals_for_every_key():
             "Not changed. This requires the instance owner's authority; a member's Turn cannot change a sent message."
         ),
         "not_running": "Not changed. A partner can change a sent message only while its own Turn is running.",
-        "not_yours": (
-            "Not changed. There is no message of yours at {ref}. Use the address/number printed when you sent it."
-        ),
+        "stopped": "Not changed. This Turn was stopped.",
+        "not_yours": "Not changed. {ref} is not an available room message of yours that can be changed.",
         "frozen": (
             "Not changed. A person has written in that room since, so that message can no longer be changed. "
             "What you write next is a new message."
         ),
-        "superseded": (
-            "Not changed. {ref} is no longer the latest changeable message in that room. "
-            "What you write next is a new message."
-        ),
+        "superseded": "Not changed. {ref} cannot be changed. What you write next is a new message.",
         "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
         "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
         "im_not_editable": (
@@ -298,7 +294,7 @@ def test_room_rewrite_reads_file_bytes_strips_one_final_newline_and_sends_exact_
         "withdrawn": False,
         "message": (
             f"Rewritten ({NEXT_REF}). The user's chat shows the new text in its place; "
-            "no notification was sent. A final message of this Turn would still be added below it; "
+            "no notification was sent. A final message of this Turn would still be added; "
             "<silent>...</silent> adds none."
         ),
     }
@@ -379,7 +375,7 @@ def test_room_withdraw_sends_exact_contract_and_formats_done(monkeypatch, capsys
             "rewrite",
             False,
             f"Already made ({NEXT_REF}); this run changed nothing. "
-            "A final message of this Turn would still be added below it; <silent>...</silent> adds none.",
+            "A final message of this Turn would still be added; <silent>...</silent> adds none.",
         ),
         (
             "withdraw",
@@ -434,8 +430,12 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
             "Not changed. A partner can change a sent message only while its own Turn is running.",
         ),
         (
+            {"ok": False, "changed": False, "code": "stopped"},
+            "Not changed. This Turn was stopped.",
+        ),
+        (
             {"ok": False, "changed": False, "code": "not_yours", "ref": REAL_REF},
-            f"Not changed. There is no message of yours at {REAL_REF}. Use the address/number printed when you sent it.",
+            f"Not changed. {REAL_REF} is not an available room message of yours that can be changed.",
         ),
         (
             {"ok": False, "changed": False, "code": "frozen"},
@@ -443,7 +443,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "superseded", "ref": REAL_REF},
-            f"Not changed. {REAL_REF} is no longer the latest changeable message in that room. What you write next is a new message.",
+            f"Not changed. {REAL_REF} cannot be changed. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "stale", "ref": REAL_REF, "current_ref": NEXT_REF},

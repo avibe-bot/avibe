@@ -51,7 +51,7 @@ T08_ROOM_REFUSED = {
         "Not changed. A person has written in that room since, so that message can no longer be changed. "
         "What you send next is a new message."
     ),
-    "superseded": "Not changed. {ref} is no longer the latest changeable message in that room. What you send next is a new message.",
+    "superseded": "Not changed. {ref} cannot be changed. What you send next is a new message.",
     "im_not_editable": (
         "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed in it (topics still can). "
         "What you send next is a new message."
