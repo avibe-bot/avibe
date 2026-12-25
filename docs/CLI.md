@@ -1249,7 +1249,8 @@ vibe inbox read product/50414
   never searched; if any exist, an extra line reports how many were skipped.
 - Every list shows up to the newest 50 rows; if older ones exist, the last line
   reports how many were omitted (`N older ones not shown. Add an ADDRESS or --q
-  to narrow it.`).
+  to narrow it.`). For a Bot with a mailbox: Letters have a limit of their own
+  beside it, the newest 50; a blocked friend's are the first to be left out.
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines

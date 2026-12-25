@@ -179,7 +179,9 @@ def _pos(value: Any) -> int:
     raise ValueError
 
 
-def _cut_line(remaining: int) -> str:
+def _cut_line(remaining: int, *, letters_cut: bool = False) -> str:
+    if letters_cut:
+        return f"{remaining} more not shown. Add an ADDRESS or --q to narrow it."
     noun = "one" if remaining == 1 else "ones"
     return f"{remaining} older {noun} not shown. Add an ADDRESS or --q to narrow it."
 
@@ -273,6 +275,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
     rem = payload.get("remaining", 0)
     if type(rem) is not int or rem < 0:
         raise ValueError
+    letters_cut = payload.get("letters_cut") is True
     if op == "inbox.list" and not args.all and not has_q:
         unread, senders = payload["unread"], payload["senders"]
         if type(unread) is not int or unread < 0 or not isinstance(senders, list) or bool(unread) != bool(senders):
@@ -285,7 +288,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
         width = max(len(r[0]) for r in rows)
         lines = [f"{unread} unread.", *(f"{n:<{width}}  {c}, since {t}" for n, c, t in rows)]
         if rem > 0:
-            lines.append(_cut_line(rem))
+            lines.append(_cut_line(rem, letters_cut=letters_cut))
         return "\n".join(lines) + "\n"
     items = payload["items"]
     if not isinstance(items, list) or (rem and not items):
@@ -317,7 +320,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
         if u > 0:
             lines.append(f"{u} unread message{' was' if u == 1 else 's were'} not searched.")
     if rem > 0:
-        lines.append(_cut_line(rem))
+        lines.append(_cut_line(rem, letters_cut=letters_cut))
     return "\n".join(lines) + "\n"
 
 

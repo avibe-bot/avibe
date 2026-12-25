@@ -610,6 +610,50 @@ def test_box_6383_features_with_letters(box_invoke):
     assert run("inbox", "read", "50433") == (1, "The text of 50433 is no longer kept.\n")
 
 
+def test_box_two_cuts_line_with_letters_cut_vs_messages_only(box_invoke):
+    run, submit, _ = box_invoke
+    t1 = "2026-12-25T01:12:00Z"
+
+    # 60 letters and 60 messages -> 100 rows shown (50 each) + "20 more not shown."
+    msgs = [{"number": i, "address": "product", "at": t1, "state": "read", "text": f"m{i}"} for i in range(1, 51)]
+    letters = [{"number": 100 + i, "address": "qa@harbor", "at": t1, "state": "read", "text": f"l{i}", "letter": True} for i in range(1, 51)]
+    submit.return_value = result({"ok": True, "items": msgs + letters, "remaining": 20, "letters_cut": True})
+    rc, out = run("inbox", "--all")
+    assert rc == 0
+    lines = out.splitlines()
+    assert len(lines) == 101
+    assert lines[-1] == "20 more not shown. Add an ADDRESS or --q to narrow it."
+
+    # Singular N = 1 with letters_cut still uses "more".
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": letters[:1], "remaining": 1, "letters_cut": True})
+    assert run("inbox", "--all")[1].splitlines()[-1] == "1 more not shown. Add an ADDRESS or --q to narrow it."
+
+    # Unread summary with letters_cut also uses "more".
+    submit.reset_mock()
+    submit.return_value = result({
+        "ok": True,
+        "unread": 52,
+        "senders": [{"address": "qa@harbor", "count": 50, "since": t1, "letter": True}],
+        "remaining": 2,
+        "letters_cut": True,
+    })
+    assert run("inbox")[1].splitlines()[-1] == "2 more not shown. Add an ADDRESS or --q to narrow it."
+
+    # 60 messages without letters -> 50 rows shown + today's #6383 "older" line byte for byte.
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": msgs, "remaining": 10})
+    rc, out = run("inbox", "--all")
+    assert rc == 0
+    lines = out.splitlines()
+    assert len(lines) == 51
+    assert lines[-1] == "10 older ones not shown. Add an ADDRESS or --q to narrow it."
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": msgs[:1], "remaining": 1})
+    assert run("inbox", "--all")[1].splitlines()[-1] == "1 older one not shown. Add an ADDRESS or --q to narrow it."
+
+
 def _base_who_you():
     t1 = "2026-12-25T01:12:00Z"
     return {

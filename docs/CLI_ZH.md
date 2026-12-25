@@ -843,7 +843,8 @@ vibe inbox read product/50414
 - `--q WORDS` 在最近 30 天内已读过的消息中查找包含任意词的消息（不加 `--all` 也会搜索）；未读消息
   不会被搜索，如有未读，会额外提示跳过了几条。
 - 所有列表最多显示最新的 50 行；如有更早记录未显示，末行会提示未显示的条数（`N older ones not
-  shown. Add an ADDRESS or --q to narrow it.`）。
+  shown. Add an ADDRESS or --q to narrow it.`）。对于有邮箱的伙伴，信件另有自己的上限：最新的
+  50 封；拉黑的好友的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
   抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed.]`；已过
