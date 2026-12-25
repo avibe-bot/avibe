@@ -7654,14 +7654,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
-        from core.backend_restart import NativeCredentialLease
+        from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
 
         source = self._source(self.store.load(), source_id)
         if source.supply_channel != "native_cli":
             return await self._reauth_subscription(source_id)
         # The sign-in takes the credential itself, but under the lock, where nothing should wait for a listing's CLI.
-        async with NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).reserved():
-            return await self._reauth_subscription(source_id)
+        try:
+            async with NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).reserved():
+                return await self._reauth_subscription(source_id)
+        except NativeMigrationBlockedError:
+            raise ModelHubError("migration_native_busy", status=409) from None
 
     async def _reauth_subscription(self, source_id: str) -> dict:
         from core.backend_restart import NativeMigrationBlockedError

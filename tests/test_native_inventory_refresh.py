@@ -392,8 +392,12 @@ async def test_only_a_listing_is_ever_asked_to_leave(tmp_path, monkeypatch):
 
     # A process that died while listing leaves its mark. It frees the lock, and the mark means nothing after that.
     (lists.directory / "claude.listing").touch()
+    async with NativeCredentialLease(("claude",)).reserved():
+        assert not (lists.directory / "claude.listing").exists()
     with NativeCredentialLease(("claude",)):
         assert await refused("claude") < 1
+        async with NativeCredentialLease(("claude",)).reserved():  # A real holder is the owner's to judge.
+            pass
 
     # While somebody claims the credential, no listing starts, and a status read that slips in changes nothing about it.
     async with NativeCredentialLease(("codex",)).reserved():

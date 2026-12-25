@@ -200,7 +200,11 @@ class NativeCredentialLease:
 
     @asynccontextmanager
     async def reserved(self) -> AsyncIterator[None]:
-        """End a listing and let none start, for an owner that takes the lease itself further on."""
+        """End a listing and let none start, for an owner that takes the lease itself further on.
+
+        Refuses if the listing's CLI does not end in time, so that the owner never waits for it later. Who else holds
+        the lease is the owner's to judge.
+        """
 
         async def renew() -> None:
             while True:
@@ -210,9 +214,12 @@ class NativeCredentialLease:
         self._renew_claim(self.backends)
         renewing = asyncio.create_task(renew())
         try:
-            deadline = time.monotonic() + _LISTING_ENDS_WITHIN_SECONDS
-            while self.held_by_listing() and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            try:
+                await self.claim(recovery=True)
+                self.release()
+            except NativeMigrationBlockedError:
+                if self.held_by_listing():
+                    raise
             yield
         finally:
             renewing.cancel()

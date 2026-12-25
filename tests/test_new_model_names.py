@@ -23,6 +23,7 @@ from config.v2_config import (
     V2Config,
     model_hub_fixed_menu_ids,
 )
+from core.backend_restart import NativeCredentialLease, finish_native_operation
 from core.handlers.direct_model_menu import set_removed
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
@@ -331,6 +332,47 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
     asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
 
 
+@pytest.mark.parametrize("native", ["claude"], indirect=True)
+def test_a_sign_in_never_waits_under_the_hubs_lock_for_a_cli_that_does_not_end(native, monkeypatch):
+    service, asked = native.service, []
+    monkeypatch.setattr("core.backend_restart._LISTING_ENDS_WITHIN_SECONDS", 0.5)
+
+    class Login(OAuthAdapter):
+        async def start_reauth(self, *args, **kwargs):
+            (await NativeCredentialLease(("claude",)).claim()).release()  # As the real one does, under the Hub's lock.
+            return await super().start_reauth(*args, **kwargs)
+
+    service.native_oauth_adapter = Login()
+
+    async def meanwhile():
+        ends = asyncio.Event()
+
+        async def silence(*_):
+            asked.append(True)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await finish_native_operation(ends.wait())
+
+        monkeypatch.setattr("core.native_inventory_refresh.discover", silence)
+        asking = asyncio.create_task(service.refresh_source(SOURCE))
+        while not asked:
+            await asyncio.sleep(0.01)
+        signing_in = asyncio.create_task(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}))
+        while not signing_in.done():
+            await asyncio.wait_for(service._mutation_lock.acquire(), timeout=0.2)
+            service._mutation_lock.release()
+            await asyncio.sleep(0.02)
+        with pytest.raises(ModelHubError, match="migration_native_busy"):
+            await signing_in
+        ends.set()
+        with pytest.raises(ModelHubError):
+            await asking
+        assert (await service.reauth_source(SOURCE, {"acknowledge_irreversible": True}))["flow"]
+
+    asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
+
+
 @pytest.fixture
 def direct(request, tmp_path, monkeypatch):
     """A person who uses the CLI Directly, signed in to a subscription."""
@@ -435,10 +477,16 @@ def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch)
     assert "claude-opus-5-99" in [entry["value"] for entry in api.route_menu_options("claude")["models"]]
     assert api.direct_reasoning_efforts("claude", "claude-opus-5-99") is None
     assert "max" in api.direct_reasoning_efforts("claude", "claude-opus-5-5")
-    remote = {"backends": {"claude": {"models": [{"id": "claude-plain-1", "reasoning_efforts": []}, {"id": "claude-new-1"}]}}}
+    remote = {"backends": {"claude": {"models": [
+        {"id": "claude-plain-1", "reasoning_efforts": []}, {"id": "claude-new-1"},
+        {"id": "claude-opus-5-5", "reasoning_efforts": []}, {"id": "claude-sonnet-5-5"}]}}}
     monkeypatch.setattr("vibe.backend_model_catalog.load_cached_remote_catalog", lambda **_: remote)
-    assert api.direct_reasoning_efforts("claude", "claude-plain-1") == []
-    assert api.direct_reasoning_efforts("claude", "claude-new-1") is None
+    offered = {entry["value"]: entry["reasoning_efforts"] for entry in api.route_menu_options("claude")["models"]}
+    for name in ("claude-plain-1", "claude-opus-5-5"):  # Stated to take none, whatever an older list of ours says.
+        assert api.direct_reasoning_efforts("claude", name) == []
+        assert offered[name] == []
+    assert api.direct_reasoning_efforts("claude", "claude-new-1") is None and offered["claude-new-1"]
+    assert "high" in api.direct_reasoning_efforts("claude", "claude-sonnet-5-5")  # Mentioned only, which takes nothing back.
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
