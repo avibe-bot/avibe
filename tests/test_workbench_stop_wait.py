@@ -1043,6 +1043,39 @@ async def test_end_can_free_work_after_an_unanswered_stop(managers, monkeypatch,
             assert owner is None
 
 
+@pytest.mark.parametrize('behind', ['person', 'task'])
+async def test_stop_joins_the_ending_turn_without_stopping_its_successor(managers, monkeypatch, behind):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    old, _ = starts.pop()
+    if behind == 'task':
+        _queue_task(engine)
+    else:
+        queued = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
+        assert queued.state == 'queued'
+    join = gate._join_session_terminal
+
+    async def finish(session_id):
+        monkeypatch.setattr(gate, '_join_session_terminal', join)
+        await gate._terminalize_durable_turn_async(old, 'completed', settled_by='result', evidence_kind='terminal_result')
+        await gate._resume_post_terminal(SID)
+        await _bind(gate, 'codex', _context(), starts[0][0], 'next')
+        await join(session_id)
+
+    monkeypatch.setattr(gate, '_join_session_terminal', finish)
+    monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(return_value=None))
+    signal = gate.controller.command_handler.handle_stop
+    result = await gate.cancel(SID, person_stop=True)
+    signal.assert_not_awaited()
+    assert result == {'ok': True, 'session_id': SID, 'status': 'stale_released', 'successor_running': True}
+    with engine.connect() as conn:
+        owner = store.active_turn(conn, SID)
+        assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
+    assert (await gate.cancel(SID, person_stop=True))['ok']
+    signal.assert_awaited_once()
+    assert signal.await_args.args[0].platform_specific['turn_token'] == starts[0][0]
+
+
 @pytest.mark.parametrize('backend,behind,pause', [
     ('codex', 'person', 'lookup'), ('codex', 'person', 'retire'), ('antigravity', 'task', 'retire'),
     ('codex', 'task', 'signal'), ('antigravity', 'task', 'signal'), ('codex', 'person', 'receipt'),
