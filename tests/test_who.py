@@ -401,7 +401,8 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     capsys.readouterr()
     assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
     assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
-    assert "last asked:" in invoke("set", "--clear")[1]
+    cleared_out = invoke("set", "--clear")[1]
+    assert "doing:" not in cleared_out and "last asked:" not in cleared_out
     assert not events
     # A repeated line or clear cannot trigger a second roster refresh.
     monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
@@ -1234,21 +1235,45 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     assert 'last asked: "Check six-hour window"' in out
     assert "(goal)" not in out
 
-    # 2. Positional ADDRESS: Session id shows full card with `last asked:`.
+    # 2. Positional ADDRESS: Session id shows full card with `last asked:`;
+    #    ADDRESS/NUMBER drops `/NUMBER` and answers cleanly; fresh partner with no message has NO `last asked:`.
     code, out = invoke("ses_6h")
     assert code == 0
     assert "#<ses_6h> Six hour peer" in out
     assert '  last asked: "Check six-hour window"' in out
 
-    # 3. Unknown positional ADDRESS returns plain error, exit 1.
+    code, out = invoke("product/50414")
+    assert code == 0 and "@<bot:product> Product" in out
+
+    code, out = invoke("ses_product")
+    assert code == 0 and "last asked:" not in out
+
+    # 3. Unknown positional ADDRESS returns plain sentence without --json, JSON with --json.
     code, err = invoke("nosuch")
+    assert code == 1 and err == 'No Bot or Session "nosuch".\n'
+    code, err = invoke("nosuch", "--json")
     assert code == 1 and json.loads(err)["error"] == 'No Bot or Session "nosuch".'
 
-    # 4. --q searches ONLY the visible projection: finds Bot matters & Sessions, NEVER raw messages or private topics!
+    # 4. --q searches ALL visible 24h Sessions (not capped at 100), matches title/doing/project/matters,
+    #    excludes `last` reply, raw messages, and private topics!
+    with BotService() as bots, bots.engine.begin() as conn:
+        message(conn, "ses_6h", "m_reply_only", "result", "reply-only-needle", recent_2h)
+        # Seed 105 newer Sessions so a 106th Session with "beyondcap" in its title sits past the 100-row --all cap.
+        for i in range(105):
+            sid = f"ses_pad_{i:03d}"
+            session(conn, sid, at=(now - timedelta(minutes=1 + i // 2)).isoformat())
+        session(conn, "ses_beyond", at=(now - timedelta(hours=12)).isoformat())
+        conn.exec_driver_sql("UPDATE agent_sessions SET title='BeyondCap finding' WHERE id='ses_beyond'")
+
     code, out = invoke("--q", "quota")
     assert code == 0
     assert "#<ses_live1> Quota lane" in out
     assert "@<bot:product> Product" in out and "matters: Quota and stops" in out
+    code, out = invoke("--q", "beyondcap")
+    assert code == 0 and "#<ses_beyond> BeyondCap finding" in out
+    code, out = invoke("--q", "ses_pad_")
+    assert code == 0 and "55 more matches not shown." in out
+    assert invoke("--q", "reply-only-needle") == (0, "Nothing found.\n")
     assert invoke("--q", "raw-secret-needle-never-projected") == (0, "Nothing found.\n")
     assert invoke("--q", "SecretTopicPhrase") == (0, "Nothing found.\n")
     assert topic_id not in out
@@ -1258,13 +1283,25 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     assert code == 0
     assert "Others, live\n" in out
     assert "Others, active in the last 6 hours\n" in out
-    assert "Others, active in the last 24 hours\n" in out
     session_lines = [line for line in out.splitlines() if line.startswith("  #<")]
-    assert len(session_lines) == 3
-    assert all("last asked:" in line or "doing:" in line for line in session_lines)
+    assert len(session_lines) == 100
     assert not any(line.startswith("    ") for line in out.splitlines())
 
-    # 6. `vibe who set` remains reachable for CLI authority floor discovery.
+    # 6. `vibe who set` remains reachable for CLI authority floor discovery, and --help names ADDRESS + 24h bound.
     who_parser = next(a.choices["who"] for a in parser._actions if isinstance(a.choices, dict) and "who" in a.choices)
     sub_choices = next(a.choices for a in who_parser._actions if isinstance(a.choices, dict))
     assert "set" in sub_choices
+    help_text = who_parser.format_help()
+    assert "ADDRESS: one Bot (product)" in help_text and "active in the last 24 hours" in help_text
+
+    # 7. _fast_cli falls back to slow path on exit code 2 for `vibe who`.
+    from vibe import _fast_cli
+
+    monkeypatch.setattr(_fast_cli, "_fast_path_disabled", lambda: False)
+    monkeypatch.setattr(_fast_cli, "_verified_socket_path", lambda _p: "/tmp/sock")
+    monkeypatch.setattr(
+        _fast_cli,
+        "_post_unix_json",
+        lambda *_a, **_k: (200, json.dumps({"version": _fast_cli.FAST_CLI_VERSION, "exit_code": 2, "stdout": "", "stderr": "old"})),
+    )
+    assert _fast_cli._try_fast_dispatch(["who", "product"]) is None

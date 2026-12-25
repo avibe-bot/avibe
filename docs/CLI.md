@@ -145,7 +145,7 @@ vibe who                      # your tree: what waits on you, open dispatches, a
 vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
 vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
 vibe who ses3eqbd6mtfe        # one Session with every field
-vibe who --q quota            # search the visible projection (Bots and Sessions) matching any word
+vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
 vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
@@ -157,7 +157,7 @@ vibe who set --clear
 
 A Session's `doing:` is its own line when it has set one recently. Otherwise it
 shows `last asked:` (one quoted, cut line of the message that started the Session
-or last redirected it). An own line is current until the Session has done three
+or last redirected it, omitted when no message backs it). An own line is current until the Session has done three
 more Turns or two more hours of activity. After that `last asked:` is shown again
 and the line is marked `possibly stale`. `last` is the first sentence of the
 latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessions
@@ -170,8 +170,10 @@ permanent Bot Session has no `from`: a message to a Bot does not start its Sessi
 A Bot card separates open/live dispatches (`dispatched, still open`) from idle
 peers active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
 open-matters index in `AGENTS.md`; one bullet can list several `name: target`
-entries separated by semicolons. `--q WORDS` searches strictly the caller's
-visible projection — never raw message history and never private topics.
+entries separated by semicolons. `ADDRESS/NUMBER` drops `/NUMBER`. `--q WORDS`
+searches strictly the caller's visible projection across Bots and all Sessions
+active in the last 24 hours (title, `doing:`, `last asked:`, project, and Bot
+matters) — never latest replies, raw message history, or private topics.
 
 `--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
 `recent_dispatched`, `waiting_on` and `others`; `bots` and `sessions` (with

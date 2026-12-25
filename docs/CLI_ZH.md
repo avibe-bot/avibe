@@ -116,7 +116,7 @@ vibe who                      # 你的树：谁在等你、进行中的派发、
 vibe who product              # 一个伙伴：它手上的事、进行中的派发以及最近 6 小时活跃过的协作 Session
 vibe who product --all        # 同上，展开最多 100 项事项及最近 24 小时活跃过的协作 Session
 vibe who ses3eqbd6mtfe        # 一个 Session 的全部字段
-vibe who --q quota            # 在当前可见视图中按关键词查找伙伴和 Session（匹配任意词）
+vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Session 中按关键词查找（匹配任意词）
 vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
 vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
@@ -127,7 +127,7 @@ vibe who set --clear
 ```
 
 `doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
-截断并加引号的最近任务/请求）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
+截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
 改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
 的方式脱敏。
@@ -135,8 +135,9 @@ vibe who set --clear
 `--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
 id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
 （`--all` 为 24 小时）活跃过但已回复的协作 Session 分节列出。事项来自伙伴 `AGENTS.md` 里的
-未结事项索引；一条列表项里可以用分号写多个 `name: target`。`--q WORDS` 只搜索调用者当前可见的
-视图字段，不扫描原始消息历史，也不会触及私密话题内容。
+未结事项索引；一条列表项里可以用分号写多个 `name: target`。`ADDRESS/NUMBER` 会忽略 `/NUMBER`。`--q WORDS`
+只搜索可见伙伴和最近 24 小时活跃的所有可见 Session 的投影字段（标题、`doing:`、`last asked:`、
+项目和伙伴事项），不扫描最近回复、原始消息历史，也不会触及私密话题内容。
 
 默认视图的 `--json` 返回 `you`、`waiting_on_you`、`dispatched`、`recent_dispatched`、
 `waiting_on` 和 `others`；`bots` 和 `sessions`（含 `yours`、`live`、`recent_6h`、`recent`）

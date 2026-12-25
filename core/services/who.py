@@ -972,7 +972,8 @@ class Roster:
         reply = self.message(sid, "result", author="agent", _batch=_batch)
         last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
-        goal = goal or title
+        raw_goal = goal
+        goal = raw_goal or title
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
@@ -1026,7 +1027,7 @@ class Roster:
             from_session_id=parent,
             **{"from": from_label},
             doing=own["text"] if fresh else goal,
-            doing_source="own_line" if fresh else "goal",
+            doing_source="own_line" if fresh else ("goal" if raw_goal else "none"),
             waits_detail=waits_detail,
             own_line=own,
             last=last or None,
@@ -1178,6 +1179,10 @@ class Roster:
         if query is not None and query.strip():
             return self.search(query.strip(), all_rows=all_rows)
         if address is not None:
+            if "/" in address:
+                head, _, tail = address.partition("/")
+                if head and re.fullmatch(r"[1-9][0-9]{0,18}", tail) and int(tail) < 2**63:
+                    address = head
             if is_partner_topic(address):
                 if all_rows:
                     raise ValueError("--all cannot be used with a Session id.")
@@ -1220,61 +1225,79 @@ class Roster:
         return self.everyone(all_rows=all_rows)
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
-        """Search strictly the caller's visible projection — never raw messages or private topics."""
+        """Search strictly the caller's visible projection across all Sessions active in the last 24h (or live)."""
         words = [word.casefold() for word in query.split() if word]
         if not words:
             return self._snapshot(session_id=None, handle=None, address=None, query=None, all_rows=all_rows)
-        # Collect the exact projection visible to this caller (bounded, active, visibility!='topic').
-        seen_sessions: dict[str, dict] = {}
-        if self.caller and self.session(self.caller):
-            tree_data = self.tree(all_rows=True)
-            tree_ids = tree_data.pop("_ids")
-            for row in (
-                tree_data["you"],
-                *tree_data["waiting_on_you"],
-                *tree_data["dispatched"],
-                *tree_data["recent_dispatched"],
-            ):
-                seen_sessions.setdefault(row["session_id"], row)
-            everyone_data = self.everyone(all_rows=True, exclude=tree_ids)
-        else:
-            everyone_data = self.everyone(all_rows=True)
-        for group_rows in everyone_data["sessions"].values():
-            for row in group_rows:
-                seen_sessions.setdefault(row["session_id"], row)
-        matched_sessions = []
-        for row in seen_sessions.values():
-            if row["session_id"] in self.bots or is_partner_topic(row["session_id"]):
-                continue
+        cutoff = _stamp(self.now - timedelta(hours=24))
+        activity = {
+            r["id"]: r["last_active_at"] or r["created_at"]
+            for r in self.query(
+                "SELECT id, last_active_at, created_at FROM agent_sessions "
+                "WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
+                "ORDER BY last_active_at DESC",
+                cutoff,
+            )
+        }
+        _, _, live = self._activity_sets(cutoff)
+        if self.caller and (caller_row := self.session(self.caller)):
+            activity.setdefault(self.caller, caller_row["last_active_at"] or caller_row["created_at"])
+        candidates = [
+            sid
+            for sid in dict.fromkeys((*activity, *live))
+            if sid and sid not in self.bots and not is_partner_topic(sid) and not self.hidden(sid)
+        ]
+        batch = _DetailBatch()
+        self._prefetch_sessions(candidates)
+        valid_rows = [self._sessions[sid] for sid in candidates if sid in self._sessions]
+        self._prefetch_own(valid_rows, batch)
+        fresh_sids = {
+            row["id"] for row in valid_rows if (own := self.own(row, _batch=batch)) and not own["possibly_stale"]
+        }
+        goals, provenance = self._prefetch_inputs(
+            [row["id"] for row in valid_rows], batch, fresh_sids=fresh_sids, include_results=False,
+        )
+        self._hydrate(goals.values(), provenance)
+        matched_ids: list[str] = []
+        for row in valid_rows:
+            sid = row["id"]
+            own = self.own(row, _batch=batch)
+            fresh = bool(own and not own["possibly_stale"])
+            _, _, goal = self.inputs(sid, need_goal=not fresh, _batch=batch)
+            title = _cut(_single(row["title"] or "") or sid)
+            doing_text = own["text"] if fresh else goal
             haystack = " ".join(
                 str(part)
-                for part in (
-                    row["session_id"],
-                    row["ref"],
-                    row["title"],
-                    row["doing"],
-                    row.get("last") or "",
-                    row.get("project") or "",
-                )
+                for part in (sid, self.ref(sid), title, doing_text, row["project"] or "")
                 if part
             ).casefold()
             if any(word in haystack for word in words):
-                matched_sessions.append(row)
-        matched_sessions.sort(key=lambda r: (r.get("last_active_at") or "", r["session_id"]), reverse=True)
+                matched_ids.append(sid)
+        matched_ids.sort(
+            key=lambda sid: (activity.get(sid) or self._sessions[sid]["created_at"] or "", sid), reverse=True,
+        )
+        shown_ids = matched_ids[:QUERY_LIMIT]
+        detail_batch = _DetailBatch()
+        self._prefetch_details(shown_ids, detail_batch)
+        matched_sessions = [self.detail(sid, _batch=detail_batch) for sid in shown_ids if self.session(sid)]
 
+        bot_sids = [b.session_id for b in self.bots.values()]
+        bot_batch = _DetailBatch()
+        self._prefetch_sessions(bot_sids)
+        self._prefetch_states([sid for sid in bot_sids if self._sessions.get(sid)], bot_batch)
         matched_bots = []
-        for bot_row in everyone_data["bots"]:
-            bot_obj = self.bots.get(bot_row["session_id"])
-            matters = _matters(bot_obj.directory) if bot_obj is not None else []
+        for bot_obj in self.bots.values():
+            bot_row = self.bot(bot_obj, detail=False, all_rows=False, _batch=bot_batch)
+            matters = _matters(bot_obj.directory)
             matching_matters = [m for m in matters if any(word in m.casefold() for word in words)]
             bot_haystack = f"{bot_row['handle']} {bot_row['name']} {bot_row['ref']}".casefold()
             if matching_matters or any(word in bot_haystack for word in words):
                 matched_bots.append({**bot_row, "matching_matters": matching_matters[:4]})
         return dict(
             query=query,
-            sessions=matched_sessions[:QUERY_LIMIT],
+            sessions=matched_sessions,
             bots=matched_bots,
-            remaining=max(0, len(matched_sessions) - QUERY_LIMIT),
+            remaining=max(0, len(matched_ids) - len(shown_ids)),
         )
 
     def _waiting_on_caller(self):

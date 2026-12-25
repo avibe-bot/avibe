@@ -4781,7 +4781,13 @@ def cmd_who(args) -> int:
         return 0
     except Exception as exc:
         if isinstance(exc, WhoNotFound):
+            if not setting and not getattr(args, "json", False):
+                print(str(exc), file=sys.stderr)
+                return 1
             exc = TaskCliError(str(exc), code='not_found')
+        elif isinstance(exc, TaskCliError) and exc.code == "not_found" and not setting and not getattr(args, "json", False):
+            print(str(exc), file=sys.stderr)
+            return 1
         _print_task_error(exc, help_command=help_command)
         return 1
 
@@ -17345,10 +17351,11 @@ def build_parser(*, account_browser: bool = False):
         'who',
         help='What waits on you, what you dispatched, what you wait on',
         usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]',
+        description='ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER drops the number.',
         error_help_command='vibe who --help',
     )
-    who.add_argument('--all', action='store_true', help='Also list the Bots and every other Session live or active in the last 24 hours (at most 100)')
-    who.add_argument('--q', metavar='WORDS', help='Search visible Bots and Sessions matching any of the words')
+    who.add_argument('--all', action='store_true', help='Without an address: also list Bots and Sessions live or active in the last 24 hours (at most 100); with a Bot: more matters and 24 hours of peers')
+    who.add_argument('--q', metavar='WORDS', help='Search visible Bots and Sessions active in the last 24 hours matching any of the words')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')

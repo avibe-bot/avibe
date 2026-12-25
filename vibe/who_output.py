@@ -46,6 +46,8 @@ def _doing(row):
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
+    if row.get("doing_source") == "none" or not row.get("doing"):
+        return None
     return f"last asked: {_say(row['doing'])}"
 
 
@@ -56,7 +58,8 @@ def _brief(row, *, lead=None, facts=None):
         parts.append(facts)
     if lead:
         return " · ".join([*parts, lead])
-    parts.append(_doing(row))
+    if doing := _doing(row):
+        parts.append(doing)
     return " · ".join(parts)
 
 
@@ -72,7 +75,8 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        lines.append(f"  last asked: {_say(row['doing'])}")
+        if row.get("doing_source") != "none" and row.get("doing"):
+            lines.append(f"  last asked: {_say(row['doing'])}")
         if row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
         if own:
