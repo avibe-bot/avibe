@@ -89,10 +89,7 @@ def test_cleanup_case_kills_only_recorded_runtime_pids(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="osacompile is macOS-only")
-@pytest.mark.parametrize(
-    "name",
-    ["_QUIT_TRIGGER_OSA", "_QUIT_CLICK_OSA", "_WINDOW_DIAG_OSA", "_DISMISS_RESTART_FAILED_OSA", "_DISMISS_GATEKEEPER_CANCEL_OSA"],
-)
+@pytest.mark.parametrize("name", ["_QUIT_TRIGGER_OSA", "_QUIT_CLICK_OSA", "_WINDOW_DIAG_OSA"])
 def test_embedded_applescripts_compile_cleanly_on_macos(tmp_path: Path, name: str) -> None:
     out_scpt = tmp_path / f"{name}.scpt"
     cp = subprocess.run(["/usr/bin/osacompile", "-o", str(out_scpt), "-"], input=getattr(gate, name).encode("utf-8"), capture_output=True, timeout=15, check=False)
@@ -289,7 +286,7 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
         ),
         mock.patch.object(
             gate,
-            "_run_rollback_unapproved_reopen_notice_row",
+            "_run_rollback_unapproved_exits_cleanly_row",
             side_effect=gate.GateError("row3_boom", "product_failure"),
         ),
         mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row5_ok"}),
@@ -311,7 +308,7 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
     verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
     assert verdict["status"] == "fail"
     assert verdict["error_code"] == "rollback_rows_failed"
-    assert verdict["error_detail"] == {"failed_rows": ["way_back_unapproved_reopen_notice", "refused_port_occupied"]}
+    assert verdict["error_detail"] == {"failed_rows": ["way_back_unapproved_exits_cleanly", "refused_port_occupied"]}
     assert sorted(verdict["result"]["rows"].keys()) == [
         "quit_during_30s_wait",
         "refused_database_incompatible",
@@ -319,10 +316,10 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
         "way_back_complete_approved",
         "way_back_complete_no_quarantine",
         "way_back_launched_service_stopped",
-        "way_back_unapproved_reopen_notice",
+        "way_back_unapproved_exits_cleanly",
     ]
     assert "omitted_rows" not in verdict["result"]
-    assert verdict["result"]["rows"]["way_back_unapproved_reopen_notice"]["error_code"] == "row3_boom"
+    assert verdict["result"]["rows"]["way_back_unapproved_exits_cleanly"]["error_code"] == "row3_boom"
     assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
     assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"
 
@@ -349,7 +346,7 @@ def test_run_rollback_diagnostic_subset_orders_quarantine_controls_and_records_o
         mock.patch.object(gate, "ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK", True),
         mock.patch.object(gate, "_extract_signed_app", return_value=ref),
         mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=fake_way_back),
-        mock.patch.object(gate, "_run_rollback_unapproved_reopen_notice_row", return_value={"row": "way_back_unapproved_reopen_notice"}) as unapp_row,
+        mock.patch.object(gate, "_run_rollback_unapproved_exits_cleanly_row", return_value={"row": "way_back_unapproved_exits_cleanly"}) as unapp_row,
         mock.patch.object(gate, "_run_rollback_refused_db_row") as db_row,
         mock.patch.object(gate, "_run_rollback_refused_occupied_row") as occ_row,
         mock.patch.object(gate, "_run_rollback_quit_during_wait_row") as quit_row,
@@ -500,48 +497,16 @@ def test_cleanup_rollback_row_reaps_translocated_app_and_hung_open_children(tmp_
         mock.patch.object(gate, "_ps_diag", side_effect=ps_diag_rounds),
         mock.patch.object(gate, "_kill_quiet", side_effect=lambda p, s: killed.append((p, s))),
         mock.patch.object(gate.time, "sleep"),
-        mock.patch.object(gate, "_osascript", return_value="cancelled_gatekeeper") as osa,
         mock.patch.object(gate, "_wait_zero_case_processes") as wait_zero,
         mock.patch.object(gate, "_wait_step") as wait_port,
     ):
-        gate._cleanup_rollback_row("row_x", sub_root, home, [], {}, owned, dismiss_gatekeeper=True)
+        gate._cleanup_rollback_row("row_x", sub_root, home, [], {}, owned)
 
     assert 5165 in owned
     assert cleanup_case.call_count == 1
     assert killed == [(15503, 15)]
-    assert osa.call_count == 1
     assert wait_zero.call_count == 1
     assert wait_port.call_count == 1
-
-
-def test_dismiss_restart_failed_notice_rejects_silent_exit_and_requires_ok_click(tmp_path: Path) -> None:
-    sub_root = tmp_path / "row"
-    app_dest = sub_root / "Applications/Avibe.app"
-    home = sub_root / "h"
-
-    with (
-        mock.patch.object(gate.base, "pid_alive", return_value=False),
-        mock.patch.object(gate, "_rollback_timeout_diag", return_value={"windows": ""}),
-        pytest.raises(gate.GateError) as dead_err,
-    ):
-        gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home)
-    assert dead_err.value.code == "way_back_unapproved_reopen_notice_target_exited_before_notice_dismissed"
-
-    with (
-        mock.patch.object(gate.base, "pid_alive", return_value=True),
-        mock.patch.object(gate, "_osascript", return_value="gone"),
-        mock.patch.object(gate, "_rollback_timeout_diag", return_value={"windows": ""}),
-        pytest.raises(gate.GateError) as gone_err,
-    ):
-        gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home)
-    assert gone_err.value.code == "way_back_unapproved_reopen_notice_target_exited_before_notice_dismissed"
-
-    with (
-        mock.patch.object(gate.base, "pid_alive", return_value=True),
-        mock.patch.object(gate, "_osascript", side_effect=["not_found", "clicked_ok_window"]),
-        mock.patch.object(gate.time, "sleep"),
-    ):
-        assert gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home) == "clicked_ok_window"
 
 
 def test_probe_manual_recovery_after_hang_records_normal_forced_quit_and_reopen(tmp_path: Path) -> None:

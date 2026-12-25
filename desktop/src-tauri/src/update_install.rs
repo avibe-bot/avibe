@@ -1,10 +1,8 @@
 //! Replacement is a filesystem transaction; user state is never an input.
 use tauri::AppHandle;
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
-use std::path::Path;
 #[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 const ROLLBACK_CODESIGN_REQ: &str = concat!(
@@ -103,115 +101,37 @@ pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool
     verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ)).is_ok()
 }
 
-/// How long macOS rollback restart waits for `/usr/bin/open` before checking
-/// whether the restored app took the single-instance lock or showing the
-/// reopen notice.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_ROLLBACK_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MacosOpenOutcome {
-    Succeeded,
-    Failed,
-    TimedOut,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl MacosOpenOutcome {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::TimedOut => "timed_out",
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OpenAttempt {
-    pub(crate) outcome: MacosOpenOutcome,
-    pub(crate) elapsed_ms: u64,
-}
-
-#[cfg(any(target_os = "macos", all(unix, test)))]
-fn open_bundle_with_timeout(program: &Path, args: &[&std::ffi::OsStr], timeout: std::time::Duration) -> OpenAttempt {
+#[cfg(target_os = "macos")]
+fn spawn_detached_open(program: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let started = Instant::now();
-    let elapsed_ms = |since: Instant| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let Ok(mut child) = Command::new(program)
+    Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
-    else {
-        return OpenAttempt {
-            outcome: MacosOpenOutcome::Failed,
-            elapsed_ms: elapsed_ms(started),
-        };
-    };
-    let deadline = started + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return OpenAttempt {
-                    outcome: if status.success() {
-                        MacosOpenOutcome::Succeeded
-                    } else {
-                        MacosOpenOutcome::Failed
-                    },
-                    elapsed_ms: elapsed_ms(started),
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Leave `/usr/bin/open` alive so a late user approval on macOS's
-                    // prompt can still open the restored app; reap once it ends.
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return OpenAttempt {
-                        outcome: MacosOpenOutcome::TimedOut,
-                        elapsed_ms: elapsed_ms(started),
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return OpenAttempt {
-                    outcome: MacosOpenOutcome::Failed,
-                    elapsed_ms: elapsed_ms(started),
-                };
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn open_macos_bundle_for_rollback(bundle: &Path) -> OpenAttempt {
+pub(crate) fn spawn_macos_bundle_for_rollback(bundle: &Path) -> std::io::Result<()> {
     use std::ffi::OsStr;
-    open_bundle_with_timeout(
+    spawn_detached_open(
         Path::new("/usr/bin/open"),
         &[OsStr::new("-n"), OsStr::new("-g"), bundle.as_os_str()],
-        MACOS_ROLLBACK_OPEN_TIMEOUT,
     )
+    .map(|_| ())
 }
 
-/// Caller holds `install_fs_lock()`.
+/// Caller holds `install_fs_lock()`. Returns the swapped application bundle path
+/// so the caller can finish rollback bookkeeping before spawning `/usr/bin/open`.
 #[cfg(target_os = "macos")]
-pub(crate) fn rollback_macos_and_restart(
-    app: &AppHandle,
+pub(crate) fn swap_macos_rollback_bundle(
     backup: &Path,
     version: &str,
     before_restart: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     use avibe_runtime_host::update_rollback::SwapFs;
     let current = current_macos_bundle()?;
     verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ))?;
@@ -219,8 +139,7 @@ pub(crate) fn rollback_macos_and_restart(
         .atomic_swap(&current, backup)
         .map_err(|e| format!("rollback swap failed: {e}"))?;
     before_restart();
-    super::restart_after_rollback(app.clone(), current);
-    Ok(())
+    Ok(current)
 }
 
 #[cfg(target_os = "macos")]
@@ -684,59 +603,24 @@ mod tests {
         assert!(install_fs_lock().try_lock().is_ok());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn rollback_open_timeout_and_outcome_codes_are_defined() {
-        assert_eq!(MACOS_ROLLBACK_OPEN_TIMEOUT, std::time::Duration::from_secs(60));
-        assert_eq!(MacosOpenOutcome::Succeeded.code(), "succeeded");
-        assert_eq!(MacosOpenOutcome::Failed.code(), "failed");
-        assert_eq!(MacosOpenOutcome::TimedOut.code(), "timed_out");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_runner_bounds_wait_without_killing_child_and_reports_error_and_success() {
+    fn detached_open_child_runs_in_its_own_process_group() {
         use std::ffi::OsStr;
-        use std::time::{Duration, Instant};
 
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("late-approval-marker");
-        let started = Instant::now();
-        let attempt = open_bundle_with_timeout(
-            Path::new("/bin/sh"),
-            &[
-                OsStr::new("-c"),
-                OsStr::new("sleep 0.25 && touch \"$1\""),
-                OsStr::new("sh"),
-                marker.as_os_str(),
-            ],
-            Duration::from_millis(60),
-        );
-        assert_eq!(attempt.outcome, MacosOpenOutcome::TimedOut);
-        assert!(attempt.elapsed_ms >= 50);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timed-out open must return promptly at the limit"
-        );
-        // The child must stay alive after timeout so a late user confirmation on macOS's
-        // prompt can still launch the app.
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < wait_deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(marker.exists(), "open child must not be killed at the timeout limit");
+        let mut child = spawn_detached_open(Path::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new("exec sleep 5")])
+            .expect("spawn detached child");
+        let child_pid = child.id() as libc::pid_t;
+        // SAFETY: `getpgid` with valid PIDs (`0` for self, live child PID) has no memory side effects.
+        let parent_pgid = unsafe { libc::getpgid(0) };
+        let child_pgid = unsafe { libc::getpgid(child_pid) };
+        let _ = child.kill();
+        let _ = child.wait();
 
-        let err_attempt = open_bundle_with_timeout(
-            Path::new("/bin/sh"),
-            &[OsStr::new("-c"), OsStr::new("exit 1")],
-            Duration::from_secs(2),
+        assert_eq!(
+            child_pgid, child_pid,
+            "detached open must lead its own process group so launchd Start at Login does not kill it"
         );
-        assert_eq!(err_attempt.outcome, MacosOpenOutcome::Failed);
-
-        let ok_attempt = open_bundle_with_timeout(
-            Path::new("/bin/sh"),
-            &[OsStr::new("-c"), OsStr::new("exit 0")],
-            Duration::from_secs(2),
-        );
-        assert_eq!(ok_attempt.outcome, MacosOpenOutcome::Succeeded);
+        assert_ne!(child_pgid, parent_pgid);
     }
 }

@@ -1324,6 +1324,21 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
     ] {
         assert!(shell.contains(required), "shell cleanup boundary is missing {required}");
     }
+    let update_install = shipping_source("src/update_install.rs");
+    assert!(
+        update_install.contains(".process_group(0)"),
+        "rollback open must run in its own process group"
+    );
+    let rollback_log = updater
+        .find("\"update.rollback\"")
+        .expect("rollback diagnostic log entry");
+    let rollback_restart = updater
+        .find("super::restart_after_rollback(")
+        .expect("post-bookkeeping rollback restart call");
+    assert!(
+        rollback_log < rollback_restart,
+        "rollback bookkeeping and log line must be written before starting rollback restart"
+    );
     assert!(termination.contains("crate::request_runtime_lifecycle(app, true)"));
     assert!(termination.contains("crate::stop_for_session_end(app)"));
     assert!(updater.contains("super::restart_after_computer_use_shutdown(app)"));

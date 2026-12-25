@@ -312,7 +312,6 @@
       "disabled": "桌面自动更新未启用",
       "checkFailed": "检查更新失败，请检查网络后重试。",
       "installFailed": "更新安装失败，已保留旧应用。请重试或重新安装之前的版本。",
-      "restartFailed": "Avibe 未能自动重新启动，请手动重新打开 Avibe。",
       "install": "下载并安装",
       "skip": "跳过此版本",
       "cancel": "稍后",

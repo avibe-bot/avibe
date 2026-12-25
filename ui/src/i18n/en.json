@@ -312,7 +312,6 @@
       "disabled": "Desktop updates disabled",
       "checkFailed": "Couldn't check for updates. Check your connection and try again.",
       "installFailed": "The update could not be installed. The previous application has been retained. Please retry or reinstall the previous release.",
-      "restartFailed": "Avibe could not restart automatically. Please open Avibe again.",
       "install": "Download and Install",
       "skip": "Skip This Version",
       "cancel": "Later",
