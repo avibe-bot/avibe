@@ -164,6 +164,8 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
     Turn needs only its existing indexed Delivery read. The legacy mirror can
     have a runtime token rather than a durable Turn; commands never can.
     """
+    from storage import message_deliveries as store
+
     try:
         pending = {turn}
         visited = set()
@@ -187,7 +189,8 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                     return False
                 facts = json.loads(metadata)
                 spec, im = _input_route(facts)
-                if im:
+                # A partner's topic is a room of the Web, whose words can change there.
+                if im and not did.startswith(store.TOPIC_INPUT):
                     return False
                 # The quota key is cleared on acceptance. Its immutable history
                 # outlives both that key and the individual dispatch snapshots.

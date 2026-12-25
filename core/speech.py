@@ -166,7 +166,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             if number and not conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND native_message_id=?',
                                                    (address, number)).first():
                 raise Refused('unknown_reply_to')
-            partner_topics._defer(conn, _topic(conn, caller, address, text, native, prepared, legacy_turn=turn))
+            change = _topic(conn, caller, address, text, native, prepared, legacy_turn=turn)
+            partner_topics._defer(conn, change)
+            row = change[2]
+            if row and row.get('number'):
+                return _word(address, row['id'], row['number'], None)
             return None
 
     handle = bot_handle_for_session_id(source)

@@ -38,13 +38,13 @@ def add_room_parser(subparsers: Any) -> None:
 
     rewrite = verbs.add_parser(
         "rewrite",
-        usage="vibe room rewrite REF --text-file PATH",
+        usage="vibe room rewrite REF [--text-file PATH]",
         exact_help=HELP["rewrite"],
         allow_abbrev=False,
     )
     rewrite.error_help_command = "vibe room rewrite --help"
     rewrite.add_argument("ref", metavar="REF")
-    rewrite.add_argument("--text-file", dest="text_file", required=True, metavar="PATH")
+    rewrite.add_argument("--text-file", dest="text_file", default="-", metavar="PATH")
 
     withdraw = verbs.add_parser(
         "withdraw",
