@@ -31,7 +31,7 @@ from storage import message_deliveries, messages_service
 from storage.models import agent_sessions, messages
 from storage.models import scope_settings
 from storage.settings_service import upsert_scope
-from tests.two_rooms import heard_id, hearer, in_every_room, in_main_chats, open_conversation
+from tests.two_rooms import heard_id, hearer, in_every_room, in_main_chats, open_conversation, wait_here
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import remote_access
 
@@ -1820,13 +1820,7 @@ def test_chat_bootstrap_returns_first_screen_payload(isolated_state, tmp_path):
             message_type="result",
             text="answer",
         )
-        message_deliveries.insert_delivery(
-            conn, delivery_id=heard_id(session_id, "msg_follow_up"), session_id=hearer(session_id), priority="p3",
-            state="queued", dispatch_text="follow-up", snapshot=message_deliveries.message_snapshot(
-                scope_id=scope_id, session_id=hearer(session_id), platform="avibe", author="user", source="user",
-                text="follow-up", room_id=session_id if hearer(session_id) != session_id else None,
-            ),
-        )
+        wait_here(conn, session_id, "follow-up", scope_id=scope_id)
         message_deliveries.set_draft(conn, session_id, "draft text")
 
     async def in_flight(session_id_inner):
