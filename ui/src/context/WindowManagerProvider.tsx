@@ -13,6 +13,7 @@ import {
 } from '../lib/workbenchPersistence';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { DESKTOP_MEDIA_QUERY, isDesktopViewport } from '../lib/useIsDesktop';
+import { fitNewWindow } from '../lib/windowBounds';
 import {
   WindowManagerActionsContext,
   WindowManagerContext,
@@ -271,7 +272,8 @@ export const WindowManagerProvider: React.FC<{
     const i = openCount.current++ % CASCADE_WRAP;
     const id = `win-${++idSeq.current}`;
     const z = ++zSeq.current;
-    const bounds: WindowBounds = {
+    // The layer of the windows is the whole viewport.
+    const bounds: WindowBounds = fitNewWindow({
       // Cascade starts clear of the 248px sidebar so a new window doesn't open over it
       // (the layer now spans the full viewport); it can still be dragged/maximized over it.
       x: 264 + i * CASCADE_STEP,
@@ -279,7 +281,7 @@ export const WindowManagerProvider: React.FC<{
       width: size.width,
       height: size.height,
       ...opts?.bounds,
-    };
+    }, window.innerWidth, window.innerHeight);
     const opened: WindowInstance = {
         id,
         appId,

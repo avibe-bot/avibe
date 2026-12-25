@@ -26,9 +26,12 @@ def test_definition_failure_handoff_or_single_plain_notice(tmp_path, case):
     target = 'sesExplicit' if case != 'absent' else None
     if case not in ('deleted', 'absent'):
         _workbench_session(target, project='proj-run', status='archived' if case == 'archived' else 'active')
+    metadata = {'created_by': {'caller': {'session_id': creator}}} if creator else {}
+    if case == 'explicit':
+        # Stored by rc20; a fresh failure report must not inherit a room.
+        metadata['wake_topic_id'] = 'topabcdefghij'
     _task(sqlite, 'daily', name='Digest', session_id=target,
-          session_policy='create_once' if case == 'creator' else 'existing',
-          metadata={'created_by': {'caller': {'session_id': creator}}} if creator else {},
+          session_policy='create_once' if case == 'creator' else 'existing', metadata=metadata,
           deliver_key='slack::channel::must-not-report-here')
     service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), 'zh')
     fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
@@ -41,6 +44,7 @@ def test_definition_failure_handoff_or_single_plain_notice(tmp_path, case):
         assert report.session_id == (creator if case == 'creator' else target)
         assert report.parent_run_id == fire.id and report.session_policy == 'existing'
         assert 'private stderr' in report.prompt
+        assert 'wake_topic_id' not in (report.metadata or {})
         assert not _persisted_messages()
         if case != 'refused':
             asyncio.run(service._drain_failure_notices())

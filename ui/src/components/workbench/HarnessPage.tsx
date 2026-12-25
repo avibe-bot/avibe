@@ -2049,7 +2049,7 @@ export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run
             STATUS_PILL_CLASS[run.status as HarnessRunStatus] ?? 'border-edge bg-foreground/[0.04] text-muted shadow-elevation-0',
           )}
         >
-          {runStatusLabel(run.status, t)}
+          {runStatusLabel(run.status, t, run.exit_code)}
         </span>
       </div>
       {/* The run id left the row headline (plan §4.1) — it lives here, one

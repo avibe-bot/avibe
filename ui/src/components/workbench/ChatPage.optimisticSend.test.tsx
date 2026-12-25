@@ -1162,6 +1162,86 @@ describe('ChatPage send while the agent is busy', () => {
     expect(queueRowsOf('sent while painted')).toHaveLength(0);
     expect(transcriptRowsOf('sent while painted')).toHaveLength(1);
   });
+
+  it('keeps the user words in the transcript when a 202 POST answer lacks message text and hands over to the durable row', async () => {
+    await seededChat();
+    const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tailRead.promise);
+
+    const { post, result } = send('sent before empty 202');
+    expect(sendingLineOf('sent before empty 202')).toHaveLength(1);
+
+    // Server raced acceptance: 202 payload carries the real id with wiped snapshot fields.
+    await act(async () => post.reply.resolve(Response.json({
+      id: 'd1',
+      delivery_id: 'd1',
+      state: 'accepted',
+      delivery_state: 'claimed',
+      queued: false,
+      type: null,
+      author: null,
+      text: '',
+    }, { status: 202 })));
+    await act(async () => result);
+
+    // The pending send moves into the transcript with the user's words — never an empty bubble.
+    expect(sendingLineOf('sent before empty 202')).toHaveLength(0);
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+    expect(document.querySelector('[data-message-id="d1"]')).toBeNull();
+
+    // Failure notice arrives before the user row is materialized over the tail read.
+    act(() => mocks.events!.onMessageNew(message('n1', 'SMOKE_CONTROLLED_AGENT_ERROR', {
+      type: 'notify',
+      author: 'agent',
+      source: 'agent',
+      created_at: '2026-11-01T08:00:08Z',
+    })));
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+
+    // Reconcile brings the durable row with the real id and exact user text.
+    const durable = serverRow(post, 'd1');
+    await act(async () => tailRead.resolve({
+      messages: [message('m1', 'cached answer'), durable],
+      next_after_id: null,
+    }));
+    expect(transcriptRowsOf('sent before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+    expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
+  });
+
+  it('never replaces an already-streamed user row with an empty 202 POST answer', async () => {
+    await seededChat();
+    const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tailRead.promise);
+
+    const { post, result } = send('streamed before empty 202');
+    const durable = serverRow(post, 'd1');
+    act(() => mocks.events!.onMessageNew(durable));
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+
+    await act(async () => post.reply.resolve(Response.json({
+      id: 'd1',
+      delivery_id: 'd1',
+      state: 'accepted',
+      delivery_state: 'claimed',
+      queued: false,
+      type: null,
+      author: null,
+      text: '',
+    }, { status: 202 })));
+    await act(async () => result);
+
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('data-message-id')).toBe('d1');
+    expect(transcriptRowsOf('streamed before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
+
+    await act(async () => tailRead.resolve({
+      messages: [message('m1', 'cached answer'), durable],
+      next_after_id: null,
+    }));
+    expect(transcriptRowsOf('streamed before empty 202')).toHaveLength(1);
+  });
 });
 
 describe('ChatPage send in an ordinary Session with the steer setting', () => {

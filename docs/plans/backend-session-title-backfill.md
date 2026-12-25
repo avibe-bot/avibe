@@ -16,8 +16,7 @@ backend sessions also have their own naming behavior:
   SDK path. The CLI has session naming / rename concepts, but the SDK options
   used here do not expose a first-class title/name field, and the stable local
   session index exposes `firstPrompt`, not a reliable generated `title`. Product
-  direction: use the first user message's first 10 visible characters as the
-  Claude fallback title.
+  direction: use the same first-prompt limit as topics for the Claude fallback.
 
 The current OpenCode behavior is backwards for product quality: Vibe Remote
 injects a technical title, then loses access to the backend's better title.
@@ -99,11 +98,12 @@ Implication:
 
 - Claude should not claim a backend-generated title.
 - Claude should expose a low-confidence derived title from the first user
-  message: the first 10 visible characters after trimming whitespace.
-- Source should be `derived_first_prompt`, not `backend`.
-- Normalize before slicing: trim, collapse whitespace/newlines to a single
-  space, then take the first 10 visible characters. If the first user message
-  has no text content, return no title.
+  message, with source `derived_first_prompt`, not `backend`.
+- Trim and join nonblank lines with a space, dropping the footer after a
+  standalone `---` separator. Keep up to 40 characters. If the cut falls
+  inside a word, back up to the last space only if at least 20 characters
+  remain. Otherwise keep the prefix, even for a long URL, so one early space
+  cannot discard most of a Chinese title. Empty input gives no title.
 
 ## Data Ownership
 
@@ -171,13 +171,12 @@ Provider behavior:
 - `CodexSessionTitleProvider`: read `threads.title` by native thread id, ignore
   empty/default-looking values. Use `first_user_message` only if we explicitly
   choose derived fallback.
-- `ClaudeSessionTitleProvider`: derive a fallback from the first user message's
-  first 10 visible characters with `source="derived_first_prompt"` and
-  `confidence="low"`.
+- `ClaudeSessionTitleProvider`: derive a fallback from the first user message
+  with `source="derived_first_prompt"` and `confidence="low"`.
 
 The `derived_first_prompt` construction is shared:
-`modules.agents.native_sessions.base.derive_first_prompt_title()` is the single
-home for the truncated-first-message title, used by all three providers, so an
+`modules.agents.native_sessions.base.derive_first_prompt_title()` uses the same
+`core.first_prompt` word boundary as topics for every provider, so an
 agent backend that never sets a title (observed with GLM on OpenCode, which
 under-complies with the proactive title prompt) still gets a deterministic
 backfilled title.
@@ -268,7 +267,7 @@ Unit coverage:
 - OpenCode provider ignores default `New session - ...`.
 - OpenCode provider returns semantic `session.title`.
 - Codex provider returns `threads.title`.
-- Claude provider derives the first 10 visible characters from the first user
+- Claude provider derives a word-bounded title from the first user
   message and marks the source as `derived_first_prompt`.
 - Backfill writes title only when Vibe title is empty.
 - Backfill does not overwrite `title_source=user`.
@@ -283,8 +282,7 @@ Integration-ish tests:
   fills `agent_sessions.title` from OpenCode.
 - Workbench session first turn with Codex fills from Codex native title when
   available.
-- Claude session fills from the first user message's first 10 visible
-  characters.
+- Claude session fills from the first user message, up to 40 characters.
 
 Regression scenarios:
 

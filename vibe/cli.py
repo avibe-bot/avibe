@@ -3899,11 +3899,6 @@ def _definition_metadata_with_scope(
     session_workdir: Optional[str] = None,
 ) -> dict:
     metadata = _definition_creation_metadata_from_caller(caller_context)
-    if caller_context:
-        from core.partner_topics import definition_topic
-
-        if topic := definition_topic(caller_context.session_id):
-            metadata['wake_topic_id'] = topic
     if scope_id:
         metadata["session_scope_id"] = scope_id
     if session_workdir:

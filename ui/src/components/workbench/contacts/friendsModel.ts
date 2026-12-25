@@ -166,8 +166,13 @@ export function formatShortLocalDate(
 
   const referenceYear = new Date(now ?? Date.now()).getFullYear();
   const includeYear = parsed.getFullYear() !== referenceYear;
+  if (language.startsWith('zh')) {
+    // As the other pages write it: spaces around the numbers.
+    const day = `${parsed.getMonth() + 1} 月 ${parsed.getDate()} 日`;
+    return includeYear ? `${parsed.getFullYear()} 年 ${day}` : day;
+  }
   try {
-    return new Intl.DateTimeFormat(language.startsWith('zh') ? 'zh-CN' : 'en-US', {
+    return new Intl.DateTimeFormat('en-US', {
       ...(includeYear ? { year: 'numeric' } : {}),
       month: 'short',
       day: 'numeric',

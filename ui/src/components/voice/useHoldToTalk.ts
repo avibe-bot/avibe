@@ -1275,7 +1275,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearLiveTimers();
     if (mounted.current) {
       setMicStarting(alreadyPastGrace);
-      setAwaitingLiveState(awaitingLive && !alreadyNoSound);
+      setAwaitingLiveState(awaitingLive);
       setCaptureState(alreadyNoSound ? 'no_sound' : 'live');
     }
     // The last take's words (kept for its toast) are not this one's (except when undo-resuming).
@@ -1309,7 +1309,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         current.noSoundShown = true;
         if (mounted.current) {
           setMicStarting(false);
-          setAwaitingLiveState(false);
           setCaptureState('no_sound');
         }
         if (phaseRef.current === 'starting') {

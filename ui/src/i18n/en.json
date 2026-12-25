@@ -6765,11 +6765,12 @@
       "paused": "Paused",
       "finished": "Finished"
     },
+    "commandSucceeded": "Succeeded",
     "runStatus": {
       "all": "All",
       "queued": "Queued",
       "running": "Running",
-      "succeeded": "Succeeded",
+      "succeeded": "Finished",
       "failed": "Failed",
       "canceled": "Canceled"
     },
@@ -7307,6 +7308,7 @@
       "cancelFailed": "Couldn't cancel. You can try again."
     },
     "quotaNotice": {
+      "writeAgain": "{{line}} Your message has no answer yet. Send it again once it is back.",
       "plain": "{{source}} quota used up.",
       "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
       "waiting": "{{source}} quota used up. This Session continues by itself when it is back.",
@@ -8943,6 +8945,7 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
+      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
       "reads": {
         "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
         "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
