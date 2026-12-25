@@ -4775,7 +4775,7 @@ def cmd_who(args) -> int:
                 except ValueError as exc:
                     if str(exc) == "invalid_when":
                         raise ValueError(
-                            "Keep --when to one line of at most 200 characters, or empty to remove it."
+                            "Keep --when to one line of at most 200 characters, with ordinary spaces and no tabs or joined emoji, or empty to remove it."
                         ) from exc
                     raise
                 except LookupError as exc:
@@ -17411,7 +17411,7 @@ def build_parser(*, account_browser: bool = False):
     own = who_set.add_mutually_exclusive_group()
     own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
     own.add_argument('--clear', action='store_true', help='Remove the own line')
-    own.add_argument('--when', metavar='LINE', default=None, help="When to wake or leave a message for this Session: one line, at most 200 characters; '-' reads from stdin, empty removes it")
+    own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
 
     who_read = VibeArgumentParser(

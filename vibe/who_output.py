@@ -165,6 +165,8 @@ def render(snapshot):
     if "bot" in snapshot:
         bot = snapshot["bot"]
         lines = [_bot(bot)]
+        if isinstance(bot.get("when"), str) and bot["when"].strip():
+            lines.append(f"  when: {_clean(bot['when'], 200)}")
         if bot["matters"]:
             tail = f" · … (vibe who {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
             lines.append(f"  matters ({bot['matter_count']}): {' · '.join(bot['matters'])}{tail}")

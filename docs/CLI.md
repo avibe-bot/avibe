@@ -153,7 +153,7 @@ vibe who set - <<'MSG_END'                         # the same line, read from st
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
-vibe who set --when - <<'MSG_END'                  # when others should wake or leave a message for this Session (<= 200 chars; empty removes it)
+vibe who set --when - <<'MSG_END'                  # when others should wake this Session and when a message can wait (<= 200 chars; empty removes it)
 now if something is broken, else later
 MSG_END
 ```
@@ -167,6 +167,9 @@ latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessio
 it dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
+When a Session or Bot has set a `--when` card, `when:` appears on explicit address
+lookups (`vibe who ADDRESS`, `--bot`, `--session-id`, or `ADDRESS/NUMBER`) and
+never in lists or `--q` search.
 
 `--bot HANDLE` and `--session-id ID` remain accepted as aliases for positional
 `ADDRESS` (an existing Session id shadows a Bot handle of the same spelling).
@@ -1219,7 +1222,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   50414` when answering). If the receiver has set a `--when` card (shown once
   per pair and again after a change), the next line prints
   `product's when: ...`. If older messages from your Session are still waiting
-  at that receiver, a second line lists the newest 5 (with dates when not from
+  at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
   `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
   outcomes (`Not certain: ...`, exit 1; inside a Session, points to
@@ -1372,7 +1375,9 @@ shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`no_reply` is included when set. `waiting` lists older messages from your
+`no_reply` is included when set. `when` carries the receiver's `--when` card
+on the first message from your Session to that receiver and again after the card
+changes. `waiting` lists older messages from your
 Session still waiting at that receiver (`number`, `at`) when any exist. `--sync`
 replaces this with the finished run record; historical callback fields remain
 readable in stored records.

@@ -1402,7 +1402,8 @@ def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
         assert cli.cmd_who(parser.parse_args(["who", "set", "--when", "x" * 201])) == 1
         assert "at most 200 characters" in capsys.readouterr().err
 
-    # Single-Session detail renders `when:` line verbatim when present.
+    # Single-Session detail and explicit Bot card render `when:` verbatim when present;
+    # list and `--q` search views never render it.
     row = dict(
         ref="@<bot:product>", title="Product", state="idle", state_age_seconds=60,
         **{"from": None}, own_line=None, doing="Check", last=None, when="now if something is broken, else later",
@@ -1410,3 +1411,25 @@ def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
     )
     rendered = render({"session": row})
     assert "  when: now if something is broken, else later\n" in rendered + "\n"
+
+    bot_row = dict(
+        ref="@<bot:product>", handle="product", name="Product", state="idle", state_age_seconds=60,
+        when="now if something is broken, else later",
+        matters=["Release notes"], matter_count=1, dispatched=[], open_count=0,
+        open_count_is_lower_bound=False, recent=[], recent_count=0, recent_count_is_lower_bound=False,
+        recent_hours=6,
+    )
+    bot_rendered = render({"bot": bot_row})
+    assert bot_rendered.splitlines()[:2] == [
+        "@<bot:product> Product · idle 1m",
+        "  when: now if something is broken, else later",
+    ]
+    list_rendered = render({
+        "bots": [bot_row],
+        "sessions": {"live": [row]},
+        "hours": 6,
+        "remaining": 0,
+        "remaining_is_lower_bound": False,
+    })
+    query_rendered = render({"query": "product", "sessions": [row], "bots": [bot_row], "remaining": 0})
+    assert "when:" not in list_rendered and "when:" not in query_rendered
