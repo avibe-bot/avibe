@@ -3086,6 +3086,15 @@ class ConsolidatedMessageDispatcher:
                 return True
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
+        if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
+            # Before acceptance only the Turn owner can distinguish an exhausted
+            # start from a retry, Stop or rejection of just this input.
+            tid = spec.get('turn_token')
+            if not tid:
+                return True
+            with get_cached_sqlite_engine().connect() as conn:
+                turn = deliveries.get_turn(conn, tid)
+            return not turn or turn['start_receipt_outcome'] != 'accepted'
         # The committed response is already classified in its writer. Otherwise
         # use one indexed Turn probe, invalidated by any accepted steer.
         from core.tool_activity import SOURCE_KEY
@@ -3205,9 +3214,12 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        failure = (is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure'))
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
-        topic_private = self._topic_private(context, output_semantics, failure=failure and not marked)
+        speech_end = marked and mutates_turn_lifecycle
+        failure = is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure')
+        topic_private = not speech_end and self._topic_private(context, output_semantics, failure=failure and not marked)
+        if speech_end:
+            text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle:
             return None
 
@@ -3330,7 +3342,7 @@ class ConsolidatedMessageDispatcher:
         # (docs/plans/reply-and-turn-end.md, rule 5).
         ends_without_reply = mutates_turn_lifecycle and not (text and text.strip())
         turn_reply: Optional[str] = None
-        if ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
+        if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run

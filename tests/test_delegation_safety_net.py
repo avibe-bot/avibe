@@ -794,6 +794,24 @@ async def test_silent_only_reply_is_not_forwarded(harness, mixed):
     )
 
 
+def test_marked_partner_success_sends_no_explicit_callback_even_with_a_person_input(harness):
+    h = harness
+    run = _send(h, callback_session_id='sesA')
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform='avibe')])
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json=? WHERE id=?", ('{"speaks_by_send":true}', turn))
+        deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
+                                    evidence_kind='terminal_result', evidence={'settles_run': True})
+    h.service.settle_agent_runs_from_terminal_turn(
+        [run.id], turn_id=turn, outcome='completed', settled_by='terminal_result',
+        evidence_kind='terminal_result', evidence={'settles_run': True},
+    )
+    asyncio.run(h.service._drain_callbacks())
+    assert h.requests.get_run(run.id)['status'] == 'succeeded'
+    assert not [r for r in h.requests.list_runs() if r['source_kind'] == 'callback']
+
+
 def test_empty_last_reply_keeps_idle_receipt_without_placeholder(harness):
     h = harness
     _accept(h, _send(h))

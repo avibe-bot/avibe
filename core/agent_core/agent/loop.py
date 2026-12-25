@@ -421,6 +421,7 @@ class Agent:
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
+        speaks_by_send: bool = False,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -434,6 +435,7 @@ class Agent:
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
         self._discard_blank_final = discard_blank_final
+        self._speaks_by_send = speaks_by_send
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -1074,6 +1076,7 @@ class Agent:
                 else None
             ),
             supports_images=capabilities.supports_images is True,
+            speaks_by_send=self._speaks_by_send,
         )
         return request, tools
 
@@ -1549,7 +1552,7 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = has_reply(message)
+                    replied = self._speaks_by_send or has_reply(message)
                     # A tool_use stop with only thinking or whitespace has no call to execute.
                     blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
                     response, final = await self._commit_model_message(
@@ -2605,6 +2608,7 @@ class Agent:
             scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
             window=window,
             trimmed=bool(skip_units),
+            speaks_by_send=self._speaks_by_send,
         )
 
         def check(message: AssistantMessage, files: Files, final: bool) -> Optional[str]:

@@ -2624,6 +2624,13 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
     return {}
 
 
+def quiet_end(turn: dict, evidence: dict) -> None:
+    if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
+        evidence.update(speaks_by_send=True, result_text='', delegation_receipt_eligible=False)
+        for key in ('topic_media_text', 'topic_media', 'topic_buttons'):
+            evidence.pop(key, None)
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2640,6 +2647,7 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    quiet_end(turn, evidence)
     facts = evidence.pop("quota_cut", None)
     if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
         from storage.agent_session_rows import is_bot_session_id

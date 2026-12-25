@@ -588,6 +588,7 @@ class LocalJobHost:
             "tool_call_id": call.tool_call_id,
             "backend": "pipe",
             "command": "" if "AVIBE_SPEECH_CALL" in env else command,
+            **({"speaks_by_send": True} if "AVIBE_SPEECH_CALL" in env else {}),
             "cwd": cwd,
             "timeout_s": timeout_s,
             "created_at": _iso(created),

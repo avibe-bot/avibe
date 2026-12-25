@@ -3519,6 +3519,248 @@ async def test_a_silent_final_shows_nothing_and_completes(engine, session, tmp_p
     assert harness.controller.terminals[-1]["is_error"] is False
 
 
+@pytest.fixture()
+def speech_partner(engine, session):
+    from storage.models import state_meta
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_main', _SCOPES['avibe'])
+        conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+                                                value_json='{"enabled":true}', updated_at=NOW))
+
+
+def _settle_speech(engine, tid, outcome, evidence):
+    from storage.background_turn_runs import run_update_event_transaction
+
+    with run_update_event_transaction(engine) as conn:
+        result = message_deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by=None,
+                                                     evidence_kind='test', evidence=evidence)
+    return result
+
+
+@pytest.mark.parametrize('mark', [None, False, True])
+@pytest.mark.parametrize('body', ['private-final-491', ''])
+async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
+    engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
+):
+    """Freeze the old visible reply and blank retry; a live switch read would invert both."""
+    from storage import turn_speech
+    from storage.models import state_meta
+
+    continuation_policy(initial_delay_s=0)
+    key = state_meta.c.key == 'experimental.speaks_by_send.ses_main'
+    with engine.begin() as conn:
+        if mark is None:
+            conn.execute(state_meta.delete().where(key))
+        elif not mark:
+            conn.execute(state_meta.update().where(key).values(value_json='{"enabled":false}'))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
+                       session_id='ses_main')
+    request = harness.request('answer', message_kind='original')
+    tid = _turn(request.context)
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(key))
+        if not mark:
+            conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+                                                   value_json='{"enabled":true}', updated_at=NOW))
+        assert turn_speech.marked(conn, tid) is bool(mark)
+    await harness.agent.handle_message(request)
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error']
+    assert len(harness.provider.requests) == (1 if mark or body else 2)
+    [evidence] = harness.controller.terminal_evidence
+    assert not harness.rows('notify') and not harness.rows('error')
+    if mark:
+        assert not harness.rows('result') and evidence['result_text'] == ''
+        [hidden] = harness.rows('assistant')
+        assert hidden['content_text'] == ''
+        if body:
+            assert (await harness.context_rows())[-1].message.content[0] == text(body)
+            assert body not in repr(published) and body not in repr(evidence)
+    else:
+        [result] = harness.rows('result')
+        assert result['content_text'] == (body or 'second')
+        assert evidence['result_text'] == (body or 'second')
+        assert 'speech_footer' not in evidence and 'final_empty' not in evidence
+    assert _settle_speech(engine, tid, 'completed', evidence)['changed']
+    assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, tid)
+        assert turn_speech.marked(conn, tid) is bool(mark)
+        facts = json.loads(turn['terminal_evidence_json'])
+        assert 'speech' not in facts and 'at_rest' not in facts
+        assert facts['delegation_receipt_eligible'] is not bool(mark)
+
+
+@pytest.mark.parametrize('watch_steer', [False, True])
+@pytest.mark.parametrize('restart', [False, True])
+async def test_existing_partner_transitions_once_on_real_task_or_watch_before_letter_and_person(
+    engine, session, tmp_path, published, watch_steer, restart,
+):
+    from core.agent_input import SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+        messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
+                                author='agent', message_type='result', text='earlier visible answer')
+        turn_speech.set_enabled(conn, sid, True)
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
+    _wire_recovery_metadata(h, engine)
+    trigger = 'watch' if watch_steer else 'scheduled'
+    spec = {'task_trigger_kind': trigger, 'task_definition_id': 'nightly', 'task_execution_id': 'first_run'}
+    metadata = {'scheduled_provenance': {'platform_specific': spec}}
+    if watch_steer:
+        # The steer receipt wins before the starter's acceptance materializes.
+        first = h.request('starter')
+        tid = _turn(first.context)
+        with engine.begin() as conn:
+            assert message_deliveries.bind_native_start(conn, tid, expected_version=message_deliveries.get_turn(conn, tid)['version'],
+                runtime_key='runtime', runtime_turn_id=tid, native_turn_id='native')
+        did, attempt = h.open_steer('nightly work', tid, 'native', author='harness', metadata=metadata)
+        h.accept_steer(did, attempt, tid)
+        with engine.begin() as conn:
+            assert message_deliveries.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        # Resume consumes the accepted inputs via the real metadata reader.
+    else:
+        first = h.request('nightly work', author='harness', author_name=trigger, metadata=metadata)
+        did = first.context.platform_specific['delivery_id']
+        with engine.connect() as conn:
+            delivery = message_deliveries.get_delivery(conn, did)
+        first.input_metadata = await h.agent._input_metadata(delivery)
+        await h.agent.handle_message(first)
+    if restart:
+        h.new_agent()
+    letter = h.request('a letter', author='harness', author_name='agent_run', metadata={'scheduled_provenance': {
+        'platform_specific': {'task_trigger_kind': 'agent_run', 'source_kind': 'agent', 'source_actor': SESSION,
+                              'task_execution_id': 'second_run'}}})
+    with engine.connect() as conn:
+        delivery = message_deliveries.get_delivery(conn, letter.context.platform_specific['delivery_id'])
+    letter.input_metadata = await h.agent._input_metadata(delivery)
+    await h.agent.handle_message(letter)
+    await h.agent.handle_message(h.request('a person writes'))
+    inputs = [b.text for m in h.provider.requests[-1].messages if isinstance(m, UserMessage)
+              for b in m.content if isinstance(b, TextBlock)]
+    label = 'Watch' if watch_steer else 'Task'
+    [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
+    assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
+    with engine.connect() as conn:
+        assert turn_speech.first_input(conn, did)
+
+
+@pytest.mark.parametrize('reason', ['refusal', 'safety'])
+@pytest.mark.parametrize('body', ['', 'never show this refusal'])
+async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
+    final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
+    attempts = 2 if reason == 'refusal' and not body else 1
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
+    await h.agent.handle_message(h.request('answer', message_kind='original'))
+    assert len(h.provider.requests) == attempts
+    assert len(h.controller.terminals) == 1 and h.controller.terminals[0]['is_error']
+    [notice] = h.rows('notify')
+    assert not h.rows('result') and 'never show this refusal' not in repr(published)
+    assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+
+
+def test_legacy_topics_exclude_partner_speech_until_the_last_marked_turn_ends(engine, session, tmp_path):
+    from storage import rooms_setting, turn_speech
+    from storage.models import state_meta
+
+    legacy = state_meta.c.key == 'experimental.topics'
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_main', _SCOPES['avibe'])
+        conn.execute(state_meta.insert().values(key='experimental.topics', value_json='{"enabled":true}', updated_at=NOW))
+        with pytest.raises(ValueError, match='Turn off experimental.topics'):
+            turn_speech.set_enabled(conn, 'ses_main', True)
+        assert rooms_setting.topics_enabled(conn)
+        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
+        rooms_setting.set_topics_enabled(conn, False)
+        turn_speech.set_enabled(conn, 'ses_main', True)
+        with pytest.raises(ValueError, match='Turn off partner speech'):
+            rooms_setting.set_topics_enabled(conn, True)
+        assert json.loads(conn.scalar(select(state_meta.c.value_json).where(legacy))) == {'enabled': False}
+
+    harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
+    request = harness.request('start')
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, 'ses_main', False)
+        assert turn_speech.marked(conn, _turn(request.context))
+        with pytest.raises(ValueError, match='marked Turns'):
+            rooms_setting.set_topics_enabled(conn, True)
+        # A direct hand edit bypasses the setter, but cannot reactivate legacy rooms.
+        conn.execute(state_meta.update().where(legacy).values(value_json='{"enabled":true}'))
+        assert not rooms_setting.topics_enabled(conn)
+        rooms_setting.set_topics_enabled(conn, False)
+    _owner_settled(engine, request)
+    with engine.begin() as conn:
+        rooms_setting.set_topics_enabled(conn, True)
+        assert rooms_setting.topics_enabled(conn)
+
+
+@pytest.mark.parametrize('missing', [
+    'core.speech.spoken', 'storage.message_deliveries.quiet_end', 'core.speech._main', 'core.speech_route.send_room',
+    'storage.agent_messages.speech_stamp', 'storage.job_watch_privacy.owner_command',
+])
+def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, missing):
+    from storage import turn_speech
+
+    with engine.begin() as conn:
+        assert json.loads(turn_speech.snapshot(conn, 'ses_main', 'vibey'))['speaks_by_send']
+        monkeypatch.delattr(missing)
+        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
+        turn_speech.set_enabled(conn, 'ses_main', False)
+        with pytest.raises(ValueError, match='invalid speech setting'):
+            turn_speech.set_enabled(conn, 'ses_main', True)
+
+
+def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
+    engine, speech_partner, tmp_path,
+):
+    """Two calls may share a response sequence; use ledger order, never the last reply fallback."""
+    from storage import session_delegations, turn_speech
+
+    harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
+    request = harness.request('answer', author='harness')
+    tid = _turn(request.context)
+    harness.controller._native_start(request.context)
+    cli_delivery, attempt = harness.open_steer('shell', tid, harness.controller.started[0], author='harness')
+    harness.accept_steer(cli_delivery, attempt, tid)
+    with engine.begin() as conn:
+        ids = [messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id='ses_main', platform='avibe',
+                                       author='agent', message_type='result', text=body)['id']
+               for body in ('first', 'last')]
+        before = conn.execute(select(messages.c.id, messages.c.read_at, messages.c.content_text).where(
+            messages.c.id.in_(ids))).all()
+    for number, (kind, dest, mid) in enumerate([
+        ('room', 'ses_main', ids[0]), ('session', SESSION, None), ('session', 'another', None),
+        ('room', 'ses_main', ids[1]), ('session', SESSION, None),
+    ], 41):
+        from storage.models import agent_messages
+        with engine.begin() as conn:
+            conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
+                room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
+    assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']
+    with engine.begin() as conn:
+        assert before == conn.execute(select(messages.c.id, messages.c.read_at, messages.c.content_text).where(
+            messages.c.id.in_(ids))).all()
+        for mid in ids:
+            content = conn.scalar(select(messages.c.content_json).where(messages.c.id == mid))
+            assert json.loads(content or '{}').get('result_footer') is None
+        for source, actor, delivery, expected in [
+            ('agent', SESSION, request.context.platform_specific['delivery_id'], [42, 45]),
+            ('cli', None, cli_delivery, []),
+        ]:
+            conn.execute(agent_runs.insert().values(
+                id=source, run_type='agent_run', status='completed', agent_name='vibey', session_id='ses_main',
+                source_kind=source, source_actor=actor, delivery_id=delivery,
+                created_at=NOW, updated_at=NOW, metadata_json='{}'))
+            assert turn_speech.run_outcome(conn, source) == dict(handle='main', numbers=expected, addressed=bool(actor))
+            assert session_delegations.dispatched_turn_reply(conn, source) == ''
+
+
 def _recorded_pushes(monkeypatch) -> list[dict]:
     """The Web Push payloads the dispatcher schedules, one per notifying row."""
     from core import web_push_notifications
