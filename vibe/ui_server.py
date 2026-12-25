@@ -15669,15 +15669,30 @@ async def sessions_messages_create(session_id: str):
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
             # their 24h key under the same write lock as the new reservation.
-            dedupe_key = message_deliveries.composer_delivery_key(
-                session_id, _notification_user_key_for_context(getattr(g, "authorization_context", None)),
-                (payload.get("metadata") or {}).get("client_message_id"),
-                text=dispatch_text, content=content if isinstance(content, dict) else None,
-                answer_to=answer.request_id if answer else None,
-                message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
-            ) if reserved_answer is None else None  # Bound answers own operation-level receipts.
+            client_id = (payload.get("metadata") or {}).get("client_message_id")
+            reader = _notification_user_key_for_context(authorization)
+            # Only the direct owner's resend is one action across devices. Keep
+            # the actual sender for admission, attribution and notifications.
+            owner_resend = (
+                isinstance(client_id, str) and client_id.startswith("resend:")
+                and authorization is not None and authorization.can_change_owner_machine_settings
+            )
+
+            def composer_key(actor):
+                return message_deliveries.composer_delivery_key(
+                    session_id, actor, client_id,
+                    text=dispatch_text, content=content if isinstance(content, dict) else None,
+                    answer_to=answer.request_id if answer else None,
+                    message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
+                )
+
+            # Bound answers own operation-level receipts.
+            dedupe_key = composer_key("owner" if owner_resend else reader) if reserved_answer is None else None
             if dedupe_key is not None:
                 existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
+                if owner_resend and existing is None:
+                    # A receipt written before upgrade still has its device key.
+                    existing = message_deliveries.existing_composer_delivery(conn, composer_key(reader))
                 if existing is not None:
                     retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
                     if retried is None:
