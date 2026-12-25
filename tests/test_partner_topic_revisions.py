@@ -149,6 +149,30 @@ def test_topic_reader_gets_text_but_no_revision_coordinates_or_witness(talk):
     assert revision_replies.admission(sid, reader, held) is None
 
 
+def test_failed_split_read_never_publishes_a_rolled_back_successor(talk, monkeypatch):
+    """Fault between the two projections: the owner row alone survives the savepoint."""
+    from vibe.sse_broker import broker
+
+    engine, owner, _ = talk
+    (sid, mid), = _answers(talk, 'main')
+    _start(engine)
+    assert _call(engine, f'{mid}@1', 'newer')['changed']
+    get_message = messages_service.get_message
+    publish = Mock()
+
+    def read(conn, message_id, **kwargs):
+        if message_id == mid:
+            raise RuntimeError('failed original projection')
+        return get_message(conn, message_id, **kwargs)
+
+    monkeypatch.setattr(messages_service, 'get_message', read)
+    monkeypatch.setattr(broker, 'publish', publish)
+    payload = dict(text='reply', metadata=dict(held_revision=dict(message_id=mid, revision=1)))
+    assert owner('POST', f'/api/sessions/{sid}/messages', payload=payload).status_code == 200
+    assert history(engine, sid)[1:] == [('result', 'newer'), ('user', 'reply')]
+    assert [call.args[1]['text'] for call in publish.call_args_list if call.args[0] == 'message.new'] == ['reply']
+
+
 def test_old_writer_blocks_repin_even_with_a_genuine_held_revision(talk):
     engine, owner, _ = talk
     (sid, mid), = _answers(talk, 'main')

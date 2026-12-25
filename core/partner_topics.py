@@ -120,11 +120,12 @@ def send(engine, sid, context, payload, reader, author, language):
         delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
                                             attachments=attachments, voice=voice)
         now = deliveries.turn_now_iso()
-        with message_revisions.optional(conn, invalidate=sid):
+        with message_revisions.optional(conn, invalidate=sid) as effects:
             successor = reply.freeze(conn, delivery, answer, topic_user=row)
             if successor:
-                row['_successor'] = messages_service.get_message(conn, successor, session_id=sid)
-                row['_answered'] = messages_service.get_message(conn, reply.target, session_id=sid)
+                effects['_successor'] = messages_service.get_message(conn, successor, session_id=sid)
+                effects['_answered'] = messages_service.get_message(conn, reply.target, session_id=sid)
+        row.update(effects)
         if answer and not reply.unverified:
             if not reply.held or reply.held == reply.current or row.get('_successor'):
                 messages_service.set_quick_reply_chosen(conn, sid, answer.request_id, text)

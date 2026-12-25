@@ -3997,7 +3997,7 @@ class SessionTurnManager:
         harness_hints = []
         context.room_ref = None
         with self._sqlite_engine().connect() as conn:
-            if (first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
+            if (not topic_batch and first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
                     and not context.platform_specific['bot_im_origins']):
                 leader = deliveries[0]
                 context.room_ref = message_revisions.offer(

@@ -63,10 +63,12 @@ def rollback_guard(conn: Connection):
 def optional(conn: Connection, *, invalidate: str | None = None):
     """A nonessential index must not undo the authoritative message write."""
     lost_write = rollback_guard(conn)
+    effects = {}
     try:
         with conn.begin_nested():
-            yield
+            yield effects
     except Exception as exc:
+        effects.clear()  # Never publish a projection from a rolled-back savepoint.
         if lost_write():
             raise
         # SQLite exceptions can contain the message text and model payload.

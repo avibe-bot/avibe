@@ -89,6 +89,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('inactive', ref=ref)
         if not revisions.web_only(conn, bot_sid, turn['id'], require_input=True):
             return _refused('im_not_editable')
+        if sid == bot_sid and message_deliveries.topic_only(conn, turn['id']):
+            return _refused('inactive', ref=ref)
         if sid != bot_sid and turn_took_person_input(conn, turn['id']):
             return _refused('inactive', ref=ref)
     if saved:
