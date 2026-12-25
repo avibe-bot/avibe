@@ -8972,6 +8972,7 @@
       "reads": "能打开这个项目的人，能读到里面的所有对话，包括以前的。",
       "accessRule": "访问规则",
       "bindings": "访问绑定",
+      "bindingsHelp": "添加群组、邮箱或邮箱域名。所有者和管理者始终可以查看。",
       "bindingRequired": "受限访问至少需要一个绑定。",
       "bindingCount": "{{count}} 个绑定",
       "bindingCount_other": "{{count}} 个绑定",
