@@ -44,8 +44,8 @@ const message = (id: string, over: Partial<WorkbenchMessage>): WorkbenchMessage 
   }) as WorkbenchMessage;
 const watch = (id: string) =>
   message(id, { author: 'harness', source: 'harness', type: 'harness', author_name: 'watch', text: `Watch ${id} finished` });
-const retry = (id: string) =>
-  message(id, { author: 'harness', source: 'harness', type: 'harness', author_name: 'retry', text: 'Retried' });
+const retry = (id: string, author_name = 'retry') =>
+  message(id, { author: 'harness', source: 'harness', type: 'harness', author_name, text: 'Retried' });
 const userMessage = (id: string) => message(id, { author: 'user', source: 'user', type: 'user', text: `User ${id}` });
 const reply = (id: string) => message(id, { author: 'agent', source: 'agent', type: 'result', text: `Reply ${id}` });
 
@@ -185,9 +185,12 @@ describe('transcript Harness groups', () => {
 
   // The failure notice's own button says "Retried": the input the press admitted draws no row,
   // folds into no run, and the Turn anchored to it keeps its Activity chip.
-  it('draws no row for a Retry input and keeps the Activity chip anchored to it', () => {
+  it.each([
+    ['a Retry', 'retry'],
+    ['what a Session goes on with by itself', 'failure_continuation'],
+  ])('draws no row for %s and keeps the Activity chip anchored to it', (_name, sender) => {
     renderTranscript({
-      messages: [userMessage('u1'), retry('h1'), reply('r1')],
+      messages: [userMessage('u1'), retry('h1', sender), reply('r1')],
       activity: activity([chip('silent', 'h1', 'after')]),
     });
     expect(rendered('h1')).toBeNull();
@@ -196,7 +199,7 @@ describe('transcript Harness groups', () => {
     expect(rendered('r1')).toBeTruthy();
 
     cleanup();
-    renderTranscript({ messages: [userMessage('u1'), watch('h1'), watch('h2'), retry('h3')] });
+    renderTranscript({ messages: [userMessage('u1'), watch('h1'), watch('h2'), retry('h3', sender)] });
     const toggle = groupToggle(2);
     expect(toggle.textContent).not.toContain('Retried');
     fireEvent.click(toggle);
