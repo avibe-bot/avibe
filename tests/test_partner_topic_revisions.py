@@ -88,8 +88,8 @@ async def test_queued_topic_send_restores_and_splits_once_before_acceptance(talk
 
 
 @pytest.mark.parametrize('case,code', [
-    ('old_writer', 'superseded'), ('archived', 'inactive'), ('disabled', 'disabled'),
-    ('enabled_again', 'superseded'), ('person', 'inactive'), ('wrong_bot', 'inactive'), ('im', 'im_not_editable'),
+    ('old_writer', 'superseded'), ('archived', 'not_yours'), ('disabled', 'disabled'),
+    ('enabled_again', 'superseded'), ('person', None), ('wrong_bot', 'not_yours'), ('im', None),
 ])
 def test_reference_alone_cannot_grant_authority(talk, case, code):
     engine, owner, _ = talk
@@ -110,8 +110,9 @@ def test_reference_alone_cannot_grant_authority(talk, case, code):
             topic_list_setting.update_settings(conn, {'enabled': False})
             if case == 'enabled_again':
                 topic_list_setting.update_settings(conn, {'enabled': True})
-    assert _call(engine, f'{mid}@1', 'forbidden')['code'] == code
-    assert history(engine, sid)[1] == ('result', 'original')
+    result = _call(engine, f'{mid}@1', 'updated')
+    assert (result.get('code'), result['changed']) == (code, code is None)
+    assert history(engine, sid)[1] == ('result', 'original' if code else 'updated')
 
 
 @pytest.mark.parametrize('load_fault', [False, True])

@@ -4043,8 +4043,8 @@ class SessionTurnManager:
                     first=first,
                     speaks_by_send=True,
                 )
-            if (not topic_batch and first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
-                    and not context.platform_specific['bot_im_origins']):
+            if (not speaks_by_send and not topic_batch and first.get('platform') == 'avibe'
+                    and _scheduled_provenance(first) is not None and not context.platform_specific['bot_im_origins']):
                 context.room_ref = message_revisions.offer(
                     conn, leader['session_id'], leader_turn_id,
                 )
