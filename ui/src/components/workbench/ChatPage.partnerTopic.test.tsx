@@ -329,6 +329,7 @@ describe('a topic with a partner', () => {
   });
 
   it('names the partner, and offers no Agent to choose, also while it works', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
@@ -382,9 +383,13 @@ describe('a topic with a partner', () => {
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });
 
-  it('names who is busy while the partner works on it', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
+  it('says at its head that the partner is at work, in whatever room, and promises no words here', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(document.querySelector('[data-chat-header]')!.textContent).toContain('bots.conversation.busy');
+    expect(mocks.composer).toMatchObject({ busy: true, busyPlaceholder: 'bots.conversation.working' });
+    expect(document.querySelector('.vr-typing-dot')).toBeNull();
   });
 
   describe('a message the partner has not received', () => {
@@ -442,14 +447,14 @@ describe('a topic with a partner', () => {
     expect(document.querySelector('[data-queue-row]')).toBeNull();
   });
 
-  it('follows the status of the topic, which has no Turn of its own', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+  it('takes nothing from a status of the topic itself: a question of his that is open is no work', async () => {
+    mocks.partnerStatus = { ses_cso: 'idle' };
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
+    await act(async () => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
+    expect(document.querySelector('[data-chat-header]')!.textContent).not.toContain('bots.conversation.busy');
     expect(mocks.composer!.busy).toBe(false);
-    mocks.api.getTurnState.mockResolvedValue(state('running'));
-    act(() => mocks.events!.onSessionStatus({ session_id: 'ses_cso', agent_status: 'running' }));
-    act(() => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
-    await waitFor(() => expect(mocks.composer!.busy).toBe(true));
+    expect(document.querySelector('.vr-typing-dot')).toBeNull();
   });
 
   it('offers no mention, which a partner could not be sent', async () => {

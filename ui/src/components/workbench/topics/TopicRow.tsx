@@ -157,7 +157,7 @@ export const TopicRow = memo(function TopicRow({
   const relativeTime = formatRelativeTime(topic.sorted_at, t);
   const sentence = topic.sentence?.text?.trim() || '';
   const statusLabel =
-    topic.agent_status === 'running' || topic.agent_status === 'failed'
+    !topic.partner && (topic.agent_status === 'running' || topic.agent_status === 'failed')
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
       : null;
 

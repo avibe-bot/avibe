@@ -66,11 +66,9 @@ export function TopicFace({
   className?: string;
 }) {
   const state =
-    topic.agent_status === 'running'
-      ? 'running'
-      : topic.agent_status === 'failed'
-        ? 'failed'
-        : null;
+    // Its work is the partner's, not this topic's: that stands on the partner itself.
+    topic.partner ? null
+      : topic.agent_status === 'running' || topic.agent_status === 'failed' ? topic.agent_status : null;
   const compact = size <= 20;
   const backend = topic.agent_backend || 'vibey';
 

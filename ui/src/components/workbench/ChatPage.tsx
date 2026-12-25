@@ -4830,13 +4830,14 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped by who manages it. In a topic it also works for its other rooms, which this
-  // chat only knows from the partner's own status. Read here alone: whoever reads it redraws with
-  // every partner that starts or ends.
-  const canStop = writable && (partnerTopic
-    ? canManageBots && topicPartnerSessionId !== null
-      && (working || botsState.statusBySession?.[topicPartnerSessionId] === 'running')
-    : working && !(isBotTarget && !canManageBots));
+  // Whether the partner of a topic is at work: a fact about the partner, in whatever room it works,
+  // never about a message in this one. Read for a topic alone: whoever reads it redraws with every
+  // partner that starts or ends.
+  const partnerAtWork = partnerTopic && topicPartnerSessionId !== null
+    && botsState.statusBySession?.[topicPartnerSessionId] === 'running';
+  const atWork = partnerTopic ? partnerAtWork : working;
+  // A partner is stopped by who manages it.
+  const canStop = writable && atWork && !((partnerTopic || isBotTarget) && !canManageBots);
   const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>
@@ -5097,7 +5098,7 @@ export const ChatPage: React.FC = () => {
           writable={writable}
           showPageAccess={showPageAccess}
           canOpenShowPage={canOpenShowPage && !partnerTopic}
-          topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: topicBot?.avatar ?? null } : null}
+          topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: topicBot?.avatar ?? null, atWork: partnerAtWork } : null}
           canManageShowPage={canManageShowPage}
           canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
@@ -5186,7 +5187,9 @@ export const ChatPage: React.FC = () => {
           agentDisplayName={agentDisplayName}
           agentBackend={agentBackend}
           agents={agents}
-          working={working}
+          // In a topic the partner's head says that it works: no bubble here, which would promise its next
+          // words to this room.
+          working={working && !partnerTopic}
           modelRecovery={runtimeState.model_recovery}
           hasOlder={!!olderCursor}
           historyGap={historyGap}
@@ -5264,7 +5267,7 @@ export const ChatPage: React.FC = () => {
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
-          busy={working}
+          busy={atWork}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}

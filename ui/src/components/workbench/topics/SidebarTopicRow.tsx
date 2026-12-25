@@ -167,7 +167,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const coarseDevice = isCoarseTouchDevice();
   const showEllipsis = showMenuControls && !coarseDevice;
   const statusLabel =
-    topic.agent_status === 'running' || topic.agent_status === 'failed'
+    !topic.partner && (topic.agent_status === 'running' || topic.agent_status === 'failed')
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
       : null;
 

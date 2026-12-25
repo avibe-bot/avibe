@@ -11,6 +11,7 @@ import { useBots } from '../../context/BotsContext';
 import { isBotSessionId, type BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BotConversationTitle } from './bots/BotSwitch';
+import { BotFace } from './bots/BotFace';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import type { VibeAgentBrief, WorkbenchSession } from '../../context/ApiContext';
 import { isNativeShell } from '../../lib/native';
@@ -300,7 +301,7 @@ export interface ChatHeaderBarProps {
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
   /** A topic with a partner: whose face stands before the title. */
-  topicPartner?: { name: string; avatar: BotAvatarSpec | null } | null;
+  topicPartner?: { name: string; avatar: BotAvatarSpec | null; atWork: boolean } | null;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
@@ -454,7 +455,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         </Button>
         {topicPartner && (
           <span role="img" aria-label={topicPartner.name} title={topicPartner.name} className="-mr-1 inline-grid shrink-0">
-            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
+            <BotFace avatar={topicPartner.avatar} name={topicPartner.name} size={28} running={topicPartner.atWork} />
           </span>
         )}
         {conversationBot ? (
@@ -464,7 +465,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             key={session.id}
             ref={titleFieldRef}
             title={session.title}
-            caption={topicPartner?.name}
+            caption={topicPartner?.atWork ? t('bots.conversation.busy', { name: topicPartner.name }) : topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
             readOnly={readOnly || botConversation}
           />

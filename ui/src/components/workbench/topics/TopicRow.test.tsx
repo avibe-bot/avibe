@@ -81,6 +81,15 @@ describe('TopicRow (phone)', () => {
     vi.useRealTimers();
   });
 
+  it('says nothing of work on a topic with a partner: that stands on the partner', () => {
+    for (const agent_status of ['running', 'failed'] as const) {
+      renderRow({ topic: makeTopic({ partner: 'cso', agent_status }), unread: 0 });
+      expect(document.querySelector('[data-topic-running], [data-topic-failed]')).toBeNull();
+      expect(screen.getByRole('link').getAttribute('aria-label')).not.toMatch(/Running|Failed/i);
+      cleanup();
+    }
+  });
+
   it('shows 24px face, running dot on face (no second dot), title, sentence, and relative time from sorted_at', () => {
     renderRow({
       topic: makeTopic({ agent_status: 'running' }),
