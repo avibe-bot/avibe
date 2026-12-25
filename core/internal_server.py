@@ -1017,7 +1017,9 @@ def create_app(
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
-            payload["system_credentials"] = health.summary()
+            from vibe.system_secrets import controller_health
+            payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
+            payload['remote_restart_proof'] = True
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1037,6 +1039,12 @@ def create_app(
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
+
+    @app.post('/internal/restart/readiness')
+    async def _restart_readiness(request: Request) -> dict:
+        generation = (await _safe_json(request)).get('generation')
+        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
+        return {'ready': ready}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
@@ -1064,7 +1072,7 @@ def create_app(
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
             COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
-            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+            COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
         result = {
@@ -1080,6 +1088,8 @@ def create_app(
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
             result["computer_use_windows_schema"] = int(windows_computer_use_supported())
+            if result["computer_use_windows_schema"] == 1:
+                result["computer_use_desktop_profile"] = COMPUTER_USE_WINDOWS_DESKTOP_PROFILE
         return result
 
     @app.post("/internal/computer-use")
@@ -1952,6 +1962,8 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
+            from vibe.system_secrets import invalidate_remote_access_cache
+            invalidate_remote_access_cache()
             result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:

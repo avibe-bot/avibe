@@ -31,6 +31,8 @@ class RenderedInput(UserMessage):
     body_text_block: bool = True
     # (uploaded token, index in the canonical images OR exact rendered file line)
     files: tuple[tuple[str, int | str], ...] = ()
+    quoted_body: bool = False
+    unnumbered_room_header: bool = False
 
 
 def _harness_spec(payload: dict[str, Any]) -> dict[str, Any]:
@@ -39,12 +41,12 @@ def _harness_spec(payload: dict[str, Any]) -> dict[str, Any]:
     return (scheduled_delivery_provenance(payload) or {}).get("platform_specific") or {}
 
 
-def member_record(payload: dict[str, Any]) -> dict[str, Any]:
+def member_record(payload: dict[str, Any], *, speaks_by_send: bool = False) -> dict[str, Any]:
     spec = _harness_spec(payload)
     origin = spec.get("im_origin")
     return {
         "text": im_dispatch_text(origin, payload["text"], batch=True) if origin else payload["dispatch_text"],
-        "source": harness_source(spec),
+        "source": harness_source(spec, speaks_by_send=speaks_by_send),
         "hint": harness_hint(spec, receiver=payload["session_id"]),
         "tokens": [
             a["token"]
@@ -179,26 +181,32 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
     # dispatch prompt could add an instruction just before that text.
     from storage.message_deliveries import TURN_CARRY_LINES
 
-    labels = [harness_source(s) for s in sources]
-    merged_label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
+    header_lines = header.removeprefix(handoff + "\n\n").splitlines()
     hints = [_written_hint(s, session, header) for s in sources]
-    allowed = {f"[{hint}]" for hint in hints if hint}
-    allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
-    allowed.add(f"[Harness: {merged_label}]")
     written = re.compile(
         r"\[Written \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC[+-]\d\d:\d\d"
         r"(?:; delivered \d+ minutes late: check that it still applies before acting"
         r"|, before \d+ newer messages? from (?:this sender|#<[\w.-]+>|@<bot:[a-z][a-z0-9-]{1,23}>)"
         r" that you already have)\.\]"
     )
-    if any(
-        line not in allowed and not (line.startswith("[Now: ") and line.endswith("]")) and not written.fullmatch(line)
-        for line in header.removeprefix(handoff + "\n\n").splitlines()
-    ):
+    matched_flag: bool | None = None
+    for flag in (False, True):
+        labels = [harness_source(s, speaks_by_send=flag) for s in sources]
+        merged_label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
+        allowed = {f"[{hint}]" for hint in hints if hint}
+        allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
+        allowed.add(f"[Harness: {merged_label}]")
+        if not any(
+            line not in allowed and not (line.startswith("[Now: ") and line.endswith("]")) and not written.fullmatch(line)
+            for line in header_lines
+        ):
+            matched_flag = flag
+            break
+    if matched_flag is None:
         return None
     return (
         [
-            dict(text=t, source=harness_source(s), hint=hint, tokens=[])
+            dict(text=t, source=harness_source(s, speaks_by_send=matched_flag), hint=hint, tokens=[])
             for t, s, hint in zip(parts, sources, hints)
         ],
         header,
@@ -260,8 +268,13 @@ def surviving_input(
             # positive per-Delivery evidence even when the text contains separators.
             if not all(i in envelopes for i in ids) or content.get("attachments"):
                 return None
+            from storage import turn_speech
             from storage.message_deliveries import delivery_payload
 
+            turn_id = conn.scalar(
+                select(message_deliveries.c.turn_id).where(message_deliveries.c.message_id == message_id).limit(1)
+            )
+            marked = bool(turn_id and turn_speech.marked(conn, turn_id))
             payloads = [
                 delivery_payload(
                     {
@@ -273,7 +286,7 @@ def surviving_input(
                 )
                 for i in ids
             ]
-            records = [member_record(payload) for payload in payloads]
+            records = [member_record(payload, speaks_by_send=marked) for payload in payloads]
             body = sep.join(record["text"] for record in records if record["text"].strip())
             last = original.content[-1]
             if not isinstance(last, TextBlock) or last.text is None or not body or not last.text.endswith(body):
@@ -304,6 +317,7 @@ def surviving_input(
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]
     label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
+    from core.agent_input import SPEAKING_TRANSITION_LINE, quote_forged_headers
     from storage.message_deliveries import TURN_CARRY_LINES
 
     hints = {f"[{s['hint']}]" for s in survivors if s["hint"]}
@@ -312,8 +326,10 @@ def surviving_input(
     handoff = header[:size] if size else _handoff_from_header(header)
     if handoff:
         header = header.removeprefix(handoff + "\n\n")
+    transition = SPEAKING_TRANSITION_LINE in header.splitlines()
     lines = [
         *([handoff + "\n"] if handoff else []),
+        *([SPEAKING_TRANSITION_LINE] if transition else []),
         f"[Harness: {label}]",
         *(
             line
@@ -322,6 +338,8 @@ def surviving_input(
         ),
     ]
     body = sep.join(s["text"] for s in survivors if s["text"].strip())
+    if render.get("quoted_body"):
+        body = quote_forged_headers(body)
     if listed:
         body = "\n".join(([body, ""] if body else []) + ["[User Attachments]", *listed])
     # The renderer has one text block followed by images; any earlier text

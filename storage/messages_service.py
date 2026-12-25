@@ -457,6 +457,43 @@ def _attach_harness_provenance(
     return payloads
 
 
+def _marked_trigger(rows):
+    # Probe the durable acceptance, not today's switch. A merged Delivery and
+    # a steer both resolve through ix_message_deliveries_message.
+    d, t = message_deliveries, session_turns
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+        d.join(t, t.c.id == d.c.turn_id)
+    ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
+            ).correlate(rows).exists())
+
+
+def _search_visibility(rows, context):
+    if context is None or require_instance_role(context, 'viewer').is_instance_owner:
+        return ()
+    return (~_marked_trigger(rows),)
+
+
+def project_triggers(conn, rows, context):
+    """One projection for every history window and both live message frames."""
+    candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
+    if not candidates or context is None or require_instance_role(context, 'viewer').is_instance_owner:
+        return False
+    ids = set(conn.scalars(select(messages.c.id).where(
+        messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
+    for row in candidates:
+        if row.get('id') in ids:
+            kind, _ = _native_harness_provenance(row.get('native_message_id'))
+            if not kind:
+                label = row.get('author_name')
+                kind = label if label in ('watch', 'webhook', 'scheduled', 'hook', 'agent_run',
+                                           'quota_continuation', 'annotation') else row['type']
+            public = {k: row[k] for k in ('id', 'session_id', 'platform', 'type', 'author', 'source',
+                                          'created_at', 'updated_at', 'delivered_at', 'read_at') if k in row}
+            row.clear()
+            row.update(public, author_name=kind, text='', content={}, metadata={})
+    return bool(ids)
+
+
 def _attach_transcript_identity(
     conn: Connection,
     payloads: list[dict[str, Any]],
@@ -468,6 +505,7 @@ def _attach_transcript_identity(
     One entry point for enrichments so every transcript window inherits them
     together instead of picking up whichever one its neighbour happened to call.
     """
+    project_triggers(conn, payloads, authorization_context)
     room_numbers.attach(conn, payloads)
     enriched = attach_sender_labels(
         conn,
@@ -812,7 +850,7 @@ def search_messages(
     def match(rows):
         return (
             rows.c.platform == platform,
-            _in_chat(rows), *context_visibility.visible(_mask, rows),
+            _in_chat(rows), *context_visibility.visible(_mask, rows), *_search_visibility(rows, authorization_context),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
             # Text the chat never shows is never a search hit.
@@ -1116,6 +1154,7 @@ def find_in_session(
         )
         .where(messages.c.session_id == session_id)
         .where(_in_chat(messages), messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
+        .where(*_search_visibility(messages, authorization_context))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
@@ -1194,7 +1233,7 @@ def find_in_session(
                     continue
                 matched.append({'message_id': entry['id'], 'count': count,
                                 **revisions.take(entry['content'], session_id, entry['type'])})
-                if entry['type'] != 'harness':
+                if entry['type'] in room_numbers.WORD_TYPES:
                     numbered_hits.append(matched[-1])
                 total += count
     finally:
@@ -2104,6 +2143,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    session_ids: Iterable[str] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -2120,6 +2160,8 @@ def unread_counts_by_session(
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
+    if session_ids is not None:
+        query = query.where(messages.c.session_id.in_(list(session_ids)))
     if readable_sessions is not None:
         query = query.where(
             messages.c.session_id.in_(

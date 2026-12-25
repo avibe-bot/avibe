@@ -45,9 +45,9 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
 
   const [activeSheet, setActiveSheet] = useState<ActiveSheet | null>(null);
   const [reopening, setReopening] = useState(false);
-  const [reopenError, setReopenError] = useState<string | null>(null);
+  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string } | null>(null);
   const [restoringName, setRestoringName] = useState<string | null>(null);
-  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreError, setRestoreError] = useState<{ message: string; fallback?: string } | null>(null);
 
   const addressNodeRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const headingRef = useRef<HTMLDivElement | null>(null);
@@ -123,6 +123,17 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     [copyFeedback, isMobile],
   );
 
+  const visibleReopenError = reopenError
+    ? reopenError.fallback && !mailbox.uncertainPending
+      ? reopenError.fallback
+      : reopenError.message
+    : null;
+  const visibleRestoreError = restoreError
+    ? restoreError.fallback && !mailbox.uncertainPending
+      ? restoreError.fallback
+      : restoreError.message
+    : null;
+
   const handleReopen = useCallback(async () => {
     if (reopening) return;
     setReopening(true);
@@ -132,18 +143,28 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     setReopening(false);
     if (result.ok) {
       focusSectionHeading();
+    } else if (result.timedOut) {
+      setReopenError({
+        message: t('contacts.mailFriends.refusal.timedOut'),
+        fallback: t('letters.mailbox.closed.reopenFailed'),
+      });
+    } else if (
+      result.refusal.error === 'changed' ||
+      (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
+    ) {
+      setReopenError({ message: t('contacts.mailFriends.refusal.changed') });
     } else if (result.refusal.error === 'allow') {
-      setReopenError(t('letters.mailbox.open.allowKeychain'));
+      setReopenError({ message: t('letters.mailbox.open.allowKeychain') });
     } else if (result.refusal.error === 'not_paired') {
-      setReopenError(t('letters.mailbox.open.unpaired'));
+      setReopenError({ message: t('letters.mailbox.open.unpaired') });
     } else if (result.refusal.error === 'pair_again') {
-      setReopenError(t('letters.mailbox.open.pairAgain'));
+      setReopenError({ message: t('letters.mailbox.open.pairAgain') });
     } else if (result.refusal.error === 'not_offered') {
-      setReopenError(t('letters.mailbox.open.notOffered'));
+      setReopenError({ message: t('letters.mailbox.open.notOffered') });
     } else {
-      setReopenError(t('letters.mailbox.closed.reopenFailed'));
+      setReopenError({ message: t('letters.mailbox.closed.reopenFailed') });
     }
-  }, [focusSectionHeading, mailbox, mountedRef, reopening, t]);
+  }, [bot, focusSectionHeading, mailbox, mountedRef, reopening, t]);
 
   const handleRestoreName = useCallback(
     async (name: string) => {
@@ -153,10 +174,23 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       const result = await mailbox.restoreName(name);
       if (!mountedRef.current) return;
       setRestoringName(null);
-      if (result.ok) focusSectionHeading();
-      else setRestoreError(t('letters.mailbox.card.restoreFailed'));
+      if (result.ok) {
+        focusSectionHeading();
+      } else if (result.timedOut) {
+        setRestoreError({
+          message: t('contacts.mailFriends.refusal.timedOut'),
+          fallback: t('letters.mailbox.card.restoreFailed'),
+        });
+      } else if (
+        result.refusal.error === 'changed' ||
+        (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
+      ) {
+        setRestoreError({ message: t('contacts.mailFriends.refusal.changed') });
+      } else {
+        setRestoreError({ message: t('letters.mailbox.card.restoreFailed') });
+      }
     },
-    [focusSectionHeading, mailbox, mountedRef, restoringName, t],
+    [bot, focusSectionHeading, mailbox, mountedRef, restoringName, t],
   );
 
   if (!mailbox.enabled) return null;
@@ -205,7 +239,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         {heading}
         <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
           <p>{isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}</p>
-          {reopenError ? <p role="alert" className="text-xs text-destructive-ink">{reopenError}</p> : null}
+          {visibleReopenError ? <p role="alert" className="text-xs text-destructive-ink">{visibleReopenError}</p> : null}
           <Button
             type="button"
             variant="secondary"
@@ -224,6 +258,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           partnerName={partnerName}
           snapshot={mailbox.snapshot}
           first={mailbox.isFirstMailbox}
+          uncertainPending={mailbox.uncertainPending}
           resolveBotName={resolveBotName}
           suggestName={mailbox.suggestName}
           onSubmit={mailbox.openMailbox}
@@ -311,7 +346,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         </button>
       </div>
 
-      {restoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{restoreError}</p> : null}
+      {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}
       <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">{t('letters.mailbox.card.friendsOnlyNote')}</p>
       <p role="status" aria-live="polite" className={copyFeedback.selectFallback ? 'px-1 text-xs text-muted' : 'sr-only'}>
         {liveText}
@@ -337,6 +372,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         bot={bot}
         partnerName={partnerName}
         snapshot={mailbox.snapshot}
+        uncertainPending={mailbox.uncertainPending}
         resolveBotName={resolveBotName}
         onSubmit={mailbox.addName}
       />
@@ -346,8 +382,11 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         avibe={avibe}
         item={selectedNameItem}
         activeCount={activeNames.length}
+        uncertainPending={mailbox.uncertainPending}
+        writesFromUncertain={mailbox.writesFromUncertain}
         onChangeName={mailbox.changeName}
         onDeleteName={mailbox.closeName}
+        onRefresh={() => void mailbox.refresh()}
         onDeleted={focusSectionHeading}
       />
       <CloseMailboxSheet
@@ -356,6 +395,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         partnerName={partnerName}
         sentOpen={mailbox.entry?.sent_open}
         last={mailbox.isLastMailbox}
+        uncertainPending={mailbox.uncertainPending}
         onConfirm={mailbox.closeMailbox}
         onCompleted={focusSectionHeading}
       />

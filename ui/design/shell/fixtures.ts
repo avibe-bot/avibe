@@ -66,7 +66,10 @@ export interface WorkbenchFixtures {
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;
+  /** Sessions under each project id (keyed by projectId). */
   sessionsByProject?: Record<string, WorkbenchSession[]>;
+  /** Standalone active sessions for the legacy "Not in a Project" group. */
+  unscopedSessions?: WorkbenchSession[];
   expandedProjects?: string[];
   /** Expanded projects whose first page of Sessions is still being read. */
   sessionsLoading?: string[];
@@ -125,6 +128,8 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
+  /** Enable the reversible-archive / Bring back UI inside this design frame while held back in shipped builds. */
+  archiveRestoreUi?: boolean;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.

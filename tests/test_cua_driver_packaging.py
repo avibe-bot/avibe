@@ -416,6 +416,10 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     ]
     assert "invoke_menu" not in {entry["name"] for entry in win_desktop["tools"]}
     assert "input.pointer.drag" in win_desktop["tools"][-1]["capabilities"]
+    drag = win_desktop["tools"][-1]["inputSchema"]["properties"]["action"]["properties"]
+    assert drag["steps"] == {"type": "integer", "minimum": 1, "maximum": 200, "default": 20}
+    assert drag["duration_ms"] == {"type": "integer", "minimum": 0, "maximum": 10000, "default": 500}
+    assert "bare desktop" in drag["to"]["description"]
 
 
 def test_windows_desktop_control_contract_checks_hosted_metadata_without_running_a_tool(

@@ -10,6 +10,7 @@ DISPATCH_EVIDENCE_KEY = "agent_dispatch_evidence"
 DISPATCH_PHASE_PREWRITE = "prewrite"
 DISPATCH_PHASE_ATTEMPTING = "attempting"
 DISPATCH_PREWRITE_USER_STOP_KEY = "prewrite_user_stop"
+DISPATCH_PREWRITE_PERSON_STOP_KEY = "prewrite_person_stop"
 
 
 def set_dispatch_phase(
@@ -44,7 +45,7 @@ def backend_dispatch_attempted(context: Any) -> Optional[bool]:
     return None
 
 
-def mark_prewrite_user_stop(context: Any) -> None:
+def mark_prewrite_user_stop(context: Any, *, person: bool = False) -> None:
     """Publish user-Stop intent to the adapter before canceling its task."""
 
     payload = dict(getattr(context, "platform_specific", None) or {})
@@ -54,6 +55,15 @@ def mark_prewrite_user_stop(context: Any) -> None:
         payload[DISPATCH_EVIDENCE_KEY] = evidence
     context.platform_specific = payload
     evidence[DISPATCH_PREWRITE_USER_STOP_KEY] = True
+    evidence[DISPATCH_PREWRITE_PERSON_STOP_KEY] = person
+
+
+def claim_prewrite_stop_receipt(context: Any) -> bool | None:
+    """None outside prewrite Stop; only the first cleanup of a person's Stop owes a receipt."""
+    evidence = (getattr(context, "platform_specific", None) or {}).get(DISPATCH_EVIDENCE_KEY)
+    if not isinstance(evidence, dict) or evidence.get(DISPATCH_PREWRITE_USER_STOP_KEY) is not True:
+        return None
+    return evidence.pop(DISPATCH_PREWRITE_PERSON_STOP_KEY, False) is True
 
 
 def prewrite_user_stop_requested(context: Any) -> bool:

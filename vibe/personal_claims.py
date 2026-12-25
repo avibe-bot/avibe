@@ -13,7 +13,7 @@ import time
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe.binding_admission import OperationBusy, admitted
 from vibe import desktop_local_instance as local, remote_access
@@ -53,9 +53,9 @@ class _Source:
             cloud = config.remote_access.vibe_cloud
             if pending != replaceable:
                 raise ClaimError("local_binding_changed")
-            if cloud.instance_id and cloud.instance_secret and cloud.backend_url:
+            if cloud.instance_id and cloud.has_credential('instance_secret') and cloud.backend_url:
                 raise ClaimError("already_bound")
-            if any((cloud.instance_id, cloud.instance_secret, cloud.tunnel_token, cloud.client_id, cloud.session_secret)):
+            if any((cloud.instance_id, cloud.has_any_credential(), cloud.client_id)):
                 raise ClaimError("local_binding_unavailable")
             if home is not None:
                 home.check()
@@ -87,8 +87,11 @@ class _BoundSource(_Source):
             if pending is not None and not remote_access._issuer_replay_refused(pending):
                 raise ClaimError("pairing_recovery_required")
             cloud = config.remote_access.vibe_cloud
-            if not cloud.instance_id and not any((cloud.instance_secret, cloud.client_id, cloud.tunnel_token, cloud.session_secret)):
-                raise ClaimError("not_bound")
+            if not cloud.instance_id and not (cloud.has_any_credential() or cloud.client_id):
+                raise ClaimError('not_bound')
+            cloud, status = resolve_remote_access(config)
+            if status.error:
+                raise ClaimError(status.error)
             if not all((cloud.backend_url, cloud.instance_id, cloud.instance_secret)):
                 raise ClaimError("local_binding_unavailable")
             installation = local.ensure_installation_id()
@@ -110,7 +113,7 @@ def _recover_before_start(on_bound, home):
         phase = pending["phase"]
         if phase == "revoked":
             cloud = local._config().remote_access.vibe_cloud
-            if any((cloud.instance_id, cloud.instance_secret, cloud.tunnel_token, cloud.client_id, cloud.session_secret)):
+            if any((cloud.instance_id, cloud.has_any_credential(), cloud.client_id)):
                 raise ClaimError("local_binding_unavailable")
             if home is not None:
                 home.check()
@@ -789,7 +792,7 @@ class RebindClaims(RedirectClaims):
             # The page that confirmed only a local reset predates deleting on avibe.bot first.
             raise ClaimError('reload_required')
         try:
-            with admitted('reset'):
+            with config_file_lock(before_lock=lambda: admitted('reset'), fresh=True, release_config=True):
                 # Serialize superseding start/cancel with the validation + seal, not the cleanup.
                 with self._lock:
                     flow = self._flow
@@ -803,6 +806,9 @@ class RebindClaims(RedirectClaims):
                                 or flow.view.get('reason_code') not in _RESET_REASONS or now >= flow.ticket.deadline):
                             raise ClaimError('reset_not_eligible')
                         cfg = local._config()
+                        _, custody = resolve_remote_access(cfg)
+                        if custody.error:
+                            raise ClaimError(custody.error)
                         if local.claim_revision(cfg, local._installation_id(), local._pending()) != flow.refused_revision:
                             raise ClaimError('local_binding_changed')
                         if action not in ('unbind', 'local_after_refusal'):
@@ -850,8 +856,7 @@ class RebindClaims(RedirectClaims):
         from vibe import binding_health, binding_reset, instance_address
         from vibe.binding_admission import reset_in_progress
 
-        # Read only: no credential probe, identity initialization, reconciliation,
-        # connector status cleanup or grant observation on a page refresh.
+        # No issuer probe, reconciliation or grant mutation on a page refresh.
         with config_file_lock():
             if reset_in_progress():
                 try:
@@ -864,13 +869,19 @@ class RebindClaims(RedirectClaims):
                         'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
             cfg, pending = local._config(), local._pending()
             cloud = cfg.remote_access.vibe_cloud
-            bound = bool(cloud.instance_id and cloud.instance_secret and cloud.backend_url)
+            bound = bool(cloud.instance_id and cloud.has_credential('instance_secret') and cloud.backend_url)
             refused = remote_access._issuer_replay_refused(pending)
             recovering = pending is not None and not refused
+            _, custody = resolve_remote_access(cfg)
+            if custody.error and cloud.instance_id:
+                repair = custody.state == 'needs_reentry' and not recovering
+                return {'binding_state': custody.state, 'can_start': False, 'unavailable_reason': custody.state,
+                        'next_action': 'confirm_as_new' if repair else None, 'reason_code': custody.error,
+                        'attempt': None, 'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
             state = ("pairing_recovery_required" if recovering else
                      "binding_rejected" if bound and binding_health.rejected_at(cfg) is not None else
                      "bound" if bound else "unpaired")
-            if not bound and any((cloud.instance_id, cloud.instance_secret, cloud.client_id, cloud.tunnel_token, cloud.session_secret)):
+            if not bound and any((cloud.instance_id, cloud.client_id, cloud.has_any_credential())):
                 raise ClaimError("local_binding_unavailable")
             local._installation_id()  # A damaged correlation file is not an unpaired computer.
         with self._lock:

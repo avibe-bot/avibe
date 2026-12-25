@@ -1183,7 +1183,7 @@ def remote_access_runtime_changed(previous: V2Config | None, current: V2Config) 
             config.remote_access.provider,
             bool(cloud.enabled),
             str(cloud.public_url or ""),
-            str(cloud.tunnel_token or ""),
+            str(cloud.tunnel_token or ''), cloud.tunnel_token_ref, cloud.tunnel_token_generation,
             str(cloud.cloudflared_path or ""),
             *_remote_access_connector_control_signature(config),
         )
@@ -1228,6 +1228,8 @@ def save_config(
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
+    _pairing_prepared: dict | None = None,
+    _capture_base: list | None = None,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1264,7 +1266,14 @@ def save_config(
             section = section.get(part) if isinstance(section, dict) else None
         if isinstance(section, dict) and item.field in section:
             secret_edits[item.key] = section[item.field]
-    prepared = secret_store.prepare_live(secret_edits)
+    from vibe.system_secrets import REMOTE_FIELDS, remote_config_lock
+    remote_keys = {item.key for item in REMOTE_FIELDS}
+    if _pairing_prepared is not None:
+        if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
+            raise ValueError('invalid pairing credential set')
+        prepared = dict(_pairing_prepared)
+    else:
+        prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
     # The list-operations verb is a merge instruction, never config
     # state: pull it out before anything treats the payload as data —
@@ -1297,7 +1306,7 @@ def save_config(
     # losing one another. It cannot identify stale fields a client explicitly
     # resubmits, so UI callers still declare field mutations instead of sending
     # config snapshots.
-    with config_file_lock():
+    with remote_config_lock() if remote_fields or 'ui' in payload else config_file_lock():
         base_payload: dict = {}
         base_config: Optional[V2Config] = None
         try:
@@ -1319,6 +1328,8 @@ def save_config(
                 base_payload.pop("platforms", None)
                 base_payload.pop("platform", None)
 
+        if _capture_base is not None:
+            _capture_base.append(base_config)
         if base_payload:
             merged_payload = _deep_merge_dicts(base_payload, payload)
             if isinstance(raw_list_ops, dict) and raw_list_ops:
@@ -1350,12 +1361,18 @@ def save_config(
         # plaintext replacement. Deletions need no custody binary.
         from config.credential_fields import BY_KEY
 
+        replacements = {}
         for key in secret_edits:
             item = BY_KEY[key]
             owner = item.owner(config)
             if owner is not None and getattr(owner, item.field + "_ref", None):
                 if key not in prepared:
-                    raise ValueError("Cannot replace a stored credential without a compatible custody provider")
+                    if key not in remote_keys or generic_remote_access or not remote_keys <= secret_edits.keys():
+                        raise ValueError('Cannot replace a stored credential without a compatible custody provider')
+                    # Re-pairing on the rollback release writes new plaintext
+                    # credentials, never the retired pairing's references.
+                    prepared[key] = None
+                    replacements[item.field] = secret_edits[key]
                 setattr(owner, item.field + "_ref", None)
                 setattr(owner, item.field + "_generation", None)
                 setattr(owner, item.field + "_masked", None)
@@ -1469,6 +1486,8 @@ def save_config(
         )
         with publishing(base_config, config):
             with secret_store.publishing(base_config, config, prepared):
+                for name, value in replacements.items():
+                    setattr(config.remote_access.vibe_cloud, name, value)
                 config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
@@ -9467,6 +9486,10 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return refusal
 
     current_vibe_path = get_running_vibe_path()
+    if auto_restart:
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
+            return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
         version_info = get_version_info()
@@ -9655,13 +9678,16 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     }
             if result.returncode == 0 and auto_restart and runtime_was_running and not deferred_activation:
                 try:
-                    schedule_restart(
+                    restart = schedule_restart(
                         delay_seconds=2.0,
                         vibe_path=current_vibe_path,
                         trigger="upgrade",
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        record_install_blocked_locked()
+                        return {**restart, 'restarting': False, 'output': None, 'activation_notice': None}
                     restarting = True
                 except Exception as exc:
                     restart_failed = True
@@ -13411,6 +13437,44 @@ def avault_supports_system_secrets() -> bool:
     return bool(path and _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION))
 
 
+class AvaultSystemEnvelopeError(AvaultError):
+    def __init__(self, code: str):
+        super().__init__('invalid system credential envelope')
+        self.code = code
+
+
+def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
+    # avault 0.1.21: accept only known diagnostics. Never forward either
+    # stream, and never offer destructive repair on a transport/ACL error.
+    message = stderr.strip().removeprefix(b'avault: ')
+    if (message.startswith((b'master key not found: ', b'TPM master key not found: ',
+                            b'failed to stat master key: ', b'failed to stat master key directory: '))
+            and message.endswith(b'(os error 2)')):
+        return 'envelope_missing'
+    # Windows avault checks the ACL before opening machine.key and loses
+    # the OS error. Only confirmed absence (never access denied) is damage.
+    if platform.system() == 'Windows' and message in (b'failed to read master key ACL',
+                                                      b'failed to read master key directory ACL'):
+        home = env.get('HOME') or env.get('USERPROFILE')
+        root = env.get('AVAULT_HOME') or (Path(home) / '.avibe' / 'state' / 'vault' if home else None)
+        if root and Path(root).is_absolute():
+            try:
+                (Path(root) / 'machine.key').lstat()
+            except FileNotFoundError:
+                return 'envelope_missing'
+            except OSError:
+                pass
+    return {
+        b'master key has invalid length': 'corrupt_envelope',
+        b'master key has invalid length: failed to fill whole buffer': 'corrupt_envelope',
+        b'invalid or unauthenticated system credential envelope': 'corrupt_envelope',
+        b'credential key does not match the envelope': 'key_mismatch',
+        b'not a system credential envelope': 'invalid_domain',
+        b'corrupt_envelope': 'corrupt_envelope', b'envelope_missing': 'envelope_missing',
+        b'key_mismatch': 'key_mismatch', b'invalid_domain': 'invalid_domain',
+    }.get(message)
+
+
 def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     from config.credential_fields import validate_system_key
 
@@ -13423,13 +13487,14 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     # Neither stream is diagnostic data: stdout may contain a credential and
     # an incompatible executable could reflect its stdin to stderr.
     try:
+        env = _avault_subprocess_env(launch.exec_path, deliver_run=False)
         proc = subprocess.run(
             [launch.exec_path, *_avault_args(["system", operation, "--key", key])],
             input=data,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
             cwd=launch.exec_dir,
-            env=_avault_subprocess_env(launch.exec_path, deliver_run=False),
+            env=env,
             timeout=_AVAULT_TIMEOUT_SECONDS,
             **isolated_subprocess_kwargs(),
         )
@@ -13438,6 +13503,8 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
         raise _avault_authorization_required()
     if proc.returncode:
+        if operation == 'unseal' and (code := _system_unseal_failure(proc.stderr or b'', env)):
+            raise AvaultSystemEnvelopeError(code)
         raise AvaultError("system credential operation failed")
     return proc.stdout
 
@@ -13453,8 +13520,10 @@ def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
 
 
 def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
-    if envelope.get("domain") != "system" or envelope.get("key") != key:
-        raise AvaultError("invalid system credential envelope")
+    if envelope.get('domain') != 'system':
+        raise AvaultSystemEnvelopeError('invalid_domain')
+    if envelope.get('key') != key:
+        raise AvaultSystemEnvelopeError('key_mismatch')
     return _system_credential_command("unseal", key, json.dumps(envelope).encode())
 
 
@@ -14600,7 +14669,9 @@ def avault_key_authorize() -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "timed_out"}
     if proc.returncode == 0:
+        from vibe.system_secrets import wake_after_authorization
         avault_authorization.clear_authorization_required()
+        wake_after_authorization()
         return {"ok": True, "reason": "authorized"}
     # avault exits 70 for a deny, a cancel, the cooldown after one, and a session
     # that cannot show the dialog alike; classify the process's own session first.

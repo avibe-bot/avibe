@@ -4007,12 +4007,37 @@ class SessionTurnManager:
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
+        room_input_entries = ()
+        speaks_by_send = False
         with self._sqlite_engine().connect() as conn:
+            leader = deliveries[0]
+            leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
+            target_sid = receiver_session_id or str(leader["session_id"])
+            from storage.agent_session_rows import is_bot_session_id
+
+            if leader_turn_id and is_bot_session_id(target_sid):
+                try:
+                    from storage import turn_speech
+
+                    speaks_by_send = turn_speech.marked(conn, leader_turn_id)
+                except Exception:
+                    logger.warning("Could not read speaks_by_send mark for Turn=%s", leader_turn_id, exc_info=True)
+                    speaks_by_send = False
+            if speaks_by_send:
+                from core.agent_input import resolve_room_inputs
+
+                room_input_entries = resolve_room_inputs(
+                    conn,
+                    target_sid,
+                    deliveries,
+                    payloads,
+                    first=first,
+                    speaks_by_send=True,
+                )
             if (not topic_batch and first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
                     and not context.platform_specific['bot_im_origins']):
-                leader = deliveries[0]
                 context.room_ref = message_revisions.offer(
-                    conn, leader['session_id'], leader.get('turn_id') or leader.get('current_target_turn_id'),
+                    conn, leader['session_id'], leader_turn_id,
                 )
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
@@ -4054,6 +4079,18 @@ class SessionTurnManager:
             if carry_line:
                 harness_hints.insert(0, carry_line)
         context.files = file_attachments_from_specs(specs)
+        context.platform_specific.pop("room_input_entries", None)
+        context.platform_specific.pop("speaks_by_send", None)
+        context.platform_specific.pop("system_authored_input", None)
+        if speaks_by_send:
+            context.platform_specific["speaks_by_send"] = True
+            if harness_sources and all(
+                str(spec.get("task_trigger_kind") or "").strip() in {"quota_continuation", "mail"}
+                for spec in harness_sources
+            ):
+                context.platform_specific["system_authored_input"] = True
+        if room_input_entries:
+            context.platform_specific["room_input_entries"] = room_input_entries
         context.platform_specific.update(
             {
                 "delivery_id": str(deliveries[0]["id"]),
@@ -4105,7 +4142,9 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec) for spec in harness_sources],
+                "harness_sources": [
+                    harness_source(spec, speaks_by_send=speaks_by_send) for spec in harness_sources
+                ],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
@@ -6623,6 +6662,7 @@ class SessionTurnManager:
             canceled = await self._cancel_prewrite_durable_turn(
                 request.session_id,
                 interrupt_target_id,
+                person_stop=bool(delivery_store.person_stop_origin(claimed_control)),
             )
             if delivery_id is not None:
                 return self._committed_delivery_result(
@@ -6665,6 +6705,8 @@ class SessionTurnManager:
         self,
         session_id: str,
         logical_turn_id: str | None,
+        *,
+        person_stop: bool,
     ) -> dict[str, Any]:
         """Cancel a live Turn that has definitive evidence of no native write."""
 
@@ -6680,7 +6722,7 @@ class SessionTurnManager:
 
         self._close_turn_computer_use_admission(projected)
         projected.cancel_settled_by = SETTLED_BY_STOPPED
-        mark_prewrite_user_stop(projected.context)
+        mark_prewrite_user_stop(projected.context, person=person_stop)
         projected.task.cancel()
         await asyncio.gather(projected.task, return_exceptions=True)
 
@@ -9130,17 +9172,15 @@ class SessionTurnManager:
                                     "unknown start recovery lost a Delivery batch CAS"
                                 )
                     elif outcome == "not_written":
+                        # An existing control owns the Stop, not a later caller joining it.
+                        stop = evidence or {}
+                        origin = delivery_store.person_stop_origin(turn) if turn.get("control_mode") else stop
+                        person_stop = origin.get("origin") == "person_stop"
                         if (initial_batch and delivery_store.is_quota_row(initial_batch[0])
                                 and settled_by == SETTLED_BY_STOPPED):
                             from storage.quota_callers import PERSON, stop_outcomes
 
-                            # A control already on the Turn owns the stop, whoever ends
-                            # it; otherwise only this stop's own record names someone.
-                            stop = evidence or {}
-                            if turn.get("control_mode"):
-                                actor = PERSON if delivery_store.person_stop_origin(turn) else None
-                            else:
-                                actor = PERSON if stop.get("origin") == "person_stop" else stop.get("stopped_by")
+                            actor = PERSON if person_stop else origin.get("stopped_by")
                             stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
@@ -9153,13 +9193,13 @@ class SessionTurnManager:
                                 # Batch membership does not transfer one input's
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
-                            # Stop ends the Turn, not a person's unwritten input.
-                            # Keep the batch's immediate successor wake below.
+                            # Only a person's Stop takes their proven unwritten input out of automatic replay.
                             stopped_person = (
                                 settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
                                 and delivery_store.person_input(conn, initial)
                             )
-                            retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
+                            unsent = person_stop and stopped_person and session_status == "active"
+                            retire_unwritten = unsent or (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
                                 settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
@@ -9199,17 +9239,15 @@ class SessionTurnManager:
                             next_state = "queued"
                             if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted:
                                 next_state = "retired"
+                            attempt_outcome = "canceled" if unsent else retire_unwritten_attempt_outcome
                             definitive = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
-                                user_canceled=retire_unwritten and retire_unwritten_attempt_outcome == "canceled",
+                                user_canceled=retire_unwritten and attempt_outcome == "canceled",
+                                person_stopped=unsent,
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                outcome=(
-                                    retire_unwritten_attempt_outcome
-                                    if retire_unwritten
-                                    else "not_written"
-                                ),
+                                outcome=attempt_outcome if retire_unwritten else "not_written",
                                 next_state=next_state,
                                 next_priority="p1" if stopped_person else "p3",
                                 receipt=receipt,
@@ -9220,7 +9258,7 @@ class SessionTurnManager:
                                 )
                             if next_state == "retired" and initial.get("dedupe_key") == f"quota:{session_id}":
                                 retired_quota_owner = initial["id"]
-                            requeued_input = requeued_input or next_state == "queued"
+                            requeued_input = requeued_input or unsent or next_state == "queued"
                     else:
                         accepted = delivery_store.materialize_start_acceptance(
                             conn,
