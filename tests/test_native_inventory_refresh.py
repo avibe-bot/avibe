@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from config.v2_config import V2Config
+from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.handlers.direct_inventory_identity import NativeScope, inventory_identity
 from core.handlers.direct_model_menu import read_inventory, read_menu, set_removed
 from core.native_inventory_refresh import NativeInventoryRefresh
@@ -276,59 +277,126 @@ async def test_codex_names_are_taken_as_listed(tmp_path, monkeypatch):
     assert await refresh.ask_source_cli(controller, "codex", "src_native0001") == {"default": None, "new[1m]": None}
 
 
-@pytest.mark.asyncio
-async def test_a_setting_is_saved_while_a_cli_is_only_asked_for_its_models(tmp_path, monkeypatch):
-    """Whoever needs the credential goes first, from any process. Only a real sign-in is reported as one."""
+@pytest.fixture
+def listing(tmp_path, monkeypatch):
+    """A Direct listing whose CLI answers nothing and takes a moment to end, holding the credential until then."""
     from core import native_inventory_refresh as refresh
-    from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
-    from vibe import api
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
     config = V2Config.default()
     config.model_hub.agents["claude"].mode = "direct"
     config.save()
-    scope = NativeScope("A", "A", "api")
-    monkeypatch.setattr(refresh, "_source", lambda *_: refresh._Source(scope, "claude", (1,), "."))
-    asked, ended = [], []
+    monkeypatch.setattr(
+        refresh, "_source", lambda *_: refresh._Source(NativeScope("A", "A", "api"), "claude", (1,), "."))
+    state = SimpleNamespace(asked=0, ended=0, ends=asyncio.Event())
+    state.ends.set()
 
-    async def listing(*_):
-        asked.append(True)
+    async def discover(*_):
+        state.asked += 1
         try:
             await asyncio.Event().wait()
         finally:
-            await asyncio.sleep(0.2)  # A CLI takes a moment to end, and the credential is its until then.
-            ended.append(True)
+            await finish_native_operation(state.ends.wait())
+            await finish_native_operation(asyncio.sleep(0.1))
+            state.ended += 1
 
-    monkeypatch.setattr(refresh, "discover", listing)
-    worker = NativeInventoryRefresh(SimpleNamespace(agent_service=SimpleNamespace(is_backend_ready=lambda _: True)))
-
-    async def ask():
-        task = asyncio.create_task(worker._refresh(config, "claude", None))
-        while len(asked) == len(ended):
+    async def start():
+        task = asyncio.create_task(state.worker._refresh(config, "claude", None))
+        while state.asked == state.ended:
             await asyncio.sleep(0.01)
         return task
 
-    task = await ask()
+    monkeypatch.setattr(refresh, "discover", discover)
+    state.worker = NativeInventoryRefresh(
+        SimpleNamespace(agent_service=SimpleNamespace(is_backend_ready=lambda _: True)))
+    state.start = start
+    return state
+
+
+def _save(seen=None):
+    """A setting as the settings page saves it; ``seen`` records what the writer found when it was let in."""
+    from vibe import api
+
+    async def write():
+        if seen is not None:
+            seen.append("written")
+        return "saved"
+
+    return api._native_auth_write("claude", authentication=False)(write)()
+
+
+@pytest.mark.asyncio
+async def test_a_setting_is_saved_while_a_cli_is_only_asked_for_its_models(listing):
+    """Whoever needs the credential goes first, from any process, and never beside the CLI that still has it."""
+    from vibe import api
+
+    task = await listing.start()
     await asyncio.to_thread(api._assert_direct_claude_custody)  # A status read neither ends it nor calls it a sign-in.
-    assert not task.done() and not ended
+    assert not task.done() and not listing.ended
 
-    save = (
-        "from vibe.api import _native_auth_write as w\n"
-        "print(w('claude', authentication=False)(lambda: 'saved')())"
-    )
     other = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", save, stdout=asyncio.subprocess.PIPE, cwd=str(REPO))
+        sys.executable, "-c",
+        "from vibe.api import _native_auth_write as w\nprint(w('claude', authentication=False)(lambda: 'saved')())",
+        stdout=asyncio.subprocess.PIPE, cwd=str(REPO))
     out, _ = await asyncio.wait_for(other.communicate(), timeout=60)
-    assert out.decode().strip().endswith("saved") and ended == [True]
+    assert out.decode().strip().endswith("saved") and listing.ended == 1
     await asyncio.wait_for(task, timeout=5)
-    assert ("claude", None) not in worker.attempts  # Not a failed answer: the next poll asks again.
+    assert ("claude", None) not in listing.worker.attempts  # Not a failed answer: the next poll asks again.
 
-    task = await ask()
-    assert await api._native_auth_write("claude", authentication=False)(AsyncMock(return_value="saved"))() == "saved"
-    await asyncio.wait_for(task, timeout=5)
 
-    with NativeCredentialLease(("claude",)):
-        started = asyncio.get_running_loop().time()
+@pytest.mark.asyncio
+async def test_everyone_waits_for_the_listings_cli_to_end_and_nobody_is_told_of_a_sign_in(listing):
+    from vibe import api
+
+    listing.ends.clear()
+    task, written = await listing.start(), []
+    saves = [asyncio.create_task(_save(written)) for _ in range(2)]
+    await asyncio.sleep(0.4)
+    # The listing is withdrawn and its CLI is ending. It is still a listing, to a second save as to a status read.
+    await asyncio.to_thread(api._assert_direct_claude_custody)
+    # Whoever stops waiting for the listing now does not free a credential its CLI still has.
+    task.cancel()
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await asyncio.sleep(0.2)
+    assert not written and not listing.ended
+    listing.ends.set()
+    assert await asyncio.wait_for(asyncio.gather(*saves), timeout=5) == ["saved", "saved"]
+    assert listing.ended == 1
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_only_a_listing_is_ever_asked_to_leave(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    loop = asyncio.get_running_loop()
+
+    async def refused(*backends):
+        started = loop.time()
         with pytest.raises(NativeMigrationBlockedError, match="native_auth_in_progress"):
-            await NativeCredentialLease(("claude",)).claim()
-        assert asyncio.get_running_loop().time() - started < 2
+            await NativeCredentialLease(backends).claim()
+        return loop.time() - started
+
+    lists = NativeCredentialLease(("codex",), listing=True)
+    with NativeCredentialLease(("claude",)) as sign_in, lists:
+        (sign_in.directory / "claude.claim").touch()
+        assert await refused("claude") < 1
+        # A claim on both is refused for the sign-in's sake, and the other CLI's listing goes on.
+        assert await refused("claude", "codex") < 1 and not lists._claimed("codex")
+        # Another listing that finds the lease taken leaves the holder's mark alone.
+        with pytest.raises(NativeMigrationBlockedError):
+            NativeCredentialLease(("codex",), listing=True).acquire()
+        assert lists.held_by_listing()
+    assert not lists.held_by_listing()
+
+    # A process that died while listing leaves its mark. It frees the lock, and the mark means nothing after that.
+    (lists.directory / "claude.listing").touch()
+    with NativeCredentialLease(("claude",)):
+        assert await refused("claude") < 1
+
+    # While somebody claims the credential, no listing starts.
+    (lists.directory / "codex.claim").touch()
+    with pytest.raises(NativeMigrationBlockedError):
+        lists.acquire()
+    assert not lists.held_by_listing()

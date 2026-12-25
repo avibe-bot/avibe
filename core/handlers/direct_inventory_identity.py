@@ -27,6 +27,7 @@ class NativeScope:
     identity: str  # Stable across a token refresh of a named account.
     revision: str  # Reject in-flight replies after a credential change.
     mode: str
+    subscription: tuple[str, str] | None = None  # The email and organization a Claude answer must name.
 
 
 def _read_object(path: Path, limit: int = 1024 * 1024) -> dict:
@@ -110,14 +111,16 @@ def claude_auth_overridden(file, env, *, include_masked=False) -> bool:
 
 
 @lru_cache(maxsize=4)
-def _claude_account(path: Path, _version: tuple) -> tuple[str, str] | None:
+def _claude_account(path: Path, _version: tuple) -> tuple[str, ...] | None:
     # Claude Code keeps every project's history in this file, so it is parsed once per version.
     account = _read_object(path, 64 * 1024 * 1024).get("oauthAccount") or {}
-    ids = account.get("accountUuid"), account.get("organizationUuid")
-    return ids if all(isinstance(value, str) and value.strip() for value in ids) else None
+    named = tuple(account.get(key) for key in ("accountUuid", "organizationUuid", "emailAddress", "organizationName"))
+    return named if all(isinstance(value, str) and value.strip() for value in named) else None
 
 
 def _claude_scope(settings):
+    from vibe.claude_config import get_claude_home
+
     file, env = claude_picker_environment(settings)
     if claude_auth_overridden(file, env, include_masked=True):
         return None  # Cannot verify the subject of an injected bearer.
@@ -125,12 +128,18 @@ def _claude_scope(settings):
     if key:
         identity = _key("api", env.get("ANTHROPIC_BASE_URL"), key)
         return NativeScope(identity, identity, "api")
-    # The CLI's own record of its sign-in; its answer names only an email and an organization.
+    # Settings that move the CLI to another profile, or its older state file, would make this read the wrong account.
+    if (get_claude_home() / ".config.json").exists() or any(
+        name in given and given[name] != os.environ.get(name)
+        for given in (file.get("env", {}), env) for name in ("CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE")
+    ):
+        return None
+    # The CLI's own record of its sign-in. Its answer names the email and the organization, never the IDs.
     path = claude_path()
     info = path.stat()
     if account := _claude_account(path, (info.st_ino, info.st_mtime_ns, info.st_size)):
-        identity = _key("claude-subscription-v1", str(path), *account)
-        return NativeScope(identity, identity, SUBSCRIPTION)
+        identity = _key("claude-subscription-v1", str(path), *account[:2])
+        return NativeScope(identity, identity, SUBSCRIPTION, account[2:])
     return None
 
 
@@ -146,7 +155,8 @@ def claude_subscription(account: dict) -> tuple[str, str] | None:
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
     if scope.mode == SUBSCRIPTION:
-        return claude_subscription(account) is not None
+        answered = claude_subscription(account)
+        return answered is not None and scope.subscription in (None, answered)
     if account.get("apiProvider") != "firstParty" or scope.mode != "api":
         return False
     return (

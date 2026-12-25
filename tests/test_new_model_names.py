@@ -23,6 +23,7 @@ from config.v2_config import (
     V2Config,
     model_hub_fixed_menu_ids,
 )
+from core.handlers.direct_model_menu import set_removed
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
 from core.handlers.model_hub.service import ModelHubError
@@ -306,7 +307,11 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
 
     class Login(OAuthAdapter):
         async def start_reauth(self, *args, **kwargs):
-            assert ended == [True]  # Its CLI is gone before the sign-in starts one.
+            # Its CLI is gone before the sign-in starts one, and until the sign-in has the credential no other is asked.
+            assert ended == [True]
+            with pytest.raises(ModelHubError):
+                await service._discover(service.store.load().sources[0])
+            assert len(asked) == 1
             return await super().start_reauth(*args, **kwargs)
 
     service.native_oauth_adapter = Login()
@@ -332,7 +337,8 @@ def direct(request, tmp_path, monkeypatch):
     native_cli = _NativeCli(backend, tmp_path, monkeypatch)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "native"))
     (tmp_path / "native/.claude.json").write_text(json.dumps({"oauthAccount": {
-        "accountUuid": "account-a", "organizationUuid": "organization-a", "emailAddress": "fixture@example.invalid"}}))
+        "accountUuid": "account-a", "organizationUuid": "organization-a", "emailAddress": "fixture@example.invalid",
+        "organizationName": "Fixture"}}))
     config = V2Config.default()
     config.model_hub.agents[backend].mode = "direct"
     settings = getattr(config.agents, backend)
@@ -346,6 +352,7 @@ def direct(request, tmp_path, monkeypatch):
         backend=backend, cli=native_cli, home=tmp_path / "native",
         menu=lambda: [entry["value"] for entry in api.route_menu_options(backend)["models"]],
         ask=lambda: asyncio.run(refresh._refresh(V2Config.load(), backend, None)),
+        renew=refresh.attempts.clear,
     )
 
 
@@ -363,6 +370,14 @@ def test_a_model_only_the_cli_lists_is_on_the_direct_menu(direct, name):
     # Claude Code recommends a few of the models an account may run; Codex lists them all.
     assert direct.menu() == [name, *(before if direct.backend == "claude" else ())]
     assert api.direct_reasoning_efforts(direct.backend, name) == ["high", "persistent"]
+    set_removed(direct.backend, name, True)  # Off the menu is not forgotten: a Session on it keeps its effort.
+    assert name not in direct.menu()
+    assert api.direct_reasoning_efforts(direct.backend, name) == ["high", "persistent"]
+
+    direct.cli.lists(name, supportedEffortLevels=[], supported_reasoning_levels=[])
+    direct.renew()
+    direct.ask()
+    assert api.direct_reasoning_efforts(direct.backend, name) == []  # "None at all" is a statement.
 
 
 @pytest.mark.parametrize("direct", ["claude"], indirect=True)
@@ -371,10 +386,46 @@ def test_another_claude_account_never_sees_this_ones_models(direct):
     direct.ask()
     assert "claude-opus-9-9" in direct.menu()
     state = direct.home / ".claude.json"
-    state.write_text(state.read_text().replace("organization-a", "organization-b"))
+    signed_in = state.read_text()
+    for other in (signed_in.replace("organization-a", "organization-b"), "{}", signed_in[:-9]):
+        state.write_text(other)  # Another account, signed out, half written.
+        assert "claude-opus-9-9" not in direct.menu()
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+@pytest.mark.parametrize("elsewhere", ["answer", "settings", "legacy"])
+def test_an_answer_counts_only_for_the_profile_that_gave_it(direct, elsewhere):
+    if elsewhere == "answer":
+        direct.cli.account["organization"] = "Another"
+    elif elsewhere == "settings":  # Claude Code would be started on this profile, and we would read the other.
+        (direct.home / "settings.json").write_text(json.dumps({"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}))
+    else:
+        (direct.home / ".config.json").write_text("{}")
+    direct.cli.lists("claude-opus-9-9")
+    direct.ask()
+    (direct.home / "settings.json").unlink(missing_ok=True)
+    (direct.home / ".config.json").unlink(missing_ok=True)
     assert "claude-opus-9-9" not in direct.menu()
-    state.write_text("{}")  # Signed out.
-    assert "claude-opus-9-9" not in direct.menu()
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+def test_a_selector_takes_the_efforts_of_the_model_it_stands_for(direct):
+    before = direct.menu()
+    direct.cli.answer.write_text(json.dumps({"models": [
+        {"value": "opus", "resolvedModel": "claude-opus-9-9[1m]", "supportedEffortLevels": ["high", "persistent"]}]}))
+    direct.ask()
+    assert direct.menu() == ["claude-opus-9-9", *before]
+    for name in ("opus", "claude-opus-9-9"):
+        assert api.direct_reasoning_efforts("claude", name) == ["high", "persistent"]
+
+
+def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    V2Config.default().save()
+    monkeypatch.setattr("vibe.backend_model_catalog.load_catalog_models", lambda: ["claude-opus-5-99"])
+    assert "claude-opus-5-99" in [entry["value"] for entry in api.route_menu_options("claude")["models"]]
+    assert api.direct_reasoning_efforts("claude", "claude-opus-5-99") is None
+    assert "max" in api.direct_reasoning_efforts("claude", "claude-opus-5-5")
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

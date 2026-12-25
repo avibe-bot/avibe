@@ -1658,6 +1658,8 @@ def backend_model_snapshot(backend: str, *, schedule_refresh: bool = True, catal
         "models": models,
         "model_labels": model_labels,
         "reasoning_options": reasoning_options,
+        # Their options above are what every model of the backend has, a suggestion.
+        "unstated_efforts": [entry["id"] for entry in merged if not entry.get("reasoning_efforts")],
         "sources": [name for name, entries in sources if entries],
         "source": " + ".join(name for name, entries in sources if entries),
         "live": False,
@@ -1851,10 +1853,7 @@ def _claude_sources(
         *(local_models if local_models is not None else load_catalog_models()),
         *DEFAULT_CLAUDE_MODEL_ALIASES,
     ]:
-        entry = {
-            "id": model,
-            "reasoning_efforts": _DEFAULT_REASONING_EFFORTS["claude"],
-        }
+        entry = {"id": model}
         label = format_claude_model_label(model)
         if label != model:
             entry["label"] = label

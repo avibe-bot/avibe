@@ -10384,15 +10384,22 @@ def direct_model_menu(
 
 
 def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
-    """The efforts the Direct menu shows for ``model``; None when neither the backend nor our catalog states any."""
+    """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
+    our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
+    from core.handlers.direct_model_menu import concrete_models, read_inventory
+
     if not model:
         return None
+    if scope := _direct_menu_scope(backend):
+        rows = read_inventory(backend, scope.identity).models
+        stated = {**(concrete_models(rows) if backend == "claude" else {}), **{row.id: row for row in rows}}.get(model)
+        if stated is not None and stated.reasoning_efforts is not None:
+            return list(stated.reasoning_efforts)
     snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
-    if not snapshot.get("ok"):
+    if model in (snapshot.get("unstated_efforts") or ()):
         return None
-    menu = direct_model_menu(backend, snapshot=snapshot)
-    entries = (menu.get("reasoning_options") or {}).get(model) or (snapshot.get("reasoning_options") or {}).get(model)
-    return [entry["value"] for entry in entries or () if entry.get("value") != "__default__"] or None
+    entries = (snapshot.get("reasoning_options") or {}).get(model)
+    return None if entries is None else [entry["value"] for entry in entries if entry.get("value") != "__default__"]
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:

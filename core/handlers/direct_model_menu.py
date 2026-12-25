@@ -10,7 +10,7 @@ All calls doing storage IO are synchronous: call off the event loop.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -45,6 +45,14 @@ class Snapshot:
     models: tuple[PickerModel, ...]
     # None means unknown (or a static fallback in read_menu), not a confirmed empty inventory.
     observed_at: str | None
+
+
+def concrete_models(rows: Sequence[PickerModel]) -> dict[str, PickerModel]:
+    """The models behind Claude Code's selectors (``opus``); ``[1m]`` is a context choice, not a model."""
+    return {
+        name: PickerModel(name, reasoning_efforts=row.reasoning_efforts)
+        for row in rows if (name := (row.resolved_model or row.id).removesuffix("[1m]")) != "default"
+    }
 
 
 def _check_id(value: object) -> None:
@@ -109,8 +117,13 @@ def read_menu(
     inventory = read_inventory(backend, identity, db_path=db_path)
     rows = inventory.models if inventory.observed_at is not None else fallback
     if recommends and inventory.observed_at is not None:
-        listed, known = {row.id: row for row in rows}, {row.id for row in fallback}
-        rows = (*(row for row in rows if row.id not in known), *(listed.get(row.id, row) for row in fallback))
+        listed, known = concrete_models(rows), {row.id for row in fallback}
+        stated = {**listed, **{row.id: row for row in rows}}
+        rows = (
+            *(row for name, row in listed.items() if name not in known),
+            *(replace(row, reasoning_efforts=stated[row.id].reasoning_efforts) if row.id in stated else row
+              for row in fallback),
+        )
     hidden = set(get_state_meta(_prefix(backend) + "removed", db_path=db_path) or ())
     return Snapshot(tuple(row for row in rows if (row.id in hidden) == removed), inventory.observed_at)
 

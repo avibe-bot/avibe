@@ -1086,6 +1086,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.ask_source_cli: (
             Callable[[BackendName, str], Awaitable[Mapping[str, tuple[str, ...] | None]]] | None
         ) = None
+        self._native_sign_ins: list[BackendName] = []
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -2105,7 +2106,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
         listed: Mapping[str, tuple[str, ...] | None] = {}
         try:
-            if self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
+            if backend not in self._native_sign_ins and self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
                 listed = await self.ask_source_cli(backend, source.id)
         except Exception as exc:
             # A CLI error may carry account context.
@@ -7655,15 +7656,27 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
         from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
-        from vibe.native_oauth_store import NativeOAuthError
 
         source = self._source(self.store.load(), source_id)
-        if source.supply_channel == "native_cli":
-            # The sign-in itself claims the credential, but under the lock: let a listing's CLI end before.
+        if source.supply_channel != "native_cli":
+            return await self._reauth_subscription(source_id)
+        # The sign-in claims the credential itself, but under the lock. So the CLI a listing runs ends before that, and
+        # none starts until the sign-in has it.
+        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[source.vendor])
+        self._native_sign_ins.append(backend)
+        try:
             try:
-                (await NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).claim()).release()
+                (await NativeCredentialLease((backend,)).claim()).release()
             except NativeMigrationBlockedError:
-                pass  # Held by more than a listing, which the start below reports.
+                pass  # Held by more than a listing, which the start reports.
+            return await self._reauth_subscription(source_id)
+        finally:
+            self._native_sign_ins.remove(backend)
+
+    async def _reauth_subscription(self, source_id: str) -> dict:
+        from core.backend_restart import NativeMigrationBlockedError
+        from vibe.native_oauth_store import NativeOAuthError
+
         try:
             await await_owned_task(asyncio.create_task(
                 prepare_takeover_reauthentication(self, source_id),

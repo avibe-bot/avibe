@@ -15,7 +15,7 @@ from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.handlers.direct_inventory_identity import SUBSCRIPTION, NativeScope, inventory_scope
-from core.handlers.direct_model_menu import PickerModel, publish_inventory
+from core.handlers.direct_model_menu import concrete_models, publish_inventory
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
 
@@ -62,7 +62,7 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
     async def answer():
         # A sign-in reports success a moment before it lets go of the credential and its backend is back.
         await controller.agent_service.wait_backend_ready(backend)
-        lease = NativeCredentialLease((backend,))
+        lease = NativeCredentialLease((backend,), listing=True)
         while True:
             try:
                 lease.acquire()
@@ -86,15 +86,10 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
         finally:
             lease.release()
 
-    return _named_models(backend, await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT))
-
-
-def _named_models(backend, rows) -> dict[str, tuple[str, ...] | None]:
-    if backend != "claude":
-        return {row.id: row.reasoning_efforts for row in rows}
-    # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
-    return {(row.resolved_model or row.id).removesuffix("[1m]"): row.reasoning_efforts for row in rows
-            if row.resolved_model or row.id != "default"}
+    rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
+    # Codex lists the models themselves.
+    models = concrete_models(rows).values() if backend == "claude" else rows
+    return {row.id: row.reasoning_efforts for row in models}
 
 
 def _source(config, backend, directory):
@@ -177,7 +172,7 @@ class NativeInventoryRefresh:
             # Cross-process, nonblocking lease. Auth cutover, native takeover
             # and CLI replacement own the same lease. Never start a probe if
             # they have admission, and never release it before cleanup ends.
-            with NativeCredentialLease((backend,)) as lease:
+            with NativeCredentialLease((backend,), listing=True) as lease:
                 await asyncio.to_thread(lease.assert_auth_custody, backend)
                 if not service.is_backend_ready(backend):
                     return
@@ -201,9 +196,6 @@ class NativeInventoryRefresh:
                 # with a reply that has no visible, eligible models.
                 if backend == "codex" and not rows:
                     raise ValueError("empty Codex inventory")
-                if backend == "claude" and source.scope.mode == SUBSCRIPTION:
-                    rows = [PickerModel(name, reasoning_efforts=efforts)
-                            for name, efforts in _named_models(backend, rows).items()]
 
                 def commit_if_current():
                     if _source(V2Config.load(persist_migrations=False), backend, cwd) != source:
