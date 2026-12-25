@@ -8967,6 +8967,7 @@
       "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
+      "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
       "bindingRequired": "Add at least one binding for restricted access.",
       "bindingCount": "{{count}} binding",
       "bindingCount_other": "{{count}} bindings",
