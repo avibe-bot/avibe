@@ -194,9 +194,13 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     assert projected.content[0].text == ENV
     assert projected.content[1].text == (
         f"[Harness: {harness_source(SPECS[1])}]\n{body}\n\n[User Attachments]\n"
+        f"- Image: {tmp_path}/2/same.png (image/png, 1 bytes)\n"
         f"- File: {tmp_path}/3/kept.pdf (application/pdf, 1 bytes)"
     )
     assert projected.content[2:] == (pictures[1],)
+    # Replay of consume_input after restart must see identical carry_render JSON (no tuple/list mismatch).
+    replayed = asyncio.run(SQLiteTranscriptStore(engine).consume_input("ses_authority", "left", rendered))
+    assert replayed.row_id == "left"
 
 
 @pytest.mark.parametrize("texts", [("", "one\ntwo"), ("one\ntwo", ""), ("  ", "one\ntwo")])

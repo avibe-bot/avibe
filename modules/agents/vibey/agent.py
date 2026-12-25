@@ -2296,6 +2296,7 @@ class VibeyAgent(BaseAgent):
             if not attachment.local_path:
                 continue
             mime = (attachment.mimetype or "").split(";", 1)[0].strip().lower()
+            size = f", {attachment.size} bytes" if attachment.size else ""
             if mime in IMAGE_MIME_TYPES:
                 try:
                     images.append(
@@ -2304,16 +2305,18 @@ class VibeyAgent(BaseAgent):
                             name=attachment.name or None
                         )
                     )
+                    line = f"- Image: {attachment.local_path} ({attachment.mimetype}{size})"
+                    listed.append(line)
                     if attachment.media_token:
-                        outcomes.append((attachment.media_token, len(images) - 1))
+                        outcomes.append((attachment.media_token, len(images) - 1, line))
                     continue
                 except OSError:
                     # Unreadable now: listed by path, as the native backends pass every attachment.
                     logger.warning("Vibey lists an image it could not snapshot: %s", attachment.local_path)
-            size = f", {attachment.size} bytes" if attachment.size else ""
-            listed.append(f"- File: {attachment.local_path} ({attachment.mimetype}{size})")
+            line = f"- File: {attachment.local_path} ({attachment.mimetype}{size})"
+            listed.append(line)
             if attachment.media_token:
-                outcomes.append((attachment.media_token, listed[-1]))
+                outcomes.append((attachment.media_token, line))
         body = message or ""
         if listed:
             body = "\n".join([body, "", "[User Attachments]", *listed]) if body.strip() else "\n".join(

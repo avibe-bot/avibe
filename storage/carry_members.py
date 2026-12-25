@@ -29,8 +29,8 @@ class RenderedInput(UserMessage):
     header: str = ""
     handoff_chars: int = 0
     body_text_block: bool = True
-    # (uploaded token, index in the canonical images OR exact rendered file line)
-    files: tuple[tuple[str, int | str], ...] = ()
+    # (uploaded token, image index and/or exact rendered attachment line)
+    files: tuple[tuple[Any, ...], ...] = ()
     quoted_body: bool = False
     unnumbered_room_header: bool = False
 
@@ -300,7 +300,7 @@ def surviving_input(
     # Order and multiplicity matter: even the same upload may appear twice and
     # yield two distinct snapshot results. Never resolve a token or open a file on read.
     files = defaultdict(deque)
-    for token, outcome in render.get("files", []):
+    for token, *outcome in render.get("files", []):
         files[token].append(outcome)
     images = [b for b in original.content if isinstance(b, ImageBlock)]
     kept_images, listed, survivors = [], [], []
@@ -309,12 +309,12 @@ def surviving_input(
             survivors.append(record)
         for token in record["tokens"]:
             if files[token]:
-                outcome = files[token].popleft()
-                if i not in removed_ids:
-                    if isinstance(outcome, int):
-                        kept_images.append(images[outcome])
-                    else:
-                        listed.append(outcome)
+                for item in files[token].popleft():
+                    if i not in removed_ids:
+                        if isinstance(item, int):
+                            kept_images.append(images[item])
+                        else:
+                            listed.append(item)
     labels = [s["source"] for s in survivors]
     label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
     from core.agent_input import SPEAKING_TRANSITION_LINE, quote_forged_headers
