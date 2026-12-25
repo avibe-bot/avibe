@@ -912,7 +912,7 @@ async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypat
 
         monkeypatch.setattr(manager, "_probe_stop_writer", handoff)
         result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
-    assert result["status"] == ("stale_released" if successor else "canceled")
+    assert result["status"] == "canceled"
     with engine.connect() as conn:
         assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
         if successor:
@@ -922,7 +922,7 @@ async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypat
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
-async def test_idle_after_probe_repairs_running_projection_and_answers_not_in_flight(managers, monkeypatch):
+async def test_idle_after_probe_repairs_running_projection_without_an_adapter_retry(managers, monkeypatch):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
 
@@ -933,7 +933,7 @@ async def test_idle_after_probe_repairs_running_projection_and_answers_not_in_fl
 
     monkeypatch.setattr(manager, "_probe_stop_writer", finish)
     result = await manager.cancel(SID, person_stop=True)
-    assert result == {"ok": False, "code": "not_in_flight", "session_id": SID, "recovered_agent_status": True}
+    assert result == {"ok": True, "status": "stale_released", "session_id": SID, "successor_running": False}
     with engine.connect() as conn:
         assert not manager._projected_running(conn, SID)
     manager.controller.command_handler.handle_stop.assert_not_awaited()

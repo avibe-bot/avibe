@@ -427,6 +427,18 @@ async def test_active_adapter_after_cut_retires_only_the_wait(managers, monkeypa
     gate.controller.command_handler.handle_stop.assert_awaited()
 
 
+async def _check_interrupt(gate, cancel, turn):
+    # A busy writer re-enters cancel only to record this exact interrupt.
+    if note := gate._early_stops.get(turn):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    signal = gate.controller.command_handler.handle_stop
+    signal.assert_awaited_once()
+    assert signal.await_args.args[0].platform_specific['turn_token'] == turn
+    first, *recordings = cancel.await_args_list
+    assert first.args == (SID,) and first.kwargs == {'person_stop': True}
+    assert all(call.kwargs['_pinned'].turn_id == turn for call in recordings)
+
+
 @pytest.mark.parametrize('backend', NAMESPACED)
 @pytest.mark.parametrize('turn_base, other_base', [(ANCHOR, SUB), (SUB, ANCHOR)])
 @pytest.mark.parametrize('live', [False, True])
@@ -452,12 +464,11 @@ async def test_neighbor_cannot_stop_main_or_subagent_turn(managers, monkeypatch,
     with engine.connect() as conn:
         assert store.active_turn(conn, SID) == owner
     own = _row(gate, backend, turn_base, monkeypatch)
-    # A busy writer can re-enter cancel to persist an accepted interrupt.
-    signal = gate.controller.command_handler.handle_stop
-    signal.reset_mock()
+    gate.controller.command_handler.handle_stop.reset_mock()
+    if not live:
+        monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(side_effect=asyncio.TimeoutError()))
     assert (await _press(gate, own))['ok']
-    signal.assert_awaited_once()
-    assert signal.await_args.args[0].platform_specific['turn_token'] == owner['id']
+    await _check_interrupt(gate, cancel, owner['id'])
 
 
 async def test_message_handler_subagent_runtime_to_stop(managers, monkeypatch):
@@ -683,17 +694,18 @@ async def test_pressed_continuation_claimed_before_start_is_stopped(managers, mo
 
 
 @pytest.mark.parametrize('reset', [False, True])
-async def test_vibey_end_honors_existing_reset_owner(managers, reset):
+async def test_vibey_end_honors_existing_reset_owner(managers, monkeypatch, reset):
     gate, _, engine, _, starts = managers
     await _active(gate, 'vibey')
     turn, _ = starts.pop()
     _queue_task(engine)
     if reset:
         gate._resetting_conversations.add(SID)
+    cancel = AsyncMock(wraps=gate.cancel)
+    monkeypatch.setattr(gate, 'cancel', cancel)
+    monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(side_effect=asyncio.TimeoutError()))
     result = await end_running_agent(gate.controller, backend='vibey', state='active', session_id=SID, base_session_id=SID)
-    signal = gate.controller.command_handler.handle_stop
-    signal.assert_awaited_once()
-    assert signal.await_args.args[0].platform_specific['turn_token'] == turn
+    await _check_interrupt(gate, cancel, turn)
     assert result['ok'] and result['turn_settled']
     await _settle(gate)
     assert (SID in gate._resetting_conversations) is reset
@@ -1028,6 +1040,39 @@ async def test_end_can_free_work_after_an_unanswered_stop(managers, monkeypatch,
             assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
         else:
             assert owner is None
+
+
+@pytest.mark.parametrize('behind', ['person', 'task'])
+async def test_stop_joins_the_ending_turn_without_stopping_its_successor(managers, monkeypatch, behind):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    old, _ = starts.pop()
+    if behind == 'task':
+        _queue_task(engine)
+    else:
+        queued = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
+        assert queued.state == 'queued'
+    join = gate._join_session_terminal
+
+    async def finish(session_id):
+        monkeypatch.setattr(gate, '_join_session_terminal', join)
+        await gate._terminalize_durable_turn_async(old, 'completed', settled_by='result', evidence_kind='terminal_result')
+        await gate._resume_post_terminal(SID)
+        await _bind(gate, 'codex', _context(), starts[0][0], 'next')
+        await join(session_id)
+
+    monkeypatch.setattr(gate, '_join_session_terminal', finish)
+    monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(return_value=None))
+    signal = gate.controller.command_handler.handle_stop
+    result = await gate.cancel(SID, person_stop=True)
+    signal.assert_not_awaited()
+    assert result == {'ok': True, 'session_id': SID, 'status': 'stale_released', 'successor_running': True}
+    with engine.connect() as conn:
+        owner = store.active_turn(conn, SID)
+        assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
+    assert (await gate.cancel(SID, person_stop=True))['ok']
+    signal.assert_awaited_once()
+    assert signal.await_args.args[0].platform_specific['turn_token'] == starts[0][0]
 
 
 @pytest.mark.parametrize('backend,behind,pause', [

@@ -909,6 +909,12 @@ async def _settle_workbench_turn(
             if owner and owner["id"] in signals:
                 return {"ok": True, "action": "stopped", "unconfirmed": owner["id"]}
         result = await manager.cancel(session_id, person_stop=True)
+        if isinstance(result, dict) and result.get("successor_running") is False:
+            # Only the held graph path can safely stop a residual adapter after
+            # its Turn finished during cancellation.
+            hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
+            if hold and asyncio.current_task() in hold.tasks:
+                return None
         if isinstance(result, dict) and (result.get("ok") or result.get("code") == "stop_unknown"
                                          or result.get("reason") == "refused"):
             # Teardown and evidence are separate. Free the runtime even when
