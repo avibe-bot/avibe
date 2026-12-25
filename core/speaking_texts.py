@@ -16,7 +16,7 @@ T02_IM_REPLY_RULE = (
     "(visible to everyone in that room)."
 )
 
-#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` (v6 ``PURE-PLAIN``).
+#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` (v6 ``PURE-PLAIN`` + room rewrite/withdraw).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
     "You speak only with `vibe send`, in any room, whenever you have something to say. "
@@ -25,14 +25,16 @@ T03_SPEAKING_SECTION = (
     "your words\n"
     "MSG_END\n"
     "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there.\n"
-    "Nobody sees your final message; keep it to a few words."
+    "Nobody sees your final message; keep it to a few words.\n"
+    "Until a person writes after it, change your latest message in a room by its sent number: "
+    "`vibe room rewrite {handle}/50434` (new text on stdin) or `vibe room withdraw {handle}/50434`."
 )
 
 #: Row 8 — ``vibe room rewrite`` / ``withdraw`` receipts under the mark (final-message sentence omitted).
 T08_ROOM_DONE = {
     "rewritten": (
-        "Rewritten; it is now {ref}. The user's chat shows the new text in its place; "
-        "the rewrite sent no notification."
+        "Rewritten ({ref}). The user's chat shows the new text in its place; "
+        "no notification was sent."
     ),
     "withdrawn": (
         "Withdrawn ({ref}). Its text is off the user's chat; "
@@ -40,18 +42,18 @@ T08_ROOM_DONE = {
     ),
 }
 T08_ROOM_REPLAYED = {
-    "rewritten": "An earlier run of this command already made the change, as {ref}. This run changed nothing.",
-    "withdrawn": "An earlier run of this command already withdrew it ({ref}). This run changed nothing.",
+    "rewritten": "Already made ({ref}); this run changed nothing.",
+    "withdrawn": "Already withdrawn ({ref}); this run changed nothing.",
 }
 #: Row 8 (refusals) — ``vibe room`` refusal messages under the mark ("write" -> "send").
 T08_ROOM_REFUSED = {
     "frozen": (
-        "Not changed. The user has replied, so that message can no longer be changed. "
+        "Not changed. A person has written in that room since, so that message can no longer be changed. "
         "What you send next is a new message."
     ),
-    "superseded": "Not changed. {ref} can no longer be changed. What you send next is a new message.",
+    "superseded": "Not changed. {ref} is no longer the latest changeable message in that room. What you send next is a new message.",
     "im_not_editable": (
-        "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. "
+        "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed in it (topics still can). "
         "What you send next is a new message."
     ),
     "service_unavailable": (

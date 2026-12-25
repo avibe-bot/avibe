@@ -83,13 +83,20 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "your words\n"
         "MSG_END\n"
         "Your main chat is `product`: when an input has no address and you have something to say, send it there.\n"
-        "Nobody sees your final message; keep it to a few words."
+        "Nobody sees your final message; keep it to a few words.\n"
+        "Until a person writes after it, change your latest message in a room by its sent number: "
+        "`vibe room rewrite product/50434` (new text on stdin) or `vibe room withdraw product/50434`."
     )
     woodpecker = speaking_texts.speaking_section("woodpecker").splitlines()
     assert woodpecker[2] == "vibe send woodpecker/50433 <<'MSG_END'"
     assert (
         woodpecker[5]
         == "Your main chat is `woodpecker`: when an input has no address and you have something to say, send it there."
+    )
+    assert (
+        woodpecker[7]
+        == "Until a person writes after it, change your latest message in a room by its sent number: "
+        "`vibe room rewrite woodpecker/50434` (new text on stdin) or `vibe room withdraw woodpecker/50434`."
     )
 
     assert (
@@ -188,7 +195,7 @@ def test_system_prompt_blocks_and_tier1_rebuild_on_mark_toggle():
     prefix_on = prompt_snapshot.candidate_prefix(
         tools, endpoint, blocks_on, (), builtin_agent=True, rg=True, speaks_by_send=True,
     )
-    assert len(prefix_on.system) < len(prefix_off.system)
+    assert prefix_on.revision != prefix_off.revision
 
     route = prompt_snapshot.route_identity(endpoint, agent="product", model="claude-opus-5-6")
     initial = prompt_snapshot.decide(None, prefix_off, now=100.0, route=route, checkpoint_seq=0, cold=False)
