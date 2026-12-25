@@ -505,7 +505,7 @@ def has_readable_provider_detail(detail: str | None) -> bool:
     if stripped[0] in "{[":
         try:
             parsed = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, (dict, list)):
             stack: list[object] = [parsed]
@@ -517,7 +517,9 @@ def has_readable_provider_detail(detail: str | None) -> bool:
                     stack.extend(current)
                 elif current is None or isinstance(current, bool):
                     continue
-                elif isinstance(current, (int, float)):
+                elif isinstance(current, int):
+                    return True
+                elif isinstance(current, float):
                     if math.isfinite(current):
                         return True
                 elif isinstance(current, str) and _has_readable_detail_text(current):

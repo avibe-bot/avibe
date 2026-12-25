@@ -631,6 +631,32 @@ def test_request_nonfallback_ignores_unreadable_provider_detail(empty_detail: st
     )
 
 
+def test_request_nonfallback_deeply_nested_brackets_do_not_raise() -> None:
+    nested = "[" * 200_000 + "]" * 200_000
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=nested,
+    )
+
+    assert projection.upstream_detail is None
+    assert render_turn_outcome_copy(projection, "zh") == i18n_t(
+        "modelHub.launch.request_incompatible", "zh"
+    )
+
+
+def test_request_nonfallback_large_json_int_does_not_overflow() -> None:
+    huge_int = '{"code":' + "9" * 400 + "}"
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=huge_int,
+    )
+
+    assert projection.upstream_detail == huge_int
+    assert render_turn_outcome_copy(projection, "en") == i18n_t(
+        "modelHub.launch.request_incompatible_detail", "en", detail=huge_int
+    )
+
+
 @pytest.mark.parametrize(
     "short_detail",
     [
