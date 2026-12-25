@@ -101,6 +101,7 @@ RECALL_VIEWS = {
     # Keep a single row when multiple letters became one prompt. The forward
     # seek picks the first numbered delivery. The reverse equality lets a
     # number predicate start at the ledger PK and seek one visible Message.
+    # Unary + keeps SQLite from seeking all deliveries of a long Session.
     "transcript": f"""
         SELECT m.session_id, coalesce(m.delivered_at,m.created_at) AS at, m.author AS role, m.type AS kind,
                m.content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, m.id AS message_id, n.number
@@ -108,7 +109,7 @@ RECALL_VIEWS = {
             SELECT a.number FROM message_deliveries d
             CROSS JOIN agent_runs r ON r.delivery_id=d.id
             CROSS JOIN main.agent_messages a ON a.run_id=r.id
-            WHERE d.message_id=m.id AND d.session_id=m.session_id AND a.receiver_session_id=m.session_id
+            WHERE d.message_id=m.id AND +d.session_id=m.session_id AND a.receiver_session_id=m.session_id
             ORDER BY d.turn_position,a.number LIMIT 1
         ) ELSE (SELECT a.number FROM main.agent_messages a
                 WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END

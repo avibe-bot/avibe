@@ -214,6 +214,8 @@ def test_history_views_read_through_indexes(state_db: Path) -> None:
     by_number = plan('select text from transcript where number=50431')
     assert any('SEARCH n USING INTEGER PRIMARY KEY' in step for step in by_number), by_number
     assert any('SEARCH m USING INDEX' in step and 'id=?' in step for step in by_number), by_number
+    for steps in (transcript, by_number):
+        assert any('ix_message_deliveries_message' in step for step in steps), steps
     assert not any(step.startswith('SCAN ') for step in transcript + by_number), (transcript, by_number)
 
     turns = plan("select reply from turns where session_id = 'x'")
