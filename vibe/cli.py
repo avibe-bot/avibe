@@ -16527,7 +16527,7 @@ def build_parser(*, account_browser: bool = False):
         ),
         (
             "desktop",
-            "Observe every display and the window stack on an opted-in Mac",
+            "Observe every display and the window stack when full desktop control is on",
         ),
     ):
         leaf = computer_observe_subparsers.add_parser(
@@ -16547,7 +16547,7 @@ def build_parser(*, account_browser: bool = False):
         ("hotkey", "Press a key combination"),
         ("scroll", "Scroll an observed target"),
         ("drag", "Drag an observed target"),
-        ("desktop-input", "Send a typed action against a recent desktop frame on an opted-in Mac"),
+        ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),

@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this computer.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
           "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",

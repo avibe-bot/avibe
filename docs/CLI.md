@@ -471,7 +471,7 @@ session and observation state are keyed by Avibe Session and are retired when
 the Session is explicitly ended or archived, rather than at every Turn
 boundary.
 
-On a Mac with **Allow full desktop control** enabled, any active Turn can use
+On macOS or Windows with **Allow full desktop control** enabled, any active Turn can use
 `vibe computer observe desktop --json` and `vibe computer desktop-input` for
 verified clicks, pointer movement, drags (including across windows and
 displays), and keyboard input. The window-scoped `vibe computer drag` command

@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "当前的 Avibe 和 Avibe Desktop 版本不一致，暂时不能操作整个桌面。把两边都更新到最新版后重新打开。",
           "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
           "computerUseOff": "电脑操作尚未开启。先开启电脑操作，才能允许操作整个桌面。",
-          "computerUseStateUnverified": "Avibe 无法验证这台 Mac 上的电脑操作状态。",
+          "computerUseStateUnverified": "Avibe 无法确认这台电脑上的电脑操作状态。",
           "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
           "screenRecording": "缺少屏幕与系统音频录制权限。请在系统设置中允许 Avibe，然后回到这里。",
           "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
