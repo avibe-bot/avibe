@@ -85,6 +85,7 @@ class Result:
     row_id: str | None = None
     to_addr: str | None = None
     attempted_at: str | None = None
+    answers_quiet: bool = False
 
 
 class _NotWaiting(Exception):
@@ -131,7 +132,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
             outcome = Outcome.UNKNOWN
     else:
         outcome = Outcome.UNKNOWN
-    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at, status.answers_quiet)
 
 
 @dataclass
@@ -849,6 +850,17 @@ class MailExchange:
         self.polled_at: float | None = None
         self.lane_busy = False
         self._scope = None
+
+    def friends_dirty(self) -> bool:
+        # Only a changed grant may shorten a network deadline. The owner
+        # event also covers purely local edits, including quiet arrivals.
+        from core.mail_friends import revision
+
+        if self._scope is None:
+            return False
+        scope = self._scope[0]
+        with self.engine.connect() as conn:
+            return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
 
     def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
         self.network_pause = network and not retry
