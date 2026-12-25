@@ -395,10 +395,11 @@ def test_manager_sql_access_including_cte(engine, role):
     from vibe.authorization import AuthorizationContext
 
     write(engine, load())
-    remote = AuthorizationContext(is_remote=True, instance_role=role)
-    for table in ("skill_usage_daily", "agent_events"):
+    remote = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
+    for table, roles in {"skill_usage_daily": {"member", "owner"}, "agent_events": {"owner"}}.items():
+        # The raw events hold the steps of every chat. A Member has their figures, and the steps of the chats he may read.
         query = f"WITH stats AS (SELECT * FROM {table}) SELECT count(*) AS n FROM stats"
-        if role in {"member", "owner"}:
+        if role in roles:
             assert run_read_only_query(query, page_request=None, user_context=remote).rows == [{"n": 1}]
         else:
             with pytest.raises(ReadOnlyQueryError):

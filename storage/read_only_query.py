@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from config import paths
 from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
-from storage.context_recall import Recall
+from storage.context_recall import Reader, Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
@@ -231,9 +231,11 @@ def run_read_only_query(
 
 def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
            step_limit: int = DEFAULT_QUERY_STEP_LIMIT) -> QueryResult:
+    from storage.project_access_service import partner_topic_owner
     from storage.resource_access_service import resolve_resource_access_context
 
-    allow_skill_statistics = resolve_resource_access_context(user_context).can_manage_instance
+    context = resolve_resource_access_context(user_context)
+    allow_skill_statistics = context.can_manage_instance
     statement = _validate_single_statement(sql)
     resolved_db_path = db_path or paths.get_sqlite_state_path()
     if db_path is None:
@@ -241,7 +243,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
     uri = f"file:{quote(str(resolved_db_path), safe='/')}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, cached_statements=0)
     conn.row_factory = sqlite3.Row
-    recall = None
+    recall = reader = None
     steps = 0
     denials: list[tuple[int, str | None]] = []
     function_errors: list[tuple[str, str]] = []
@@ -286,7 +288,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         # takes them; they must exist before query_only and the authorizer forbid it.
         # Pin the presence check, membership lookups and results to one WAL snapshot.
         conn.execute('BEGIN')
-        recall = Recall(conn, conversation=conversation)
+        if conversation and not partner_topic_owner(context):
+            reader = Reader(resolved_db_path, context)
+        recall = Recall(conn, conversation=conversation, reader=reader)
         for name, select in RECALL_VIEWS.items():
             if name == 'transcript' and not conn.execute(
                 "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'"
@@ -312,6 +316,8 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             # SQL has no resource-row filter. Raw Skill observations share
             # agent_events, so roles below Member cannot query that table wholesale.
             if action == sqlite3.SQLITE_FUNCTION and recall.denies_function(arg2, source):
+                verdict = sqlite3.SQLITE_DENY
+            elif action == sqlite3.SQLITE_READ and recall.closed(arg1, db_name, source, allow_skill_statistics):
                 verdict = sqlite3.SQLITE_DENY
             elif action == sqlite3.SQLITE_READ and recall.denies(arg1, arg2, db_name, source):
                 verdict = sqlite3.SQLITE_DENY
@@ -349,10 +355,15 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             name, reason = function_errors[0]
             raise ReadOnlyQueryError(f"{name}: {reason}", code=code, hint=_FUNCTION_HINTS.get(name, "Query the tool_calls view rather than calling its projection functions directly.")) from exc
         hint = _error_hint(conn, statement, message, denials)
+        if reader and denials:
+            hint = ("This Turn does not run for the Owner. It may read " + ", ".join(sorted(Reader.PUBLIC))
+                    + ", of the chats the person it runs for may read. Tasks, runs and the Vault have commands of their own.")
         raise ReadOnlyQueryError(message, code=code, hint=hint) from exc
     finally:
         if recall and recall.mask:
             recall.mask.close()
+        if reader:
+            reader.close()
         conn.close()
 
 

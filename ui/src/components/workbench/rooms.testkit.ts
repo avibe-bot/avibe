@@ -38,3 +38,29 @@ export function describeInRooms(
     suite();
   });
 }
+
+type Api = Record<string, (...args: never[]) => unknown>;
+type Told = Record<string, ((data: { session_id: string; event?: string }) => void) | undefined>;
+/** What the server tells under the id of the partner's own Session. The rest names the room. */
+const TOLD_OF_THE_PERSON = ['onTurnStart', 'onTurnEnd', 'onQueueUpdated'];
+const PERSON = 'ses_of_';
+
+/** The same server for a page that has topics open: a test's own answers and events, told as they are for a topic. */
+export function asTopics<T extends object>(api: T): T {
+  const calls = api as unknown as Api;
+  const row = (session: { id: string } | null) => session && { visibility: 'topic', partner: 'cso', person_id: PERSON + session.id, ...session };
+  const answer = (name: string, change: (body: never) => unknown) =>
+    async (...args: never[]) => change((await calls[name](...args)) as never);
+  const topics: Api = {
+    getSession: answer('getSession', row),
+    getSessionBootstrap: answer('getSessionBootstrap', (body: { session: { id: string } | null }) => body && { ...body, session: row(body.session) }),
+    connectWorkbenchEvents: (page: Told) => {
+      const told: Told = { ...page };
+      const ofPerson = (name: string) => (data: { session_id: string }) => page[name]?.({ ...data, session_id: PERSON + data.session_id });
+      for (const name of TOLD_OF_THE_PERSON) told[name] = ofPerson(name);
+      told.onSessionActivity = (data) => (data.event === 'model_recovery' ? ofPerson('onSessionActivity')(data) : page.onSessionActivity?.(data));
+      return calls.connectWorkbenchEvents(told as never);
+    },
+  };
+  return new Proxy(api, { get: (target, name, self) => topics[name as string] ?? Reflect.get(target, name, self) });
+}

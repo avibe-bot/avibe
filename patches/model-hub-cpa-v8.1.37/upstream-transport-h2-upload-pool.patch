@@ -1,0 +1,630 @@
+diff --git a/internal/runtime/executor/helps/upstream_transport.go b/internal/runtime/executor/helps/upstream_transport.go
+index d8f22b2..fc38585 100644
+--- a/internal/runtime/executor/helps/upstream_transport.go
++++ b/internal/runtime/executor/helps/upstream_transport.go
+@@ -22,18 +22,156 @@ import (
+ const (
+ 	upstreamHTTP2SendPingTimeout = 30 * time.Second
+ 	upstreamHTTP2PingTimeout     = 15 * time.Second
++
++	// upstreamLargeUploadThreshold separates small requests (such as thread continues, token
++	// counts and short prompts) from large request bodies so megabyte uploads never head-of-line
++	// block small requests on the same HTTP/2 TCP connection.
++	upstreamLargeUploadThreshold int64 = 64 * 1024
++
++	// upstreamLargeTransportSlots bounds the large-upload transports in the shared fallback pool.
++	// Together with the single dedicated small-request transport, the pool holds at most 8
++	// transports (and therefore at most 8 HTTP/2 connections per upstream host), initializing
++	// slots lazily only as concurrent traffic needs them.
++	upstreamLargeTransportSlots = 7
+ )
+ 
++type upstreamTransportSlot struct {
++	transport *http.Transport
++	inFlight  int
++}
++
++// upstreamTransportPool separates small requests from large uploads and spreads concurrent large
++// uploads across a bounded pool of independent health-checked *http.Transport instances.
++//
++// Each *http.Transport maintains its own HTTP/2 connection per host, so concurrent megabyte
++// uploads are no longer serialized onto a single TCP socket while light traffic stays on one
++// or two warm connections and total connections per host never exceed 1 + len(large).
++type upstreamTransportPool struct {
++	template        *http.Transport
++	largeThreshold  int64
++	sendPingTimeout time.Duration
++	pingTimeout     time.Duration
++
++	mu    sync.Mutex
++	small *http.Transport
++	large []upstreamTransportSlot
++}
++
++func newUpstreamTransportPool(
++	base *http.Transport,
++	largeThreshold int64,
++	largeSlots int,
++	sendPingTimeout time.Duration,
++	pingTimeout time.Duration,
++) *upstreamTransportPool {
++	if largeSlots < 1 {
++		largeSlots = 1
++	}
++	return &upstreamTransportPool{
++		template:        base.Clone(),
++		largeThreshold:  largeThreshold,
++		sendPingTimeout: sendPingTimeout,
++		pingTimeout:     pingTimeout,
++		large:           make([]upstreamTransportSlot, largeSlots),
++	}
++}
++
++func isLargeUpstreamRequest(req *http.Request, threshold int64) bool {
++	if req == nil {
++		return false
++	}
++	if req.ContentLength < 0 {
++		return true
++	}
++	// In net/http client requests, ContentLength == 0 with a non-nil Body other than http.NoBody
++	// signals an unknown-length body; keep unknown-length streams off the small-request socket.
++	if req.ContentLength == 0 && req.Body != nil && req.Body != http.NoBody {
++		return true
++	}
++	return req.ContentLength > threshold
++}
++
++func (p *upstreamTransportPool) newSlotTransport() *http.Transport {
++	return withUpstreamHTTP2HealthCheck(p.template.Clone(), p.sendPingTimeout, p.pingTimeout)
++}
++
++func (p *upstreamTransportPool) maxTransports() int {
++	return 1 + len(p.large)
++}
++
++func (p *upstreamTransportPool) smallTransport() *http.Transport {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.small == nil {
++		p.small = p.newSlotTransport()
++	}
++	return p.small
++}
++
++func (p *upstreamTransportPool) acquireLargeSlot() (int, *http.Transport) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	best := 0
++	for i := 1; i < len(p.large); i++ {
++		if p.large[i].inFlight < p.large[best].inFlight {
++			best = i
++		}
++	}
++	if p.large[best].transport == nil {
++		p.large[best].transport = p.newSlotTransport()
++	}
++	p.large[best].inFlight++
++	return best, p.large[best].transport
++}
++
++func (p *upstreamTransportPool) releaseLargeSlot(slotIndex int) {
++	p.mu.Lock()
++	p.large[slotIndex].inFlight--
++	p.mu.Unlock()
++}
++
++func (p *upstreamTransportPool) RoundTrip(req *http.Request) (*http.Response, error) {
++	if !isLargeUpstreamRequest(req, p.largeThreshold) {
++		return p.smallTransport().RoundTrip(req)
++	}
++	slotIndex, transport := p.acquireLargeSlot()
++	defer p.releaseLargeSlot(slotIndex)
++	return transport.RoundTrip(req)
++}
++
++func (p *upstreamTransportPool) CloseIdleConnections() {
++	p.mu.Lock()
++	transports := make([]*http.Transport, 0, 1+len(p.large))
++	if p.small != nil {
++		transports = append(transports, p.small)
++	}
++	for i := range p.large {
++		if p.large[i].transport != nil {
++			transports = append(transports, p.large[i].transport)
++		}
++	}
++	p.mu.Unlock()
++	for _, transport := range transports {
++		transport.CloseIdleConnections()
++	}
++}
++
+ // upstreamFallbackTransport is the standard transport upstream executors use when neither a proxy
+-// nor an injected RoundTripper applies. It is one clone of http.DefaultTransport, created on first
+-// use and shared, so connection pooling and HTTP/2 multiplexing work as they do on the default
+-// transport. The process-wide http.DefaultTransport is not modified.
++// nor an injected RoundTripper applies. It pools lazy clones of http.DefaultTransport (1 dedicated
++// small-request transport plus up to 7 large-upload transports, 8 at most), each carrying the
++// 30 s / 15 s HTTP/2 PING health check. The process-wide http.DefaultTransport is not modified.
+ var upstreamFallbackTransport = sync.OnceValue(func() http.RoundTripper {
+ 	base, ok := http.DefaultTransport.(*http.Transport)
+ 	if !ok || base == nil {
+ 		return http.DefaultTransport
+ 	}
+-	return withUpstreamHTTP2HealthCheck(base.Clone(), upstreamHTTP2SendPingTimeout, upstreamHTTP2PingTimeout)
++	return newUpstreamTransportPool(
++		base,
++		upstreamLargeUploadThreshold,
++		upstreamLargeTransportSlots,
++		upstreamHTTP2SendPingTimeout,
++		upstreamHTTP2PingTimeout,
++	)
+ })
+ 
+ // WithUpstreamFallbackTransport gives client the shared upstream transport when it has no transport
+diff --git a/internal/runtime/executor/helps/upstream_transport_test.go b/internal/runtime/executor/helps/upstream_transport_test.go
+index eb8e990..0b645ef 100644
+--- a/internal/runtime/executor/helps/upstream_transport_test.go
++++ b/internal/runtime/executor/helps/upstream_transport_test.go
+@@ -2,15 +2,19 @@ package helps
+ 
+ import (
+ 	"bufio"
++	"bytes"
+ 	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -47,9 +51,44 @@ func newHealthCheckedTLSStream(t *testing.T, sendPingTimeout, pingTimeout time.D
+ 	return &http.Client{Transport: transport}, server.URL
+ }
+ 
+-func openHealthCheckedStream(t *testing.T, client *http.Client, serverURL string) (*http.Response, *bufio.Reader) {
++func newTestUpstreamPool(t *testing.T, sendPingTimeout, pingTimeout time.Duration, handler http.Handler, wrap func(net.Conn) net.Conn) (*upstreamTransportPool, *http.Client, string) {
+ 	t.Helper()
+-	req, errRequest := http.NewRequestWithContext(t.Context(), http.MethodPost, serverURL, strings.NewReader("{}"))
++	server := httptest.NewUnstartedServer(handler)
++	server.EnableHTTP2 = true
++	server.StartTLS()
++	t.Cleanup(server.Close)
++	base, ok := http.DefaultTransport.(*http.Transport)
++	if !ok {
++		t.Fatalf("http.DefaultTransport is %T", http.DefaultTransport)
++	}
++	template := base.Clone()
++	rootCAs := x509.NewCertPool()
++	rootCAs.AddCert(server.Certificate())
++	template.TLSClientConfig.RootCAs = rootCAs
++	template.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
++		conn, errDial := (&net.Dialer{}).DialContext(ctx, network, address)
++		if errDial != nil {
++			return nil, errDial
++		}
++		if wrap != nil {
++			return wrap(conn), nil
++		}
++		return conn, nil
++	}
++	pool := newUpstreamTransportPool(
++		template,
++		upstreamLargeUploadThreshold,
++		upstreamLargeTransportSlots,
++		sendPingTimeout,
++		pingTimeout,
++	)
++	t.Cleanup(pool.CloseIdleConnections)
++	return pool, &http.Client{Transport: pool}, server.URL
++}
++
++func openHealthCheckedStreamWithBody(t *testing.T, client *http.Client, serverURL string, body []byte) (*http.Response, *bufio.Reader) {
++	t.Helper()
++	req, errRequest := http.NewRequestWithContext(t.Context(), http.MethodPost, serverURL, bytes.NewReader(body))
+ 	if errRequest != nil {
+ 		t.Fatal(errRequest)
+ 	}
+@@ -68,6 +107,11 @@ func openHealthCheckedStream(t *testing.T, client *http.Client, serverURL string
+ 	return resp, reader
+ }
+ 
++func openHealthCheckedStream(t *testing.T, client *http.Client, serverURL string) (*http.Response, *bufio.Reader) {
++	t.Helper()
++	return openHealthCheckedStreamWithBody(t, client, serverURL, []byte("{}"))
++}
++
+ func TestUpstreamTransportStreamFailsWhenThePathGoesDead(t *testing.T) {
+ 	release := make(chan struct{})
+ 	t.Cleanup(func() { close(release) })
+@@ -116,26 +160,351 @@ func TestUpstreamTransportHealthCheckKeepsASilentHealthyStream(t *testing.T) {
+ 	}
+ }
+ 
++func TestUpstreamTransportPoolHealthCheckAppliesToSmallAndLargeSlots(t *testing.T) {
++	cases := []struct {
++		name string
++		body []byte
++	}{
++		{name: "small", body: []byte("{}")},
++		{name: "large", body: bytes.Repeat([]byte("a"), int(upstreamLargeUploadThreshold)+1)},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name+"/dead-path", func(t *testing.T) {
++			release := make(chan struct{})
++			t.Cleanup(func() { close(release) })
++			var path *deadPathConn
++			_, client, serverURL := newTestUpstreamPool(t, 100*time.Millisecond, time.Second, sseUntilReleased(t, release), func(conn net.Conn) net.Conn {
++				path = newDeadPathConn(conn)
++				return path
++			})
++			_, reader := openHealthCheckedStreamWithBody(t, client, serverURL, tc.body)
++			path.stall()
++			done := make(chan error, 1)
++			go func() {
++				_, errRead := reader.ReadString('\n')
++				for errRead == nil {
++					_, errRead = reader.ReadString('\n')
++				}
++				done <- errRead
++			}()
++			select {
++			case errRead := <-done:
++				if errRead == nil || errors.Is(errRead, http.ErrBodyReadAfterClose) {
++					t.Fatalf("read error = %v, want a lost-connection error", errRead)
++				}
++			case <-time.After(10 * time.Second):
++				t.Fatalf("%s slot stream stayed blocked on a dead path", tc.name)
++			}
++		})
++
++		t.Run(tc.name+"/silent-healthy", func(t *testing.T) {
++			const sendPingTimeout = 100 * time.Millisecond
++			release := make(chan struct{})
++			_, client, serverURL := newTestUpstreamPool(t, sendPingTimeout, time.Second, sseUntilReleased(t, release), nil)
++			_, reader := openHealthCheckedStreamWithBody(t, client, serverURL, tc.body)
++			time.AfterFunc(10*sendPingTimeout, func() { close(release) })
++			for {
++				line, errRead := reader.ReadString('\n')
++				if errRead != nil {
++					t.Fatalf("%s slot silent healthy stream failed: %v", tc.name, errRead)
++				}
++				if strings.Contains(line, "response.completed") {
++					return
++				}
++			}
++		})
++	}
++}
++
++func TestUpstreamTransportPoolSeparatesSmallAndLargeAndCapsAtEight(t *testing.T) {
++	var dials atomic.Int32
++	var holdMu sync.Mutex
++	var largeHold chan struct{}
++	var arrived chan struct{}
++
++	resetWave := func(n int) func() {
++		holdMu.Lock()
++		ch := make(chan struct{})
++		largeHold = ch
++		arrived = make(chan struct{}, n)
++		holdMu.Unlock()
++		var once sync.Once
++		release := func() { once.Do(func() { close(ch) }) }
++		t.Cleanup(release)
++		return release
++	}
++
++	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.Copy(io.Discard, r.Body)
++		if r.Header.Get("X-Hold") == "1" {
++			holdMu.Lock()
++			holdCh := largeHold
++			arrivedCh := arrived
++			holdMu.Unlock()
++			arrivedCh <- struct{}{}
++			select {
++			case <-holdCh:
++			case <-r.Context().Done():
++				return
++			}
++		}
++		w.Header().Set("X-Remote-Addr", r.RemoteAddr)
++		w.WriteHeader(http.StatusOK)
++	})
++
++	pool, client, serverURL := newTestUpstreamPool(
++		t,
++		upstreamHTTP2SendPingTimeout,
++		upstreamHTTP2PingTimeout,
++		handler,
++		func(conn net.Conn) net.Conn {
++			dials.Add(1)
++			return conn
++		},
++	)
++
++	doReq := func(body []byte, hold bool) string {
++		req, errReq := http.NewRequestWithContext(t.Context(), http.MethodPost, serverURL, bytes.NewReader(body))
++		if errReq != nil {
++			t.Fatal(errReq)
++		}
++		if hold {
++			req.Header.Set("X-Hold", "1")
++		}
++		resp, errDo := client.Do(req)
++		if errDo != nil {
++			t.Fatal(errDo)
++		}
++		defer func() { _ = resp.Body.Close() }()
++		if resp.ProtoMajor != 2 {
++			t.Fatalf("protocol = %s, want HTTP/2", resp.Proto)
++		}
++		return resp.Header.Get("X-Remote-Addr")
++	}
++
++	smallBody := bytes.Repeat([]byte("s"), int(upstreamLargeUploadThreshold))
++	largeBody := bytes.Repeat([]byte("L"), int(upstreamLargeUploadThreshold)+1)
++
++	// Starts lazy: zero transports allocated before the first request.
++	pool.mu.Lock()
++	if pool.small != nil {
++		pool.mu.Unlock()
++		t.Fatal("small transport should be initialized lazily")
++	}
++	for i := range pool.large {
++		if pool.large[i].transport != nil {
++			pool.mu.Unlock()
++			t.Fatalf("large transport slot %d should be initialized lazily", i)
++		}
++	}
++	pool.mu.Unlock()
++
++	// Sequential small requests reuse 1 single HTTP/2 connection.
++	smallAddr1 := doReq(smallBody, false)
++	smallAddr2 := doReq([]byte("{}"), false)
++	if smallAddr1 == "" || smallAddr1 != smallAddr2 {
++		t.Fatalf("small requests used different connections: %q vs %q", smallAddr1, smallAddr2)
++	}
++	if got := dials.Load(); got != 1 {
++		t.Fatalf("dials after sequential small requests = %d, want 1", got)
++	}
++
++	// Sequential large requests stay on 1 separate large connection (2 dials total, not 8).
++	largeAddr1 := doReq(largeBody, false)
++	largeAddr2 := doReq(largeBody, false)
++	if largeAddr1 == "" || largeAddr1 == smallAddr1 {
++		t.Fatalf("large request shared the small connection %q", smallAddr1)
++	}
++	if largeAddr1 != largeAddr2 {
++		t.Fatalf("sequential large requests opened extra connections: %q vs %q", largeAddr1, largeAddr2)
++	}
++	if got := dials.Load(); got != 2 {
++		t.Fatalf("dials after sequential small + large requests = %d, want 2", got)
++	}
++
++	runLargeWave := func(waveSize int) map[string]int {
++		release := resetWave(waveSize)
++		var (
++			wg         sync.WaitGroup
++			largeAddrs = make([]string, waveSize)
++			errs       = make([]error, waveSize)
++		)
++		for i := 0; i < waveSize; i++ {
++			wg.Add(1)
++			go func(idx int) {
++				defer wg.Done()
++				req, errReq := http.NewRequestWithContext(t.Context(), http.MethodPost, serverURL, bytes.NewReader(largeBody))
++				if errReq != nil {
++					errs[idx] = errReq
++					return
++				}
++				req.Header.Set("X-Hold", "1")
++				resp, errDo := client.Do(req)
++				if errDo != nil {
++					errs[idx] = errDo
++					return
++				}
++				defer func() { _ = resp.Body.Close() }()
++				if resp.ProtoMajor != 2 {
++					errs[idx] = fmt.Errorf("protocol = %s, want HTTP/2", resp.Proto)
++					return
++				}
++				largeAddrs[idx] = resp.Header.Get("X-Remote-Addr")
++			}(i)
++		}
++
++		holdMu.Lock()
++		arrivedCh := arrived
++		holdMu.Unlock()
++		for i := 0; i < waveSize; i++ {
++			select {
++			case <-arrivedCh:
++			case <-time.After(10 * time.Second):
++				t.Fatalf("timed out waiting for concurrent large request %d/%d", i+1, waveSize)
++			}
++		}
++
++		// Small requests sent while all large slots are busy still hit smallAddr1 immediately.
++		for i := 0; i < 3; i++ {
++			if addr := doReq([]byte(`{"continue":true}`), false); addr != smallAddr1 {
++				t.Fatalf("small request %d during large wave landed on %q, want small connection %q", i, addr, smallAddr1)
++			}
++		}
++
++		release()
++		wg.Wait()
++
++		uniqueLarge := make(map[string]int)
++		for i, errReq := range errs {
++			if errReq != nil {
++				t.Fatalf("concurrent large request %d failed: %v", i, errReq)
++			}
++			addr := largeAddrs[i]
++			if addr == "" || addr == smallAddr1 {
++				t.Fatalf("large request %d used small or empty connection %q", i, addr)
++			}
++			uniqueLarge[addr]++
++		}
++		return uniqueLarge
++	}
++
++	// Wave 1: 7 concurrent large uploads initialize all 7 large slots (8 connections total).
++	unique7 := runLargeWave(upstreamLargeTransportSlots)
++	if len(unique7) != upstreamLargeTransportSlots {
++		t.Fatalf("7-wide wave used %d distinct connections (%v), want %d", len(unique7), unique7, upstreamLargeTransportSlots)
++	}
++	if got := dials.Load(); got != int32(pool.maxTransports()) || got != 8 {
++		t.Fatalf("total dialed connections after 7-wide wave = %d, want 8 (1 small + 7 large)", got)
++	}
++
++	// Wave 2: 14 concurrent large uploads reuse the exact same 7 large HTTP/2 connections
++	// (2 uploads per slot, zero additional dials, small requests still isolated on smallAddr1).
++	unique14 := runLargeWave(2 * upstreamLargeTransportSlots)
++	if len(unique14) != upstreamLargeTransportSlots {
++		t.Fatalf("14-wide wave used %d distinct connections (%v), want %d", len(unique14), unique14, upstreamLargeTransportSlots)
++	}
++	for addr, count := range unique14 {
++		if count != 2 {
++			t.Fatalf("14-wide wave connection %q handled %d requests, want 2 (balanced across 7 slots)", addr, count)
++		}
++	}
++	if got := dials.Load(); got != 8 {
++		t.Fatalf("total dialed connections after 14-wide wave = %d, want 8", got)
++	}
++
++	// After completion, every large slot inFlight counter returns to 0 and carries the
++	// 30 s / 15 s HTTP/2 PING health check.
++	pool.mu.Lock()
++	for i, slot := range pool.large {
++		if slot.inFlight != 0 {
++			pool.mu.Unlock()
++			t.Fatalf("large slot %d inFlight = %d after completion, want 0", i, slot.inFlight)
++		}
++		if slot.transport == nil || slot.transport.HTTP2 == nil ||
++			slot.transport.HTTP2.SendPingTimeout != upstreamHTTP2SendPingTimeout ||
++			slot.transport.HTTP2.PingTimeout != upstreamHTTP2PingTimeout {
++			pool.mu.Unlock()
++			t.Fatalf("large slot %d missing 30s/15s HTTP/2 health check: %+v", i, slot.transport)
++		}
++	}
++	pool.mu.Unlock()
++
++	// CloseIdleConnections closes cached connections across the pool so subsequent requests redial.
++	pool.CloseIdleConnections()
++	smallAfterClose := doReq([]byte("{}"), false)
++	if smallAfterClose == smallAddr1 {
++		t.Fatalf("small request reused %q after CloseIdleConnections", smallAfterClose)
++	}
++	if got := dials.Load(); got <= 8 {
++		t.Fatalf("dials after CloseIdleConnections + small request = %d, want > 8", got)
++	}
++}
++
++func TestIsLargeUpstreamRequestClassification(t *testing.T) {
++	threshold := upstreamLargeUploadThreshold
++
++	reqNilBody, _ := http.NewRequest(http.MethodGet, "https://example.invalid/", nil)
++	if isLargeUpstreamRequest(reqNilBody, threshold) {
++		t.Fatal("GET with nil body classified as large")
++	}
++
++	reqNoBody, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", http.NoBody)
++	if isLargeUpstreamRequest(reqNoBody, threshold) {
++		t.Fatal("POST with http.NoBody classified as large")
++	}
++
++	reqAtThreshold, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", bytes.NewReader(make([]byte, threshold)))
++	if isLargeUpstreamRequest(reqAtThreshold, threshold) {
++		t.Fatalf("request at exact threshold (%d bytes) classified as large", threshold)
++	}
++
++	reqOverThreshold, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", bytes.NewReader(make([]byte, threshold+1)))
++	if !isLargeUpstreamRequest(reqOverThreshold, threshold) {
++		t.Fatalf("request over threshold (%d bytes) classified as small", threshold+1)
++	}
++
++	reqUnknownNegative, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", io.NopCloser(strings.NewReader("stream")))
++	reqUnknownNegative.ContentLength = -1
++	if !isLargeUpstreamRequest(reqUnknownNegative, threshold) {
++		t.Fatal("unknown-length (-1) request classified as small")
++	}
++
++	reqUnknownZero, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", io.NopCloser(strings.NewReader("stream")))
++	reqUnknownZero.ContentLength = 0
++	if !isLargeUpstreamRequest(reqUnknownZero, threshold) {
++		t.Fatal("unknown-length (0 with non-NoBody Body) request classified as small")
++	}
++
++	if isLargeUpstreamRequest(nil, threshold) {
++		t.Fatal("nil request classified as large")
++	}
++}
++
+ func TestUpstreamClientsUseTheHealthCheckedStandardTransport(t *testing.T) {
+-	shared, ok := upstreamFallbackTransport().(*http.Transport)
++	shared, ok := upstreamFallbackTransport().(*upstreamTransportPool)
+ 	if !ok {
+-		t.Fatalf("upstream fallback transport is %T, want a dedicated *http.Transport", upstreamFallbackTransport())
++		t.Fatalf("upstream fallback transport is %T, want *upstreamTransportPool", upstreamFallbackTransport())
+ 	}
+-	if shared == http.DefaultTransport {
+-		t.Fatal("upstream fallback transport is http.DefaultTransport itself")
++	if shared.maxTransports() != 8 {
++		t.Fatalf("upstream fallback pool maxTransports = %d, want 8", shared.maxTransports())
+ 	}
+ 	if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport.HTTP2 != nil {
+ 		t.Fatalf("http.DefaultTransport was modified: HTTP2 = %+v", *defaultTransport.HTTP2)
+ 	}
+-	// 30 s without a frame, then 15 s for the PING ACK: a dead path fails at about 45 s.
+-	if shared.HTTP2 == nil || shared.HTTP2.SendPingTimeout != 30*time.Second || shared.HTTP2.PingTimeout != 15*time.Second {
+-		t.Fatalf("shared transport HTTP/2 health check = %+v, want 30s/15s", shared.HTTP2)
++	// Verify every slot transport built by the shared pool carries the 30 s / 15 s HTTP/2 health
++	// check without mutating http.DefaultTransport.
++	slotTransport := shared.newSlotTransport()
++	if slotTransport == http.DefaultTransport {
++		t.Fatal("slot transport is http.DefaultTransport itself")
++	}
++	if slotTransport.HTTP2 == nil || slotTransport.HTTP2.SendPingTimeout != 30*time.Second || slotTransport.HTTP2.PingTimeout != 15*time.Second {
++		t.Fatalf("slot transport HTTP/2 health check = %+v, want 30s/15s", slotTransport.HTTP2)
+ 	}
+ 
+ 	direct := &config.Config{}
+ 	fallback, okFallback := NewUtlsHTTPClient(context.Background(), direct, nil, 0).Transport.(*fallbackRoundTripper)
+ 	if !okFallback || fallback.fallbackRoundTripper() != http.RoundTripper(shared) {
+-		t.Fatalf("NewUtlsHTTPClient fallback = %#v, want the shared upstream transport", fallback)
++		t.Fatalf("NewUtlsHTTPClient fallback = %#v, want the shared upstream transport pool", fallback)
+ 	}
+ 	// NewProxyAwareHTTPClient keeps its nil-transport contract; the OpenAI-compatible executor adds the
+ 	// shared transport on top of it.
+@@ -143,10 +512,10 @@ func TestUpstreamClientsUseTheHealthCheckedStandardTransport(t *testing.T) {
+ 		t.Fatalf("NewProxyAwareHTTPClient transport = %T, want nil as before", got)
+ 	}
+ 	if got := WithUpstreamFallbackTransport(NewProxyAwareHTTPClient(context.Background(), direct, nil, 0)).Transport; got != http.RoundTripper(shared) {
+-		t.Fatalf("WithUpstreamFallbackTransport transport = %T, want the shared upstream transport", got)
++		t.Fatalf("WithUpstreamFallbackTransport transport = %T, want the shared upstream transport pool", got)
+ 	}
+ 	if got := NewUpstreamHTTPClient(context.Background(), direct, nil, 0).Transport; got != http.RoundTripper(shared) {
+-		t.Fatalf("NewUpstreamHTTPClient transport = %T, want the shared upstream transport", got)
++		t.Fatalf("NewUpstreamHTTPClient transport = %T, want the shared upstream transport pool", got)
+ 	}
+ 	// A request-scoped decorator wraps the health-checked transport, not http.DefaultTransport.
+ 	var decorated http.RoundTripper
+@@ -155,7 +524,7 @@ func TestUpstreamClientsUseTheHealthCheckedStandardTransport(t *testing.T) {
+ 		return roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unused") })
+ 	})
+ 	if client := NewUpstreamHTTPClient(decoratorCtx, direct, nil, 0); decorated != http.RoundTripper(shared) || client.Transport == http.RoundTripper(shared) {
+-		t.Fatalf("decorator wrapped %T, want the shared upstream transport", decorated)
++		t.Fatalf("decorator wrapped %T, want the shared upstream transport pool", decorated)
+ 	}
+ 
+ 	proxied := &config.Config{}
