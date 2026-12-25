@@ -204,7 +204,7 @@ describe('ordinary mail in 通讯录', () => {
     open('/contacts');
     fireEvent.click(await screen.findByRole('button', { name: /加好友|加为好友|添加/ }));
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'li@acme.example' } });
-    expect(await screen.findByText(/^这是一个普通邮箱。/, undefined, { timeout: 3000 })).toBeTruthy();
+    expect(await screen.findByText(/^这是外面的邮箱。/, undefined, { timeout: 3000 })).toBeTruthy();
     expect(screen.getByLabelText('说一句话（可以不写）').closest('.hidden')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('你怎么称呼它'), { target: { value: '李工' } });
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '加进通讯录' }));
