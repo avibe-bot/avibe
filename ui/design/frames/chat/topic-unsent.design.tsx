@@ -32,7 +32,7 @@ const topic = chatFixtures({
   extra: { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true },
 });
 
-const PHONE = { width: 390, height: 844, status: 'proposed' as const, route: chatRoute(TOPIC_ID), render: chatPhone };
+const PHONE = { width: 390, height: 844, status: 'shipped' as const, route: chatRoute(TOPIC_ID), render: chatPhone };
 
 const designFrames = frames([
   { ...PHONE, name: 'phone', title: '手机 · 和伙伴的话题：没有发出', fixtures: topic },
