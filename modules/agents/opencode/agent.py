@@ -17,7 +17,9 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, AsyncIterator, Dict, Optional
+from weakref import WeakSet
 
 import aiohttp
 
@@ -50,7 +52,7 @@ from core.resource_governance import (
     governor_from_controller,
     pids_failure_labels,
 )
-from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
+from core.run_settlement import SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from core.runtime_activation import RuntimeActivationIdentity
 from core.runtime_ownership import (
     RuntimeResourceTarget,
@@ -1677,6 +1679,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # request already wait for it, so no successor shares its record.
             await asyncio.wait(cancelled, timeout=2.0)
 
+    @cached_property
+    def _stopped_request_tasks(self) -> WeakSet[asyncio.Task]:
+        # The reaction consumes the session intent. The stream release needs
+        # the exact task, even after Stop returns, without retaining old polls.
+        return WeakSet()
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
@@ -1736,7 +1744,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
                 if callable(_mark):
-                    _mark(request.context)
+                    # The first release wins, even if Stop's silent result is still pending.
+                    if task.cancelled() and task in self._stopped_request_tasks:
+                        _mark(request.context, settled_by=SETTLED_BY_STOPPED)
+                    else:
+                        _mark(request.context)
 
     async def _process_message(self, request: AgentRequest) -> None:
         turn = _TurnGeneration()
@@ -2951,6 +2963,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             claimed = False
 
         if claimed:
+            self._stopped_request_tasks.add(task)
             # Refresh req_info in case legacy pre-1.18.15 message-order repair
             # rebound the turn to a repaired session ID before abort settled.
             live_req_info = self._session_manager.get_request_session(request.base_session_id)
