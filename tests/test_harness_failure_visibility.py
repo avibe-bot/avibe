@@ -13790,9 +13790,7 @@ def test_notice_names_the_conversation_without_linking_the_turn_starter(
     assert "C0123" in body, f"named by the captured channel id: {body}"
     assert "1710000000.000100" in body, f"and by the captured thread: {body}"
 
-    # A legacy caller's message is not proof of who requested the work.
-    assert _SLACK_ORIGIN_PERMALINK not in body and "U0AUTHOR" not in body
-    assert i18n_t("harness.notice.originLink", language).split("{")[0].strip() not in body
+    assert _SLACK_ORIGIN_PERMALINK not in body and "http" not in body and "U0AUTHOR" not in body
 
     # --- and nothing leaked -------------------------------------------------
     assert "harness.notice." not in body, f"no dotted key path: {body}"
@@ -13881,13 +13879,13 @@ def test_a_definition_with_no_captured_origin_gets_no_origin_line(tmp_path: Path
         (
             {
                 "platform": "telegram",
-                "user_id": "42",
+                "user_id": "987654321",
                 "channel_id": "-1001234567890",
                 "session_key": "telegram::channel::-1001234567890::thread::7",
                 "message_id": "99",
             },
-            True,
-            "a Telegram supergroup does have a t.me/c link",
+            False,
+            "a Telegram thread identifies a conversation, not the requesting person or message",
         ),
     ],
 )
@@ -13919,6 +13917,8 @@ def test_an_origin_that_cannot_be_linked_is_still_named(
         f"the origin is named regardless of linkability ({why}): {body}"
     )
     assert i18n_t(f"harness.notice.platform.{caller['platform']}", "en") in body
+    if caller["platform"] == "telegram":
+        assert caller["channel_id"] in body and caller["user_id"] not in body
     link_line = i18n_t("harness.notice.originLink", "en").split("{")[0].strip()
     assert (link_line in body) is expects_link, f"{why}: {body}"
     if not expects_link:

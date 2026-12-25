@@ -169,7 +169,11 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
     executing ``vibe task add``, so the ONLY channel between the conversation that asked
     for it and the ``created_by.caller`` row that records it is the subprocess env. The
     capture dropped every IM id on the floor: ``CallerContext`` carried session/run/
-    source/backend ids and nothing about the conversation. Only that conversation belongs on a definition.
+    source/backend ids and nothing about where the request came from. Two consequences,
+    both closed here — the failure ladder's rungs (3) and (4) read
+    ``caller["session_key"]`` / ``caller["platform"]`` / ``caller["user_id"]``, fields
+    nothing had ever written, so the owner-DM rung was dead code; and the notice body
+    had no origin to name.
 
     RED at 3578f2b6 (round 11) as an overlay spelling the env vars as string literals
     rather than importing the new constants — an ``ImportError`` is not a red. There the
