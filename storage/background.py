@@ -2134,8 +2134,9 @@ _UNSETTLED_ORDER = (literal_column("+agent_runs.created_at"), literal_column("+a
 class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureNoticeMixin):
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
-        track_changes: bool = True, present_harness_agents: bool = False,
+        track_changes: bool = True, present_harness_agents: bool = False, job_reader=None,
     ):
+        self._job_reader = job_reader
         self._idle_scheduled: dict[str, tuple[str | None, datetime]] = {}
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
@@ -7557,6 +7558,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # exit — and the row must not claim a waiter is dead on the
                 # strength of never having looked.
                 row["process_alive"] = None if runtime is None else bool(runtime.get("running"))
+        if definition_type == 'watch':
+            from storage.job_watch_privacy import owner_command
+
+            owner_command(conn, rows, self._job_reader)
         if self._present_harness_agents:
             _present_harness_agents(conn, rows, definition_type=definition_type)
         if not self._include_private_metadata:

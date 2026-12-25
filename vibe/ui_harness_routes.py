@@ -68,7 +68,10 @@ def _harness_store(*, read_only: bool = False):
         except Exception:
             use_read_only = False
 
+    from vibe.ui_request_context import has_request_context
+
     store = SQLiteBackgroundTaskStore(
+        job_reader=getattr(ui_server.g, 'authorization_context', None) if has_request_context() else None,
         include_private_metadata=False,
         read_only=use_read_only,
         track_changes=False,

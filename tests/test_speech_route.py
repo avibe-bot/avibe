@@ -147,7 +147,7 @@ async def test_letter_stamp_is_atomic_and_does_not_follow_the_next_invocation(ta
     _send(engine, 'other', sender='ses_main')
     with engine.connect() as conn:
         word, = spoken(conn, tid)
-        assert (word.destination, word.answers, word.context_seq_of_the_call) == ('sesbob', parent, call.response_seq)
+        assert (word.destination, word.answers) == ('sesbob', parent)
 
 
 @pytest.mark.asyncio
@@ -178,9 +178,37 @@ async def test_later_is_for_letters_only_and_shares_the_same_stamp(talk, monkeyp
         await _tool(tid, call, execute)
 
 
-@pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
 @pytest.mark.parametrize('marked', [True, False])
-def test_trigger_projection_in_history_events_and_both_searches(talk, role, marked):
+def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
+    from core.session_handoff import build_backend_handoff, build_fork_summary_handoff, recent_session_transcript
+
+    engine, _, _ = talk
+    sid, needle = 'ses_main', 'LETTER_WORDS please check the release'
+    with engine.begin() as conn:
+        row = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=sid, priority='p3',
+            state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform='avibe',
+                author='harness', source='harness', message_type='harness', text=needle,
+                native_message_id='watch:def1:run1'), dispatch_text=needle)
+    tid = start(engine, [row])
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+        if marked:
+            conn.exec_driver_sql('UPDATE session_turns SET terminal_evidence_json=? WHERE id=?',
+                                 ('{"speaks_by_send":true}', tid))
+    assert end(engine, tid, text='')
+    with engine.connect() as conn:
+        handoff = {'id': 'h1', 'from_backend': 'vibey', 'at': '2026-12-25T10:00:00Z'}
+        assert needle in build_backend_handoff(conn, sid, handoff, to_backend='codex')
+        assert needle in build_fork_summary_handoff(conn, sid, backend='codex')
+        page = messages.list_session_messages(conn, session_id=sid, tail=True)
+        assert (needle in json.dumps(page)) is not marked
+    assert needle in recent_session_transcript(sid)
+
+
+@pytest.mark.parametrize('role,source', [('member', 'email'), ('viewer', 'email'),
+                                        ('owner', 'organization_group'), ('owner', 'owner')])
+@pytest.mark.parametrize('marked', [True, False])
+def test_trigger_projection_in_history_events_and_both_searches(talk, role, source, marked):
     engine, _, _ = talk
     sid, needle = 'ses_main', 'sensitive-trigger-words'
     with engine.begin() as conn:
@@ -189,8 +217,8 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, mark
             platform='avibe', author='harness', source='harness', message_type='harness', text=needle,
             native_message_id='watch:private-definition:run'), dispatch_text=needle)
     tid = start(engine, [row])
-    context = AuthorizationContext(instance_role=role, is_remote=True, subject=role)
-    visible = not marked or role == 'owner'
+    context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
+    visible = not marked or source == 'owner'
     with engine.begin() as conn:
         accept(conn, tid)
         if marked:

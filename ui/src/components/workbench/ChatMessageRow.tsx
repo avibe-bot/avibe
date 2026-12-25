@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
@@ -386,7 +386,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness' && row.kind !== 'goesOn') {
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
     return (
       <div
         data-message-id={message.id}
@@ -454,7 +454,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
-  const { instanceKind } = useInstanceAuthorization();
+  const { instanceKind, capabilities } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const fallbackVisitRevisions = useMemo(() => createVisitRevisionTracker(), []);
   const revisionTracker = visitRevisions ?? fallbackVisitRevisions;
@@ -745,19 +745,6 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
-  // ----- The Session goes on by itself after a failed run: the same quiet line -----
-  if (row.kind === 'goesOn') {
-    const goesOnTime = formatLocalClockTime(message.created_at);
-    return (
-      <div data-message-id={message.id} data-goes-on="" className={rowClass('my-1 justify-center')}>
-        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
-          <span className="break-words">{t('chat.source.turnCarry.goesOn')}</span>
-          {goesOnTime && <time dateTime={message.created_at} className="shrink-0 tabular-nums">{goesOnTime}</time>}
-        </span>
-      </div>
-    );
-  }
-
   // ----- Partner profile change: quiet centered line with server-supplied text -----
   if (isBotProfileChangedNotice(message)) {
     const body = (message.text || resultPresentation.body).trim();
@@ -806,9 +793,21 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
-    const notifyBody = findQuery
-      ? resultPresentation.body
-      : (formatQuotaNoticeBody(message, t, i18n?.language ?? '') ?? resultPresentation.body);
+    // Work that took a message from the owner's own topic: running it again says that message again.
+    const retryFailure = message.metadata?.retry_owner_only === true && !capabilities.is_instance_owner
+      ? undefined
+      : onFailureRetry;
+    const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
+    const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
+    // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
+    // itself, a restart says in its own words what became of the work, a notice from another Session or
+    // a task in the background is not about this work, and one that names no Turn is about a message
+    // in a topic that never started.
+    const brokeOff = isBackendFailureNotice(message)
+      && typeof message.metadata?.turn_id === 'string'
+      && message.metadata?.replayed !== true
+      && message.metadata?.detached !== true
+      && !failureSource && !continuationPending && quotaBody === null;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -816,7 +815,7 @@ const MessageRowInner = memo(function MessageRowInner({
             <Bell className="mt-px size-3 shrink-0" />
             <span className="flex min-w-0 flex-col">
               <span className="min-w-0 break-words">
-                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : 'chat.notifyLabel')}</span>
+                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : brokeOff ? 'chat.brokeOffLabel' : 'chat.notifyLabel')}</span>
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
@@ -860,7 +859,7 @@ const MessageRowInner = memo(function MessageRowInner({
               message={message}
               readOnly={readOnly}
               disabled={retryDisabled}
-              onRetry={continuationPending ? undefined : onFailureRetry}
+              onRetry={continuationPending ? undefined : retryFailure}
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
                 while that continuation is pending the notice offers to cancel it instead. */}
@@ -871,12 +870,12 @@ const MessageRowInner = memo(function MessageRowInner({
                 onSettled={onQuotaContinuationSettled}
               />
             )}
-            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
+            {retryFailure && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}
                 readOnly={readOnly}
                 disabled={retryDisabled}
-                onRetry={onFailureRetry}
+                onRetry={retryFailure}
               />
             )}
             {onResetConversation && (

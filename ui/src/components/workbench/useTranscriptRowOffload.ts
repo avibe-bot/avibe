@@ -47,7 +47,7 @@ export function isMessageRowOffloadEligible(
 ): boolean {
   if (options.hasVaultRequests) return false;
   const row = chatRowKind(message);
-  if (row.kind === 'annotation' || row.kind === 'notify' || row.kind === 'harness' || row.kind === 'goesOn') {
+  if (row.kind === 'annotation' || row.kind === 'notify' || row.kind === 'harness') {
     return false;
   }
   // What stands under it has buttons that come and go.

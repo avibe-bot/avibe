@@ -272,6 +272,7 @@ class AnthropicAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -1341,6 +1342,7 @@ class AnthropicAdapter(ProviderAdapter):
                     media_loader=self._media_loader,
                     cancel=cancel,
                     endpoint=sending.endpoint,
+                    speaks_by_send=sending.speaks_by_send,
                 )
                 if isinstance(prepared, ProviderError):
                     # A paused response keeps what it streamed, as a failed continuation request does.

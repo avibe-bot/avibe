@@ -389,6 +389,119 @@ async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, part
     assert sid not in management_http('member')('GET', '/api/inbox').text
 
 
+@pytest.mark.asyncio
+async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, partner, management_http, tmp_path, published):
+    from core.backend_failure_retry import admission_denial
+    from storage import turn_speech
+
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    other = create(owner)
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    send(owner, sid, 'PrivateQuestion')
+    [delivery] = wakes
+    assert status(owner, sid) == 'idle'
+    tid = start(engine, wakes)
+    assert status(owner, other) == 'running'
+    h = _Harness(engine, tmp_path, 'avibe', [[ProviderError('invalid_request', 'private diagnostic', False)]],
+                 session_id=bot.session_id)
+    h.controller.vibe_agent_store = bots.store
+    context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
+    context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    from core.backend_failure import backend_failure_notification_output
+
+    context.platform_specific['speaks_by_send'] = True
+    await h.controller.emit_agent_message(context, 'notify', 'unaccepted start diagnostic',
+        output=backend_failure_notification_output(context, 'vibey', failure_id='preaccept'))
+    assert not h.rows('notify')
+    context.platform_specific.pop('speaks_by_send')
+    body = delivery['dispatch_text']
+    request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
+                           base_session_id=bot.session_id, composite_session_id=bot.session_id,
+                           session_key='avibe::' + bot.session_id, vibe_agent_model='test-model')
+    await h.agent.handle_message(_as_agent(request, bot.agent))
+    assert end(engine, tid, 'failed', 'private diagnostic')
+    assert history(engine, sid) == [('user', 'PrivateQuestion')]
+    assert status(owner, sid) == status(owner, other) == 'idle'
+    url = f'/api/sessions/{bot.session_id}/messages'
+    member = management_http('member')
+    rows = member('GET', url).get_json()['messages']
+    [notice] = [row for row in rows if row['type'] == 'notify']
+    assert notice['metadata']['retry_owner_only'] is True
+    assert 'PrivateQuestion' not in repr(rows) and 'private diagnostic' not in repr(rows)
+    press = {'retry_for': notice['id']}
+    assert member('POST', url, payload=press).status_code == 409
+    assert len(wakes) == 1
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, False)
+    assert owner('POST', url, payload=press).status_code == 409
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    assert owner('POST', url, payload=press).status_code in (200, 202)
+    assert member('POST', url, payload=press).status_code == 409
+    retry = wakes[-1]
+    with engine.begin() as conn:
+        assert store.failure_retry_binding(retry)['retry_owner_only'] is True
+        assert admission_denial(conn, retry) is None
+        turn_speech.set_enabled(conn, bot.session_id, False)
+        assert admission_denial(conn, retry) == 'retry_not_available'
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    again = start(engine, [retry], tid='private_retry')
+    with engine.begin() as conn:
+        claimed = store.get_delivery(conn, retry['id'])
+        assert not store.failure_retry_binding(claimed, unclaimed_only=True)
+        turn_speech.set_enabled(conn, bot.session_id, False)
+        assert admission_denial(conn, claimed) == 'retry_not_available'
+        assert accept(conn, again)
+        assert turn_speech.private_retry(conn, again)
+
+
+def accept_with_topic_steer(engine, starter, topic):
+    # Different Message identities cannot share a batch; the second input steers the active Turn.
+    tid = start(engine, [starter])
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+        assert store.open_steer_attempt(conn, topic['id'], expected_version=topic['version'], turn_id=tid,
+                                        attempt_id='topic_steer', expected_native_turn_id='native')
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=topic['id'],
+            expected_attempt_id='topic_steer', turn_id=tid, evidence={'kind': 'accepted'})
+        assert len([row for row in store.deliveries_for_turn(conn, tid) if row['state'] == 'accepted']) == 2
+    return tid
+
+
+def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
+    from core.backend_failure_retry import admission_denial
+    from storage import messages_service, turn_speech
+
+    engine, owner, wakes = talk
+    main = 'ses_main'
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, True)
+        letter = store.insert_delivery(conn, delivery_id='letter', session_id=main, priority='p3', state='queued',
+            dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
+                author='harness', source='harness', message_type='harness', text='letter'))
+    send(owner, create(owner, 'main'))
+    tid = accept_with_topic_steer(engine, letter, wakes[0])
+    with run_update_event_transaction(engine) as conn:
+        store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
+            evidence={'output_provenance': {'unprocessed_model_route_failure': True, 'outage_route': ['vibey', 'old']}})
+        notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', author='agent',
+            source='agent', message_type='notify', text='Failed',
+            metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': tid, 'failure_id': 'turn:' + tid})
+    assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, False)
+        carried = store.get_delivery(conn, 'letter~carry')
+        binding = store.failure_retry_binding(carried)
+        assert binding['carry_wake'] and binding['retry_owner_only']
+        assert admission_denial(conn, carried) is None
+    again = start(engine, [carried], tid='letter_after_switch')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+
+
 @pytest.mark.parametrize('outcome,text,kind', [('completed', 'visible', 'result'), ('completed', '', 'error'),
                                                ('failed', 'private failure', 'error')])
 def test_restart_terminal_covers_each_unanswered_room_once(talk, outcome, text, kind):
@@ -1097,34 +1210,60 @@ async def _start_topic(gate, engine, sid, delivery):
 
 
 @pytest.mark.asyncio
-async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http):
-    from storage import quota_continuations as quota
+@pytest.mark.parametrize('marked,later', [(False, None), (True, None), (True, 'work'), (True, 'stop')])
+async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http, marked, later):
+    from storage import quota_continuations as quota, turn_speech
     from tests.test_quota_episode import _manager, _fail, _accept
 
     engine, owner, wakes = talk
     main = "ses_main"
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == main).values(agent_backend="vibey", model="fixture-model"))
+        turn_speech.set_enabled(conn, main, marked)
     gate = _manager(engine)
     sid = create(owner, "main")
     send(owner, sid, "PrivateQuestion")
     context, tid = await _start_topic(gate, engine, main, wakes[0])
+    context.platform_specific['speaks_by_send'] = marked
     await _fail(gate, context, 0)
     with engine.connect() as conn:
         wait = quota.pending(conn, main)
+        assert bool(wait) is marked
     if not wait:
         got = management_http("member")("GET", "/api/sessions/ses_main/messages")
         assert got.status_code == 200 and not got.get_json()["messages"]
         assert status(owner, sid) == "idle" and history(engine, sid)[1][0] == "error"
         return
+    if later:
+        send(owner, create(owner, 'main'), 'OtherTopic', 'two')
+        _, other = await _start_topic(gate, engine, main, wakes[-1])
+        if later == 'stop':
+            gate._terminalize_durable_turn(other, 'canceled', settled_by='stopped', evidence_kind='runtime_gone',
+                                           evidence={'origin': 'person_stop'})
+            with run_update_event_transaction(engine) as conn:
+                assert quota.current_ending(conn, wait) is None
+                assert quota.render(conn, wait, 'en') is None
+                assert quota.pending(conn, main) is None
+            return
+        gate._terminalize_durable_turn(other, 'completed', settled_by='result', evidence_kind='terminal_result')
     from storage.agent_transcript import SQLiteTranscriptStore
     context, trial = await _accept(gate, main)
-    await SQLiteTranscriptStore(engine).append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
+    with engine.connect() as conn:
+        assert turn_speech.private_retry(conn, trial)
+        turn = store.get_turn(conn, trial)
+        note = turn['dispatch_text']
+        assert note.startswith('Your earlier Turn was cut at ' if later else 'Your last Turn was cut at ')
+        assert 'If that work is done by now, send nothing.' in note
+    transcript = SQLiteTranscriptStore(engine)
+    await transcript.consume_input(main, turn['initial_delivery_id'], user(note))
+    await transcript.append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
     gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
                                    evidence={"result_text": "PrivateAnswer to your question"})
     got = management_http("member")("GET", "/api/sessions/ses_main/messages")
-    assert got.status_code == 200 and "PrivateAnswer" not in got.text
-    assert wait is None
+    assert got.status_code == 200 and 'PrivateAnswer' not in got.text and 'PrivateQuestion' not in got.text
+    assert history(engine, sid) == [('user', 'PrivateQuestion')]
+    with engine.connect() as conn:
+        assert quota.pending(conn, main) is None
 
 
 @pytest.mark.asyncio
