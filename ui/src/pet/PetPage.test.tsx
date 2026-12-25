@@ -155,7 +155,7 @@ let canUseAgents = false;
 let reviseLatest = false;
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
-    capabilities: { can_chat: canChat, can_use_agents: canUseAgents },
+    capabilities: { can_chat: canChat, can_use_agents: canUseAgents, is_instance_owner: canUseAgents },
     reviseLatest,
   }),
 }));

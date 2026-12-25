@@ -2744,7 +2744,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         <Send className="size-4" />
         {sendsLater && (
           <Clock
-            className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-surface-2"
+            className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-primary"
             strokeWidth={2.5}
           />
         )}

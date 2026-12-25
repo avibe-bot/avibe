@@ -3754,6 +3754,7 @@ export const ChatPage: React.FC = () => {
   // 「急停」 ends the running Turn of the Session behind this chat, whatever room it works for: from a
   // topic that is the partner's own Session.
   const topicPartnerSessionId = topicPartner ? botForHandle(topicPartner)?.session_id ?? null : null;
+  const refreshPartners = botsState.refresh;
   const stopMessage = useCallback(async () => {
     const target = partnerTopic ? topicPartnerSessionId : sessionId;
     if (!sessionId || !target) return;
@@ -3762,6 +3763,10 @@ export const ChatPage: React.FC = () => {
       // Drop a stale response after a chat switch — it must not clear B's
       // working or stamp A's error on B (Codex P2).
       if (sessionId !== sessionIdRef.current) return;
+      // Nothing was running: the partner's own status, which offered the press, was out of date.
+      if (partnerTopic && (res?.status === 'stale_released' || res?.code === 'not_in_flight')) {
+        void refreshPartners?.({ refreshStatuses: true });
+      }
       // On success the backend is interrupted and the authoritative ``turn.end``
       // clears the working state, so we don't clear it here.
       if (res && res.status === 'stale_released') {
@@ -3786,7 +3791,7 @@ export const ChatPage: React.FC = () => {
       // The cancel request itself threw (network) — surface it; keep Stop.
       if (sessionId === sessionIdRef.current) setError(errorMessage(err) ?? String(err));
     }
-  }, [api, sessionId, partnerTopic, topicPartnerSessionId, t, syncTurnState]);
+  }, [api, sessionId, partnerTopic, topicPartnerSessionId, refreshPartners, t, syncTurnState]);
 
   const removeQueued = useCallback(
     async (messageId: string) => {
@@ -4833,7 +4838,8 @@ export const ChatPage: React.FC = () => {
   // Whether the partner of a topic is at work: a fact about the partner, in whatever room it works,
   // never about a message in this one. Read for a topic alone: whoever reads it redraws with every
   // partner that starts or ends.
-  const partnerAtWork = partnerTopic && topicPartnerSessionId !== null
+  // Not said on a saved copy, which knows nothing of now, nor in an archived topic, where nobody works.
+  const partnerAtWork = partnerTopic && topicPartnerSessionId !== null && !readOnly && offlineSessionId !== sessionId
     && botsState.statusBySession?.[topicPartnerSessionId] === 'running';
   const atWork = partnerTopic ? partnerAtWork : working;
   // A partner is stopped by who manages it.
@@ -4941,7 +4947,7 @@ export const ChatPage: React.FC = () => {
     sessionId: session.id,
     agentName: observationAgentName,
     sessionTitle: botConversation ? null : session.title || t('chat.untitled'),
-    running: runtimeState.foreground === 'running',
+    running: partnerTopic ? partnerAtWork : runtimeState.foreground === 'running',
   } : { sessionId: null });
   if (!sessionId) return <ChatMissing onBack={goBack} />;
   // Nothing is known of this chat yet, not even its row (opened by a link, or

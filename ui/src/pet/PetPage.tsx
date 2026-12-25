@@ -73,6 +73,11 @@ const EMPTY_INBOX: InboxSession[] = [];
 const REFUSED_SEND_STATUSES = new Set([400, 403, 404, 409, 422]);
 const sendRefused = (error: unknown) => error instanceof ApiError && REFUSED_SEND_STATUSES.has(error.status);
 
+// Stopped, or over already when the press arrived.
+const stopSettled = (result: { ok: boolean; code?: string }) => (
+  result.ok || result.code === 'not_in_flight' || result.code === 'successor_running'
+);
+
 type StopPhase = 'stopping' | 'stopped' | 'exited' | 'failed';
 type PetCard = {
   id: string;
@@ -691,7 +696,7 @@ const PetSurface: React.FC = () => {
     updatePresentation(card.id, { phase: 'stopping', retained: card });
     void api.cancelSession(card.sessionId).then((result) => {
       if (!isCurrentCard(card)) return;
-      if (!result.ok) throw new Error('stop failed');
+      if (!stopSettled(result)) throw new Error('stop failed');
       updatePhase('stopped');
       stopTimers.current[card.id] = window.setTimeout(() => dismiss(card, false), STOP_LINGER_MS);
     }).catch(() => {
@@ -703,7 +708,7 @@ const PetSurface: React.FC = () => {
   const stopMain = useCallback(async () => {
     if (!binding) return false;
     const result = await api.cancelSession(binding);
-    return result.ok || result.code === 'not_in_flight' || result.code === 'successor_running';
+    return stopSettled(result);
   }, [api, binding]);
 
   const clearVoiceError = voice.clearError;
@@ -1292,7 +1297,7 @@ const PetSurface: React.FC = () => {
               onChoose={choose}
               uncertain={uncertain}
               reducedMotion={reducedMotion}
-              onStop={capabilities.can_use_agents === true ? stopMain : undefined}
+              onStop={capabilities.is_instance_owner ? stopMain : undefined}
               onInspect={() => { void petBridge.open(sessionLink(binding)).then(() => { if (epoch.isCurrent()) setUncertain(binding, false); }).catch(() => undefined); }}
             />
             </div>

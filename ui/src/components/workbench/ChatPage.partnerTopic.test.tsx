@@ -43,6 +43,7 @@ const mocks = vi.hoisted(() => ({
   insertTarget: undefined as unknown,
   canManageBots: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
+  refreshBots: vi.fn(),
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -108,6 +109,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       listed: true,
       canManage: mocks.canManageBots,
       statusBySession: mocks.partnerStatus,
+      refresh: mocks.refreshBots,
       bots: mocks.bot ? [mocks.bot] : [],
       displayName: (one: Bot) => one.display_name,
       botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
@@ -311,6 +313,24 @@ describe('a topic with a partner', () => {
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('ses_cso');
     // The menu closes: there was no question to answer.
     expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('asks for the partner anew when nothing was running after all', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mocks.api.cancelSession.mockResolvedValue({ ok: false, code: 'not_in_flight' });
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(mocks.refreshBots).toHaveBeenCalledExactlyOnceWith({ refreshStatuses: true });
+  });
+
+  it('says nothing of work in an archived topic', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mount({ ...topic, status: 'archived' }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(document.querySelector('[data-chat-header]')!.textContent).not.toContain('bots.conversation.busy');
+    expect(mocks.composer!.busy).toBe(false);
   });
 
   it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {

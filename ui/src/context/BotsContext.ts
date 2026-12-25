@@ -50,7 +50,7 @@ export interface BotsState {
    *  only while the event stream is not live does this read the list itself. */
   afterWrite: () => Promise<void>;
   /** Re-read `GET /api/bots` on demand (e.g. when a partner's turn transitions into or out of failure). */
-  refresh?: () => Promise<void>;
+  refresh?: (options?: { refreshStatuses?: boolean }) => Promise<void>;
   /** Keep the current order until the returned release is called, for a list under the
    *  user's hand: a Bot does not move while the pointer is on the strip, a card or menu is
    *  open over it, or a pick is in progress. Holds nest; the order moves once the last is
