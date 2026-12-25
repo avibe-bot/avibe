@@ -15427,6 +15427,11 @@ async def sessions_messages_create(session_id: str):
         )
         status = 200 if accepted else 202
         if state == "reserved":
+            if message_deliveries.last_history_event(existing).get("kind") != "web_replay":
+                message_deliveries.cas_delivery(
+                    conn, existing["id"], expected_version=existing["version"], expected_states=("reserved",),
+                    values={}, history_event={"kind": "web_replay"},
+                )
             return {"_response": {"body": body, "pending": True}}
         if state == "retired":
             body["dispatch_error"] = "dispatch_failed"
@@ -15828,6 +15833,13 @@ async def sessions_messages_create(session_id: str):
         current["_held_retry"] = bool(retry_for and message["state"] == "queued")
     held_retry = current.pop("_held_retry", False)
     state = current["state"]
+    if state in ("reserved", "retired") and not retry_for:
+        from vibe.sse_broker import broker
+
+        try:
+            broker.publish("queue.updated", {"session_id": session_id})
+        except Exception:
+            logger.warning("Could not refresh the committed queue", exc_info=True)
     if state == "retired":
         if status == 202 and not retry_for:
             # Stop may have won after admission. It is not a refused send.
@@ -16298,7 +16310,11 @@ def sessions_queue_remove(session_id: str, message_id: str):
         row = message_deliveries.get_delivery(conn, message_id)
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
-        if row["state"] == "retired":
+        if row["state"] == "reserved":
+            removed = message_deliveries.is_web_composer_input(row) and message_deliveries.retire_reserved(
+                conn, session_id, message_id, reason="queue_remove",
+            )
+        elif row["state"] == "retired":
             removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
         else:
             removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)

@@ -465,7 +465,8 @@ def test_bot_chat_does_not_grant_generic_session_or_turn_authority(installed_sta
                 operation(conn, sid, authorization_context=member)
 
 
-def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch):
+@pytest.mark.parametrize("waiting", [False, True])
+def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch, waiting):
     from storage import message_deliveries
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -479,6 +480,8 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
         assert call(client, "POST", base + "/messages", json={"text": f"{role} queue item"}).status_code == 202
         delivery_id = dispatch.await_args.args[0]["user_message_id"]
         queued.append(delivery_id)
+        if waiting:
+            continue
         with create_sqlite_engine().begin() as conn:
             row = message_deliveries.get_delivery(conn, delivery_id)
             assert message_deliveries.cas_delivery(
@@ -491,9 +494,14 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
     assert call(member, "DELETE", f"{base}/queue/{owner_id}").get_json() == {"removed": False}
     assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 404
     send_now.assert_not_awaited()
-    assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
-    send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
+    if not waiting:
+        assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
+        send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
     assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": True}
+    assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": False}
+    with create_sqlite_engine().connect() as conn:
+        assert message_deliveries.get_delivery(conn, member_id)["state"] == "retired"
+        assert member_id not in {d["id"] for d in message_deliveries.recoverable_reservations(conn, "ses_visible")}
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 
