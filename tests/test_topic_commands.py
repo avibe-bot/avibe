@@ -122,7 +122,8 @@ async def test_a_long_topic_is_read_in_steps(talk, vibe, speaking):  # noqa: F81
 @pytest.mark.asyncio
 async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, monkeypatch, published):  # noqa: F811
     from core.handlers import topic_directory
-    from storage import projects_service
+    from storage import projects_service, workbench_sessions_service
+    from vibe.authorization import instance_owner_context
 
     engine, owner, _ = talk
     with engine.begin() as conn:
@@ -169,6 +170,13 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
+    many = ' '.join(f'#<topaaaaaaaa{a}{b}>' for a in 'bcdef' for b in 'bcdef')  # However many it links to, none is left out.
+    assert re.search(rf'\n{speaking} was archived by the user', await vibe('send', 'main', words=f'{many} #<{speaking}>'))
+    theirs = create(owner)  # What another partner put away is not "by you".
+    with engine.begin() as conn:
+        workbench_sessions_service.set_partner_topic_archived(
+            conn, theirs, True, authorization_context=instance_owner_context(), by_partner=True)
+    assert re.search(rf'^{theirs} .*; archived by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
     assert await vibe('send', speaking, words='late') == (
