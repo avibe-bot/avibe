@@ -20,14 +20,15 @@ import threading
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage.mobile_store import MobileStore, mobile_store_path
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
 from vibe.connection_settings import suspend_elapsed
-from vibe.device_metadata import binding_key
+from vibe.system_secrets import require_remote_access
 from vibe.runtime import current_process_owns_service_instance, process_start_token, service_lock_held_by
 
 MAX_AGE = 180
@@ -144,7 +145,8 @@ def _scope(cfg, *, health):
                 or type(record.get('since')) not in (int, float) or not 0 <= record['since'] < 2**63
                 or record['epoch'] == epoch):
             return None
-    return [cloud.instance_id, epoch, binding_key(cloud.instance_id, cloud.session_secret)]
+    from vibe.remote_access import device_binding
+    return [cloud.instance_id, epoch, device_binding(cfg)]
 
 
 def _pending(conn, mid):
@@ -285,7 +287,7 @@ class ReadAdmission:
         self.health = {**record, **(record['health'] or {})} if device_channel_release.SHIPS_V1 else record
 
     def check_external(self):
-        from config.v2_config import try_config_file_lock
+        from vibe.system_secrets import try_remote_config_lock as try_config_file_lock
         record = self.record
         enabled = device_channel_release.SHIPS_V1
         with (try_config_file_lock() if enabled else config_file_lock()):

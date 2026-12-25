@@ -3415,12 +3415,14 @@ class Controller:
 
     async def _recover_platform_credentials(self) -> None:
         health = getattr(self.config, "system_credentials", None)
-        if health and health.approval:
+        if health and (health.approval or getattr(health, 'remote_access', 'ok') == 'needs_mac_approval'):
             from vibe.avault_authorization import authorization_required
+            from vibe.system_secrets import invalidate_remote_access_cache
 
             # The authorization action may run in the CLI or Web process. The
             # shared record is only a wake signal, not proof that a token opened.
             if not await asyncio.to_thread(authorization_required):
+                invalidate_remote_access_cache()
                 await self.reconcile_platforms()
 
     async def _maybe_cleanup_vault_wal(self) -> None:
