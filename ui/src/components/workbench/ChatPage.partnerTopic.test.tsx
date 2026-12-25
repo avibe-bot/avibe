@@ -39,6 +39,8 @@ const mocks = vi.hoisted(() => ({
     setSessionDraft: vi.fn(),
   },
   apiFetch: vi.fn(),
+  dropDisabled: undefined as boolean | undefined,
+  insertTarget: undefined as unknown,
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -85,7 +87,7 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
 }));
 
 vi.mock('../../context/ComposerBridgeContext', () => ({
-  useRegisterComposerTarget: vi.fn(),
+  useRegisterComposerTarget: (target: unknown) => { mocks.insertTarget = target; },
 }));
 
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
@@ -120,7 +122,7 @@ vi.mock('../../lib/useIosKeyboardInset', () => ({
 }));
 
 vi.mock('../../lib/useFileDrop', () => ({
-  useFileDrop: () => ({ dragging: false, handlers: {} }),
+  useFileDrop: (_drop: unknown, options: { disabled: boolean }) => { mocks.dropDisabled = options.disabled; return { dragging: false, handlers: {} }; },
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
@@ -288,12 +290,12 @@ afterEach(async () => {
 });
 
 describe('a topic with a partner', () => {
-  it('names the partner, and offers no Stop, no files and no Agent to choose, also while it works', async () => {
+  it('names the partner, and offers no Stop and no Agent to choose, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
-    expect(mocks.composer).toMatchObject({ busy: true, attachable: false, disabled: false });
+    expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
     expect(mocks.composer!.onStop).toBeUndefined();
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.queryByTestId('route-picker')).toBeNull();
@@ -312,6 +314,26 @@ describe('a topic with a partner', () => {
     const [url, init] = mocks.apiFetch.mock.calls.find(([address]) => String(address).endsWith('/messages'))!;
     expect(url).toBe(`/api/sessions/${TOPIC}/messages`);
     expect(JSON.parse((init as { body: string }).body).text).toBe('And the old tokens?');
+  });
+
+  it('takes a file dropped anywhere on the page, and is no place for a reference to another chat', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    await waitFor(() => expect(mocks.dropDisabled).toBe(false));
+    expect(mocks.insertTarget).toBeNull();
+  });
+
+  it.each([
+    ['bot_unavailable', 'topics.partnerGoneUnsent'],
+    ['unknown_bot', 'topics.partnerGoneUnsent'],
+    ['unsupported_content', 'chat.compose.sendFailed'],
+  ])('says in words, not in the code %s, that nothing was sent', async (code, sentence) => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({ code }), { status: 409 }));
+    await act(async () => { await mocks.composer!.onSend('And the old tokens?', [], [], undefined); });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(screen.queryByText(code)).toBeNull();
   });
 
   it('stands under its title and the name of the partner, and has no menu: the title renames it', async () => {
@@ -396,7 +418,6 @@ describe('a topic with a partner', () => {
     ], 'running');
     await screen.findByText('Done.');
     expect(mocks.composer!.onStop).toBeTypeOf('function');
-    expect(mocks.composer!.attachable).toBe(true);
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
 });

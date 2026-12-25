@@ -1336,7 +1336,6 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 translate=translate,
                 successful_wires=request.successful_wires,
                 stream_requests=request.stream_requests,
-                on_upload=request.on_upload,
                 on_send=full_http_sent if observation and observation.session_id else None,
             )
             # Native continuation/HTTP handback is settled; this send cannot reuse the tree.

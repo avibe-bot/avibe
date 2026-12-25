@@ -54,6 +54,44 @@ describe('parseBot', () => {
       agent_status: 'running',
     });
   });
+
+  it('parses optional Contacts fields when present and keeps missing fields undefined', () => {
+    const older = parseBot({
+      handle: 'pm',
+      display_name: 'Product Manager',
+      avatar: null,
+      role: 'Keeps the backlog in order',
+      agent_name: 'pm',
+      session_id: 'ses_pm',
+      builtin: false,
+    });
+    expect(older).not.toBeNull();
+    expect('line' in older!).toBe(false);
+    expect('line_set_at' in older!).toBe(false);
+    expect('last_turn_failed' in older!).toBe(false);
+    expect('last_turn_error' in older!).toBe(false);
+    expect('rooms' in older!).toBe(false);
+
+    const enriched = parseBot({
+      handle: 'pm',
+      display_name: 'Product Manager',
+      avatar: null,
+      role: 'Keeps the backlog in order',
+      agent_name: 'pm',
+      session_id: 'ses_pm',
+      builtin: false,
+      line: 'Reviewing the release checklist',
+      line_set_at: '2026-12-24T04:00:00Z',
+      last_turn_failed: true,
+      last_turn_error: { text: 'Upstream timed out', at: '2026-12-24T07:55:00Z' },
+      rooms: { groups: 2, direct: 1 },
+    });
+    expect(enriched?.line).toBe('Reviewing the release checklist');
+    expect(enriched?.line_set_at).toBe('2026-12-24T04:00:00Z');
+    expect(enriched?.last_turn_failed).toBe(true);
+    expect(enriched?.last_turn_error).toEqual({ text: 'Upstream timed out', at: '2026-12-24T07:55:00Z' });
+    expect(enriched?.rooms).toEqual({ groups: 2, direct: 1 });
+  });
 });
 
 describe('liveBotAgentNames', () => {

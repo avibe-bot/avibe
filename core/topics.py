@@ -140,7 +140,8 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
                    bot=json.loads(topic.bot_handles_json)[0], receipt_key=receipt_key, reply_to=reply_to)
 
 
-def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, invite_title=False):
+def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, invite_title=False,
+                      attachments=None, voice=False):
     m = messages.c
     floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == sid, m.context_seq.is_not(None)))
     origin = {"platform": "avibe", "room": room, "channel_id": topic_id, "message_id": message_id,
@@ -151,7 +152,8 @@ def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, inv
     native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
     from storage.agent_session_rows import is_partner_topic
     prefix = deliveries.TOPIC_INPUT if is_partner_topic(topic_id) else ''
-    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(), owner_topic=True).delivery
+    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(),
+                            attachments, owner_topic=True, voice=voice).delivery
 
 
 def _post(conn: Connection, topic, text: str, now: str) -> dict:
