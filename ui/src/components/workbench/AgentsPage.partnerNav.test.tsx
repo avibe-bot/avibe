@@ -19,6 +19,11 @@ const mocks = vi.hoisted(() => ({
     getConfig: vi.fn(),
     readModelHubAgentCatalogForModelPicker: vi.fn(),
     getBackendModels: vi.fn(),
+    listVibeAgents: vi.fn(),
+    getVibeAgent: vi.fn(),
+    getHarnessSummary: vi.fn(),
+    listHarnessRuns: vi.fn(),
+    connectWorkbenchEvents: vi.fn(),
   },
 }));
 
@@ -31,14 +36,18 @@ vi.mock('@/lib/useIsDesktop', () => ({
   isDesktopViewport: () => mocks.desktopViewport,
   useIsDesktop: () => mocks.desktopViewport,
 }));
+vi.mock('@/lib/workbenchEvents', () => ({
+  connectWorkbenchEvents: () => ({ close: vi.fn() }),
+}));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, values?: Record<string, unknown>) =>
       values ? `${key}:${JSON.stringify(values)}` : key,
+    i18n: { language: 'zh' },
   }),
 }));
 
-import { AgentDetailPanel } from './AgentsPage';
+import { AgentDetailPanel, AgentsPage } from './AgentsPage';
 
 const csoBot: Bot = {
   handle: 'cso',
@@ -50,6 +59,18 @@ const csoBot: Bot = {
   builtin: false,
   hide_details: false,
   rooms: { groups: 1, direct: 0 },
+};
+
+const pmBot: Bot = {
+  handle: 'pm',
+  display_name: '产品经理',
+  avatar: null,
+  role: 'Product',
+  agent_name: 'pm',
+  session_id: 'ses_pm',
+  builtin: false,
+  hide_details: false,
+  rooms: { groups: 0, direct: 0 },
 };
 
 const csoAgent: VibeAgentFull = {
@@ -72,10 +93,19 @@ const csoAgent: VibeAgentFull = {
   bot: { handle: 'cso', display_name: '首席安全官', builtin: false },
 };
 
+const pmAgent: VibeAgentFull = {
+  ...csoAgent,
+  id: 'agent-pm',
+  name: 'pm',
+  display_name: 'pm',
+  description: 'Product',
+  bot: { handle: 'pm', display_name: '产品经理', builtin: false },
+};
+
 const botsState: BotsState = {
   enabled: true,
   canManage: true,
-  bots: [csoBot],
+  bots: [csoBot, pmBot],
   loaded: true,
   listed: true,
   rosterReadOrder: 1,
@@ -89,9 +119,9 @@ const botsState: BotsState = {
   closeProfile: vi.fn(),
   refresh: vi.fn(),
   afterWrite: vi.fn(),
-  botForHandle: (h) => (h === 'cso' ? csoBot : undefined),
-  botForAgent: (name) => (name === 'cso' ? csoBot : undefined),
-  botForSession: (sid) => (sid === 'ses_cso' ? csoBot : undefined),
+  botForHandle: (h) => [csoBot, pmBot].find((b) => b.handle === h),
+  botForAgent: (name) => [csoBot, pmBot].find((b) => b.agent_name === name),
+  botForSession: (sid) => [csoBot, pmBot].find((b) => b.session_id === sid),
   displayName: (b) => b.display_name || 'Vibey',
   holdOrder: () => () => {},
   setHideDetails: vi.fn().mockResolvedValue(true),
@@ -113,12 +143,12 @@ const LocationAndBack = () => {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.desktopViewport = false;
-  mocks.api.getBotCard.mockResolvedValue({
-    handle: 'cso',
-    session_id: 'ses_cso',
-    directory: '/Users/lin/.avibe/bots/cso',
-    rooms: { groups: 1, direct: 0 },
-  });
+  mocks.api.getBotCard.mockImplementation(async (handle: string) => ({
+    handle,
+    session_id: `ses_${handle}`,
+    directory: `/Users/lin/.avibe/bots/${handle}`,
+    rooms: handle === 'cso' ? { groups: 1, direct: 0 } : { groups: 0, direct: 0 },
+  }));
   mocks.api.getConfig.mockResolvedValue({
     platform: 'slack',
     platforms: { enabled: ['slack'] },
@@ -130,11 +160,23 @@ beforeEach(() => {
     catalog_models: [],
   });
   mocks.api.getBackendModels.mockResolvedValue({ models: [], reasoning_options: {} });
+  mocks.api.listVibeAgents.mockResolvedValue({
+    ok: true,
+    agents: [csoAgent, pmAgent],
+    default_agent_name: 'cso',
+  });
+  mocks.api.getVibeAgent.mockImplementation(async (name: string) => ({
+    ok: true,
+    agent: name === 'pm' ? pmAgent : csoAgent,
+  }));
+  mocks.api.getHarnessSummary.mockResolvedValue({ ok: true, running_runs: 0 });
+  mocks.api.listHarnessRuns.mockResolvedValue({ ok: true, runs: [] });
+  mocks.api.connectWorkbenchEvents.mockImplementation(() => () => {});
 });
 
 afterEach(() => cleanup());
 
-describe('AgentDetailPanel partner settings navigation (Decisions 5 & 6)', () => {
+describe('AgentDetailPanel & AgentsPage partner navigation (Decisions 5, 6, C)', () => {
   it('Decision 5 (phone): replaces current URL with ?agent=<name> before navigating to /apps/files?path= so Back returns to the partner', async () => {
     mocks.desktopViewport = false;
     const openApp = vi.fn(() => 'win-1');
@@ -246,5 +288,63 @@ describe('AgentDetailPanel partner settings navigation (Decisions 5 & 6)', () =>
       ),
     );
     expect(screen.getByTestId('loc').textContent).toBe('/agents');
+  });
+
+  it('Decision C (phone): folder of A -> Back -> close -> open B -> 进入对话 -> Back returns to B, NOT stale A', async () => {
+    mocks.desktopViewport = false;
+    const openApp = vi.fn(() => 'win-1');
+    const wmValue = { openApp, announceForeground: vi.fn() } as unknown as WindowManagerValue;
+
+    render(
+      <RouteSurfaceActiveContext.Provider value={true}>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+        >
+          <WindowManagerContext.Provider value={wmValue}>
+            <BotsContext.Provider value={botsState}>
+              <MemoryRouter initialEntries={['/agents']}>
+                <LocationAndBack />
+                <Routes>
+                  <Route path="/agents" element={<AgentsPage />} />
+                  <Route path="/apps/files" element={<div data-testid="files-page" />} />
+                  <Route path="/chat/*" element={<div data-testid="chat-page" />} />
+                </Routes>
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </WindowManagerContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </RouteSurfaceActiveContext.Provider>,
+    );
+
+    // 1. Open partner A (cso) and tap 记忆文件夹
+    const csoRow = await waitFor(() => screen.getAllByText('首席安全官')[0]);
+    fireEvent.click(csoRow);
+    const folderLink = await waitFor(() => {
+      const row = document.querySelector('[data-partner-memory-folder]') as HTMLElement;
+      return within(row).getByRole('link');
+    });
+    fireEvent.click(folderLink);
+    await waitFor(() => expect(screen.getByTestId('files-page')).toBeTruthy());
+
+    // 2. Back -> lands on /agents?agent=cso and re-opens cso
+    fireEvent.click(screen.getByRole('button', { name: 'go-back' }));
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents?agent=cso'));
+    const closeBtn = await waitFor(() => screen.getByRole('button', { name: 'common.close' }));
+
+    // 3. Close cso -> strips ?agent=cso from the URL
+    fireEvent.click(closeBtn);
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents'));
+
+    // 4. Open partner B (pm) and tap 进入对话
+    const pmRow = await waitFor(() => screen.getAllByText('产品经理')[0]);
+    fireEvent.click(pmRow);
+    const openConvBtn = await waitFor(() => screen.getByRole('button', { name: 'bots.agents.openConversation' }));
+    fireEvent.click(openConvBtn);
+    await waitFor(() => expect(screen.getByTestId('chat-page')).toBeTruthy());
+
+    // 5. Back -> lands on /agents?agent=pm (NOT ?agent=cso!)
+    fireEvent.click(screen.getByRole('button', { name: 'go-back' }));
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents?agent=pm'));
+    await waitFor(() => expect(document.querySelector('[title="/Users/lin/.avibe/bots/pm"]')).toBeTruthy());
   });
 });

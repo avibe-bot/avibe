@@ -334,7 +334,7 @@ export const AgentsPage: React.FC = () => {
   // needs a specific tab passes ``?tab=`` and wins over the memory — the tab it
   // asked for is a destination, not a choice the user made, so it is deliberately
   // NOT written back to the memory.
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
   // ``?agent=`` names the Agent a contextual caller wants open (Model Hub's
   // "Agent needs attention" list). Like ``?tab=`` it is a destination rather
@@ -1350,8 +1350,18 @@ export const AgentsPage: React.FC = () => {
     };
   }, [capabilities.can_use_agents, eventBridgeConnected, fetchRunningActiveCount]);
 
+  const clearAgentParam = useCallback(() => {
+    if (!searchParams.has('agent')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('agent');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
   const selectAgent = useCallback(
     async (name: string, openDetail = false, auto = false) => {
+      if (!auto && searchParams.has('agent') && searchParams.get('agent') !== name) {
+        clearAgentParam();
+      }
       beginSelectedIntent(name, { auto, openDetail, source: auto ? 'auto' : 'user' });
       clearResourceError('selection');
       await scheduleSelectedReadRef.current?.(name, {
@@ -1361,7 +1371,7 @@ export const AgentsPage: React.FC = () => {
         obligationId: selectedCoordinatorRef.current.intentGeneration,
       });
     },
-    [beginSelectedIntent, clearResourceError],
+    [beginSelectedIntent, clearAgentParam, clearResourceError, searchParams],
   );
 
   // Applied once per value: the list arrives after mount, so this waits for the
@@ -1380,13 +1390,14 @@ export const AgentsPage: React.FC = () => {
   }, [agentParam, agents, selectAgent]);
 
   const dismissSelected = useCallback(() => {
+    clearAgentParam();
     const coordinator = selectedCoordinatorRef.current;
     beginSelectedIntent(null);
     coordinator.autoSelectDismissed = true;
     coordinator.autoSelectReason = null;
     commitSelected(null);
     setDetailOpen(false);
-  }, [beginSelectedIntent, commitSelected]);
+  }, [beginSelectedIntent, clearAgentParam, commitSelected]);
 
   // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
   // never listed as an Agent. The live Bot list decides once it has answered, so a
@@ -1907,22 +1918,15 @@ const snapshotFromAgent = (value: VibeAgentFull) => ({
 function PartnerSettingsWithWindowLaunch({
   memoryFolder,
   chatApps,
-  agentName,
+  navigateKeepingAgent,
 }: {
   memoryFolder: PartnerMemoryFolderModel;
   chatApps: PartnerChatAppsModel;
-  agentName: string;
+  navigateKeepingAgent: (href: string) => void;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
   const launchApp = useAppLaunch('deep-link');
-
-  const navigateKeepingAgent = (href: string) => {
-    const nextSearch = new URLSearchParams(location.search);
-    nextSearch.set('agent', agentName);
-    navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
-    navigate(href);
-  };
 
   return (
     <PartnerSettingsRows
@@ -1955,6 +1959,15 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const system = isSystemAgent(agent);
   const navigate = useNavigate();
   const location = useLocation();
+  const navigateKeepingAgent = useCallback(
+    (href: string) => {
+      const nextSearch = new URLSearchParams(location.search);
+      nextSearch.set('agent', agent.name);
+      navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
+      navigate(href);
+    },
+    [agent.name, location.pathname, location.search, navigate],
+  );
   const hasWindowManager = useContext(WindowManagerContext) !== null;
   const bots = useBots();
   // A Bot's Agent is drawn as the Bot (docs/plans/bots.md D1): the live Bot list
@@ -2449,7 +2462,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           {bot && (
             <div className="flex flex-wrap items-center gap-2">
               {!(bot.builtin && bots.mainBotUnavailable) && (
-                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigate(botSessionPath(bot))}>
+                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigateKeepingAgent(botSessionPath(bot))}>
                   <MessageSquare className="size-3" />
                   {t('bots.agents.openConversation')}
                 </Button>
@@ -2679,7 +2692,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           <PartnerSettingsWithWindowLaunch
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
-            agentName={agent.name}
+            navigateKeepingAgent={navigateKeepingAgent}
           />
         ) : (
           <PartnerSettingsRows
@@ -2689,10 +2702,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               if (href.startsWith('/settings/')) {
                 navigate(href, { state: settingsOverlayContinuationState(location) });
               } else {
-                const nextSearch = new URLSearchParams(location.search);
-                nextSearch.set('agent', agent.name);
-                navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
-                navigate(href);
+                navigateKeepingAgent(href);
               }
             }}
           />

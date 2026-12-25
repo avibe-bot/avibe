@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
+import { nextBotActivityReadOrder } from '../../lib/bots';
 import { useToast } from '../../context/ToastContext';
 import { getEnabledPlatforms, platformSupportsToolcallDelivery } from '../../lib/platforms';
 import { FolderBrowser } from '../ui/folder-browser';
@@ -660,14 +661,20 @@ export const UserList: React.FC = () => {
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
-  const { botForHandle, displayName: botDisplayName, refresh: refreshBots } = useBots();
+  const { botForHandle, displayName: botDisplayName, refresh: refreshBots, rosterReadOrder = 0 } = useBots();
   const navigate = useNavigate();
   const location = useLocation();
   const [pinnedBotFilterUsers, setPinnedBotFilterUsers] = useState<{
     bot: string;
     keys: ReadonlySet<string>;
   }>({ bot: '', keys: new Set() });
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [usersLoaded, setUsersLoaded] = useState(false);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersLoadFailed, setUsersLoadFailed] = useState(false);
+  const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
+  const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
+  const loadUsersSeqRef = useRef(0);
 
   const pinBotFilterUserKeys = (targetBot: string | null, keys: string[]) => {
     if (!targetBot || keys.length === 0) return;
@@ -717,26 +724,46 @@ export const UserList: React.FC = () => {
         setConfig({ ...loadedConfig, agent_catalog: settings.agent_catalog });
       } catch {
         setConfig(loadedConfig);
+      } finally {
+        setConfigLoaded(true);
       }
+    }).catch(() => {
+      setConfigLoaded(true);
+      setUsersLoadFailed(true);
+      setUsersLoaded(true);
+      setUsersLoading(false);
+      setLastPageLoadOrder(nextBotActivityReadOrder());
     });
   }, []);
 
   const loadAllUsers = async () => {
-    if (!enabledPlatforms.length) return;
+    const seq = ++loadUsersSeqRef.current;
+    if (!enabledPlatforms.length) {
+      setUsersByPlatform({});
+      setUsersLoadFailed(false);
+      setUsersLoaded(true);
+      setUsersLoading(false);
+      setLastPageLoadOrder(nextBotActivityReadOrder());
+      return;
+    }
+    setUsersLoading(true);
     const results = await Promise.all(
       enabledPlatforms.map(async (p) => {
         try {
           const r = await api.getUsers(p);
-          return [p, r.ok ? (r.users || {}) : {}] as const;
+          return [p, r.ok ? (r.users || {}) : {}, !r.ok] as const;
         } catch {
-          return [p, {}] as const;
+          return [p, {}, true] as const;
         }
       })
     );
+    if (seq !== loadUsersSeqRef.current) return;
     const next: Record<string, Record<string, UserConfig>> = {};
     const activeBotFilter = searchParams.get('bot')?.trim() || null;
     const matchedKeys: string[] = [];
-    for (const [p, u] of results) {
+    let hadFailure = false;
+    for (const [p, u, failed] of results) {
+      if (failed) hadFailure = true;
       const map = u as Record<string, UserConfig>;
       next[p] = map;
       if (activeBotFilter) {
@@ -748,7 +775,10 @@ export const UserList: React.FC = () => {
       }
     }
     setUsersByPlatform(next);
+    setUsersLoadFailed(hadFailure);
     setUsersLoaded(true);
+    setUsersLoading(false);
+    setLastPageLoadOrder(nextBotActivityReadOrder());
     pinBotFilterUserKeys(activeBotFilter, matchedKeys);
     openLinkedUser(next);
   };
@@ -779,7 +809,10 @@ export const UserList: React.FC = () => {
     rowRefs.current[expandedKey]?.scrollIntoView?.({ block: 'center' });
   }, [expandedKey]);
 
-  useEffect(() => { loadAllUsers(); }, [enabledPlatforms.join(','), refreshTrigger]);
+  useEffect(() => {
+    if (!configLoaded) return;
+    void loadAllUsers();
+  }, [configLoaded, enabledPlatforms.join(','), refreshTrigger]);
 
   // Stable per-platform ordinal for 2+ unnamed users, independent of search/filter.
   const unnamedOrdinalByKey = useMemo(() => {
@@ -830,10 +863,9 @@ export const UserList: React.FC = () => {
   };
 
   useEffect(() => {
-    if (botFilter) {
-      void refreshBots();
-    }
-  }, [botFilter, refreshBots]);
+    if (!botFilter || !usersLoaded) return;
+    void refreshBots();
+  }, [botFilter, lastPageLoadOrder, refreshBots, usersLoaded]);
 
   const activePinnedUsers = botFilter && pinnedBotFilterUsers.bot === botFilter
     ? pinnedBotFilterUsers.keys
@@ -881,13 +913,21 @@ export const UserList: React.FC = () => {
         setNewSessionRows((prev) => ({ ...prev, [rowKey]: result.needs_new_session === true }));
       }
       const stored = result.settings as UserConfig | undefined;
+      const prevBot = base.routing?.bot_handle ?? null;
+      const requestedBot = 'routing' in change.changes ? (next.routing?.bot_handle ?? null) : prevBot;
+      const storedBot = stored ? (stored.routing?.bot_handle ?? null) : requestedBot;
+      const bindingChanged =
+        prevBot !== requestedBot ||
+        prevBot !== storedBot ||
+        ((base.enabled !== next.enabled || (stored && base.enabled !== stored.enabled)) &&
+          Boolean(prevBot || requestedBot || storedBot));
+      // Refresh before the stale-version early return so two quick edits never drop the roster sync.
+      if (bindingChanged) {
+        setLastBindingSaveOrder(nextBotActivityReadOrder());
+        void refreshBots();
+      }
       if (userSaveVersionRef.current[rowKey] !== version) return;
       if (stored) {
-        const prevBot = base.routing?.bot_handle ?? null;
-        const nextBot = stored.routing?.bot_handle ?? null;
-        if (prevBot !== nextBot || (base.enabled !== stored.enabled && Boolean(prevBot || nextBot))) {
-          void refreshBots();
-        }
         setUsersByPlatform((prev) => {
           const current = prev[platform]?.[userId];
           const remarkChanged =
@@ -1101,6 +1141,9 @@ export const UserList: React.FC = () => {
   const availableMessageTypes = (platform: string): string[] =>
     platformSupportsToolcallDelivery(config, platform) ? ['assistant', 'toolcall'] : ['assistant'];
 
+  const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
+  const pageReadsPending = !configLoaded || !usersLoaded || usersLoading;
+  const rosterFreshForFilter = rosterReadOrder > Math.max(lastPageLoadOrder, lastBindingSaveOrder);
   const readableBoundDirect = botFilter
     ? aggregated.filter(
         (u) => u.config.enabled === true && !u.config.routing?.agent_name && u.config.routing?.bot_handle === botFilter,
@@ -1108,7 +1151,7 @@ export const UserList: React.FC = () => {
     : 0;
   const countedBoundDirect = filteredBot?.rooms?.direct ?? 0;
   const unreadableDirectCount =
-    botFilter && usersLoaded && countedBoundDirect > readableBoundDirect
+    botFilter && !pageReadsPending && !anyRowSaving && rosterFreshForFilter && countedBoundDirect > readableBoundDirect
       ? countedBoundDirect - readableBoundDirect
       : 0;
 
@@ -1201,13 +1244,27 @@ export const UserList: React.FC = () => {
         {/* User cards (ui/design: settings/direct-messages/default) */}
         <div className="flex-1 space-y-3 overflow-y-auto p-px">
           {visibleUsers.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
-              {searchQuery
-                ? t('userList.noUsersForSearch')
-                : botFilter
-                  ? t('userList.noUsersForBot', { name: botFilterName })
-                  : t('userList.noUsers')}
-            </div>
+            pageReadsPending ? (
+              <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
+                {t('common.loading')}
+              </div>
+            ) : searchQuery ? (
+              <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
+                {t('userList.noUsersForSearch')}
+              </div>
+            ) : botFilter ? (
+              unreadableDirectCount > 0 ? null : (
+                <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
+                  {usersLoadFailed
+                    ? t('bots.settings.readFailed')
+                    : t('userList.noUsersForBot', { name: botFilterName })}
+                </div>
+              )
+            ) : (
+              <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
+                {t('userList.noUsers')}
+              </div>
+            )
           ) : (
             visibleUsers.map((u) => {
               const expanded = expandedKey === u.key;

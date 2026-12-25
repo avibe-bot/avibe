@@ -219,8 +219,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
 
   const navSeq = useRef(0);
   const navigate = useCallback(
-    (path: string) => {
+    (path: string, { clearSearch = false }: { clearSearch?: boolean } = {}) => {
       const seq = ++navSeq.current;
+      if (clearSearch) setQuery('');
       setLoading(true);
       setError(null);
       clearSelection();
@@ -246,7 +247,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     const path = typeof params?.path === 'string' ? params.path : params?.rootDir;
     if (!key || key === handledLaunch.current || typeof path !== 'string') return;
     handledLaunch.current = key;
-    navigate(path);
+    navigate(path, { clearSearch: true });
   }, [navigate, params]);
 
   useEffect(() => {

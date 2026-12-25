@@ -20,6 +20,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useApi } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
+import { nextBotActivityReadOrder } from '../../lib/bots';
 import { useToast } from '../../context/ToastContext';
 import { FolderBrowser } from '../ui/folder-browser';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -116,7 +117,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
-  const { botForHandle, displayName: botDisplayName, refresh: refreshBots } = useBots();
+  const { botForHandle, displayName: botDisplayName, refresh: refreshBots, rosterReadOrder = 0 } = useBots();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const botFilter = searchParams.get('bot')?.trim() || null;
@@ -124,7 +125,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     bot: string;
     keys: ReadonlySet<string>;
   }>({ bot: '', keys: new Set() });
+  const [configLoaded, setConfigLoaded] = useState(!isPage);
   const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
+  const [channelsLoadFailed, setChannelsLoadFailed] = useState(false);
+  const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
+  const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
 
   const pinBotFilterKeys = (targetBot: string | null, keys: string[]) => {
     if (!targetBot || keys.length === 0) return;
@@ -143,10 +148,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   };
 
   useEffect(() => {
-    if (isPage && botFilter) {
-      void refreshBots();
-    }
-  }, [botFilter, isPage, refreshBots]);
+    if (!isPage || !botFilter || !allPlatformsLoaded) return;
+    void refreshBots();
+  }, [allPlatformsLoaded, botFilter, isPage, lastPageLoadOrder, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
   const [channels, setChannels] = useState<any[]>([]);
@@ -303,6 +307,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     if (isPage) {
       api.getConfig().then(c => {
         applyConfig(c);
+        setConfigLoaded(true);
         const allowlist = getDiscordGuildAllowlist(c);
         confirmedGuildAllowlistRef.current = allowlist;
         applySelectedGuildIds(allowlist);
@@ -330,7 +335,12 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             applySelectedGuildIds(allowlist);
             setSelectedGuild(allowlist[0] || '');
           }
-        });
+        }).catch(() => {});
+      }).catch(() => {
+        setConfigLoaded(true);
+        setChannelsLoadFailed(true);
+        setAllPlatformsLoaded(true);
+        setLastPageLoadOrder(nextBotActivityReadOrder());
       });
     }
   }, [forcedPlatform, isPage]);
@@ -804,16 +814,22 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       if (routeVersion !== null && routeSaveVersionRef.current[rowKey] === routeVersion) {
         setNewSessionRows((prev) => ({ ...prev, [rowKey]: result.needs_new_session === true }));
       }
-      if (scopeSaveVersionRef.current[rowKey] !== version) return null;
-      const stored = result.settings as ChannelConfig;
+      const stored = result.settings as ChannelConfig | undefined;
       const prevBotHandle = base.routing?.bot_handle ?? null;
-      const nextBotHandle = stored.routing?.bot_handle ?? null;
-      if (
-        prevBotHandle !== nextBotHandle ||
-        (base.enabled !== stored.enabled && Boolean(prevBotHandle || nextBotHandle))
-      ) {
+      const requestedBotHandle = 'routing' in change.changes ? (next.routing?.bot_handle ?? null) : prevBotHandle;
+      const storedBotHandle = stored ? (stored.routing?.bot_handle ?? null) : requestedBotHandle;
+      const bindingChanged =
+        prevBotHandle !== requestedBotHandle ||
+        prevBotHandle !== storedBotHandle ||
+        ((base.enabled !== next.enabled || (stored && base.enabled !== stored.enabled)) &&
+          Boolean(prevBotHandle || requestedBotHandle || storedBotHandle));
+      // Refresh before the stale-version early return so two quick edits never drop the roster sync.
+      if (bindingChanged) {
+        setLastBindingSaveOrder(nextBotActivityReadOrder());
         void refreshBots();
       }
+      if (scopeSaveVersionRef.current[rowKey] !== version) return null;
+      if (!stored) return null;
       setBindTurnedOnRows((prev) => {
         const wasBot = base.routing?.bot_handle ?? null;
         const nowBot = stored.routing?.bot_handle ?? null;
@@ -974,6 +990,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         return { ...current, [channelId]: nextChannel };
       });
       if (previousTopic?.routing?.bot_handle) {
+        setLastBindingSaveOrder(nextBotActivityReadOrder());
         void refreshBots();
       }
       setExpandedTopicKey((current) => current === `${channelId}::${topicId}` ? null : current);
@@ -1009,6 +1026,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           let configsMap: Record<string, ChannelConfig> = {};
           let threadConfigsMap: Record<string, Record<string, ChannelConfig>> = {};
           let refreshing = false;
+          let failed = false;
           try {
             const settings = await api.getSettings(p);
             configsMap = (settings.channels || {}) as Record<string, ChannelConfig>;
@@ -1024,11 +1042,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
+                else failed = true;
               }
             } else if (p === 'telegram') {
               if (hasChannelCredentials('telegram')) {
                 const result = await api.telegramChats(false, showUnavailable);
                 if (result.ok) channelsList = result.channels || [];
+                else failed = true;
               }
             } else if (p === 'discord') {
               const allowlist = getDiscordGuildAllowlist(settings);
@@ -1040,6 +1060,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) {
                   channelsList = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
+                } else {
+                  failed = true;
                 }
               }
             } else if (p === 'slack') {
@@ -1048,12 +1070,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
+                else failed = true;
               }
             }
           } catch {
-            // ignore individual platform failures
+            failed = true;
           }
-          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, refreshing };
+          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, refreshing, failed };
         })
       );
       if (allPlatformsRequestVersionRef.current !== requestVersion) return;
@@ -1083,7 +1106,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         }
         pinBotFilterKeys(botFilter, matched);
       }
+      setChannelsLoadFailed(results.some((r) => r.failed));
       setAllPlatformsLoaded(true);
+      setLastPageLoadOrder(nextBotActivityReadOrder());
       if (results.some((r) => r.refreshing)) scheduleAllPlatformsRefreshFollowup();
     } finally {
       endAllPlatformsLoading();
@@ -1092,12 +1117,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
 
   // Load aggregated data on first All-tab activation, and refresh when config keys change
   useEffect(() => {
-    if (!isPage) return;
+    if (!isPage || !configLoaded) return;
     if (pageTab !== 'all') return;
     void loadAllPlatformsData();
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
   }, [
     isPage,
+    configLoaded,
     pageTab,
     config.slack?.bot_token,
     config.slack?.has_bot_token,
@@ -1473,9 +1499,12 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           return sum + n;
         }, 0)
       : 0;
+    const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
+    const pageReadsPending = !configLoaded || (pageTab === 'all' && !allPlatformsLoaded) || isRescanLoading;
+    const rosterFreshForFilter = rosterReadOrder > Math.max(lastPageLoadOrder, lastBindingSaveOrder);
     const countedBoundGroups = filteredBot?.rooms?.groups ?? 0;
     const unreadableGroupsCount =
-      botFilter && allPlatformsLoaded && !isRescanLoading && countedBoundGroups > readableBoundGroups
+      botFilter && !pageReadsPending && !anyRowSaving && rosterFreshForFilter && countedBoundGroups > readableBoundGroups
         ? countedBoundGroups - readableBoundGroups
         : 0;
 
@@ -1764,15 +1793,29 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           {/* Channel rows */}
           <div className="flex-1 space-y-3 overflow-y-auto p-px">
             {visibleRows.length === 0 && (
-              <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
-                {searchQuery
-                  ? t('channelList.noChannelsForSearch')
-                  : botFilter
-                    ? t('channelList.noChannelsForBot', { name: botFilterName })
-                    : pageTab === 'discord' && !selectedGuild
-                      ? t('channelList.discordNeedsGuild')
-                      : t('channelList.noChannelsLoaded')}
-              </div>
+              pageReadsPending ? (
+                <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
+                  {t('common.loading')}
+                </div>
+              ) : searchQuery ? (
+                <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
+                  {t('channelList.noChannelsForSearch')}
+                </div>
+              ) : botFilter ? (
+                unreadableGroupsCount > 0 ? null : (
+                  <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
+                    {channelsLoadFailed
+                      ? t('bots.settings.readFailed')
+                      : t('channelList.noChannelsForBot', { name: botFilterName })}
+                  </div>
+                )
+              ) : (
+                <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
+                  {pageTab === 'discord' && !selectedGuild
+                    ? t('channelList.discordNeedsGuild')
+                    : t('channelList.noChannelsLoaded')}
+                </div>
+              )
             )}
             {visibleRows.map((row) => {
               const channel = row.channel;

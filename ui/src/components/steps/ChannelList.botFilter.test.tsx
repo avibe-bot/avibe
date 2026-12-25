@@ -1,12 +1,13 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
-import type { Bot } from '@/lib/bots';
+import { nextBotActivityReadOrder, type Bot } from '@/lib/bots';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 const mocks = vi.hoisted(() => ({
@@ -36,6 +37,16 @@ vi.mock('react-i18next', () => ({
 import { ChannelList } from './ChannelList';
 import { UserList } from './UserList';
 
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
 const csoBot: Bot = {
   handle: 'cso',
   display_name: '首席安全官',
@@ -48,12 +59,17 @@ const csoBot: Bot = {
   rooms: { groups: 2, direct: 1 },
 };
 
-const makeBotsState = (bot: Bot = csoBot, refresh = vi.fn().mockResolvedValue(undefined)): BotsState => ({
+const makeBotsState = (
+  bot: Bot = csoBot,
+  refresh = vi.fn().mockResolvedValue(undefined),
+  rosterReadOrder = 1,
+): BotsState => ({
   enabled: true,
   canManage: true,
   bots: [bot],
   loaded: true,
   listed: true,
+  rosterReadOrder,
   limit: null,
   atLimit: false,
   mainBotUnavailable: null,
@@ -71,6 +87,33 @@ const makeBotsState = (bot: Bot = csoBot, refresh = vi.fn().mockResolvedValue(un
   holdOrder: () => () => {},
   setHideDetails: vi.fn().mockResolvedValue(true),
 });
+
+/** Provider harness whose `refresh()` advances `rosterReadOrder` like `BotsProvider`. */
+function LiveBotsHarness({
+  bot,
+  onRefresh,
+  holdRefresh = false,
+  children,
+}: {
+  bot: Bot;
+  onRefresh?: () => void;
+  holdRefresh?: boolean;
+  children: React.ReactNode;
+}) {
+  const [rosterOrder, setRosterOrder] = useState(1);
+  const refresh = () => {
+    onRefresh?.();
+    if (!holdRefresh) {
+      setRosterOrder(nextBotActivityReadOrder());
+    }
+    return Promise.resolve();
+  };
+  return (
+    <BotsContext.Provider value={makeBotsState(bot, refresh, rosterOrder)}>
+      {children}
+    </BotsContext.Provider>
+  );
+}
 
 const LocationProbe = () => {
   const loc = useLocation();
@@ -118,7 +161,8 @@ beforeEach(() => {
   mocks.api.patchScopeSettings.mockImplementation(async (req: any) => ({
     ok: true,
     settings: {
-      enabled: true,
+      enabled: req.changes?.enabled ?? true,
+      require_mention: req.changes?.require_mention ?? false,
       display_name: req.id === 'U_ALICE' ? 'Alice' : undefined,
       routing: req.changes?.routing ?? { bot_handle: null, agent_name: null },
     },
@@ -148,7 +192,7 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
 
     await waitFor(() => expect(screen.getByText('sec-alerts')).toBeTruthy());
     expect(screen.queryByText('general')).toBeNull();
-    expect(refresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     expect(screen.getByText('channelList.filteredByBot:{"name":"首席安全官"}')).toBeTruthy();
     // Decision 11: summary counts only filtered rows (1 active / 1 discovered), not all 2 groups
     expect(screen.getByText('channelList.headerSummary:{"active":1,"discovered":1}')).toBeTruthy();
@@ -162,7 +206,94 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
     expect(screen.getByTestId('current-url').textContent).toBe('/settings/platforms/groups');
   });
 
-  it('Decision 1 + 4: tapping Agent to unbind a room under ?bot= keeps the row and open panel visible AND refreshes roster', async () => {
+  it('Decision A: while reads are held open on ChannelList or UserList, neither "noChannelsForBot" nor "noUsersForBot" stands on the page', async () => {
+    const pendingConfig = deferred<unknown>();
+    mocks.api.getConfig.mockReturnValue(pendingConfig.promise);
+
+    const view1 = render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <BotsContext.Provider value={makeBotsState({ ...csoBot, rooms: { groups: 0, direct: 0 } })}>
+          <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    expect(screen.queryByText(/channelList\.noChannelsForBot/)).toBeNull();
+    expect(screen.getByText('common.loading')).toBeTruthy();
+    view1.unmount();
+
+    const view2 = render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <BotsContext.Provider value={makeBotsState({ ...csoBot, rooms: { groups: 0, direct: 0 } })}>
+          <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/users" element={<UserList />} />
+            </Routes>
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    expect(screen.queryByText(/userList\.noUsersForBot/)).toBeNull();
+    expect(screen.getByText('common.loading')).toBeTruthy();
+    // Config not settled yet -> getUsers must NOT have run with fallback 'slack'
+    expect(mocks.api.getUsers).not.toHaveBeenCalled();
+    view2.unmount();
+  });
+
+  it('Decision 1 + 4 + B1: unbinding under ?bot= keeps row open, refreshes roster, and shows NO unreadableRooms while roster refresh is held open', async () => {
+    const refreshSpy = vi.fn();
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <LiveBotsHarness
+          bot={{ ...csoBot, rooms: { groups: 1, direct: 0 } }}
+          onRefresh={refreshSpy}
+          holdRefresh
+        >
+          <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </LiveBotsHarness>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('sec-alerts')).toBeTruthy());
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
+
+    // Open the channel row and click Agent (unbinds bot_handle -> null)
+    fireEvent.click(screen.getByText('sec-alerts'));
+    const agentRadio = await waitFor(() =>
+      screen.getByRole('radio', { name: 'channelList.bindTargetAgent' }),
+    );
+    fireEvent.click(agentRadio);
+
+    await waitFor(() => expect(mocks.api.patchScopeSettings).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('sec-alerts')).toBeTruthy();
+    expect(screen.getByRole('radio', { name: 'channelList.bindTargetAgent' })).toBeTruthy();
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2));
+
+    // Roster refresh is held open (rosterReadOrder still behind lastBindingSaveOrder),
+    // so NO false "还有 1 个现在读不到" line appears!
+    expect(screen.queryByText(/channelList\.unreadableRooms/)).toBeNull();
+  });
+
+  it('Decision B2: two quick edits where the first binding save finishes after the second still trigger a roster refresh', async () => {
+    const firstSave = deferred<any>();
+    const secondSave = deferred<any>();
+    mocks.api.patchScopeSettings
+      .mockReturnValueOnce(firstSave.promise)
+      .mockReturnValueOnce(secondSave.promise);
+
     const refresh = vi.fn().mockResolvedValue(undefined);
     render(
       <InstanceAuthorizationContext.Provider
@@ -179,25 +310,32 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
     );
 
     await waitFor(() => expect(screen.getByText('sec-alerts')).toBeTruthy());
-    expect(refresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    refresh.mockClear();
 
-    // Open the channel row
     fireEvent.click(screen.getByText('sec-alerts'));
-    // Click the "Agent" radio tab in RoutingConfigPanel (sends bot_handle: null immediately)
+    // Edit 1: unbind partner (bot_handle: null)
     const agentRadio = await waitFor(() =>
       screen.getByRole('radio', { name: 'channelList.bindTargetAgent' }),
     );
     fireEvent.click(agentRadio);
+    // Edit 2 immediately before Edit 1 finishes: toggle require_mention (does NOT change bot_handle)
+    const mentionSwitch = screen.getByRole('switch', { name: 'channelList.requireMention' });
+    fireEvent.click(mentionSwitch);
 
-    // Save fires AND the row + open panel stay visible (do NOT vanish under ?bot=cso!)
-    await waitFor(() => expect(mocks.api.patchScopeSettings).toHaveBeenCalledTimes(1));
-    expect(screen.getByText('sec-alerts')).toBeTruthy();
-    expect(screen.getByRole('radio', { name: 'channelList.bindTargetAgent' })).toBeTruthy();
-    // Decision 4: saving a bot_handle change refreshes roster
-    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.api.patchScopeSettings).toHaveBeenCalledTimes(2));
+
+    // Edit 1 resolves after Edit 2 started -> hits stale-version early return,
+    // yet MUST still refresh roster because Edit 1 itself changed bot_handle!
+    await act(async () => {
+      firstSave.resolve({ ok: true, settings: { enabled: true, routing: { bot_handle: null } } });
+      secondSave.resolve({ ok: true, settings: { enabled: true, require_mention: true, routing: { bot_handle: null } } });
+    });
+
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   });
 
-  it('Decision 2a + 2b-d: matches a Telegram group when a topic is bound to the partner and reports unreadable rooms when counted > shown', async () => {
+  it('Decision 2a + 2b-d + A: matches a Telegram topic, reports unreadable rooms once roster is fresh, and never draws noChannelsForBot beside unreadableRooms', async () => {
     mocks.api.getConfig.mockResolvedValue({
       platform: 'telegram',
       platforms: { enabled: ['telegram'] },
@@ -229,22 +367,22 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
       <InstanceAuthorizationContext.Provider
         value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
       >
-        <BotsContext.Provider value={makeBotsState({ ...csoBot, rooms: { groups: 3, direct: 0 } })}>
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 3, direct: 0 } }}>
           <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
             <Routes>
               <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
             </Routes>
           </MemoryRouter>
-        </BotsContext.Provider>
+        </LiveBotsHarness>
       </InstanceAuthorizationContext.Provider>,
     );
 
     await waitFor(() => expect(screen.getByText('ops-forum')).toBeTruthy());
     expect(screen.queryByText('other-group')).toBeNull();
-    expect(screen.getByText('channelList.unreadableRooms:{"count":2}')).toBeTruthy();
+    await waitFor(() => expect(screen.getByText('channelList.unreadableRooms:{"count":2}')).toBeTruthy());
   });
 
-  it('Decision 3: empty filtered pages show partner-specific empty copy instead of untrue loaded/noUsers messages', async () => {
+  it('Decision 3 + A: empty filtered pages show partner-specific empty copy once finished with nothing unreadable, and omit it when unreadable > 0', async () => {
     mocks.api.getSettings.mockResolvedValue({
       channels: { C_GEN: { enabled: true, routing: { bot_handle: null } } },
       threads: {},
@@ -255,34 +393,54 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
       users: { U_BOB: { enabled: true, display_name: 'Bob', routing: { bot_handle: null } } },
     });
 
+    // 1. 0 counted, 0 shown -> shows noChannelsForBot
     const view1 = render(
       <InstanceAuthorizationContext.Provider
         value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
       >
-        <BotsContext.Provider value={makeBotsState({ ...csoBot, rooms: { groups: 0, direct: 0 } })}>
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 0, direct: 0 } }}>
           <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
             <Routes>
               <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
             </Routes>
           </MemoryRouter>
-        </BotsContext.Provider>
+        </LiveBotsHarness>
       </InstanceAuthorizationContext.Provider>,
     );
     await waitFor(() => expect(screen.getByText('channelList.noChannelsForBot:{"name":"首席安全官"}')).toBeTruthy());
     expect(screen.queryByText('channelList.noChannelsLoaded')).toBeNull();
     view1.unmount();
 
+    // 2. 2 counted, 0 readable -> shows unreadableRooms and MUST NOT draw noChannelsForBot beside it
+    const view2 = render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 2, direct: 0 } }}>
+          <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </LiveBotsHarness>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByText('channelList.unreadableRooms:{"count":2}')).toBeTruthy());
+    expect(screen.queryByText(/channelList\.noChannelsForBot/)).toBeNull();
+    view2.unmount();
+
+    // 3. UserList: 0 counted, 0 shown -> shows noUsersForBot
     render(
       <InstanceAuthorizationContext.Provider
         value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
       >
-        <BotsContext.Provider value={makeBotsState({ ...csoBot, rooms: { groups: 0, direct: 0 } })}>
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 0, direct: 0 } }}>
           <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
             <Routes>
               <Route path="/settings/platforms/users" element={<UserList />} />
             </Routes>
           </MemoryRouter>
-        </BotsContext.Provider>
+        </LiveBotsHarness>
       </InstanceAuthorizationContext.Provider>,
     );
     await waitFor(() => expect(screen.getByText('userList.noUsersForBot:{"name":"首席安全官"}')).toBeTruthy());
@@ -290,12 +448,12 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
   });
 
   it('UserList filters direct chats, keeps row visible on unbind, refreshes roster, counts filtered rows, and cross-links to groups', async () => {
-    const refresh = vi.fn().mockResolvedValue(undefined);
+    const refreshSpy = vi.fn();
     render(
       <InstanceAuthorizationContext.Provider
         value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
       >
-        <BotsContext.Provider value={makeBotsState(csoBot, refresh)}>
+        <LiveBotsHarness bot={csoBot} onRefresh={refreshSpy} holdRefresh>
           <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
             <LocationProbe />
             <Routes>
@@ -303,25 +461,26 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
               <Route path="/settings/platforms/groups" element={<div data-testid="groups-page" />} />
             </Routes>
           </MemoryRouter>
-        </BotsContext.Provider>
+        </LiveBotsHarness>
       </InstanceAuthorizationContext.Provider>,
     );
 
     await waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
     expect(screen.queryByText('Bob')).toBeNull();
-    expect(refresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
     expect(screen.getByText('userList.filteredByBot:{"name":"首席安全官"}')).toBeTruthy();
 
     const moreLink = screen.getByRole('link', { name: 'userList.moreGroups:{"count":2}' });
     expect(moreLink.getAttribute('href')).toBe('/settings/platforms/groups?bot=cso');
 
-    // Expand Alice and tap Agent to unbind: Alice stays visible & roster refreshes
+    // Expand Alice and tap Agent to unbind: Alice stays visible, roster refreshes, no false unreadableRooms line
     fireEvent.click(screen.getByText('Alice'));
     const agentRadio = await waitFor(() => screen.getByRole('radio', { name: 'channelList.bindTargetAgent' }));
     fireEvent.click(agentRadio);
     await waitFor(() => expect(mocks.api.patchScopeSettings).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Alice')).toBeTruthy();
-    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(/userList\.unreadableRooms/)).toBeNull();
 
     // Clear filter -> shows all users
     fireEvent.click(screen.getByRole('button', { name: 'userList.clearBotFilter' }));
