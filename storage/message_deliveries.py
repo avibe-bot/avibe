@@ -2743,6 +2743,7 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
+    "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
     "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
@@ -2831,6 +2832,8 @@ def turn_carry_line(rows: Iterable[Mapping[str, Any]]) -> str | None:
 def _carry_reason(turn: dict[str, Any]) -> str | None:
     if turn.get("settled_by") in _STOP_SETTLEMENTS:
         return "stopped"
+    if turn.get("settled_by") == "backend_refresh":
+        return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
     # terminal result, a restart that found no runtime, a native terminal (#4010 review).
     if turn.get("terminal_outcome") == "failed":
@@ -3512,7 +3515,8 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
+            (not owns_outage_failure or reason in {"stopped", "refreshed"})
+            and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing
         # terminal result must not dispatch its other members a second time.
