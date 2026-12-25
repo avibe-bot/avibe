@@ -187,9 +187,11 @@ def _session_payloads(conn, rows, *, include_local_details, context):
         agent_id = metadata.get("partner_agent_id")
         if agent_id not in people:
             people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
-        topic.update(people[agent_id])
-        if not project_access_service.partner_topic_owner(context):
-            topic.update(metadata={}, workdir=None)
+        facts = people[agent_id]
+        if project_access_service.partner_topic_owner(context):
+            topic.update(facts)
+        else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
+            topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):

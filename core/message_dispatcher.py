@@ -142,11 +142,11 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
 # The types the presentation policy decides by name; any other is shown as narration.
 _PRESENTED_TYPES = frozenset({"result", "output", "notify", "system", "assistant", "toolcall"})
 
+#: What a Turn does on the way to its end, shown under 「steps」 and never sent anywhere.
+_STEP_TYPES = frozenset({"assistant", "toolcall"})
 # Harness prompt echo (``emit_harness_prompt``). The echo is context for the reply
 # that follows, not the payload, so a long generated prompt is cut rather than split
 # across messages the way a result is.
-#: What a Turn does on the way to its end, shown under 「steps」 and never sent anywhere.
-_STEP_TYPES = frozenset({"assistant", "toolcall"})
 HARNESS_PROMPT_ECHO_MAX_CHARS = 800
 # Bounded per-process memory of already-echoed Harness deliveries, so an in-process
 # re-dispatch of one delivery cannot read as the task having fired twice.

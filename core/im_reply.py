@@ -240,7 +240,7 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
             # The receipt IS the send. Serialize it with route changes.
             reserve_write_lock(conn)
             room = parse_room(receipt['room'])
-            if room.platform == 'avibe' and (room.scope_id.startswith('top_')):
+            if room.platform == 'avibe' and room.scope_id.startswith('top_'):
                 topic_id = room.scope_id
                 # A repeated completion must return the original id, not mint
                 # a second receipt with no matching room message.
