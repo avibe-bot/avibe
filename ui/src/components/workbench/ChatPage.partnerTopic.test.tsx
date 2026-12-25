@@ -66,7 +66,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
@@ -305,7 +305,10 @@ describe('a topic with a partner', () => {
     await screen.findByText('I looked.');
     openMenu();
     const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
-    expect(entries.map((entry) => entry.textContent)).toEqual([expect.stringContaining('chat.find.menuAction'), 'chat.stopNow']);
+    expect(entries.map((entry) => entry.textContent)).toEqual([
+      expect.stringContaining('chat.find.menuAction'),
+      'bots.conversation.editProfile', 'bots.conversation.hideDetails', 'bots.conversation.reset', 'chat.stopNow',
+    ]);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
     // The server knows who works for this room.
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
@@ -383,6 +386,31 @@ describe('a topic with a partner', () => {
   it('names who is busy while the partner works on it', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
+  });
+
+  it('resets the partner from a topic, and says that it forgets all its topics', async () => {
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      ok: true, session_id: TOPIC, message_id: 'line', reset_at: '2026-12-25T02:00:00Z',
+    }), { status: 200 }));
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.reset' }));
+    expect(await screen.findByText('bots.conversation.resetConfirmBody')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.resetConfirmAction' })); });
+    expect(mocks.apiFetch.mock.calls.some(([url]) => url === `/api/sessions/${TOPIC}/reset`)).toBe(true);
+    await waitFor(() => expect(document.querySelector('[data-conversation-reset]')).toBeTruthy());
+  });
+
+  it('says in one quiet line that the partner went back and forgot what follows a restore point', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), message('r1', TOPIC, {
+      author: 'system', source: 'system', type: 'notify', text: 'server words',
+      metadata: { event: 'context_returned', point_at: '2026-12-25T00:30:00Z' },
+    })]);
+    await screen.findByText('I looked.');
+    const line = document.querySelector('[data-context-returned]')!;
+    expect(line.textContent).toBe('bots.conversation.returnedDivider');
+    expect(line.getAttribute('role')).toBe('separator');
   });
 
   it('follows the Turn, the queue and the model of the partner, told under the id of its Session', async () => {

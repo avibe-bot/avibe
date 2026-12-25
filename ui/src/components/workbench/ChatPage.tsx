@@ -4793,7 +4793,6 @@ export const ChatPage: React.FC = () => {
   const canResetConversation = Boolean(
     session
     && conversationBot
-    && !partnerTopic // Until its question says that the partner forgets all its topics.
     && writable
     && canManageBots
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),

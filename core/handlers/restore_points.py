@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 
 from sqlalchemy import select
@@ -136,7 +137,7 @@ async def _dispatch(manager, sid, action, payload, language):
     if action == "return":
         if type(payload.get("save_present")) is not bool:
             raise PointError("invalid_payload")
-        return await _return_to_point(manager, sid, pid, save_present=payload["save_present"])
+        return await _return_to_point(manager, sid, pid, save_present=payload["save_present"], language=language)
     label = payload.get("label")
     if action == "create" and (label is None or label == ""):
         label = None  # structured default: kind + created_at, in the reader's locale
@@ -152,15 +153,29 @@ async def _dispatch(manager, sid, action, payload, language):
     return await _fenced(manager, adapter, sid, lambda: _operate(engine, sid, action, pid, label, False))
 
 
-async def _return_to_point(manager, sid, point_id, *, save_present):
+async def _return_to_point(manager, sid, point_id, *, save_present, language="en"):
     """Called only after the release gate and owner and target checks."""
+    from core.inbox_events import bus
     from storage.context_return import switch
 
     engine = manager._sqlite_engine()
     service = getattr(manager.controller, "agent_service", None)
     adapter = service.agents.get("vibey") if service else None
-    return await _fenced(manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present),
-                         returning=True)
+
+    def notice(conn, point_at):  # The page draws it again, in the reader's language and clock.
+        from core.agent_input import format_harness_time
+        from core.bots import bot_display_name, list_bots_in
+        from vibe.i18n import t
+
+        name = next((bot_display_name(bot.agent, language) or bot.handle for bot in list_bots_in(conn) if bot.session_id == sid), "")
+        at = format_harness_time(datetime.fromisoformat(point_at.replace("Z", "+00:00")).astimezone(), compact=True)
+        return t("contextReturned.topic", language, name=name, time=at)
+
+    result = await _fenced(
+        manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present, notice=notice), returning=True)
+    for line in result.pop("topic_lines"):
+        bus.publish("message.new", line)
+    return result
 
 
 async def _fenced(manager, adapter, sid, operation, *, returning=False):

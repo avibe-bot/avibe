@@ -212,8 +212,10 @@ vi.mock('./ChatTranscript', async (importOriginal) => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const BOT_SESSION = 'ses_pm';
+let room = testRoom('main', 'ses_pm');
+let BOT_SESSION = room.id;
 
 const idleTurnState: SessionRuntimeState = {
   in_flight: false,
@@ -250,6 +252,7 @@ function makeSession(id = BOT_SESSION): WorkbenchSession {
     updated_at: '2026-12-22T07:00:00Z',
     last_active_at: '2026-12-22T07:00:00Z',
     metadata: { kind: 'bot' },
+    ...room.fields,
   };
 }
 
@@ -436,7 +439,10 @@ describe('mergeById & fenceWindowAgainstHeld when held rows lack revision fields
   });
 });
 
-describe('ChatPage in-place turnover when revise_latest changes', () => {
+describeInRooms('ChatPage in-place turnover when revise_latest changes', ['main', 'topic'], 'ses_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, () => {
   function mountChat(initialEntry = `/chat/${BOT_SESSION}`) {
     const view = render(
       <MemoryRouter initialEntries={[initialEntry]}>

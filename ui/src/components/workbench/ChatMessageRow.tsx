@@ -13,11 +13,12 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatRestorePointTime } from './restorePointsFormat';
 import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
@@ -684,6 +685,27 @@ const MessageRowInner = memo(function MessageRowInner({
         {time}
       </div>
     </div>;
+  }
+
+  // ----- The partner went back to a restore point: one quiet sentence, in a topic -----
+  if (isContextReturnedNotice(message)) {
+    const pointAt = typeof message.metadata?.point_at === 'string' ? message.metadata.point_at : null;
+    return (
+      <div
+        data-message-id={message.id}
+        data-context-returned=""
+        role="separator"
+        className={rowClass('my-2 items-center gap-3')}
+      >
+        <span className="h-px min-w-4 flex-1 bg-border" aria-hidden="true" />
+        <span className="max-w-[80%] text-center text-[11px] leading-relaxed text-muted">
+          {agentDisplayName && pointAt
+            ? t('bots.conversation.returnedDivider', { name: agentDisplayName, time: formatRestorePointTime(pointAt, i18n.language, t) })
+            : message.text}
+        </span>
+        <span className="h-px min-w-4 flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
   }
 
   // ----- Conversation reset: quiet centered divider line in place -----

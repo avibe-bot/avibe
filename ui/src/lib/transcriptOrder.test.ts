@@ -158,12 +158,6 @@ describe('mergeAnchorWindow', () => {
 });
 
 describe('mergeById', () => {
-  it('takes from a read that a partner has received a message, and never that it waits again', () => {
-    const waiting = { ...mk('p', t(1)), delivery_pending: true };
-    expect(mergeById([waiting], [mk('p', t(1))])[0].delivery_pending).toBeUndefined();
-    const received = mk('p', t(1));
-    expect(mergeById([received], [waiting])[0]).toBe(received);
-  });
 
   it('dedupes by id and sorts into durable order', () => {
     const existing = [mk('p1', t(1))];

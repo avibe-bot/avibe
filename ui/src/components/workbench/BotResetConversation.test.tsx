@@ -432,14 +432,14 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
   it.each([
     {
       lng: 'zh',
-      body: '重置只清空奶酪包这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
+      body: '重置会清空奶酪包手上的上下文，所有话题里聊过的都算在内。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
       cancel: '取消',
       confirm: '重置',
       close: '关闭',
     },
     {
       lng: 'en',
-      body: "A reset only clears 奶酪包's current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
+      body: 'Resetting clears what 奶酪包 currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.',
       cancel: 'Cancel',
       confirm: 'Reset',
       close: 'Close',

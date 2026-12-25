@@ -6621,9 +6621,10 @@
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
-      "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
+      "resetConfirmBody": "Resetting clears what {{name}} currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.",
       "resetConfirmAction": "Reset",
       "resetDivider": "Conversation reset",
+      "returnedDivider": "{{name}} went back to the restore point from {{time}} and no longer remembers what was said here after it.",
       "resetError": {
         "unauthorized": "Sign in to reset this conversation.",
         "forbidden": "You don't have permission to reset this conversation.",

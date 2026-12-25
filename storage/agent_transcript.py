@@ -1289,11 +1289,18 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     return _event_entry(first["session_id"], first)
 
 
-def _divider(conn: Connection, room: str, notice: str) -> dict[str, Any]:
+def _divider(conn: Connection, room: str, notice: str, **facts: Any) -> dict[str, Any]:
     return messages_service.append(
         conn, scope_id=None, session_id=room, platform="avibe", author="system",
-        message_type="notify", text=notice, metadata={"event": "conversation_reset"},
+        message_type="notify", text=notice, metadata={"event": "conversation_reset", **facts},
     )
+
+
+def last_line(conn: Connection, topic: str) -> dict[str, Any] | None:
+    """What stands last in a topic."""
+    last = conn.execute(select(messages.c.id, messages.c.created_at).where(messages.c.session_id == topic).order_by(
+        messages.c.created_at.desc(), messages.c.id.desc()).limit(1)).first()
+    return messages_service.get_message(conn, last.id, session_id=topic) if last else None
 
 
 def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
@@ -1303,9 +1310,7 @@ def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple
     lines = []
     for topic in rooms.topics_of(conn, session_id):
         message_revisions.clear_head(conn, topic)  # Forgotten words are not the partner's to change any more.
-        last = conn.execute(select(messages.c.id).where(messages.c.session_id == topic).order_by(
-            messages.c.created_at.desc(), messages.c.id.desc()).limit(1)).scalar_one_or_none()
-        line = messages_service.get_message(conn, last, session_id=topic) if last else None
+        line = last_line(conn, topic)
         known = line is not None and line["metadata"].get("event") == "conversation_reset"
         lines.append((line if known else _divider(conn, topic, notice), not known))
     return lines

@@ -582,6 +582,43 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
 
 
 @pytest.mark.asyncio
+async def test_a_return_tells_the_topics_that_have_words_after_the_point(talk, monkeypatch, published):  # noqa: F811
+    from types import SimpleNamespace
+    from core.handlers import restore_points as handler
+    from storage import restore_points
+
+    engine, owner, wakes = talk
+    spoken, quiet = create(owner, 'main'), create(owner, 'main')
+    send(owner, quiet, 'Before the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_before'), text='ok')
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+        at = conn.exec_driver_sql('SELECT created_at FROM restore_points WHERE id=?', (point,)).scalar()
+    send(owner, spoken, 'After the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_after'), text='ok')
+
+    async def fenced(manager, adapter, sid, operation, **_):
+        return operation()
+
+    monkeypatch.setattr(handler, '_fenced', fenced)
+    manager = SimpleNamespace(_sqlite_engine=lambda: engine, controller=None)
+
+    def lines(sid):
+        return [row for row in page(owner, sid)['messages'] if row['metadata'].get('event') == 'context_returned']
+
+    result = await handler._return_to_point(manager, PERSON, point, save_present=False, language='zh')
+    assert 'topic_lines' not in result
+    line, = lines(spoken)
+    assert line['metadata']['point_at'] == at and '的存档点，这之后在这里聊的，它不记得了。' in line['text']
+    assert [row['id'] for kind, row in published if kind == 'message.new' and row['type'] == 'notify'] == [line['id']]
+    assert not lines(quiet) and not lines(PERSON)
+    assert shown(owner, spoken)[0] == ('user', 'After the point')
+    await handler._return_to_point(manager, PERSON, point, save_present=False)
+    assert len(lines(spoken)) == 1  # Nothing was said since: it needs no second line.
+
+
+@pytest.mark.asyncio
 async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
     """MESSAGE-DELIVERY-345: He stopped the partner before it read his last message. After the reset it reads it, as said here."""
     from core.agent_input import resolve_room_input

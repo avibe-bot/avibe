@@ -50,7 +50,21 @@ def activate(conn, session, seq, version_id, document, view):
         agent_transcript._record_digest(conn, sid, view.compaction.row_id, event["created_at"], view.compaction.payload)
 
 
-def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> dict:
+def _tell_topics(conn: Connection, sid: str, point_at: str, notice) -> list[dict]:
+    """The main chat hides what was said after the point. A topic keeps it, so it says that the partner forgot it."""
+    lines = []
+    for topic in rooms.topics_of(conn, sid):
+        last = agent_transcript.last_line(conn, topic)
+        said = conn.exec_driver_sql(
+            "SELECT 1 FROM messages WHERE session_id=? AND type IN ('user','result','output') AND created_at>? LIMIT 1",
+            (topic, point_at)).first()
+        if said and (last["metadata"].get("event"), last["metadata"].get("point_at")) != ("context_returned", point_at):
+            lines.append(agent_transcript._divider(
+                conn, topic, notice(conn, point_at) if notice else "", event="context_returned", point_at=point_at))
+    return lines
+
+
+def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool, notice=None) -> dict:
     """Run off-loop, under controller admission and the adapter's writer lock."""
     if not point_id or not isinstance(point_id, str) or type(save_present) is not bool:
         raise PointError("invalid_payload")
@@ -83,8 +97,9 @@ def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> di
         if needs_save:
             saved = restore_points.insert_point(conn, sid, present, kind="auto_before_return", label=None,
                                                 label_params=_before(target))
+        lines = _tell_topics(conn, sid, target["created_at"], notice)
         points = restore_points.points(conn, sid)
         for point in points:
             point["current"] = point["version_id"] == version_id
         return {"point_id": point_id, "saved_point_id": saved, "context_seq": seq, "points": points,
-                "present_is_point": any(p["current"] for p in points), "busy_reason": None}
+                "present_is_point": any(p["current"] for p in points), "busy_reason": None, "topic_lines": lines}
