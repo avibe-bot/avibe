@@ -88,6 +88,7 @@ import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
 import { useSteerSessionMessages } from './useSteerSessionMessages';
+import type { TopicRowData } from '@/lib/topicList/types';
 import { latestFromInboxRow, listedSession, sessionFromList, type ChatListSeed } from './chatListSeed';
 import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
@@ -1326,13 +1327,15 @@ export const ChatPage: React.FC = () => {
       rowFromSnapshotRef.current = true;
       installServerSession(snapshot.session);
     }
-    // From the lists alone the chat grant is not known yet: the instance's says
-    // whether this reader may chat at all, and the bootstrap may only narrow it.
-    setSessionCanChat(partial ? capabilities.can_chat : snapshot.can_chat);
+    const listed = listedSession(getProjectsTree(), snapshot.session.id, snapshot.session.project_id);
+    // From the lists alone the chat grant may not be known yet: the instance's says whether
+    // this reader may chat at all, a topic's row whether it may here (others only read a
+    // partner's topic), and the bootstrap may only narrow it.
+    const topicGrant = (listed as Partial<TopicRowData> | null)?.capabilities?.can_chat;
+    setSessionCanChat(partial ? capabilities.can_chat && topicGrant !== false : snapshot.can_chat);
     // A run the list already shows opens as running: the dots and Stop are in
     // place at once, and the bootstrap's turn state corrects them. The list's
     // live row wins over the snapshot's; a Session it shows idle opens idle.
-    const listed = listedSession(getProjectsTree(), snapshot.session.id, snapshot.session.project_id);
     if (!turnKnownRef.current && (listed ?? snapshot.session).agent_status === 'running') {
       workingSeededRef.current = true;
       // Not a send: no registration grace holds back an idle answer.
