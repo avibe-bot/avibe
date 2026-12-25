@@ -171,9 +171,9 @@ def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
     (row,) = payload["sessions"]["yours"]
     assert (row["from"], row["state"], row["doing"], row["last"]) == ("you", "idle", "Redirect to review", "Green now.")
     assert row["waits"] == ['Watch "CI"', 'Task "timer"', "#<third>"]
-    assert "1 more active in the last 6 h: vibe who --all" in render(payload)
+    assert "1 more active in the last 6 hours: vibe who --all" in render(payload)
     detail = render(roster.snapshot(session_id="worker"))
-    assert 'doing: Redirect to review (goal) · last: "Green now."' in detail
+    assert '  last asked: "Redirect to review"\n  last: "Green now."' in detail
     assert "private" not in detail and "TOKEN" not in detail
 
 
@@ -332,7 +332,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
         captured = capsys.readouterr()
         return code, captured.out if code == 0 else captured.err
 
-    groups = {"yours", "live", "recent"}
+    groups = {"yours", "live", "recent_6h", "recent"}
     assert set(json.loads(invoke("--json")[1])["sessions"]) == groups
     from datetime import datetime, timezone
 
@@ -401,7 +401,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     capsys.readouterr()
     assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
     assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
-    assert "(goal)" in invoke("set", "--clear")[1]
+    assert "last asked:" in invoke("set", "--clear")[1]
     assert not events
     # A repeated line or clear cannot trigger a second roster refresh.
     monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
@@ -480,9 +480,14 @@ def test_bot_dispatch_includes_active_peers_after_they_answer_but_not_as_waits(d
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
     for expand in (False, True):
         snapshot = roster.snapshot(handle="product", all_rows=expand)
-        expected = {"open", "pending", "recent", "live"} | ({"yesterday"} if expand else set())
-        assert {r["session_id"] for r in snapshot["bot"]["dispatched"]} == expected
-        assert f"dispatched, still open ({len(expected)}):" in render(snapshot)
+        expected_open = {"open", "pending", "live"}
+        expected_recent = {"recent"} | ({"yesterday"} if expand else set())
+        assert {r["session_id"] for r in snapshot["bot"]["dispatched"]} == expected_open
+        assert {r["session_id"] for r in snapshot["bot"]["recent"]} == expected_recent
+        rendered = render(snapshot)
+        assert f"dispatched, still open ({len(expected_open)}):" in rendered
+        hours = 24 if expand else 6
+        assert f"active in the last {hours} hours ({len(expected_recent)}):" in rendered
     sql, params = next((s, p) for s, p in statements if "CROSS JOIN agent_sessions s" in s)
     plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
     assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), plan
@@ -777,13 +782,14 @@ def test_cli_ranking_and_detail_share_one_wal_snapshot(tmp_path, monkeypatch, ca
     monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
     parser = cli.build_parser()
     assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
-    rows = json.loads(capsys.readouterr().out)["sessions"]["recent"]
+    rows = json.loads(capsys.readouterr().out)["sessions"]["recent_6h"]
     assert committed and {r["title"] for r in rows} == {"Lane archiving", "Lane deleting"}
     # A later invocation sees the commit; direct lookup still reports a missing id.
     assert cli.cmd_who(parser.parse_args(["who", "--session-id", "deleting"])) == 1
     assert "No Session deleting." in capsys.readouterr().err
     assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
-    assert json.loads(capsys.readouterr().out)["sessions"]["recent"] == []
+    after = json.loads(capsys.readouterr().out)["sessions"]
+    assert after["recent_6h"] == [] and after["recent"] == []
 
 
 def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
@@ -856,8 +862,11 @@ def test_text_names_the_decided_sections_and_overflow():
         }
     )
     assert "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)" in text
-    assert "Others, active in the last 24 h" in text and "Recently active" not in text
-    assert "idle 3d" in text and "+3 more Watches/Tasks" in text and "+2 more Sessions" in text
+    assert "Others, active in the last 24 hours" in text and "Recently active" not in text
+    assert '  #<sesaaaaaaaaaa> T · idle 3d · last asked: "Goal"' in text
+    # Single-session full card still shows full waits overflow.
+    full_text = render({"session": row})
+    assert "+3 more Watches/Tasks" in full_text and "+2 more Sessions" in full_text
 
 
 def test_a_running_bot_reads_working():
@@ -1151,7 +1160,7 @@ def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
     finally:
         event.remove(db, "before_cursor_execute", listener)
 
-    rows = {r["session_id"]: r for r in payload["sessions"]["recent"]}
+    rows = {r["session_id"]: r for r in payload["sessions"]["recent_6h"]}
     assert rows["heavy"]["waits_detail"]["more_definitions_is_lower_bound"]
     assert rows["heavy"]["waits_detail"]["more_definitions"] == COUNT_WINDOW - 2
     assert rows["light"]["waits"] == ['Task "Light 0"', 'Task "Light 1"']
@@ -1166,3 +1175,96 @@ def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
             (step.startswith("SCAN ") and step.removeprefix("SCAN ") not in coroutines) or "TEMP B-TREE" in step
             for step in plan
         ), (sql, plan)
+
+
+def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timedelta, timezone
+    from core.bots import BotService
+    from storage import topic_list_setting, workbench_sessions_service as sessions
+    from vibe import cli
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    now = datetime.now(timezone.utc)
+    recent_2h = (now - timedelta(hours=2)).isoformat()
+    older_10h = (now - timedelta(hours=10)).isoformat()
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Product", handle="product", role="Product partner")
+        (bot.directory / "AGENTS.md").write_text("## Open matters\n- Quota and stops\n- Mobile app\n")
+        with bots.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
+                (topic_list_setting.KEY, json.dumps({"enabled": True, "generation": "1"}), now.isoformat()),
+            )
+            topic_id = sessions.create_partner_topic(
+                conn, agent_id=bot.agent.id, title="SecretTopicPhrase", project_id=None, opened_from=None,
+            )
+            session(conn, "ses_live1", at=recent_2h)
+            conn.exec_driver_sql("UPDATE agent_sessions SET title='Quota lane' WHERE id='ses_live1'")
+            run(conn, "r_live1", "ses_live1", "agent_run", "running", bot.session_id)
+            message(conn, "ses_live1", "m_raw", "user", "raw-secret-needle-never-projected", older_10h)
+            message(conn, "ses_live1", "m_proj", "harness", "Fix quota retry on restart", recent_2h)
+            set_line(conn, "ses_live1", "Fixing quota retry on restart", now)
+
+            session(conn, "ses_6h", at=recent_2h)
+            conn.exec_driver_sql("UPDATE agent_sessions SET title='Six hour peer' WHERE id='ses_6h'")
+            message(conn, "ses_6h", "m_6h", "harness", "Check six-hour window", recent_2h)
+            conn.exec_driver_sql(
+                "INSERT INTO session_delegations VALUES(?, ?, 'm', 'r', 'answered', NULL, ?)",
+                (bot.session_id, "ses_6h", recent_2h),
+            )
+
+            session(conn, "ses_10h", at=older_10h)
+            conn.exec_driver_sql("UPDATE agent_sessions SET title='Ten hour peer' WHERE id='ses_10h'")
+            message(conn, "ses_10h", "m_10h", "harness", "Ten hour work", older_10h)
+
+    parser = cli.build_parser()
+
+    def invoke(*argv):
+        code = cli.cmd_who(parser.parse_args(["who", *argv]))
+        cap = capsys.readouterr()
+        return code, cap.out if code == 0 else cap.err
+
+    # 1. Positional ADDRESS: Bot handle shows separate open vs 6h headings and `last asked:`.
+    code, out = invoke("product")
+    assert code == 0
+    assert "@<bot:product> Product" in out
+    assert "dispatched, still open (1):" in out
+    assert "active in the last 6 hours (1):" in out
+    assert 'last asked: "Check six-hour window"' in out
+    assert "(goal)" not in out
+
+    # 2. Positional ADDRESS: Session id shows full card with `last asked:`.
+    code, out = invoke("ses_6h")
+    assert code == 0
+    assert "#<ses_6h> Six hour peer" in out
+    assert '  last asked: "Check six-hour window"' in out
+
+    # 3. Unknown positional ADDRESS returns plain error, exit 1.
+    code, err = invoke("nosuch")
+    assert code == 1 and json.loads(err)["error"] == 'No Bot or Session "nosuch".'
+
+    # 4. --q searches ONLY the visible projection: finds Bot matters & Sessions, NEVER raw messages or private topics!
+    code, out = invoke("--q", "quota")
+    assert code == 0
+    assert "#<ses_live1> Quota lane" in out
+    assert "@<bot:product> Product" in out and "matters: Quota and stops" in out
+    assert invoke("--q", "raw-secret-needle-never-projected") == (0, "Nothing found.\n")
+    assert invoke("--q", "SecretTopicPhrase") == (0, "Nothing found.\n")
+    assert topic_id not in out
+
+    # 5. --all renders ONE line per Session and splits Others into 6h and 24h headings!
+    code, out = invoke("--all")
+    assert code == 0
+    assert "Others, live\n" in out
+    assert "Others, active in the last 6 hours\n" in out
+    assert "Others, active in the last 24 hours\n" in out
+    session_lines = [line for line in out.splitlines() if line.startswith("  #<")]
+    assert len(session_lines) == 3
+    assert all("last asked:" in line or "doing:" in line for line in session_lines)
+    assert not any(line.startswith("    ") for line in out.splitlines())
+
+    # 6. `vibe who set` remains reachable for CLI authority floor discovery.
+    who_parser = next(a.choices["who"] for a in parser._actions if isinstance(a.choices, dict) and "who" in a.choices)
+    sub_choices = next(a.choices for a in who_parser._actions if isinstance(a.choices, dict))
+    assert "set" in sub_choices

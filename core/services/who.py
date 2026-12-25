@@ -23,6 +23,7 @@ from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
 ALL_LIMIT = 100
+QUERY_LIMIT = 50
 LINE_LIMIT = 280
 # A count past the inspection window is a lower bound, never a history scan.
 COUNT_WINDOW = 1000
@@ -1082,27 +1083,39 @@ class Roster:
             matter_count=len(matters),
         )
         if detail:
-            ids, more_children = self.children(bot.session_id)
-            # Answering a dispatch ends its wait, not the Session's work. Keep
-            # current waits first, then show other active peers of this Bot.
-            if not more_children:
-                cutoff = _stamp(self.now - timedelta(hours=24 if all_rows else 6))
-                seen = set(ids)
-                peers = (
-                    (r["last_active_at"] or r["created_at"], r["id"])
-                    for r in self.dispatch_peers(bot.session_id, active_since=cutoff)
-                    if r["id"] not in seen and not self.hidden(r["id"])
-                )
-                ids.extend(sid for _, sid in nlargest(COUNT_WINDOW + 1 - len(ids), peers))
-                more_children = len(ids) > COUNT_WINDOW
-            dispatched_ids = ids[: ALL_LIMIT if all_rows else ROW_LIMIT]
+            open_ids, more_open = self.children(bot.session_id)
+            hours = 24 if all_rows else 6
+            cutoff = _stamp(self.now - timedelta(hours=hours))
+            open_set = set(open_ids)
+            peer_rows = [
+                (r["last_active_at"] or r["created_at"], r["id"])
+                for r in self.dispatch_peers(bot.session_id, active_since=cutoff)
+                if r["id"] not in open_set and not self.hidden(r["id"])
+            ]
+            live_peers = self._live_peer_ids([sid for _, sid in peer_rows]) if peer_rows else set()
+            if live_peers:
+                live_ranked = [sid for _, sid in sorted((p for p in peer_rows if p[1] in live_peers), reverse=True)]
+                open_ids = [*open_ids, *live_ranked]
+                open_set.update(live_peers)
+            recent_ids = [
+                peer_sid
+                for _, peer_sid in nlargest(COUNT_WINDOW + 1, (p for p in peer_rows if p[1] not in open_set))
+            ]
+            more_recent = len(recent_ids) > COUNT_WINDOW
+            cap = ALL_LIMIT if all_rows else ROW_LIMIT
+            shown_open = open_ids[:cap]
+            shown_recent = recent_ids[:cap]
             detail_batch = _DetailBatch()
-            self._prefetch_details(dispatched_ids, detail_batch)
+            self._prefetch_details([*shown_open, *shown_recent], detail_batch)
             out.update(
                 matters=matters[: ALL_LIMIT if all_rows else 4],
-                open_count=min(len(ids), COUNT_WINDOW),
-                open_count_is_lower_bound=more_children,
-                dispatched=[self.detail(i, _batch=detail_batch) for i in dispatched_ids if self.session(i)],
+                open_count=min(len(open_ids), COUNT_WINDOW),
+                open_count_is_lower_bound=more_open,
+                dispatched=[self.detail(i, _batch=detail_batch) for i in shown_open if self.session(i)],
+                recent_count=min(len(recent_ids), COUNT_WINDOW),
+                recent_count_is_lower_bound=more_recent,
+                recent_hours=hours,
+                recent=[self.detail(i, _batch=detail_batch) for i in shown_recent if self.session(i)],
             )
         return out
 
@@ -1148,18 +1161,41 @@ class Roster:
         return activity, recent, live
 
     @track_read_op("who_snapshot")
-    def snapshot(self, *, session_id=None, handle=None, all_rows=False):
+    def snapshot(self, *, session_id=None, handle=None, address=None, query=None, all_rows=False):
         # A roster may request several separate batches of one owner each.
-        self._shared_snapshot = session_id is None and handle is None
+        self._shared_snapshot = session_id is None and handle is None and address is None
         self._bodies.clear()
         try:
-            return self._snapshot(session_id=session_id, handle=handle, all_rows=all_rows)
+            return self._snapshot(
+                session_id=session_id, handle=handle, address=address, query=query, all_rows=all_rows,
+            )
         finally:
             self._shared_snapshot = False
             self._task_owners = None
             self._bodies.clear()
 
-    def _snapshot(self, *, session_id, handle, all_rows):
+    def _snapshot(self, *, session_id, handle, address, query, all_rows):
+        if query is not None and query.strip():
+            return self.search(query.strip(), all_rows=all_rows)
+        if address is not None:
+            if is_partner_topic(address):
+                if all_rows:
+                    raise ValueError("--all cannot be used with a Session id.")
+                from storage.workbench_sessions_service import get_active_session
+
+                try:
+                    topic = get_active_session(self.conn, address)
+                except (LookupError, PermissionError):
+                    raise WhoNotFound(f'No Bot or Session "{address}".') from None
+                return {"session": dict(self.detail(address), partner=topic["partner"])}
+            if not self.hidden(address) and self.session(address):
+                if all_rows:
+                    raise ValueError("--all cannot be used with a Session id.")
+                return {"session": self.detail(address)}
+            bot = next((b for b in self.bots.values() if b.handle == address), None)
+            if bot is not None:
+                return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
+            raise WhoNotFound(f'No Bot or Session "{address}".')
         if session_id is not None:
             if is_partner_topic(session_id):
                 from storage.workbench_sessions_service import get_active_session
@@ -1182,6 +1218,64 @@ class Roster:
                 out.update(self.everyone(all_rows=True, exclude=tree_ids))
             return out
         return self.everyone(all_rows=all_rows)
+
+    def search(self, query: str, *, all_rows: bool = False) -> dict:
+        """Search strictly the caller's visible projection — never raw messages or private topics."""
+        words = [word.casefold() for word in query.split() if word]
+        if not words:
+            return self._snapshot(session_id=None, handle=None, address=None, query=None, all_rows=all_rows)
+        # Collect the exact projection visible to this caller (bounded, active, visibility!='topic').
+        seen_sessions: dict[str, dict] = {}
+        if self.caller and self.session(self.caller):
+            tree_data = self.tree(all_rows=True)
+            tree_ids = tree_data.pop("_ids")
+            for row in (
+                tree_data["you"],
+                *tree_data["waiting_on_you"],
+                *tree_data["dispatched"],
+                *tree_data["recent_dispatched"],
+            ):
+                seen_sessions.setdefault(row["session_id"], row)
+            everyone_data = self.everyone(all_rows=True, exclude=tree_ids)
+        else:
+            everyone_data = self.everyone(all_rows=True)
+        for group_rows in everyone_data["sessions"].values():
+            for row in group_rows:
+                seen_sessions.setdefault(row["session_id"], row)
+        matched_sessions = []
+        for row in seen_sessions.values():
+            if row["session_id"] in self.bots or is_partner_topic(row["session_id"]):
+                continue
+            haystack = " ".join(
+                str(part)
+                for part in (
+                    row["session_id"],
+                    row["ref"],
+                    row["title"],
+                    row["doing"],
+                    row.get("last") or "",
+                    row.get("project") or "",
+                )
+                if part
+            ).casefold()
+            if any(word in haystack for word in words):
+                matched_sessions.append(row)
+        matched_sessions.sort(key=lambda r: (r.get("last_active_at") or "", r["session_id"]), reverse=True)
+
+        matched_bots = []
+        for bot_row in everyone_data["bots"]:
+            bot_obj = self.bots.get(bot_row["session_id"])
+            matters = _matters(bot_obj.directory) if bot_obj is not None else []
+            matching_matters = [m for m in matters if any(word in m.casefold() for word in words)]
+            bot_haystack = f"{bot_row['handle']} {bot_row['name']} {bot_row['ref']}".casefold()
+            if matching_matters or any(word in bot_haystack for word in words):
+                matched_bots.append({**bot_row, "matching_matters": matching_matters[:4]})
+        return dict(
+            query=query,
+            sessions=matched_sessions[:QUERY_LIMIT],
+            bots=matched_bots,
+            remaining=max(0, len(matched_sessions) - QUERY_LIMIT),
+        )
 
     def _waiting_on_caller(self):
         """Senders that wait on the caller, each with the latest thing it asked.
@@ -1260,16 +1354,23 @@ class Roster:
         activity: dict[str, str | None] = dict(peers)
         self._prefetch_active_at(activity, [c for c in children if c not in activity])
         # An open pair outlives the work: an archived child is not live, and an idle one older than
-        # the window is not recent. Like the old ranking, keep a child only if it is live or recent.
-        open_kids = [c for c in children if c != self.caller and activity.get(c) and c not in peers]
+        # the window is not recent. Keep open waits / live peers separate from idle recent peers.
+        open_kids = [c for c in children if c != self.caller and activity.get(c)]
         old_kids = [c for c in open_kids if activity[c] < cutoff]
         live_old = self._live_peer_ids(old_kids) if old_kids else set()
-        mine = {c for c in open_kids if activity[c] >= cutoff or c in live_old} | set(peers)
-        ranked = sorted(((activity.get(sid) or "", sid) for sid in mine), reverse=True)
-        dispatched_ids = [sid for _, sid in ranked[:cap]]
+        open_set = {c for c in open_kids if activity[c] >= cutoff or c in live_old}
+        recent_peers = [sid for sid in peers if sid not in open_set]
+        live_recent = self._live_peer_ids(recent_peers) if recent_peers else set()
+        open_mine = open_set | live_recent
+        recent_mine = set(peers) - open_mine
+        mine = open_mine | recent_mine
+        open_ranked = sorted(((activity.get(sid) or "", sid) for sid in open_mine), reverse=True)
+        recent_ranked = sorted(((activity.get(sid) or "", sid) for sid in recent_mine), reverse=True)
+        dispatched_ids = [sid for _, sid in open_ranked[:cap]]
+        recent_ids = [sid for _, sid in recent_ranked[:cap]]
         shown_asks = asks[:cap]
         batch = _DetailBatch()
-        wanted = [*dispatched_ids, *(sid for sid, _ in shown_asks), self.caller]
+        wanted = [*dispatched_ids, *recent_ids, *(sid for sid, _ in shown_asks), self.caller]
         self._prefetch_sessions(wanted)
         self._prefetch_states([sid for sid in wanted if self._sessions.get(sid)], batch)
         self._prefetch_details(wanted, batch, ask_ids=[mid for _, (_, mid, kind) in shown_asks if kind == "message"])
@@ -1295,6 +1396,7 @@ class Roster:
                 )
         you = self.detail(self.caller, _batch=batch)
         dispatched = [self.detail(sid, _batch=batch) for sid in dispatched_ids if self.session(sid)]
+        recent_dispatched = [self.detail(sid, _batch=batch) for sid in recent_ids if self.session(sid)]
         others = None
         if not all_rows:
             _, recent, live = self._activity_sets(cutoff)
@@ -1306,8 +1408,10 @@ class Roster:
             waiting_on_you_more=max(0, min(len(asks), COUNT_WINDOW) - len(ask_rows)),
             waiting_on_you_is_lower_bound=asks_lower,
             dispatched=dispatched,
-            dispatched_more=max(0, len(mine) - len(dispatched)),
+            dispatched_more=max(0, len(open_mine) - len(dispatched)),
             dispatched_is_lower_bound=more_children,
+            recent_dispatched=recent_dispatched,
+            recent_dispatched_more=max(0, len(recent_mine) - len(recent_dispatched)),
             waiting_on=you["waits_detail"] | dict(waits=you["waits"]),
             others=others,
             hours=hours,
@@ -1371,9 +1475,18 @@ class Roster:
         excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
         excluded.add(self.caller)
         excluded.update(exclude)
-        section_ids = {"yours": [], "live": [], "recent": []}
+        cutoff_6h = _stamp(self.now - timedelta(hours=6))
+        recent_6h = {sid for sid in recent if (activity.get(sid) or "") >= cutoff_6h}
+        recent_24h = recent - recent_6h
+        section_ids = {"yours": [], "live": [], "recent_6h": [], "recent": []}
         seen = set(excluded)
-        for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:
+        groups = [
+            ("yours", yours),
+            ("live", live),
+            ("recent_6h", recent_6h if all_rows else set()),
+            ("recent", recent_24h if all_rows else set()),
+        ]
+        for group, ids in groups:
             ranked = sorted(
                 ((at, sid) for sid in set(ids) - seen if (at := activity.get(sid)) and (sid in live or at >= cutoff)),
                 reverse=True,
@@ -1383,7 +1496,7 @@ class Roster:
             cap -= len(ranked)
             if not cap:
                 break
-        winner_sids = [sid for group in ("yours", "live", "recent") for sid in section_ids[group]]
+        winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         bot_sids = [b.session_id for b in self.bots.values()]
         self._prefetch_sessions([*winner_sids, *bot_sids])
         self._prefetch_states(
