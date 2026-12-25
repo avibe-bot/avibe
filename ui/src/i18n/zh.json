@@ -7784,6 +7784,8 @@
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
+        "unsent": "没有发出",
+        "unsentReason": "没有发出：{{reason}}",
         "sendAgain": "再发一次",
         "remove": "删除"
       },
