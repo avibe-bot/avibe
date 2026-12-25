@@ -69,7 +69,7 @@ from storage.models import (
     message_deliveries,
     session_turns,
 )
-from storage.rooms import TOPIC_INPUT
+from storage.rooms import shown_id
 from storage.vault_addresses import derive_addresses
 from storage.vault_crypto import Sealed
 from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
@@ -1875,7 +1875,7 @@ def _public_requester_payload(requester: Any) -> Any:
     # The card's place is told to who may read that topic, as ``session``.
     public.pop("topic", None)
     if isinstance(public.get("message_id"), str):  # The id a page knows the message by, in every room.
-        public["message_id"] = public["message_id"].removeprefix(TOPIC_INPUT)
+        public["message_id"] = shown_id(public["message_id"])
     return public
 
 
