@@ -211,14 +211,21 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
                 PERSON, None if room == PERSON else room, heard_id(room, shown_as))
             assert waiting(owner, room) == []
             tid = await begin(engine, wake, f'turn_{room}')
-            [mark] = page(owner, room)['messages']
-            assert (mark['id'], mark['type'], mark['text']) == (shown_as, 'annotation', 'Why this part?')
+            # The command the partner is given with the mark answers it, on the page it stands on.
+            [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
+            with monkeypatch.context() as partner:
+                partner.setenv('AVIBE_SESSION_ID', PERSON)
+                partner.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+                assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
+            assert [reply['body'] for reply in store.active_marks(room)] == ['Because']
+            [mark] = [row for row in page(owner, room)['messages'] if row['id'] == shown_as]  # The answer stands there too.
+            assert (mark['type'], mark['text']) == ('annotation', 'Why this part?')
             settled = store.get_event(room, event['id'])
             assert settled['message_id'] == shown_as and settled['message']['id'] == shown_as
             assert end(engine, tid)
         finally:
             store.close()
-    assert len(shown(owner, PERSON)) == 1
+    assert shown(owner, PERSON) == shown(owner, here) == [('annotation', 'Why this part?'), ('annotation', 'Because')]
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])
@@ -277,7 +284,7 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
 
     monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
     engine, owner, _ = talk
-    here = create(owner, 'main')
+    here, bare = create(owner, 'main'), create(owner, 'main')
     assert owner('PATCH', f'/api/sessions/{here}', payload={'title': 'Private matter'}).status_code == 200
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
     assert owner('POST', '/api/dock/pins', payload={'session_id': here}).status_code == 200
@@ -302,7 +309,12 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
                     told = answer.text + str(answer.headers.get('Location'))
                     assert here not in told.replace(path, '') and 'Private matter' not in told, (visibility, path)
                     assert path in ('/api/dock', '/api/show-pages') or answer.status_code in (401, 403, 404), (path, answer.status_code)
-                reader('DELETE', f'/api/dock/pins/{here}')  # It is still there for the Owner, below.
+                # Whether there is a page, or a pin, is answered alike: for this topic, and one that has neither.
+                for ask in (lambda topic: reader('POST', '/api/dock/pins', payload={'session_id': topic}),
+                            lambda topic: reader('DELETE', f'/api/dock/pins/{topic}')):
+                    told = [ask(topic) for topic in (here, bare)]
+                    assert told[0].status_code == told[1].status_code and told[0].text == told[1].text, told
+                # The pin is still there for the Owner, below.
         owner = management_http('owner')  # The administrator above signed in under the same name.
         assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
 

@@ -92,7 +92,7 @@ def test_the_show_reply_hint_runs_as_written(tmp_path):
     from core.show_session_events import _format_dispatch_text
 
     text = _format_dispatch_text(
-        "human.annotation.created", {"intent": "question", "text": "Why?"}, {}, event_id="show_evt_1a2b3c4d",
+        "human.annotation.created", {"intent": "question", "text": "Why?"}, {}, event_id="show_evt_1a2b3c4d", session_id="sesplain00000",
     )
     snippets = _snippets(text)
     assert len(snippets) == 1

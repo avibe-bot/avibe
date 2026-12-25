@@ -354,7 +354,8 @@ def unpin_show_page(
     with _DOCK_MUTATION_LOCK:
         doc = _load(db_path)
         pinned = any(pin["session_id"] == sid for pin in doc["pins"])
-        if not pinned and show_id not in doc["order"]:
+        # A pin this reader is not shown is answered like one that is not there.
+        if (not pinned and show_id not in doc["order"]) or _closed_to([sid], context, db_path):
             return _filter_dock_for_access(
                 doc,
                 user_context=context,

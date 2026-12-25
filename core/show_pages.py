@@ -1152,6 +1152,8 @@ class ShowPageStore:
         session_id = validate_session_id(session_id)
         context = _resolve_resource_access_context(user_context)
         with self.engine.begin() as conn:
+            if not _reads_room(conn, session_id, context):  # Before looking: whether there is a page is not told either.
+                raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
             row = (
                 conn.execute(select(show_pages).where(show_pages.c.session_id == session_id).limit(1))
                 .mappings()
