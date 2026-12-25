@@ -24,6 +24,16 @@ describe('signs of life in this window', () => {
     expect(isWindowInUse()).toBe(false);
   });
 
+  it.each([
+    ['a phone in the hand', { coarse: true, fine: false }, true],
+    ['a tablet with a trackpad', { coarse: true, fine: true }, false],
+    ['a computer', { coarse: false, fine: true }, false],
+  ])('asks for a sign of life only where there is a mouse: %s', (_name, pointer, inUse) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' ? pointer.coarse : query === '(any-pointer: fine)' && pointer.fine }));
+    later(IN_USE_MS + 1);
+    expect(isWindowInUse()).toBe(inUse);
+  });
+
   it.each(['pointerdown', 'keydown', 'wheel', 'touchstart', 'touchmove'])('takes a %s for one', (type) => {
     later(IN_USE_MS + 1);
     window.dispatchEvent(new Event(type));

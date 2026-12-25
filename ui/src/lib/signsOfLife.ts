@@ -5,6 +5,9 @@
  * A sign of life is a real move of the mouse, a key, a wheel, a touch, or the window coming back to
  * the front or into sight. Scrolling is none: the page scrolls itself when a message comes. Nor is a pointer event
  * that did not move the pointer: browsers send one when the page changes under a mouse at rest.
+ *
+ * All this is for a computer. A phone with the chat in front and its screen lit is in somebody's hand: he
+ * waits and reads without touching it, and put down it locks itself, which hides the page.
  */
 
 import { isStandalonePwa } from './platform';
@@ -56,7 +59,13 @@ export function chatOpened(): void {
   loadedWithAChat = false;
 }
 
+/** A screen for fingers alone. A tablet counts as a computer while a mouse or trackpad is there. */
+const isHeld = () => typeof window !== 'undefined'
+  && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+  && !window.matchMedia('(any-pointer: fine)').matches;
+
 export function isWindowInUse(): boolean {
+  if (isHeld()) return true;
   return lastSignAt !== null && Date.now() - lastSignAt <= IN_USE_MS;
 }
 
