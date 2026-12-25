@@ -97,7 +97,7 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
         .where(d.turn_id == turn, d.state == "accepted",
                (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
         .order_by(d.turn_position.desc())
-    ).mappings()
+    ).mappings().all()
     for row in said:
         who = resource_user_context_from_metadata(json.loads(row["metadata_json"] or "{}"))
         if who is None or project_access_service.partner_topic_owner(who):
