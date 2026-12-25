@@ -67,8 +67,10 @@ jobs:
       - name: Publish @avibe/cli
         working-directory: npm/avibe
         run: |
-          if [ "$(npm view "@avibe/cli@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
-            echo "@avibe/cli@$VERSION is already published."
+          # npm's own check against moving `latest` back passes when it cannot read the registry.
+          CURRENT="$(npm view @avibe/cli dist-tags.latest)"
+          if [ "$(printf '%s\n' "$CURRENT" "$VERSION" | sort -V | tail -n 1)" = "$CURRENT" ]; then
+            echo "@avibe/cli is at $CURRENT; $VERSION is not newer."
             exit 0
           fi
           npm version "$VERSION" --no-git-tag-version --allow-same-version

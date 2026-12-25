@@ -129,4 +129,3 @@
 /desktop/scripts/*.test.ts
 /ios/scripts/mask_recording.swift
 /ios/scripts/ocr_check.swift
-/npm/avibe/README.md

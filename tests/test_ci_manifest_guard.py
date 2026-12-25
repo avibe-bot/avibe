@@ -81,18 +81,20 @@ def test_npm_publish_pins_the_trusted_publishing_cli() -> None:
     assert check == f'test "$(npm --version)" = "{match[1]}"'
 
 
-@pytest.mark.parametrize("published", [False, True])
-def test_npm_publish_takes_the_release_version_once(tmp_path: Path, published: bool) -> None:
+@pytest.mark.parametrize(("current", "publishes"), [
+    ("2.2.15", True), ("3.2.9", True), ("3.2.15", False), ("3.2.16", False), ("3.10.0", False), ("", None),
+])
+def test_npm_publish_only_moves_the_version_forward(tmp_path: Path, current: str, publishes: bool | None) -> None:
     path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
     publish, = [s for s in guard.read_yaml(path)["jobs"]["publish"]["steps"] if s.get("name") == "Publish @avibe/cli"]
-    npm = put(tmp_path, "bin/npm", '#!/bin/sh\necho "$*" >> "$CALLS"\n[ "$1" != view ] || { echo "$FOUND"; [ -n "$FOUND" ]; }\n')
-    npm.chmod(0o755)
+    put(tmp_path, "bin/npm", f'#!/bin/sh\necho "$*" >> "$CALLS"\n[ "$1" != view ] || {{ echo "{current}"; [ -n "{current}" ]; }}\n').chmod(0o755)
     calls = tmp_path / "calls"
-    env = {"VERSION": "3.2.15", "CALLS": str(calls), "FOUND": "3.2.15" if published else "", "PATH": f"{npm.parent}:/usr/bin:/bin"}
-    subprocess.run([shutil.which("bash"), "-e", "-c", publish["run"]], cwd=tmp_path, env=env, check=True, timeout=5)
-    assert calls.read_text().splitlines() == ["view @avibe/cli@3.2.15 version", *([] if published else [
+    env = {"VERSION": "3.2.15", "CALLS": str(calls), "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"}
+    result = subprocess.run([shutil.which("bash"), "-e", "-c", publish["run"]], cwd=tmp_path, env=env, timeout=5)
+    assert (result.returncode == 0) == (publishes is not None)  # An unreadable registry fails closed.
+    assert calls.read_text().splitlines() == ["view @avibe/cli dist-tags.latest", *([
         "version 3.2.15 --no-git-tag-version --allow-same-version", "publish --access public",
-    ])]
+    ] if publishes else [])]
 
 
 def put(root: Path, name: str, content: str) -> Path:
