@@ -173,13 +173,15 @@ scenarios:
     layer: contract
     test: tests/test_agent_steering.py::test_message_delivery_021_opencode_preserves_native_order_and_recovers_exact_part
   - id: MESSAGE-DELIVERY-022
-    name: Stop ends a starting Turn and immediately continues a person's definitively unwritten input with the same id
+    name: A person's Stop keeps each definitively unwritten conversation input for Send Now without delaying other work
     status: covered
     kind: lifecycle
     layer: contract
     test:
       - tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
-      - tests/test_session_delivery_fsm.py::test_stop_without_runtime_starts_the_same_unwritten_person_input_next
+      - tests/test_session_delivery_fsm.py::test_stop_without_runtime_waits_for_send_now_but_not_new_input
+      - tests/test_session_delivery_fsm.py::test_stopped_batch_preserves_individual_inputs_and_releases_task
+      - tests/test_held_failure_retry.py::test_stopped_input_does_not_block_a_later_failure_retry
   - id: MESSAGE-DELIVERY-023
     name: Prewrite Stop releases its runtime gate before a same-runtime successor enters
     status: covered

@@ -250,7 +250,7 @@ def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: 
             raise RetryUnavailable("retry_pending_input")
         last = max(map(position, retained))
     for row in pending:
-        if row["id"] in exclude_ids:
+        if row["id"] in exclude_ids or (row["state"] == "queued" and deliveries.awaits_send_now(row)):
             continue
         if last and position(row) > last and deliveries.failure_retry_state(row) == "queued":
             continue

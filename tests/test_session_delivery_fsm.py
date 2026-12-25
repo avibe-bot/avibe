@@ -3986,16 +3986,78 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
 
 
 @pytest.mark.anyio
-async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(managers):
-    """MESSAGE-DELIVERY-022: a claimed input with no write must not disappear on Stop."""
-    manager, _, engine, _, starts = managers
-    first = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="please check"), context=_context())
+@pytest.mark.parametrize("sid,priority", [("ses_fsm", "p3"), ("ses_main", "p1")])
+async def test_stop_without_runtime_waits_for_send_now_but_not_new_input(managers, sid, priority):
+    """MESSAGE-DELIVERY-022: neither recovery nor a fresh message restarts the stopped one."""
+    manager, restarted, engine, _, starts = managers
+    if sid == "ses_main":
+        _seed_session(engine, sid)
+    first = await manager.deliver(DeliveryRequest(sid, priority, "please check"), context=_context(sid))
     manager._active_identity = lambda *_: None
-    assert (await manager.cancel("ses_fsm"))["reason"] == "runtime_gone"
-    row = _row(engine, first.delivery_id)
-    assert (row["state"], row["priority"]) == ("claimed", "p1")
-    assert row["turn_id"] != first.turn_id
-    assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
+    assert (await manager.cancel(sid, person_stop=True))["reason"] == "runtime_gone"
+    await restarted.recover_durable_delivery_state(sid)
+    assert starts == [(first.turn_id, "please check")]
+    with engine.connect() as conn:
+        [item] = delivery_store.list_queued(conn, sid, include_steering=True)
+        assert item["id"] == first.delivery_id and item["requires_explicit_retry"]
+        assert item["retry_reason"] == "stopped_before_start"
+        assert delivery_store.claimable_fifo_head(conn, sid) is None
+    assert not restarted.has_close_after_successor(sid, first.turn_id)
+    fresh = await restarted.deliver(DeliveryRequest(sid, priority, "new input"), context=_context(sid))
+    assert fresh.state == "claimed" and starts[-1] == (fresh.turn_id, "new input")
+    assert _row(engine, first.delivery_id)["state"] == "queued"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("remove", [False, True])
+async def test_stopped_batch_preserves_individual_inputs_and_releases_task(managers, remove):
+    """MESSAGE-DELIVERY-022: one Send Now for the batch, individual recall and deletion."""
+    manager, restarted, engine, _, starts = managers
+    async def finish(manager, turn_id):
+        with engine.begin() as conn:
+            assert delivery_store.bind_native_start(
+                conn, turn_id, expected_version=delivery_store.get_turn(conn, turn_id)["version"],
+                runtime_key="fixture", runtime_turn_id=turn_id, native_turn_id=turn_id,
+            )
+            delivery_store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+        assert await manager.terminalize_turn(turn_id)
+
+    sid = "ses_fsm"
+    for i, text in enumerate(("one", "two", "three")):
+        _insert_queued_delivery_with_run(engine, delivery_id=text, text=text, now=f"2026-08-01T00:00:0{i}Z")
+    assert await manager.drain_delivery_queue(sid)
+    assert starts[0][1] == "one\ntwo\nthree"
+    _insert_queued_delivery_with_run(engine, delivery_id="task", text="digest", now="2026-08-01T00:00:04Z",
+                                     run_id="task", run_status="running", trigger="scheduled")
+    manager._active_identity = lambda *_: None
+    assert (await manager.cancel(sid, person_stop=True))["ok"]
+    assert [text for _, text in starts] == ["one\ntwo\nthree", "digest"]
+    with engine.begin() as conn:
+        items = delivery_store.list_queued(conn, sid, include_steering=True)
+        assert [item["id"] for item in items] == ["one", "two", "three"]
+        assert all(item["retry_reason"] == "stopped_before_start" for item in items)
+    await finish(manager, starts[-1][0])
+    assert len(starts) == 2
+    # A restart can also find a newer queued row with no live owner to wake it.
+    _insert_queued_delivery_with_run(engine, delivery_id="later", text="later", now="2026-08-01T00:00:05Z")
+    [observation], _ = restarted.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+    assert observation.delivery_id == "later" and not observation.awaits_explicit_retry
+    assert await restarted.recover_runtime_delivery_observation(observation)
+    assert starts[-1][1] == "later"
+    await finish(restarted, starts[-1][0])
+    if remove:
+        with engine.begin() as conn:
+            # Recall and delete share exact-id removal; recall uses the saved payload.
+            for did in ("two", "three"):
+                assert delivery_store.retire_queued_with_run(conn, sid, did)
+                assert not delivery_store.retire_queued_with_run(conn, sid, did)
+    sent = await restarted.send_now(sid, expected_delivery_id="one")
+    assert sent["status"] == "claimed"
+    assert starts[-1][1] == ("one" if remove else "one\ntwo\nthree")
+    assert (await restarted.send_now(sid, expected_delivery_id="one"))["status"] == "empty"
+    with engine.connect() as conn:
+        assert not delivery_store.list_queued(conn, sid, include_steering=True)
+    assert len(starts) == 4
 
 
 @pytest.mark.anyio
@@ -4055,9 +4117,9 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert _row(engine, older.delivery_id)["state"] == "queued"
 
 
-@pytest.mark.parametrize("source", ["user", "harness"])
-def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source) -> None:
-    """MESSAGE-DELIVERY-022: Stop ends this dispatch; only the person's input starts again."""
+@pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
+def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source, person_stop) -> None:
+    """MESSAGE-DELIVERY-022: only a person's Stop of a person's input waits for a press."""
 
     manager, _other, engine, _engine_b, starts = managers
     capture_successor = manager._run
@@ -4115,7 +4177,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         manager._run = capture_successor
         if source == "harness":
             manager.in_flight["ses_fsm"].context.platform_specific["task_execution_id"] = "run-stop-prewrite"
-        stopped = await manager.cancel("ses_fsm")
+        stopped = await manager.cancel("ses_fsm", person_stop=person_stop)
         return stopped, str(admitted.turn_id), str(admitted.delivery_id)
 
     stopped, turn_id, delivery_id = asyncio.run(run())
@@ -4139,6 +4201,10 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert turn["settled_by"] == SETTLED_BY_STOPPED
     if source == "user":
         successor = _row(engine, delivery_id)
+        if person_stop:
+            assert successor["state"] == "queued" and not starts
+            assert delivery_store.public_delivery_payload(successor)["retry_reason"] == "stopped_before_start"
+            return
         assert (successor["state"], successor["priority"]) == ("claimed", "p1")
         assert starts == [(successor["turn_id"], "stop before native write")]
         return

@@ -5349,7 +5349,7 @@ class SessionTurnManager:
             try:
                 def _read_observed_head() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
                     with self._sqlite_engine().connect() as conn:
-                        head = delivery_store.ordering_head(conn, session_id)
+                        head = delivery_store.ordering_head(conn, session_id, send_now=True)
                         segment_payloads = _collect_delivery_segment(
                             delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
@@ -5435,7 +5435,7 @@ class SessionTurnManager:
                                 False,
                                 _NO_START_COMPENSATION,
                             )
-                        current_head = delivery_store.ordering_head(conn, session_id)
+                        current_head = delivery_store.ordering_head(conn, session_id, send_now=True)
                         if (
                             current_head is None
                             or str(current_head["id"]) != observed_owner_id
@@ -9129,6 +9129,15 @@ class SessionTurnManager:
                                 settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
                                 and delivery_store.person_input(conn, initial)
                             )
+                            if stopped_person and (
+                                delivery_store.person_stop_origin(turn) if turn.get("control_mode")
+                                else receipt.get("origin") == "person_stop"
+                            ):
+                                # Only the conversation composer has the queue controls.
+                                # Room posts and owner topics retain their existing P1 retry.
+                                payload = delivery_store.delivery_payload(initial)
+                                if payload["platform"] == "avibe" and payload["source"] == "user":
+                                    receipt.update(requires_explicit_retry=True, reason=delivery_store.STOPPED_BEFORE_START)
                             retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
                                 settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
                             )
@@ -11350,13 +11359,7 @@ class SessionTurnManager:
         if not self._durable_schema_available():
             return False
         with self._sqlite_engine().connect() as conn:
-            queued = conn.execute(
-                select(delivery_rows.c.id)
-                .where(delivery_rows.c.session_id == session_id)
-                .where(delivery_rows.c.state == "queued")
-                .limit(1)
-            ).first()
-            if queued is not None:
+            if delivery_store.automatic_queue_head(conn, session_id) is not None:
                 return True
             successor = conn.execute(
                 delivery_store.open_turn_keys(
@@ -11440,6 +11443,11 @@ class SessionTurnManager:
             )
             open_rows = [dict(row) for row in conn.execute(open_query).mappings()]
             for row in open_rows:
+                if delivery_store.awaits_send_now(row):
+                    successor = delivery_store.stopped_head_successor(conn, row["session_id"])
+                    if successor is not None:
+                        row.update(delivery_id=successor["id"], delivery_version=successor["version"],
+                                   delivery_history_json=successor["delivery_history_json"])
                 row["outage_route"] = delivery_store.outage_route(conn, row)
                 if (
                     row["outage_route"] is not None and row["delivery_id"] in deferred_outage_ids
@@ -15887,7 +15895,7 @@ class SessionTurnManager:
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
         with self._sqlite_engine().connect() as conn:
-            head = delivery_store.ordering_head(conn, session_id)
+            head = delivery_store.ordering_head(conn, session_id, send_now=True)
         if head is None:
             return {"ok": True, "session_id": session_id, "status": "empty"}
         result = await self.deliver(

@@ -174,7 +174,10 @@ own. A Session has none of these; a Bot has all three.
   input) use the same delivery policy as ordinary Session dispatches: steer by
   default, queue only when requested. A person's unwritten Bot input keeps
   P1 and its original id across a refusal, target change, or prewrite Stop.
-  It starts the next Turn before queued Harness work. A missing receipt on
+  After refusal or target change it precedes queued Harness work. If the person
+  stops a conversation Turn before native write, each of their unwritten
+  composer inputs waits for Send Now instead, just as in an ordinary Session.
+  This hold survives restart and does not delay other work. A missing receipt on
   a live owner is unknown, never a rejection; a possibly written input is
   not blindly replayed. A Bot may receive several
   senders' messages inside a Turn started for other work; Harness labels and

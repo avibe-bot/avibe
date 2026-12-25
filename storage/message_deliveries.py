@@ -534,7 +534,7 @@ def failure_retry_state(delivery: dict[str, Any]) -> str:
     return state
 
 
-def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | None:
+def explicit_start_retry_receipt(delivery: Mapping[str, Any]) -> dict[str, Any] | None:
     """Read the durable hold, never caller-supplied Message metadata."""
     completed_no_write = False
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
@@ -556,6 +556,17 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
                 continue
             return None
     return None
+
+
+STOPPED_BEFORE_START = "stopped_before_start"
+
+
+def awaits_send_now(delivery: Mapping[str, Any]) -> bool:
+    """A stopped input is visible to Send Now, never a predecessor of other work."""
+    if STOPPED_BEFORE_START not in (delivery.get("delivery_history_json") or ""):
+        return False
+    receipt = explicit_start_retry_receipt(delivery)
+    return receipt is not None and receipt.get("reason") == STOPPED_BEFORE_START
 
 
 def requires_explicit_start_retry(delivery: dict[str, Any]) -> bool:
@@ -698,7 +709,7 @@ def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
 
 
 def _fifo_candidates(
-    conn: Connection, rows: CursorResult[Any], *, automatic: bool,
+    conn: Connection, rows: CursorResult[Any], *, automatic: bool, send_now: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """One priority per batch, FIFO within it. Never cross an unresolved write."""
     behind_outage = False
@@ -707,6 +718,10 @@ def _fifo_candidates(
     fence = None
     for candidate in rows.mappings():
         row = dict(candidate)
+        # Before priority selection, even when looking past a fence. Only
+        # Send Now sees these rows, with its usual compatible-batch semantics.
+        if not send_now and row["state"] == "queued" and awaits_send_now(row):
+            continue
         if row["state"] != "queued" and fence is None:
             if urgent:
                 return
@@ -746,6 +761,7 @@ def ordering_head(
     *,
     include_claimable: bool = True,
     automatic: bool = False,
+    send_now: bool = False,
 ) -> dict[str, Any] | None:
     """Next runnable queued row or unresolved ordering fence.
 
@@ -753,7 +769,7 @@ def ordering_head(
     order. Automatic work must use the same filter as its batch claim.
     """
     with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
-        return next(_fifo_candidates(conn, rows, automatic=automatic), None)
+        return next(_fifo_candidates(conn, rows, automatic=automatic, send_now=send_now), None)
 
 
 def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
@@ -765,7 +781,7 @@ def claimable_fifo_prefix(conn: Connection, session_id: str, *, automatic: bool 
     """Queued prefix before the first unresolved ordering fence."""
     with _ordering_rows(conn, session_id) as rows:
         prefix: list[dict[str, Any]] = []
-        for row in _fifo_candidates(conn, rows, automatic=automatic):
+        for row in _fifo_candidates(conn, rows, automatic=automatic, send_now=not automatic):
             if row["state"] != "queued":
                 break
             prefix.append(delivery_payload(row))
@@ -2995,16 +3011,37 @@ def outage_episode_busy(
     return False
 
 
-def _session_outage_queue_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
+def stopped_head_successor(conn: Connection, session_id: str) -> dict[str, Any] | None:
+    """Skip stopped heads for recovery, before applying its separate carry/outage rules.
+
+    Mirror queued_head_id's indexed probes only when the first row is stopped.
+    A hold can survive a failed Send Now, so inspecting only the last event in
+    SQL would disagree with the automatic FIFO.
+    """
+    c = message_deliveries.c
+    queued = select(c.id, c.session_id, c.delivery_history_json, c.version).where(
+        c.session_id == session_id, c.state == "queued",
+    ).order_by(c.submitted_at, c.id)
+    for query in (queued.where(c.priority == "p1"), queued.where(c.priority != "p1")):
+        with conn.execute(query) as rows:
+            for row in rows.mappings():
+                if not awaits_send_now(row):
+                    return dict(row)
+    return None
+
+
+def automatic_queue_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
     row = conn.execute(select(
         message_deliveries.c.id, message_deliveries.c.session_id, message_deliveries.c.delivery_history_json,
     ).where(message_deliveries.c.id == queued_head_id(session_id))).mappings().first()
+    if row is not None and awaits_send_now(row):
+        return stopped_head_successor(conn, session_id)
     return dict(row) if row is not None else None
 
 
 def is_session_outage_head(conn: Connection, delivery: dict[str, Any]) -> bool:
     """The delivery scan observes exactly one queued head per idle Session."""
-    head = _session_outage_queue_head(conn, delivery["session_id"])
+    head = automatic_queue_head(conn, delivery["session_id"])
     return head is not None and head["id"] == delivery["id"]
 
 
@@ -3012,7 +3049,7 @@ def outage_hold_needs_external_input(conn: Connection, delivery: dict[str, Any])
     """An input that cannot advance by outage recovery alone does not pin its episode."""
     if requires_explicit_start_retry(delivery):
         return True
-    head = _session_outage_queue_head(conn, delivery["session_id"])
+    head = automatic_queue_head(conn, delivery["session_id"])
     return bool(head and head["id"] != delivery["id"] and (
         requires_explicit_start_retry(head)
         or (waiting_for_external_input(head) and outage_route(conn, head) is None)

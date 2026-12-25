@@ -89,6 +89,22 @@ async def test_held_retry_reuses_the_head_and_drains_once(managers, followers, m
 
 
 @pytest.mark.asyncio
+async def test_stopped_input_does_not_block_a_later_failure_retry(managers):
+    """MESSAGE-DELIVERY-022/027: a stopped message is not ahead of a failed start."""
+    manager, _, engine, _, starts = managers
+    stopped = await _submit(manager, 'stopped')
+    manager._active_identity = lambda *_: None
+    assert (await manager.cancel(SID, person_stop=True))['ok']
+    notice, ids = await _hold(managers, [])
+    retry = _press(engine, notice)
+    await manager.deliver(manager._request_from_delivery(retry), context=_context())
+    assert [text for _, text in starts] == ['first']
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, ids[0])['turn_id'] == starts[0][0]
+        assert [item['id'] for item in store.list_queued(conn, SID)] == [stopped.delivery_id]
+
+
+@pytest.mark.asyncio
 async def test_retry_of_a_held_quick_reply_runs_before_the_next_ordinary_turn(managers):
     manager, _, engine, _, starts = managers
     notice, ids = await _hold(managers, ['second', 'third'], kind='quick_reply')
