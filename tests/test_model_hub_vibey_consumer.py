@@ -202,6 +202,7 @@ def _signed_history(protocol):
             {"input": [
                 {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque-reasoning",
                  "summary": [{"type": "summary_text", "text": "Visible reasoning"}]},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "private"}]},
                 {"type": "reasoning", "id": "rs_hidden", "encrypted_content": "opaque-only", "summary": []},
                 {"type": "message", "role": "assistant", "content": [
                     {"type": "output_text", "text": "Answer", "signature": "opaque-text"},
@@ -477,9 +478,12 @@ async def test_native_history_is_filtered_without_opaque_provenance(tmp_path, ba
             ],
         }
     elif protocol == "openai_responses":
+        # Native Codex retains its existing readable-history conversion; only Vibey
+        # knows the content-only item is private to the primary it rendered for.
         expected = {
             "input": [
                 {"role": "assistant", "content": [{"type": "output_text", "text": "Visible reasoning"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "private"}]},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Answer", "signature": "opaque-text"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "verify", "arguments": '{"signature":"user-data"}', "signature": "opaque-call"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
@@ -1400,6 +1404,59 @@ def test_both_hop_resolution_copies_state_the_same_contract():
     # The copies differ only in prose and in where `protocol` points (both name the same four values).
     for name in set(agent_core["properties"]) - {"protocol"}:
         assert constraints(agent_core["properties"][name]) == constraints(model_hub["properties"][name]), name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay", [False, True])
+async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(tmp_path, monkeypatch, relay):
+    import httpx
+
+    from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
+    from core.agent_core.ai.provider import Done, ModelRequest
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.messages import TextBlock, ThinkingBlock, UserMessage
+    from vibe.model_hub_runtime import api_key_vendors as catalog
+
+    entry = catalog.APIKeyVendorCatalogEntry(
+        "fixture", "Fixture", "https://api.example/v1", "openai_responses", responses_reasoning="part",
+    )
+    monkeypatch.setitem(catalog._catalog_by_id(), "fixture", entry)
+    source = _source("src_primary01", "Primary", vendor="fixture", protocol="openai_responses")
+    fallback = _source("src_fallback01", "Fallback", vendor="fixture", protocol="openai_responses")
+    source.base_url, fallback.base_url = entry.official_base_url, "https://relay.example/v1"
+    if relay:
+        source.base_url, fallback.base_url = fallback.base_url, source.base_url
+    part = {"type": "reasoning_text", "text": "fixture"}
+    item = {"type": "reasoning", "id": "rs", "content": part if relay else [part]}
+    frames = [
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg"}},
+        {"type": "response.output_text.delta", "output_index": 1, "delta": "answer"},
+        {"type": "response.completed", "response": {"status": "completed"}},
+    ]
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+    service = _vibey_service(tmp_path, [source, fallback], handles=[
+        InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error")),
+        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=fallback.id, stream_started=True), (body,)),
+    ])
+    gateway = ModelHubTurnGateway(service)
+    try:
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        hop = await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-hop")
+        _validate("hop-resolution.schema.json", hop)
+        endpoint = selection_from_hop(hop).endpoint
+        assert endpoint.responses_reasoning == (None if relay else "part")
+        request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            adapter = OpenAIResponsesAdapter(client, gateway=True)
+            events = [event async for event in adapter.stream(request, CancelToken())]
+        assert [entry[0] for entry in service.adapter.invocations] == [source.id, fallback.id]
+        assert isinstance(events[-1], Done), events[-1]
+        assert events[-1].message.content[0] == ThinkingBlock(
+            "fixture", signature="responses.reasoning_text" if relay else None,
+        )
+    finally:
+        await gateway.close()
 
 
 @pytest.mark.asyncio

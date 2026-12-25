@@ -3701,7 +3701,7 @@ def test_legacy_topics_exclude_partner_speech_until_the_last_marked_turn_ends(en
 
 
 @pytest.mark.parametrize('missing', [
-    'core.speech.spoken', 'storage.message_deliveries.quiet_end', 'core.speech._main', 'core.speech_route.send_room',
+    'core.speech.spoken', 'storage.message_deliveries.quiet_end', 'core.speech._say', 'core.speech_route.send_room',
     'storage.agent_messages.speech_stamp', 'storage.job_watch_privacy.owner_command',
 ])
 def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, missing):

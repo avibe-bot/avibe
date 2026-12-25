@@ -6,7 +6,7 @@ import json
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_core.harness.projection import context_view, open_tool_calls
-from storage import agent_events_service, agent_transcript, message_revisions, restore_points
+from storage import agent_events_service, agent_transcript, message_revisions, messages_service, restore_points, rooms
 from storage.context_boundary import Boundary
 from storage.context_versions import PointError, capture, decode, settled
 from storage.models import session_cache_state, session_digests
@@ -43,13 +43,56 @@ def activate(conn, session, seq, version_id, document, view):
     conn.execute(session_cache_state.delete().where(session_cache_state.c.session_id == sid))
     from storage.session_digest import invalidate
     invalidate(conn, sid)
-    message_revisions.clear_head(conn, sid)
+    for room in (sid, *rooms.topics_of(conn, sid)):
+        message_revisions.clear_head(conn, room)
     conn.execute(session_digests.delete().where(session_digests.c.session_id == sid))
     if view.compaction is not None:
         agent_transcript._record_digest(conn, sid, view.compaction.row_id, event["created_at"], view.compaction.payload)
 
 
-def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> dict:
+def topics_said_in(conn: Connection, sid: str, point_at: str) -> list[str]:
+    """The partner's topics with words after the point, which a return to it makes the partner forget."""
+    point = messages_service.canonical_message_timestamp(point_at)
+    return [topic for topic in rooms.topics_of(conn, sid) if conn.exec_driver_sql(
+        "SELECT 1 FROM messages WHERE session_id=? AND type IN ('user','result','output') "
+        "AND coalesce(delivered_at,created_at)>? LIMIT 1", (topic, point)).first()]
+
+
+def _tell_topics(conn: Connection, sid: str, point_at: str, notice) -> list[tuple[str, dict]]:
+    """The main chat hides what was said after the point. A topic keeps it, so it says that the partner forgot it.
+
+    A line stands while it is true: it comes and goes with the memory the point holds. ``away`` keeps when it was gone.
+    """
+    events = []
+    point, now = map(messages_service.canonical_message_timestamp, (point_at, messages_service._utc_now_iso()))
+    for topic in rooms.topics_of(conn, sid):
+        rows = conn.exec_driver_sql(
+            "SELECT id,type,created_at,metadata_json FROM messages WHERE session_id=? AND type IN ('notify','topic_removed') "
+            "ORDER BY created_at", (topic,)).all()
+        for mid, kind, drawn, raw in rows:
+            facts = json.loads(raw or "{}")
+            if facts.get("event") not in messages_service.ROOM_LINE_EVENTS:
+                continue
+            away = facts.setdefault("away", [])
+            stands = drawn < point and not any(gone < point <= (back or point) for gone, back in away)
+            if stands == (kind == "notify"):
+                continue
+            if stands:
+                away[-1][1] = now
+            else:
+                events.append(("message.updated", {**messages_service.get_message(conn, mid, session_id=topic), "removed": True}))
+                away.append([now, None])
+            conn.exec_driver_sql("UPDATE messages SET type=?,metadata_json=?,updated_at=? WHERE id=?",
+                                 ("notify" if stands else "topic_removed", json.dumps(facts), now, mid))
+            if stands:
+                events.append(("message.new", messages_service.get_message(conn, mid, session_id=topic)))
+    for topic in topics_said_in(conn, sid, point_at):
+        events.append(("message.new", agent_transcript._divider(
+            conn, topic, notice(conn, point_at) if notice else "", event="context_returned", point_at=point_at)))
+    return events
+
+
+def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool, notice=None) -> dict:
     """Run off-loop, under controller admission and the adapter's writer lock."""
     if not point_id or not isinstance(point_id, str) or type(save_present) is not bool:
         raise PointError("invalid_payload")
@@ -82,8 +125,9 @@ def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> di
         if needs_save:
             saved = restore_points.insert_point(conn, sid, present, kind="auto_before_return", label=None,
                                                 label_params=_before(target))
+        topic_events = _tell_topics(conn, sid, target["created_at"], notice)
         points = restore_points.points(conn, sid)
         for point in points:
             point["current"] = point["version_id"] == version_id
         return {"point_id": point_id, "saved_point_id": saved, "context_seq": seq, "points": points,
-                "present_is_point": any(p["current"] for p in points), "busy_reason": None}
+                "present_is_point": any(p["current"] for p in points), "busy_reason": None, "topic_events": topic_events}

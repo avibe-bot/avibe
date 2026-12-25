@@ -120,15 +120,11 @@ def record(conn: Connection, turn: Row) -> None:
 STOPPED_TYPE = "turn_stopped"
 
 
-def mark(conn: Connection, turn: Row, inputs: list[Row]) -> None:
+def mark(conn: Connection, turn: Row) -> None:
     """Leave one row where the Turn ended, inside the winning terminal transaction.
 
-    A partner that speaks by sending tells what happens to it in its main chat only, whatever rooms the Turn had.
-    For any other, that chat has other readers than a private topic, and a Turn that took a topic's input leaves none.
+    A partner tells what happens to it in its main chat only, whatever rooms the Turn had.
     """
-    speaks = json.loads(turn["terminal_evidence_json"]).get("speaks_by_send") is True
-    if not speaks and any(row["id"].startswith(store.TOPIC_INPUT) for row in inputs):
-        return
     from storage import messages_service
 
     # Not ``turn_id``: readers of a Turn's own rows look that key up without asking for a type.
