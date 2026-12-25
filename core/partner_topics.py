@@ -144,6 +144,41 @@ def send(engine, sid, context, payload, reader, author, language):
         return row, delivery
 
 
+def take_back(conn, sid, mid, context, author):
+    """Dismiss the author's own original, serialized with the partner's claim."""
+    reserve_write_lock(conn)
+    if not author or not context or not is_partner_topic(sid) or not access.can_chat_session(conn, context, sid):
+        raise topic_list.ListError(404, 'not_found')
+    m, s = messages.c, agent_sessions.c
+    row = conn.execute(select(m.type, m.native_message_id, m.metadata_json, s.status).join_from(
+        messages, agent_sessions, s.id == m.session_id).where(
+        m.id == mid, m.session_id == sid, m.author == 'user', m.author_id == author,
+        m.platform == 'avibe', s.visibility == 'topic')).first()
+    if not row:
+        raise topic_list.ListError(404, 'not_found')
+    if row.type == 'topic_removed':
+        return False
+    if row.status != 'active' or row.type != 'user' or not row.native_message_id:
+        raise topic_list.ListError(409, 'message_unavailable')
+    native = deliveries.native_dedupe_key('avibe', row.native_message_id, scope_id=topics._room(sid))
+    delivery = deliveries.get_delivery_by_dedupe(conn, deliveries.native_dedupe_key('avibe', native))
+    if not delivery or origin(delivery) != sid:
+        raise topic_list.ListError(409, 'message_unavailable')
+    if delivery['state'] == 'retired':
+        if json.loads(row.metadata_json or '{}').get('topic_unsent') is not True:
+            raise topic_list.ListError(409, 'message_unavailable')
+    else:
+        # Settle silently before the generic retirement callback. A lost CAS
+        # rolls back this pending-input change along with the rest of the write.
+        did, target = delivery['id'], delivery['session_id']
+        change = _answer(conn, sid, target, [did], '', silent=True)
+        if not change or not deliveries.retire_not_written(conn, target, did, reason='topic_take_back'):
+            raise topic_list.ListError(409, 'message_unavailable')
+        _defer(conn, change)
+    conn.execute(messages.update().where(m.id == mid).values(type='topic_removed'))
+    return True
+
+
 def turn_state(running):
     # The topic has no Turn. Its pending answers own the running mark.
     return {'foreground': 'running' if running else 'idle', 'native_turn_started': running, 'in_flight': running}
