@@ -367,7 +367,7 @@ beforeEach(() => {
   mocks.api.recoverSessionDraftAfterRejectedSend.mockResolvedValue(undefined);
   mocks.api.setSessionDraft.mockResolvedValue({ ok: true });
   mocks.apiFetch.mockImplementation((url: string, init?: RequestInit) => {
-    if (init?.method === 'POST' && (url === `/api/sessions/${SESSION}/messages` || url === `/api/sessions/${BOT_SESSION}/messages`)) {
+    if (init?.method === 'POST' && [SESSION, BOT_SESSION, 'sesb'].some((id) => url === `/api/sessions/${id}/messages`)) {
       const reply = deferred<Response>();
       posts.push({ body: JSON.parse(String(init.body)), reply });
       return reply.promise;
@@ -881,6 +881,34 @@ describe('ChatPage optimistic send', () => {
       act(() => mocks.events!.onMessageNew(message('m9', 'Anything else?', { created_at: '2030-01-01T00:00:00Z' })));
       const second = send('ok');
       expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('are a new message once they were answered in one row with others that had waited', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      // The row the Turn took carries the id of the first of them only.
+      act(() => mocks.events!.onMessageNew(message('m8', 'look at this\n\nok', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Done.', { created_at: '2030-01-01T00:00:01Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('stay the same message when an older send in another chat fails meanwhile', async () => {
+      await openChat();
+      const inA = send('from chat a');
+      const chatB = bootstrap([message('b1', 'chat b answer', { session_id: 'sesb' })]);
+      mocks.api.getSessionBootstrap.mockResolvedValue({ ...chatB, session: { ...chatB.session, id: 'sesb' } });
+      act(() => screen.getByRole('button', { name: 'open chat b' }).click());
+      await screen.findByText('chat b answer');
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      await act(async () => inA.post.reply.reject(new Error('Failed to fetch')));
+      await inA.result;
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).toBe(first.post.body.metadata.client_message_id);
     });
 
     it('are a new message long after', async () => {

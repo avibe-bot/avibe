@@ -141,6 +141,8 @@ const ACTIVITY_RECONCILE_INTERVAL_MS = 10 * 1000;
 
 /** How long the same words, pressed again after an uncertain answer, are the same message. */
 const SAME_SEND_MS = 3 * 60_000;
+/** A send whose answer left open whether the server holds it; `known` are the rows that stood there before it. */
+type UncertainSend = { same: string; clientId: string; at: number; known: ReadonlySet<string> };
 
 const emptyRuntimeState = (): SessionRuntimeState => ({
   in_flight: false,
@@ -1475,7 +1477,7 @@ export const ChatPage: React.FC = () => {
     afterTranscriptRead: number | null;
   }>());
   /** The last send whose answer did not say whether the server holds it (a 5xx, a lost connection). */
-  const uncertainSendRef = useRef<{ same: string; clientId: string; at: number } | null>(null);
+  const uncertainSendsRef = useRef(new Map<string, UncertainSend>());
   // What the server settled as not delivered: those words said again are a new message.
   const queueRowsRef = useRef(queue);
   queueRowsRef.current = queue;
@@ -3166,9 +3168,11 @@ export const ChatPage: React.FC = () => {
       // message, and the server, which knows its id, does not take it a second time. Not once it has
       // been answered, nor long after: then he says it again.
       const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null, heldRevision]);
-      const uncertain = uncertainSendRef.current;
-      uncertainSendRef.current = null;
-      const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId) : -1;
+      const uncertain = uncertainSendsRef.current.get(sessionId);
+      uncertainSendsRef.current.delete(sessionId);
+      // Taken together with others that waited, it stands in a row that carries only the first one's id.
+      const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId
+        || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && (row.text ?? '').includes(text))) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
       const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId);
       const clientId = uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS
@@ -3182,6 +3186,7 @@ export const ChatPage: React.FC = () => {
         ...(heldRevision ? { held_revision: heldRevision } : {}),
         ...clientMessageMetadata(clientId),
       };
+      const known = new Set(messagesRef.current.map((row) => row.id));
       const sentAt = new Date().toISOString();
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
@@ -3301,7 +3306,7 @@ export const ChatPage: React.FC = () => {
         if (!response.ok) {
           // Taken back for certain, the server would refuse that id for good.
           const takenBack = body?.state === 'retired' || body?.dispatch_error === 'dispatch_failed' || body?.dispatch_error === 'internal_unavailable';
-          if (response.status >= 500 && !takenBack) uncertainSendRef.current = { same: sameSend, clientId, at: Date.now() };
+          if (response.status >= 500 && !takenBack) uncertainSendsRef.current.set(sessionId, { same: sameSend, clientId, at: Date.now(), known });
           // The server committed this message but could not confirm its dispatch: it holds it, and
           // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
           if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
@@ -3435,7 +3440,7 @@ export const ChatPage: React.FC = () => {
           if (!historicalWindowRef.current) void reconcile({ force: true });
         }
       } catch (err) {
-        uncertainSendRef.current = { same: sameSend, clientId, at: Date.now() };
+        uncertainSendsRef.current.set(sessionId, { same: sameSend, clientId, at: Date.now(), known });
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
         }
