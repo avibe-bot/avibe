@@ -1758,6 +1758,7 @@ class MessageHandler(BaseHandler):
             topic = str(spec.get('delivery_id') or '').startswith(TOPIC_INPUT)
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
                                       voice=topic and is_voice_input(spec.get('message_metadata')),
+                                      replies=OwnerReply.batch(getattr(context, 'topic_reply_facts', None)),
                                       room_ref=getattr(context, 'room_ref', None))
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")

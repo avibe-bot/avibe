@@ -108,6 +108,8 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
         display = json.loads(raw)
         assert plain == 'held' and 'text' not in display and display['quick_replies'] == ['then']
         assert display['revision'] == 4 and 'frozen_from' not in display
+        restored = messages_service.get_message(conn, mid)
+        assert restored['revision_restored'] is True and restored['revised_at'] == display['revised_at']
         assert conn.exec_driver_sql("SELECT json_extract(display_json,'$.frozen_from') FROM message_revisions "
                                     'WHERE message_id=? AND revision=4', (mid,)).scalar_one() == f'{mid}@2'
         assert display.get('quick_reply_chosen') == ('then' if tap else None)
@@ -534,6 +536,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
                                         (kind, SID)).scalar_one() == 1
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
+        assert 'revision_restored' not in messages_service.get_message(conn, mid)
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
     if topic_between:
@@ -549,6 +552,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
     assert _head(engine)['reason'] is None  # Nor is reclaiming the original Delivery.
     with engine.begin() as conn:
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'held'
+        assert messages_service.get_message(conn, mid)['revision_restored'] is True
         _accept(conn, queue)
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
 

@@ -846,7 +846,7 @@ vibe inbox read product/50414
   shown. Add an ADDRESS or --q to narrow it.`）。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
-  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed.]`；已过
+  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
 
@@ -873,8 +873,9 @@ vibe outbox withdraw product/50415
 
 ### `vibe agent run`
 
-直接运行一个 Agent。Run 默认异步，并且不会创建持久化任务定义。只有终端需要等待完成时才使用
-`--sync`。
+在新建或 fork 的 Session 里让一个 Agent 做一件事。Run 默认异步，并且不会创建持久化任务定义。
+只有终端需要等待完成时才使用 `--sync`。给伙伴或已有 Session 发消息请用
+[`vibe send`](#vibe-send)；这里的 `--bot` 和 `--session-id` 作用相同，仍然可用。
 
 此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。
 
@@ -884,17 +885,10 @@ Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
-The export finished. Share the summary.
-MSG_END
-vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message-file - <<'MSG_END'
-Review the new login flow for security risks.
-MSG_END
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
+vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
@@ -935,7 +929,7 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。`--sync` 会用结束后的
 Run 记录替换它；旧记录中的 callback 字段仍可读取。
 
-成功结果不再自动回传。目标输入会告诉它如何用 `vibe agent run` 向发送方汇报，但发送方
+成功结果不再自动回传。目标输入会告诉它如何用 `vibe send` 向发送方汇报，但发送方
 是接收方自己派出的 Session 时省略这行提示。目标处理消息但没有写回，且空闲、没有待办
 工作时，Avibe 会向发送方发一次已读回执，保留最后一条回复的格式和最多 30,000 个字符，
 超出时提示用 `vibe data query` 查看完整对话。已启用的 Watch、待处理的 Task 或未闭合的
@@ -943,7 +937,8 @@ Run 记录替换它；旧记录中的 callback 字段仍可读取。
 向调用方 Session 发送未完成通知。
 
 信息告知可在已有 `--session-id` 或 `--bot` 消息上加 `--no-reply`：接收方看到
-`[No reply needed.]`，这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
+`[No reply needed. If you do not do it, tell the sender.]`
+（不是从 Session 发出时只有 `[No reply needed.]`），这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
 它不禁用失败通知，不能与 `--sync` 或新建/fork Session 一起使用。
 
 `--callback`、`--callback-session-id` 和 `--no-callback` 仍然接受，但不改变行为；stderr

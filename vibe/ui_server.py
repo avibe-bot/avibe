@@ -15290,10 +15290,13 @@ async def sessions_messages_create(session_id: str):
         pending = False
         if not row.pop('duplicate', False):
             answered = row.pop('_answered', None)
+            successor = row.pop('_successor', None)
             try:
                 if answered:
                     broker.publish('message.updated', answered)
                 broker.publish('message.new', row)
+                if successor:
+                    broker.publish('message.new', successor)
                 broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
                 broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
             except Exception as exc:
@@ -16708,7 +16711,8 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         if 'revision' in data or 'withdrawn' in data:
             from storage import revision_display
             with _projects_engine().connect() as conn:
-                if not revision_display.Projection(conn, context).enabled:
+                if not (revision_display.may_answer(context, data.get('session_id'))
+                        and revision_display.Projection(conn, context).enabled):
                     # Without a revision the client cannot fence an old frame.
                     # Drop superseded words rather than stripping their fence.
                     if 'revision' in data:
@@ -16774,7 +16778,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
                 data = messages_service.get_inbox_session(conn, data['session_id'])
                 if not data:
                     return None
-                if context is not None and not context.has_role('member'):
+                if not revision_display.may_answer(context, data['session_id']):
                     for key in (*revision_display.FIELDS, 'message_id'):
                         data.pop(key, None)
             envelope['data'] = data

@@ -27,6 +27,7 @@ from core.citations import (
     unresolved_refs,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.run_settlement import SETTLED_BY_STOPPED
 from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
 from modules.agents.codex.search_history import (
     SAFE_THREAD_ID_RE,
@@ -130,7 +131,7 @@ class CodexEventHandler:
         else:
             logger.debug("Unhandled Codex notification: %s", method)
 
-    def _release_stream_turn(self, context) -> None:
+    def _release_stream_turn(self, context, *, stopped_by_user: bool = False) -> None:
         """Release turn state for terminal paths that do not emit a result.
 
         Result emits settle both the web-Chat SSE stream and the shared backend
@@ -140,7 +141,10 @@ class CodexEventHandler:
         """
         mark = getattr(self._agent.controller, "mark_turn_complete", None)
         if callable(mark):
-            mark(context)
+            if stopped_by_user:
+                mark(context, settled_by=SETTLED_BY_STOPPED)
+            else:
+                mark(context)
         service = getattr(self._agent.controller, "agent_service", None)
         release = getattr(service, "release_runtime_turn", None)
         if callable(release):
@@ -207,9 +211,9 @@ class CodexEventHandler:
                     cleanup_request,
                     terminal_emoji=STOPPED_REACTION_EMOJI if stopped_by_user else None,
                 )
-            # Turn ended without a result — release any web-Chat stream waiter
-            # (token-guarded, so a superseded turn won't close a newer stream).
-            self._release_stream_turn(tracked_request.context)
+            # The first release settles the waiter. The Stop RPC's silent result
+            # may arrive too late to tell it why this Turn ended.
+            self._release_stream_turn(tracked_request.context, stopped_by_user=stopped_by_user)
             return
 
         if status == "failed":
