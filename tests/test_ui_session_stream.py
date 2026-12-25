@@ -798,22 +798,9 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     assert row["metadata"]["client_message_id"] == "client-2"
 
 
-@pytest.mark.parametrize(
-    ("error_kind", "expected_status", "expected_error", "expected_delivery_state"),
-    (
-        ("timeout", 504, "dispatch_pending", "reserved"),
-        ("ambiguous", 502, "dispatch_pending", "reserved"),
-        ("unavailable", 502, "internal_unavailable", "retired"),
-    ),
-)
+@pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500"])
 def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript(
-    isolated_state,
-    tmp_path,
-    monkeypatch,
-    error_kind,
-    expected_status,
-    expected_error,
-    expected_delivery_state,
+    isolated_state, tmp_path, monkeypatch, error_kind,
 ):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -826,6 +813,10 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
             raise internal_client.InternalServerTimeout("acceptance unknown")
         if error_kind == "unavailable":
             raise internal_client.InternalServerUnavailable("socket missing")
+        if error_kind == "malformed":
+            raise ValueError("500 returned HTML")
+        if error_kind == "empty_500":
+            return {"status_code": 500, "body": {}}
         raise RuntimeError("ambiguous response")
 
     monkeypatch.setattr(
@@ -841,9 +832,12 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
             headers=csrf_headers(client),
         )
 
-    assert response.status_code == expected_status
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == expected_error
+    assert body["dispatch_pending"] is body["queued"] is body["draft_advanced"] is True
+    assert body["id"] == body["delivery_id"]
+    assert body["state"] == body["delivery_state"] == "reserved"
+    assert "dispatch_error" not in body
     assert body["type"] == "user"
     dispatch_mock.assert_awaited_once()
 
@@ -859,7 +853,7 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
         delivery = message_deliveries.get_delivery(conn, body["id"])
     assert queued == []
     assert visible["messages"] == []
-    assert delivery is not None and delivery["state"] == expected_delivery_state
+    assert delivery is not None and delivery["state"] == "reserved"
     assert "message.new" not in [event_type for event_type, _data in published]
 
 
@@ -937,9 +931,10 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     assert replay.get_json()["id"] == response.get_json()["id"]
     assert replay.get_json()["draft_advanced"] is False
     assert replay.get_json()["draft"]["text"] == "next thought"
-    assert response.status_code == 504
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == "dispatch_pending"
+    assert body["dispatch_pending"] is True
+    assert body["delivery_state"] == state
     assert body["type"] == ("queued" if state == "queued" else "user")
     assert replay.get_json()["delivery_state"] == state
     dispatch_mock.assert_awaited_once()
@@ -1000,17 +995,19 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
             message_deliveries.set_draft(conn, session_id, "new draft")
         recovered = post("after original settled")
         accepted = post("one more retry")
-    assert duplicate.status_code == 503
-    assert duplicate.get_json()["dispatch_error"] == "dispatch_pending"
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["dispatch_pending"] is duplicate.get_json()["queued"] is True
     assert duplicate.get_json()["delivery_id"] == original.get_json()["id"]
-    assert original.status_code == (201 if first_outcome == "accepted" else 502)
-    assert recovered.status_code == (200 if first_outcome == "accepted" else 201)
+    assert original.status_code == {"accepted": 201, "unavailable": 200, "rejected": 502}[first_outcome]
+    assert recovered.status_code == (201 if first_outcome == "rejected" else 200)
     assert recovered.get_json()["id"] == original.get_json()["id"]
     assert recovered.get_json()["draft_advanced"] is False
     assert recovered.get_json()["draft"]["text"] == "new draft"
     assert accepted.status_code == 200
     assert accepted.get_json()["id"] == original.get_json()["id"]
-    assert dispatch_mock.await_count == (1 if first_outcome == "accepted" else 2)
+    assert dispatch_mock.await_count == (2 if first_outcome == "rejected" else 1)
+    if first_outcome == "unavailable":
+        assert accepted.get_json()["dispatch_pending"] is True
     with create_sqlite_engine().connect() as conn:
         assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == session_id)).all() == [
             original.get_json()["id"]
