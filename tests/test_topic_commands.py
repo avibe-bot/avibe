@@ -150,12 +150,30 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
     assert speaking not in await vibe('topic') and '1 archived: vibe topic --archived' in await vibe('topic')
-    assert speaking in await vibe('topic', '--archived') and 'not seen' in await vibe('topic', 'read', speaking)
-    assert await vibe('send', speaking, words='late') == f'Not sent: topic {speaking} is archived.'
-    assert await vibe('topic', 'title', speaking, 'x') == (
-        f'Not changed: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
+    # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
+    when = r'on \d\d-\d\d \d\d:\d\d'
+    for who, again in (('main', None), ('the user', lambda: owner('DELETE', f'/api/sessions/{speaking}'))):
+        if again:
+            await vibe('topic', 'restore', speaking)
+            assert again().status_code == 200
+        fact = rf'{speaking} was archived by {who} {when}'
+        for heading in ((await vibe('topic', '--archived')).splitlines()[0], (await vibe('topic', 'read', speaking)).splitlines()[0]):
+            assert re.search(rf'^{speaking} "Voice cards", was archived by {who} {when}', heading), heading
+        assert re.fullmatch(rf'Not sent: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                            await vibe('send', speaking, words='late'))
+        assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                            await vibe('topic', 'title', speaking, 'x'))
+        said = await vibe('send', 'main', words=f'It stands in #<{speaking}>, not in `#<topaaaaaaaaaa>`.')
+        assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', said)
+        assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
+            'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
+    with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
+        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
+    assert await vibe('send', speaking, words='late') == (
+        f'Not sent: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
     assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
     assert speaking in await vibe('topic')
+    assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
     kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
     assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
 

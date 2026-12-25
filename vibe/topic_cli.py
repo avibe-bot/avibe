@@ -5,7 +5,9 @@ from datetime import datetime
 from typing import Any
 import uuid
 
-from vibe.cli_send import _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, refusal_text
+from vibe.cli_send import (
+    _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away, refusal_text,
+)
 
 _HELP = {
     "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
@@ -60,7 +62,7 @@ _REFUSED = {
     "no_message": "there is no message {number} in {address}.",
     "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
     "main_topic": "{address} is your main topic. It carries your name and stays where it is.",
-    "topic_archived": "{address} is archived. `vibe topic restore {address}` brings it back.",
+    "topic_archived": "{archived}. `vibe topic restore {address}` brings it back.",
     "no_title": "it needs a title.",
     "no_place": "say where: --project NAME, or --no-project for outside of every Project.",
     "no_project": 'there is no Project "{project}". `vibe project list` shows them.',
@@ -119,7 +121,7 @@ def _refusal(verb: str, payload: dict) -> int:
         code = "unsupported_operation"
     slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number")}
     if code in _REFUSED:
-        return _refuse(verb, _REFUSED[code].format(**slots))
+        return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload)))
     # What refuses first words refuses any words. The topic they were for does not exist.
     reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
     return _refuse(verb, reason or "the request failed.")
@@ -138,7 +140,9 @@ def _name(topic: dict, *, own: bool) -> str:
         title = f'no title yet, begins "{title}"' if title else "no title yet"
     else:
         title = f'"{title}"' + (" (named by the user)" if topic["title_by"] == "user" else "")
-    return f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
+    put_away = archived_fact({**topic["archived"], "address": ""}).strip() if topic.get("archived") else ""
+    return (f"{topic['address']} {title}" + (f" in {_safe(topic['project'])}" if topic.get("project") else "")
+            + (f", {put_away}" if put_away else ""))
 
 
 def _list(payload: dict, args: Any) -> str:
@@ -273,4 +277,5 @@ def cmd_topic(args: Any) -> int:
     if response["exit_code"]:
         return _refusal(verb, payload)
     print(_LINES[verb](payload, args))
+    print_put_away(payload)
     return 0

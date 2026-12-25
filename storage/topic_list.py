@@ -57,6 +57,28 @@ def given_title(conn: Connection, topic: str) -> str | None:
     return title if source in sessions.DELIBERATE_TITLE_SOURCES else None
 
 
+def put_away(conn: Connection, topics: list[str]) -> list[dict]:
+    """Those of these topics that are archived: by whom and when, as far as it was written down."""
+    c = agent_sessions.c
+    rows = conn.execute(select(c.id, c.metadata_json).where(
+        c.id.in_(topics), c.visibility == "topic", c.status == "archived")).all() if topics else []
+    facts = {sid: (sessions._load_metadata(raw), sessions._load_metadata(raw).get("archived") or {}) for sid, raw in rows}
+    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta, _ in facts.values()})
+    return [{"address": sid, "at": fact.get("at"),
+             "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by")}
+            for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
+
+
+def named_put_away(conn: Connection, context, text: str) -> list[dict]:
+    """The archived topics a message links to. He may have put one away since its partner last looked."""
+    from core.mention_resolution import extract_mention_candidates
+
+    if "#<top" not in text or not access.can_read_partner_topic(conn, context):
+        return []
+    named = [sid for sid in extract_mention_candidates(text, include_bare_sessions=False)[0] if is_partner_topic(sid)]
+    return put_away(conn, named[:20])
+
+
 def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> None:
     """Show its first words, or a telling file, for an untitled topic. The partner is asked for a name until it has one."""
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
