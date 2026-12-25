@@ -214,7 +214,7 @@ def _seed_state(home: Path) -> dict[str, str]:
 class _LiveUdsServer:
     """Real local uvicorn internal_server on an owner-only POSIX Unix domain socket."""
 
-    def __init__(self, socket_path: Path):
+    def __init__(self, socket_path: Path, *, earlier: bool = False, bridge: bool = False):
         self.socket_path = socket_path
         self.controller = MagicMock()
         self.controller.config = SimpleNamespace()
@@ -224,10 +224,23 @@ class _LiveUdsServer:
         self.controller.computer_js_kernels = None
         self.controller.runtime_work_supervisor = None
         self.controller.cli_control_stores = WarmCliStores(self.controller)
-        self.app = internal_server.create_app(self.controller)
-        self._bound = control_ipc.PosixUnixSocketHost(socket_path).bind()
+        self._host = control_ipc.PosixUnixSocketHost(socket_path)
+        self._bound = self._host.bind()
+        if earlier:
+            self.app = internal_server.create_app(self.controller)
+        else:
+            self.app = internal_server.create_app(
+                self.controller, instance_id=self._host.instance_id, bearer_token=self._host.bearer_token
+            )
+            self._host.publish(self._bound)
         self._server = uvicorn.Server(
-            uvicorn.Config(self.app, log_level="critical", lifespan="off", access_log=False)
+            uvicorn.Config(
+                self.app,
+                log_level="critical",
+                lifespan="off",
+                access_log=False,
+                http=internal_server._unix_http_protocol() if bridge else "auto",
+            )
         )
         self._thread: threading.Thread | None = None
 
@@ -261,7 +274,7 @@ class _LiveUdsServer:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
         self.controller.cli_control_stores.close()
-        control_ipc.PosixUnixSocketHost(self.socket_path).cleanup(self._bound)
+        self._host.cleanup(self._bound)
 
 
 @pytest.fixture
@@ -713,6 +726,71 @@ def test_install_sh_recognizes_fast_cli_and_legacy_launchers(tmp_path):
             text=True,
         )
         assert proc.returncode == 0, f"is_avibe_launcher rejected {name}: {proc.stderr}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_client", [False, True])
+async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch, earlier_client):
+    from tests.test_internal_server import MessageContext, _build_controller_double, dispatch_turn
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    seeded = _seed_state(tmp_path)
+    sid = seeded["session_a"]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "dispatch.sock"
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(path))
+        monkeypatch.setenv("AVIBE_SESSION_ID", sid)
+        server = _LiveUdsServer(path, earlier=True)
+        server.start()
+        seen = []
+
+        async def handler(ctx, text):
+            nonlocal server
+            # Hold the same client process between calls to the two listeners.
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                "-c",
+                "import contextlib, io, json, sys\n"
+                "from core import unix_control\n"
+                "from vibe._fast_cli import _try_fast_dispatch as run\n"
+                "if sys.argv[1] == 'earlier': unix_control.credentials = lambda path: None\n"
+                "for _ in range(2):\n"
+                "    with contextlib.redirect_stdout(io.StringIO()) as out:\n"
+                "        code = run(['watch', 'list'])\n"
+                "    assert code == 0\n"
+                "    print(json.loads(out.getvalue())['definitions'][0]['id'])\n"
+                "    input()\n",
+                "earlier" if earlier_client else "current",
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                for index in range(2):
+                    response = await asyncio.wait_for(child.stdout.readline(), 10)
+                    seen.append(response.decode().strip())
+                    if index == 0:
+                        await asyncio.to_thread(server.stop)
+                        server = _LiveUdsServer(path, bridge=earlier_client)
+                        await asyncio.to_thread(server.start)
+                    child.stdin.write(b"\n")
+                    await child.stdin.drain()
+                assert await asyncio.wait_for(child.wait(), 5) == 0
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+                controller.mark_turn_complete(ctx)
+
+        controller = _build_controller_double(handler=handler)
+        try:
+            await dispatch_turn(
+                controller, MessageContext(user_id="U", channel_id=sid, platform="avibe"), "watch list", on_chunk=None
+            )
+            assert seen == [seeded["watch_a"]] * 2
+        finally:
+            await asyncio.to_thread(server.stop)
 
 
 def test_fast_dispatch_subprocess_end_to_end(live_fast_daemon):
