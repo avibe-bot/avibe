@@ -377,7 +377,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
             f"Not sent: this letter exceeds the chain limit; {max_hops} answers are allowed. "
             "A new letter without a number starts afresh."
         )
-    if code == "rate_limited":
+    if code == "rate_limited" and payload.get("stranger") is not True:
         retry = payload.get("retry_after")
         if type(retry) is int and retry >= 0:
             unit = "second" if retry == 1 else "seconds"

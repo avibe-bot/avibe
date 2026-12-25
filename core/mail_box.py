@@ -130,7 +130,7 @@ def _answered(incoming):
     return answer.exists().label("answered")
 
 
-_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full",
+_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full", "rate_limited",
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed"}
 
 

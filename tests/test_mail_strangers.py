@@ -324,8 +324,13 @@ def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  
         "which of the two is not told.\n")
     _open(homes, "Two")
     homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
+    assert shell("One", "send", "bob@two", text="x")[1] == (
+        "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which is no friend. "
+        "Write again later; each try counts.\n")
+    calls = homes.relay.calls["strangers/send"]
     assert "it could not go out yet" in shell("One", "send", "bob@two", text="x")[1]
     homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())
+    assert homes.relay.calls["strangers/send"] == calls
     homes.relay.override.clear()
     homes.relay.advance(3600)
     homes.tick("One")
@@ -526,9 +531,10 @@ def test_an_older_relay_does_not_stop_friends_over_a_strangers_letter(homes):  #
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.mail_friends.delete())
     homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
-    kept = _send(homes, "to nobody I know", "Two", "alice")
-    assert kept.outcome == Outcome.WAITING
+    assert _send(homes, "one too many", "Two", "alice").outcome == Outcome.RATE_LIMITED
     homes.relay.override.clear()
+    kept = _send(homes, "to nobody I know", "Two", "alice")
+    assert kept.outcome == Outcome.WAITING  # Until the time avibe.bot named has passed.
     homes.relay.older = True
     assert _send(homes, "nor this", "Two", "alice").outcome == Outcome.UNAVAILABLE
     homes.relay.advance(3600)
@@ -572,18 +578,22 @@ def test_a_block_beside_an_open_request_can_be_taken_back(homes):  # noqa: F811
     assert _boxes(homes)[0]["count"] == 1
 
 
-def test_a_door_that_closes_before_the_ack_stops_only_this_lane(homes):  # noqa: F811
+def test_a_door_that_closes_before_the_ack_stops_only_this_lane(homes, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("core.mail_stranger_exchange.AT_ONCE", 2)
     _open(homes)
-    _send(homes)
+    for n in range(5):
+        _send(homes, f"letter {n}")
     homes.relay.override["strangers/ack"] = 404, {"error": "not_found"}
     _pull(homes)
-    homes.relay.override.clear()
-    assert len(_rows(homes, "Two")) == 1 and len(homes.relay.strangers) == 1
-    homes.relay.advance(300)
-    assert homes.tick("Two") == State.READY and homes.relay.calls["strangers/pull"] <= 4
-    homes.relay.advance(3600)
     homes.tick("Two")
-    assert len(_rows(homes, "Two")) == 1 and not homes.relay.strangers
+    assert homes.relay.calls["strangers/ack"] == 1 and len(_rows(homes, "Two")) == 2 and len(homes.relay.strangers) == 5
+    homes.relay.override.clear()
+    homes.relay.advance(300)
+    assert homes.tick("Two") == State.READY
+    for _ in range(3):
+        homes.relay.advance(3600)
+        homes.tick("Two")
+    assert sorted(r.body for r in _rows(homes, "Two")) == [f"letter {n}" for n in range(5)] and not homes.relay.strangers
 
 
 def test_a_locked_keychain_costs_one_opening_and_no_letter(homes):  # noqa: F811

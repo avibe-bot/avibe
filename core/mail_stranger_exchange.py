@@ -46,6 +46,7 @@ class StrangerExchange:
         except RelayError as exc:
             if exc.code != Failure.ABSENT:
                 raise
+            service.strangers = None
             self._rest(_ABSENT)  # An older avibe.bot, or we are off its list. Friends' letters go on.
 
     def _rest(self, seconds: float) -> None:

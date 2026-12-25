@@ -66,6 +66,7 @@ class Outcome(str, Enum):
     KEY_REPLACED = "key_replaced"
     EXPIRED = "expired"
     MAILBOX_FULL = "mailbox_full"
+    RATE_LIMITED = "rate_limited"
     NO_MAILBOX = "no_mailbox"
     HELD = "held"
     BLOCKED = "blocked"
@@ -743,6 +744,10 @@ class _Round:
                     # Every try counts against the day's few, also one that avibe.bot failed.
                     # `pending` spreads those that may have arrived, over restarts too.
                     exc.retry_after = max(exc.retry_after, _STRANGER_RETRY)
+                if status.stranger and dispatch and exc.code == Failure.LIMIT and not status.attempted_at:
+                    # Asking again would only spend the budget of the letters to others.
+                    self.commit(self.store.finish, letter_id, reason=Outcome.RATE_LIMITED.value)
+                    return
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.

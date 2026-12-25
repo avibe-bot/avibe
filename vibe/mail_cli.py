@@ -142,6 +142,11 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
+    # Only to an Avibe that is no friend: a friend's letter waits for the next slot.
+    "rate_limited": (
+        "Not sent: avibe.bot takes no more letters for now from this Avibe to {avibe}, which is no friend. "
+        "Write again later; each try counts."
+    ),
     "no_mailbox": (
         "Not sent: {avibe} has no mailbox for this Avibe. "
         "None is open there, or it does not let this one in; which of the two is not told."

@@ -192,6 +192,7 @@ def _block_stranger(conn, book, uid, now):
         _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
     mine = _current(book.scope, c.id, box=_STRANGERS).where(c.peer_instance_id == row.peer_instance_id)
     conn.execute(letters.update().where(c.id.in_(mine)).values(quiet="blocked"))
+    conn.execution_options(mail_friends_changed=True)
 
 
 def _unblock_stranger(conn, book, uid, candidates, now):
