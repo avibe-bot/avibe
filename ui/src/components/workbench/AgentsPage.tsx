@@ -30,6 +30,7 @@ import type {
 } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
+import { enqueuePartnerRoutePatch, hostPartnerRouteWrites, readAfterPartnerRouteWrite, type PartnerQueueHost } from './partnerRouteWrites';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
@@ -57,13 +58,13 @@ import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
 import { EditorDialog } from '../ui/editor-dialog';
 import { onPageReactivated } from '../../lib/pageActivity';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useFastModelsKnown, useRememberedFastModel } from '../../lib/modelLabelMemory';
 import { patchLocalStoreSessionRoute } from '../../lib/localStore';
-import { overwritesRefusedFields } from '../../lib/useCoalescedWrite';
 import { FastToggle, FastUnconfirmedNote } from './FastToggle';
 import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
@@ -77,14 +78,7 @@ import { modelsApi } from '../settings/models/modelsApi';
 import { agentsWithoutModel } from '../settings/models/supply';
 import type { EffortMenu } from '../settings/models/types';
 import { errorMessage } from '@/lib/errorMessage';
-// Tab set + its cross-visit memory live together so the remembered value can
-// never name a tab this page no longer renders (see agentsViewMemory).
-import {
-  AGENTS_TAB_ORDER,
-  resolveAgentsTab,
-  writeAgentsTab,
-  type AgentsTabKey,
-} from '../../lib/agentsViewMemory';
+import { AGENTS_TAB_ORDER, agentsTabFromParam, type AgentsTabKey } from '../../lib/agentsTabs';
 
 function isSystemAgent(agent: { source: string }): boolean {
   return agent.source === 'builtin' || agent.source === 'system';
@@ -106,34 +100,6 @@ type SelectedMutationBatch = {
   version: number;
   operations: SelectedMutationOperation[];
 };
-
-type PartnerRouteWaiter = {
-  resolve: (agent: VibeAgentFull | undefined) => void;
-  reject: (error: unknown) => void;
-};
-
-type PartnerRoutePending = { patch: VibeAgentUpdatePayload; waiters: PartnerRouteWaiter[] };
-
-type PartnerRouteQueue = {
-  inFlight: boolean;
-  reconcileAfter: boolean;
-  pending?: PartnerRoutePending;
-};
-
-type PartnerQueueHost = {
-  beginMutation: (name: string) => number;
-  onCommitted: (name: string, agent: VibeAgentFull) => void;
-  onError: (error: unknown, seq: number) => void;
-  onBurstDone: (name: string, shouldReconcile: boolean) => void;
-};
-
-// Module-scoped so accepted partner route/speed edits survive navigating away
-// from AgentsPage (e.g. clicking "Open conversation" while a PATCH is in flight),
-// and always reconcile whichever AgentsPage instance is currently mounted.
-const partnerWriteQueues = new Map<string, PartnerRouteQueue>();
-let activePartnerQueueHost: PartnerQueueHost | null = null;
-
-const readPartnerPending = (queue: PartnerRouteQueue): PartnerRoutePending | undefined => queue.pending;
 
 const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
   (botAgents ? botAgents.has(agent.name) : Boolean(agent.bot))
@@ -334,26 +300,15 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
   const {
     capabilities,
   } = useInstanceAuthorization();
-  // General navigation (sidebar / nav / capability tabs) resumes the tab the user
-  // left the page on; a fresh browser opens Definitions. A contextual caller that
-  // needs a specific tab passes ``?tab=`` and wins over the memory — the tab it
-  // asked for is a destination, not a choice the user made, so it is deliberately
-  // NOT written back to the memory.
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
   const fromParam = searchParams.get('from');
   // ``?agent=`` names the Agent a contextual caller wants open (Model Hub's
-  // "Agent needs attention" list). Like ``?tab=`` it is a destination rather
-  // than a remembered choice, so it wins over the default auto-selection.
+  // "Agent needs attention" list), so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
-  const [agentsTab, setAgentsTab] = useState<AgentsTabKey>(() => resolveAgentsTab(tabParam));
-  useEffect(() => {
-    setAgentsTab(resolveAgentsTab(tabParam));
-  }, [tabParam]);
+  const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
   const selectAgentsTab = useCallback(
     (next: AgentsTabKey) => {
-      setAgentsTab(next);
-      writeAgentsTab(next);
       setSearchParams(
         (prev) => {
           const updated = new URLSearchParams(prev);
@@ -1159,11 +1114,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     const coordinator = selectedCoordinatorRef.current;
     const identity = coordinator.desiredName;
     if (!identity || coordinator.mutations.has(identity)) return;
-    const partnerQueue = partnerWriteQueues.get(identity);
-    if (partnerQueue?.inFlight) {
-      partnerQueue.reconcileAfter = true;
-      return;
-    }
+    if (readAfterPartnerRouteWrite(identity)) return;
     if (edgeEpoch !== undefined && catchUpEpochRef.current !== edgeEpoch) return;
     if (
       edgeEpoch !== undefined &&
@@ -1250,7 +1201,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       coordinator.desiredName ||
       agents.length === 0
     ) return;
-    const available = agents.filter((agent) => !coordinator.retired.has(agent.name));
+    const available = agents.filter((agent) => !coordinator.retired.has(agent.name) && !(hidePartners && agent.bot));
     // A contextual caller's ``?agent=`` is an explicit destination; the default
     // is only a fallback for an empty detail panel, so it must not spend a read
     // on an Agent the param is about to supersede.
@@ -1494,83 +1445,13 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
         }
       },
     };
-    activePartnerQueueHost = host;
-    return () => {
-      if (activePartnerQueueHost === host) activePartnerQueueHost = null;
-    };
+    return hostPartnerRouteWrites(host);
   }, [beginResourceError, commitSelected, publishMutationError, reconcileSelected]);
-
-  const enqueuePartnerRoutePatch = (name: string, patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
-    const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
-    partnerWriteQueues.set(name, queue);
-    const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
-      if (queue.pending) {
-        queue.pending.patch = { ...queue.pending.patch, ...patch };
-        queue.pending.waiters.push({ resolve, reject });
-      } else {
-        queue.pending = { patch: { ...patch }, waiters: [{ resolve, reject }] };
-      }
-    });
-    if (queue.inFlight) return promise;
-    queue.inFlight = true;
-    void (async () => {
-      let hadFailure = false;
-      try {
-        while (queue.pending) {
-          const { patch: currentPatch, waiters } = queue.pending;
-          queue.pending = undefined;
-          const seq = activePartnerQueueHost?.beginMutation(name) ?? 0;
-          try {
-            const result = await api.updateVibeAgent(name, currentPatch);
-            if (!result.ok) throw result;
-            let settledAgent: VibeAgentFull | undefined = result.agent;
-            if (!settledAgent) {
-              try {
-                const fresh = await api.getVibeAgent(name, { cache: false, expectedCodes: SELECTED_DISAPPEARANCE_CODES });
-                if (fresh.ok && fresh.agent?.name === name) settledAgent = fresh.agent;
-              } catch {
-                // The PATCH already succeeded; a transient follow-up read error must not fail it.
-              }
-            }
-            if (settledAgent?.bot?.handle) {
-              patchLocalStoreSessionRoute(`ses_${settledAgent.bot.handle}`, {
-                agent_name: settledAgent.name,
-                model: settledAgent.model,
-                reasoning_effort: settledAgent.reasoning_effort,
-                speed: settledAgent.speed ?? null,
-              });
-            }
-            if (settledAgent) activePartnerQueueHost?.onCommitted(name, settledAgent);
-            for (const waiter of waiters) waiter.resolve(settledAgent);
-          } catch (err) {
-            hadFailure = true;
-            activePartnerQueueHost?.onError(err, seq);
-            for (const waiter of waiters) waiter.reject(err);
-            // A refused model drops any effort/speed chosen against it; a replacement that
-            // overwrites the refused fields still runs so the newer choice wins.
-            const nextPending = readPartnerPending(queue);
-            if (nextPending && !overwritesRefusedFields(nextPending.patch, currentPatch)) {
-              const dropped = nextPending.waiters;
-              queue.pending = undefined;
-              for (const waiter of dropped) waiter.reject(err);
-            }
-          }
-        }
-      } finally {
-        const shouldReconcile = hadFailure || queue.reconcileAfter;
-        queue.inFlight = false;
-        queue.reconcileAfter = false;
-        if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
-        activePartnerQueueHost?.onBurstDone(name, shouldReconcile);
-      }
-    })();
-    return promise;
-  };
 
   const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!selected) return undefined;
     if (isPartnerRoutePatch(selected, botAgents, patch)) {
-      return enqueuePartnerRoutePatch(selected.name, patch);
+      return enqueuePartnerRoutePatch(api, selected.name, patch);
     }
     const name = selected.name;
     const operation = beginSelectedMutation(name);
@@ -1783,247 +1664,122 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
   );
 };
 
-export interface PartnerAgentDetailProps {
-  agentName: string;
-  /** True on a phone where the partner settings stand full-screen one level down. */
-  phone?: boolean;
-  onClose: () => void;
-  onRenamed?: (newName: string) => void;
-}
+/** What the panel offers for an Agent and never for a partner: a new name, the default, removal. */
+const notForAPartner = async () => undefined;
 
 /**
- * Loads one partner's full Agent definition and mounts today's shipped
- * `AgentDetailPanel` inside Intelligence's desktop right column (`detail` slot)
- * or full-screen on a phone. Shares `partnerWriteQueues` with `AgentsPage` so
- * accepted model/effort/speed edits survive navigating away.
+ * One partner's settings beside 智能 (its right column, or the whole page on a phone): today's
+ * `AgentDetailPanel`, with the read and the writes it needs. A partner's model, effort and speed go
+ * through the same queue as on the Agents page, so a choice made just before leaving still arrives.
  */
-export const PartnerAgentDetail: React.FC<PartnerAgentDetailProps> = ({
-  agentName,
-  phone = false,
-  onClose,
-  onRenamed,
-}) => {
+export const PartnerAgentDetail: React.FC<{
+  agentName: string;
+  /** A page of its own, one level down. */
+  phone?: boolean;
+  onClose: () => void;
+}> = ({ agentName, phone = false, onClose }) => {
   const { t } = useTranslation();
+  const tRef = useLatestRef(t);
   const api = useApi();
   const { capabilities } = useInstanceAuthorization();
-  const routeSurfaceActive = useRouteSurfaceActive();
-  const canEditAgents = capabilities.can_manage_agents;
-  const canRunAgents = capabilities.can_chat && capabilities.can_use_agents;
-
+  const surfaceActive = useRouteSurfaceActive();
   const [agent, setAgent] = useState<VibeAgentFull | null>(null);
-  const [defaultName, setDefaultName] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const readSeqRef = useRef(0);
-  const mountedRef = useRef(true);
-  const prevSurfaceActiveRef = useRef(routeSurfaceActive);
+  const [error, setError] = useState<{ of: 'read' | 'write'; text: string } | null>(null);
+  // Counts reads and writes: an answer older than the last of them says what was, not what is.
+  const seqRef = useRef(0);
 
+  const fail = useCallback((of: 'read' | 'write', value: unknown) => {
+    setError({ of, text: errorMessage(value) || tRef.current('errorBoundary.title') });
+  }, [tRef]);
+  const read = useCallback(async () => {
+    const seq = ++seqRef.current;
+    try {
+      const result = await api.getVibeAgent(agentName, { cache: false });
+      if (seq !== seqRef.current) return;
+      if (!result.ok || !result.agent) throw result;
+      setAgent(result.agent);
+      setError((current) => (current?.of === 'read' ? null : current));
+    } catch (value) {
+      // What was read before stays: one failed read again takes nothing away.
+      if (seq === seqRef.current) fail('read', value);
+    }
+  }, [agentName, api, fail]);
+
+  // On opening, and when Settings, where the Model Hub is, uncovers the page.
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+    if (surfaceActive) void read();
+    else invalidateEffortMenus();
+  }, [read, surfaceActive]);
+  // The same partner can be changed from its chat, on another device, or by itself.
+  useEffect(
+    () => api.connectWorkbenchEvents({ onConnected: () => { void read(); }, onBotsChanged: () => { void read(); } }),
+    [api, read],
+  );
+
+  const committed = useCallback((next: VibeAgentFull) => {
+    seqRef.current += 1;
+    setAgent(next);
   }, []);
-
-  const loadAgent = useCallback(
-    async (name: string, quiet = false) => {
-      const seq = ++readSeqRef.current;
-      if (!quiet) {
-        setLoading(true);
-        setLoadError(null);
-      }
-      try {
-        const result = await api.getVibeAgent(name, { cache: false });
-        if (!mountedRef.current || seq !== readSeqRef.current) return;
-        if (result.ok && result.agent) {
-          setAgent(result.agent);
-          setDefaultName(result.default_agent_name ?? null);
-          setLoadError(null);
-        } else {
-          setAgent(null);
-          setLoadError(errorMessage(result) || t('errorBoundary.title'));
-        }
-      } catch (err) {
-        if (!mountedRef.current || seq !== readSeqRef.current) return;
-        setAgent(null);
-        setLoadError(errorMessage(err) || t('errorBoundary.title'));
-      } finally {
-        if (mountedRef.current && seq === readSeqRef.current) {
-          setLoading(false);
-        }
-      }
+  useEffect(() => hostPartnerRouteWrites({
+    beginMutation: () => {
+      setError(null);
+      return ++seqRef.current;
     },
-    [api, t],
-  );
+    onCommitted: (name, next) => { if (name === agentName) committed(next); },
+    onError: (value) => { fail('write', value); },
+    onBurstDone: () => { void read(); },
+  }), [agentName, committed, fail, read]);
 
-  useEffect(() => {
-    void loadAgent(agentName, false);
-  }, [agentName, loadAgent]);
-
-  useEffect(() => {
-    const wasActive = prevSurfaceActiveRef.current;
-    prevSurfaceActiveRef.current = routeSurfaceActive;
-    if (!wasActive && routeSurfaceActive) {
-      void loadAgent(agentName, true);
-    }
-  }, [agentName, loadAgent, routeSurfaceActive]);
-
-  const onChange = useCallback(
-    async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
-      if (!agent) return undefined;
-      const name = agent.name;
-      if (isPartnerRoutePatch(agent, null, patch)) {
-        const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
-        partnerWriteQueues.set(name, queue);
-        const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
-          if (queue.pending) {
-            queue.pending.patch = { ...queue.pending.patch, ...patch };
-            queue.pending.waiters.push({ resolve, reject });
-          } else {
-            queue.pending = { patch: { ...patch }, waiters: [{ resolve, reject }] };
-          }
-        });
-        if (!queue.inFlight) {
-          queue.inFlight = true;
-          void (async () => {
-            try {
-              while (queue.pending) {
-                const { patch: currentPatch, waiters } = queue.pending;
-                queue.pending = undefined;
-                try {
-                  const result = await api.updateVibeAgent(name, currentPatch);
-                  if (!result.ok) throw result;
-                  let settledAgent: VibeAgentFull | undefined = result.agent;
-                  if (!settledAgent) {
-                    try {
-                      const fresh = await api.getVibeAgent(name, { cache: false });
-                      if (fresh.ok && fresh.agent?.name === name) settledAgent = fresh.agent;
-                    } catch {
-                      // PATCH already succeeded.
-                    }
-                  }
-                  if (settledAgent?.bot?.handle) {
-                    patchLocalStoreSessionRoute(`ses_${settledAgent.bot.handle}`, {
-                      agent_name: settledAgent.name,
-                      model: settledAgent.model,
-                      reasoning_effort: settledAgent.reasoning_effort,
-                      speed: settledAgent.speed ?? null,
-                    });
-                  }
-                  if (settledAgent && mountedRef.current) {
-                    setAgent((prev) => (prev && prev.name === name ? settledAgent! : prev));
-                  }
-                  for (const waiter of waiters) waiter.resolve(settledAgent);
-                } catch (err) {
-                  for (const waiter of waiters) waiter.reject(err);
-                  const nextPending = readPartnerPending(queue);
-                  if (nextPending && !overwritesRefusedFields(nextPending.patch, currentPatch)) {
-                    const dropped = nextPending.waiters;
-                    queue.pending = undefined;
-                    for (const waiter of dropped) waiter.reject(err);
-                  }
-                }
-              }
-            } finally {
-              queue.inFlight = false;
-              queue.reconcileAfter = false;
-              if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
-            }
-          })();
-        }
-        return promise;
-      }
-
-      const result = await api.updateVibeAgent(name, patch);
+  const onChange = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+    if (!agent) return undefined;
+    if (isPartnerRoutePatch(agent, null, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
+    seqRef.current += 1;
+    setError(null);
+    try {
+      const result = await api.updateVibeAgent(agent.name, patch);
       if (!result.ok) throw result;
-      const updated = result.agent ?? (await api.getVibeAgent(name, { cache: false })).agent;
-      if (updated && mountedRef.current) setAgent(updated);
-      return updated;
-    },
-    [agent, api],
-  );
-
-  const onSetDefault = useCallback(async () => {
-    if (!agent) return;
-    await api.setDefaultVibeAgent(agent.name);
-    if (mountedRef.current) setDefaultName(agent.name);
-  }, [agent, api]);
-
-  const onRename = useCallback(
-    async (newName: string) => {
-      if (!agent) return;
-      const result = await api.updateVibeAgent(agent.name, { name: newName });
-      if (!result.ok) throw result;
-      const updated = result.agent ?? (await api.getVibeAgent(newName, { cache: false })).agent;
-      if (updated && mountedRef.current) setAgent(updated);
-      onRenamed?.(newName);
-    },
-    [agent, api, onRenamed],
-  );
-
-  const onDelete = useCallback(async () => {
-    if (!agent || isSystemAgent(agent)) return;
-    const confirmed = window.confirm(
-      t('agents.deleteConfirm', { name: agentDisplayLabel(agent, t('common.removedAssistant')) }),
-    );
-    if (!confirmed) return;
-    const result = await api.removeVibeAgent(agent.name);
-    if (result.ok) {
-      onClose();
-    } else {
-      setLoadError(errorMessage(result) || t('errorBoundary.title'));
+      if (result.agent) committed(result.agent);
+      else await read();
+      return result.agent;
+    } catch (value) {
+      fail('write', value);
+      throw value;
     }
-  }, [agent, api, onClose, t]);
+  };
 
   const card = (
     <aside
       data-partner-detail={agentName}
-      className="w-full rounded-2xl border border-edge bg-surface p-5 shadow-elevation-0"
+      className="flex w-full flex-col gap-4 rounded-2xl border border-edge bg-surface p-5 shadow-elevation-0"
     >
-      {loading && !agent ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="size-5 animate-spin text-muted" />
+      {!agent && (
+        <div className="flex items-center justify-between gap-2">
+          {error ? <span className="text-sm font-semibold text-foreground">{agentName}</span> : <Loader2 className="size-5 animate-spin text-muted" />}
+          <PanelClose label={t('common.close')} onClose={onClose} />
         </div>
-      ) : agent ? (
+      )}
+      {error && (
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink">
+          {error.text}
+        </div>
+      )}
+      {agent && (
         <AgentDetailPanel
           key={agent.id}
           agent={agent}
-          isDefault={defaultName === agent.name}
-          canEdit={canEditAgents}
-          canRun={canRunAgents}
+          isDefault={false}
+          canEdit={capabilities.can_manage_agents}
+          canRun={capabilities.can_chat && capabilities.can_use_agents}
           onChange={onChange}
-          onSetDefault={onSetDefault}
-          onRename={onRename}
-          onDelete={onDelete}
+          onSetDefault={notForAPartner}
+          onRename={notForAPartner}
+          onDelete={notForAPartner}
           onClose={onClose}
         />
-      ) : (
-        <div className="flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-foreground">{agentName}</span>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t('common.close')}
-              className="rounded-md p-1 text-muted hover:bg-wash hover:text-foreground"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-          {loadError ? (
-            <div className="rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink">
-              {loadError}
-            </div>
-          ) : null}
-        </div>
       )}
     </aside>
   );
-
-  if (phone) {
-    return <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-2">{card}</div>;
-  }
-  return card;
+  return phone ? <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-2">{card}</div> : card;
 };
 
 interface OrganizationAgentOnboardingProps {

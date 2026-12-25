@@ -811,6 +811,12 @@ function formatAgentValue(
     .join(' · ');
 }
 
+/** To the Agent's settings; a removed one has none, and an inherited default names nobody. */
+function agentLink(item: HarnessTask | HarnessWatch, agent: VibeAgentBrief | undefined): string | null {
+  if (!item.agent_name || agent?.archived || isHarnessAgentRemoved(item)) return null;
+  return `/agents?agent=${encodeURIComponent(item.agent_name)}`;
+}
+
 function boundSessionMoreFact(
   item: HarnessTask | HarnessWatch,
   rawOwner: HarnessWaitOwner,
@@ -872,6 +878,7 @@ function formatOpenedMore(
     more.push({
       label: t('harness.detail.agent'),
       value: formatAgentValue(task, agent, effortMenus, t),
+      linkTo: agentLink(task, agent),
     });
     if (isCommand) {
       more.push({
@@ -913,6 +920,7 @@ function formatOpenedMore(
   more.push({
     label: t('harness.detail.agent'),
     value: formatAgentValue(watch, agent, effortMenus, t),
+    linkTo: agentLink(watch, agent),
   });
   const watchTimeout = watch.timeout_seconds ?? 0;
   const watchLifetime = watch.lifetime_timeout_seconds ?? 0;

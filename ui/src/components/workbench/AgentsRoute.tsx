@@ -4,7 +4,7 @@ import { Loader2 } from 'lucide-react';
 
 import { useBots } from '../../context/BotsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
-import { agentsTabFromParam } from '../../lib/agentsViewMemory';
+import { agentsTabFromParam } from '../../lib/agentsTabs';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { AgentsPage, IntelligencePage, PartnerAgentDetail } from '../../routePages';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -53,13 +53,6 @@ export function AgentsRoute() {
     }
   }, [navigate]);
 
-  const handlePartnerRenamed = useCallback(
-    (newName: string) => {
-      void navigate(`/agents?agent=${encodeURIComponent(newName)}`, { replace: true });
-    },
-    [navigate],
-  );
-
   // Viewers only ever see Intelligence in viewer mode (partners only, zero restricted calls).
   if (!capabilities.can_use_agents) {
     return <IntelligencePage topSlot={<CapabilityTabs />} />;
@@ -79,10 +72,10 @@ export function AgentsRoute() {
       return (
         <Suspense fallback={<DetailLoadingFallback />}>
           <PartnerAgentDetail
+            key={matchedBot.agent_name}
             agentName={matchedBot.agent_name}
             phone
             onClose={closePhoneDetail}
-            onRenamed={handlePartnerRenamed}
           />
         </Suspense>
       );
@@ -94,10 +87,10 @@ export function AgentsRoute() {
         detail={
           <Suspense fallback={<DetailLoadingFallback />}>
             <PartnerAgentDetail
+              key={matchedBot.agent_name}
               agentName={matchedBot.agent_name}
               onClose={closeDesktopDetail}
-              onRenamed={handlePartnerRenamed}
-            />
+              />
           </Suspense>
         }
       />
