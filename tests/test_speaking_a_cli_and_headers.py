@@ -405,7 +405,7 @@ def test_resolve_room_inputs_live_and_after_acceptance_recovery_and_consume_stam
             accepted = {**waiting, "id": "topic:msg_1", "message_id": "topic:msg_1"}
             assert resolve_room_input(conn, bot.session_id, accepted, person) == RoomInputEntry(topic_id, n1, "飞书语音丢失")
             # 2. What nobody typed has no room of its own.
-            assert resolve_room_input(conn, bot.session_id, accepted, {**person, "source": "harness"}) is None
+            assert resolve_room_input(conn, bot.session_id, {"id": "msg_task"}, {**person, "source": "harness"}) is None
 
             # 3. Main-chat message stamped inside SQLiteTranscriptStore.consume_input on same connection (Finding 2),
             #    even when with_environment prepends an <environment> block!

@@ -78,7 +78,7 @@ from storage import message_revisions, messages_service
 from storage import message_deliveries as delivery_store
 from storage import quota_continuations as quota
 from storage import quota_notices
-from storage.rooms import room_of, shown_id
+from storage.rooms import room_of, shown_id, topic_of
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import (
@@ -4004,6 +4004,9 @@ class SessionTurnManager:
         harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
             first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
         )
+        if topic_of(deliveries[0]):
+            # Before topics took the main chat's road, their words came in a chat app's envelope. They are a person's.
+            harness_sources = []
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         room_input = None
