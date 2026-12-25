@@ -789,6 +789,8 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
 
     // 3. Second rewrite mid-swap (while first swap is still paused & bubble is transparent):
     //    new travelling shell MUST still have non-transparent fill and border at t = 45 ms!
+    //    A fourth glide within a second lands without one (BURST_GLIDES): the first swap, paused, waits that out.
+    await page.waitForTimeout(1_050);
     await triggerAndFreezeAnimations(
       page,
       (id: string) => {
