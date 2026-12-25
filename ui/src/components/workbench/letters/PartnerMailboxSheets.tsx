@@ -261,7 +261,11 @@ function OpenMailboxSheetBody({
   return (
     <MailboxFormSheet
       title={t('letters.mailbox.open.title', { partner: partnerName })}
-      footer={t('letters.mailbox.open.footer')}
+      footer={
+        snapshot?.outside && avibe
+          ? t(snapshot.outside === 'open' ? 'letters.mailbox.open.footerOutside' : 'letters.mailbox.open.footerTaken', { avibe })
+          : t('letters.mailbox.open.footer')
+      }
       errorText={errorText}
       submitLabel={submitting ? t('letters.mailbox.open.submitting') : t('letters.mailbox.open.submit')}
       canSubmit={canSubmit}
@@ -327,7 +331,15 @@ function OpenMailboxSheetBody({
       />
 
       <ul className="flex list-none flex-col gap-1 text-sm leading-relaxed text-foreground">
-        <li>{t(snapshot?.strangers ? 'letters.mailbox.open.meansAnyone' : 'letters.mailbox.open.meansFriends')}</li>
+        <li>
+          {t(
+            snapshot?.outside === 'open'
+              ? 'letters.mailbox.open.meansAnyoneOutside'
+              : snapshot?.strangers
+                ? 'letters.mailbox.open.meansAnyone'
+                : 'letters.mailbox.open.meansFriends',
+          )}
+        </li>
         <li>{t(snapshot?.strangers ? 'letters.mailbox.open.meansSendAnyone' : 'letters.mailbox.open.meansSend')}</li>
         <li>{t('letters.mailbox.open.meansIsolated')}</li>
       </ul>
@@ -351,13 +363,15 @@ export interface CloseMailboxSheetProps {
   partnerName: string;
   sentOpen?: number;
   last: boolean;
+  /** Ordinary mail comes in, and nobody outside is told when it no longer does. */
+  outside?: boolean;
   uncertainPending?: boolean;
   onConfirm: () => Promise<MailboxActionResult>;
   onCompleted?: () => void;
 }
 
 function CloseMailboxSheetBody({
-  onOpenChange, partnerName, sentOpen, last, uncertainPending = false, onConfirm, onCompleted,
+  onOpenChange, partnerName, sentOpen, last, outside = false, uncertainPending = false, onConfirm, onCompleted,
 }: Omit<CloseMailboxSheetProps, 'open'>) {
   const { t } = useTranslation();
   const listId = useId();
@@ -408,7 +422,7 @@ function CloseMailboxSheetBody({
     >
       <DialogHeader><DialogTitle>{t('letters.mailbox.close.title', { partner: partnerName })}</DialogTitle></DialogHeader>
       <ul id={listId} className="flex list-none flex-col gap-2.5 text-sm leading-relaxed text-foreground">
-        <li>{t('letters.mailbox.close.inbound')}</li>
+        <li>{t(outside ? 'letters.mailbox.close.inboundOutside' : 'letters.mailbox.close.inbound')}</li>
         <li>{typeof sentOpen === 'number' && sentOpen > 0 ? t('letters.mailbox.close.outboundWithSent', { count: sentOpen }) : t('letters.mailbox.close.outbound')}</li>
         <li>{t('letters.mailbox.close.keep')}</li>
         <li>{t('letters.mailbox.close.reopen')}</li>
@@ -553,6 +567,7 @@ export interface NameDetailSheetProps {
   avibe: string | null;
   item: PartnerMailboxName | null;
   activeCount: number;
+  outside?: boolean;
   uncertainPending?: boolean;
   writesFromUncertain?: boolean;
   onChangeName: (input: { name: string; note?: string; writes_from?: boolean }) => Promise<MailboxActionResult>;
@@ -562,7 +577,7 @@ export interface NameDetailSheetProps {
 }
 
 function NameDetailSheetBody({
-  onOpenChange, avibe, item, activeCount, uncertainPending = false, writesFromUncertain = false, onChangeName, onDeleteName, onRefresh, onDeleted,
+  onOpenChange, avibe, item, activeCount, outside = false, uncertainPending = false, writesFromUncertain = false, onChangeName, onDeleteName, onRefresh, onDeleted,
 }: Omit<NameDetailSheetProps, 'open' | 'item'> & { item: PartnerMailboxName }) {
   const { t } = useTranslation();
   const noteInputId = useId();
@@ -820,7 +835,7 @@ function NameDetailSheetBody({
             <p id={deleteBodyId} className="text-sm leading-relaxed text-muted">{t('letters.mailbox.nameDetail.deleteConfirmMustSwitch')}</p>
           ) : (
             <>
-              <p id={deleteBodyId} className="text-sm leading-relaxed text-muted">{t('letters.mailbox.nameDetail.deleteConfirmBody')}</p>
+              <p id={deleteBodyId} className="text-sm leading-relaxed text-muted">{t(outside ? 'letters.mailbox.nameDetail.deleteConfirmBodyOutside' : 'letters.mailbox.nameDetail.deleteConfirmBody')}</p>
               {deleteError ? <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{deleteError}</p> : null}
               <div className="flex gap-2">
                 <Button type="button" variant="secondary" size="sm" className="text-destructive-ink" disabled={deleting} onClick={() => void handleDeleteConfirm()}>

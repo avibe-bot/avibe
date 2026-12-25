@@ -100,6 +100,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 bots = mail_names.list_mailboxes(conn, *credentials[:2])
                 label = instance_label(config)
                 strangers = dict(strangers=True) if mail_names.strangers_released(conn) else {}
+                # Before avibe.bot has spoken, and unless it says otherwise, it comes in. `closed` is our own rollout.
+                word = mail_names.outside_word(conn) if mail_names.outside_released(conn) else "closed"
+                if word != "closed":
+                    strangers["outside"] = word or "open"
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
             return mail_names.edit(conn, action, data, label=instance_label(config))

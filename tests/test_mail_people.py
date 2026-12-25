@@ -115,3 +115,19 @@ def test_what_is_no_ordinary_address(address):
     from core.mail_people import ordinary
 
     assert ordinary(address) is None
+
+
+def test_the_mailbox_page_knows_whether_ordinary_mail_comes_in(homes, post):  # noqa: F811
+    from tests.test_mail_strangers import _pull
+    from vibe.authorization import instance_owner_context
+    from vibe.mailboxes import request_mailbox
+
+    def word(name="Two"):
+        engine = homes.use(name).engine
+        return request_mailbox(lambda: engine, instance_owner_context(), "list", {})[0].get("outside")
+
+    assert word("One") is None and word() == "open"  # Nothing heard yet.
+    for said, shown in (("taken", "taken"), ("closed", None), ("open", "open")):
+        homes.relay.outside = said
+        _pull(homes)
+        assert word() == shown

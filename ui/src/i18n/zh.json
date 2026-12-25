@@ -10790,7 +10790,10 @@
         "submitting": "正在开通…",
         "footer": "只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。",
         "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
-        "failed": "没有开通，再试一次。"
+        "failed": "没有开通，再试一次。",
+        "meansAnyoneOutside": "谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。",
+        "footerOutside": "往普通邮箱寄信还没开通；普通邮件寄错了地址，寄信的人也不会收到提醒。普通邮件交接时，亚马逊和 avibe.bot 读得到。{{avibe}} 这个名字的普通邮件以后只归你；它以前要是别人的，普通邮件还归那个人，你收不到。",
+        "footerTaken": "普通邮件收不到：{{avibe}} 这个名字以前是别人的，普通邮件还归那个人。你自己新建的 Avibe 可以收。"
       },
       "nameError": {
         "chars": "只能用小写字母、数字和连字符。",
@@ -10816,7 +10819,9 @@
         "copyAddressAria": "复制 {{address}}",
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",
-        "retry": "重试"
+        "retry": "重试",
+        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。",
+        "takenNote": "普通邮件收不到：{{avibe}} 这个名字以前是别人的，普通邮件还归那个人。"
       },
       "addName": {
         "title": "给{{partner}}加一个名字",
@@ -10853,7 +10858,8 @@
         "deleteConfirm": "删掉",
         "deleteKeep": "不删",
         "changeFailed": "没有改上，再试一次。",
-        "deleteFailed": "没有删掉，再试一次。"
+        "deleteFailed": "没有删掉，再试一次。",
+        "deleteConfirmBodyOutside": "以后写到这个地址的信不会送到，和写错了地址一样。手里有这个地址的人不会收到通知。"
       },
       "close": {
         "title": "关掉{{partner}}的邮箱？",
@@ -10866,7 +10872,8 @@
         "lastWarning": "它是这台 Avibe 最后一个邮箱。关掉以后，这台 Avibe 在外面就查不到了。",
         "confirm": "关掉",
         "cancel": "不关",
-        "failed": "没有关上，再试一次。"
+        "failed": "没有关上，再试一次。",
+        "inboundOutside": "写给它的信不会再送到。别的 Avibe 看到的，和写错了地址一样；普通邮件的寄信人不会收到提醒。"
       }
     }
   },
@@ -11063,7 +11070,7 @@
         "retryFind": "再试一次",
         "titleOutside": "加进通讯录",
         "submitOutside": "加进通讯录",
-        "findOutside": "这是一个普通邮箱。加进来以后，它来信就叫醒伙伴。对方不用同意，也不会知道。现在只能收，还不能写给它。"
+        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。现在还不能写给它。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",

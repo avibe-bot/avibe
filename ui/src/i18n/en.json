@@ -10790,7 +10790,10 @@
         "submitting": "Opening…",
         "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
         "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
-        "failed": "Could not open the mailbox. Try again."
+        "failed": "Could not open the mailbox. Try again.",
+        "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
+        "footerOutside": "Writing to ordinary mail addresses is not open yet, and nobody is told when an ordinary mail went to a wrong address here. Amazon and avibe.bot can read ordinary mail while it is handed over. From now on, ordinary mail under the name {{avibe}} is yours alone; if the name was somebody else’s before, it stays with that person and does not reach you.",
+        "footerTaken": "Ordinary mail does not come in: the name {{avibe}} was somebody else’s before, and ordinary mail stays with that person. A new Avibe of your own can have it."
       },
       "nameError": {
         "chars": "Use only lowercase letters, numbers, and hyphens.",
@@ -10816,7 +10819,9 @@
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
-        "retry": "Retry"
+        "retry": "Retry",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "takenNote": "Ordinary mail does not come in: the name {{avibe}} was somebody else’s before, and ordinary mail stays with that person."
       },
       "addName": {
         "title": "Add a name for {{partner}}",
@@ -10853,7 +10858,8 @@
         "deleteConfirm": "Remove",
         "deleteKeep": "Keep",
         "changeFailed": "Could not save changes. Try again.",
-        "deleteFailed": "Could not remove this name. Try again."
+        "deleteFailed": "Could not remove this name. Try again.",
+        "deleteConfirmBodyOutside": "Letters to this address no longer arrive, the same as for a wrong address. Nobody who has the address is told."
       },
       "close": {
         "title": "Close {{partner}}'s mailbox?",
@@ -10866,7 +10872,8 @@
         "lastWarning": "This is the last open mailbox on this Avibe. Once it is closed, other Avibes can't find this one.",
         "confirm": "Close",
         "cancel": "Keep open",
-        "failed": "Could not close the mailbox. Try again."
+        "failed": "Could not close the mailbox. Try again.",
+        "inboundOutside": "Letters to it no longer arrive. Another Avibe sees the same as for a wrong address; the sender of an ordinary mail is not told."
       }
     }
   },
@@ -11063,7 +11070,7 @@
         "retryFind": "Try again",
         "titleOutside": "Add to Contacts",
         "submitOutside": "Add to Contacts",
-        "findOutside": "This is an ordinary mail address. Once added, its letters wake your Bots. The other side need not agree and is not told. For now it can only write to you, not the other way round."
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
