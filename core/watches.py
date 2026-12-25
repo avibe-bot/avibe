@@ -3797,11 +3797,14 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     )
     elapsed = _job_elapsed_seconds(meta, str(target["state_dir"]))
     header = f"Watch {watch.id} finished" + (f" after {_format_elapsed(elapsed)}." if elapsed is not None else ".")
+    location = output.where()
     if target.get('speaks_by_send'):
-        text = text.replace(output.where(), '')
+        hint = _job_output_hint(watch)
+        text = text.replace(f' {location}]', f' {hint}]' if hint else ']').replace(f'[{location}]', f'[{hint}]' if hint else '')
+        location = hint
     parts = [header, *_report_command(target), "", text]
-    if truncation is None and not target.get('speaks_by_send'):
-        parts += ["", output.where()]
+    if truncation is None and location:
+        parts += ["", location]
     parts += ["", line]
     return _JobOutcome(
         report="\n".join(parts),
@@ -3810,6 +3813,23 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
         error_args=error_args,
         timed_out=timed_out,
     )
+
+
+def _job_output_hint(watch):
+    from storage import resource_access_service as access
+    from storage.project_access_service import partner_topic_owner
+
+    # The Watch's authority, never that of the worker that happens to finish it.
+    metadata = watch.metadata or {}
+    if access.metadata_has_remote_resource_context(metadata):
+        try:
+            if not partner_topic_owner(access.resource_user_context_from_metadata(metadata)):
+                return ''
+        except access.ResourceAccessError:
+            return ''
+    elif metadata.get(JOB_WATCH_AUTHORIZATION_METADATA_KEY) != JOB_WATCH_LOCAL_AUTHORIZATION:
+        return ''
+    return f'Output log: run `vibe watch show {watch.id}` for state_dir (output.log, tail.log).'
 
 
 def _report_command(target):

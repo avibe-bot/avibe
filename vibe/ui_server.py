@@ -16727,6 +16727,13 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                 if is_bot_session(conn, session_id):
                     if visible_bot_session_agent_id(conn, session_id) is None:
                         return False
+                    if event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call'):
+                        from storage.agent_activity_service import private_steps
+
+                        metadata = data.get('metadata')
+                        tid = metadata.get('turn_id') if isinstance(metadata, dict) else None
+                        if private_steps(conn, session_id, context, (tid,)):
+                            return False
                     if context is not None and not context.is_instance_owner:
                         if event_type in _BOT_MESSAGE_EVENTS:
                             from storage.messages_service import TRANSCRIPT_TYPES
@@ -18894,22 +18901,6 @@ def _unsupported_show_event_type_response():
         error.code,
         str(error),
         400,
-    )
-
-
-def _load_session_message(session_id: str, message_id: str) -> dict[str, Any] | None:
-    from storage import messages_service
-
-    with _projects_engine().connect() as conn:
-        window = messages_service.list_session_messages(
-            conn,
-            session_id=session_id,
-            around_id=message_id,
-            limit=1,
-        )
-    return next(
-        (item for item in window["messages"] if item.get("id") == message_id),
-        None,
     )
 
 

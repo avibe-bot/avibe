@@ -103,13 +103,20 @@ async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second
     expected.append((words[0 if second_in_topic else 1], 'after', 'interrupted' if stopped else 'done',
                      steps[1:] if second_in_topic else steps[2:]))
     with engine.connect() as conn:
+        from vibe.authorization import AuthorizationContext, instance_owner_context
+
+        delegated = AuthorizationContext(instance_role='owner', instance_access_source='organization_group',
+                                         is_remote=True, subject='admin')
         groups = list_turn_groups(conn, session_id=sid)['groups']
         assert len(groups) == len(expected)
         for group, (anchor, position, status, ids) in zip(groups, expected, strict=True):
             assert (group['anchor_message_id'], group['anchor_position'], group['status']) == (anchor, position, status)
             assert not group['open'] and group['steps'] == len(ids)
-            detail = get_turn_group(conn, session_id=sid, group_id=group['id'])
+            detail = get_turn_group(conn, session_id=sid, group_id=group['id'],
+                                    authorization_context=instance_owner_context())
             assert [row['id'] for row in detail['rows']] == ids
+            for reader in (None, delegated):
+                assert not get_turn_group(conn, session_id=sid, group_id=group['id'], authorization_context=reader)['rows']
 
 
 @pytest.mark.asyncio

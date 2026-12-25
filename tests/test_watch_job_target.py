@@ -774,8 +774,9 @@ def test_a_job_watch_reads_as_its_command_and_stores_no_waiter(tmp_path: Path) -
 @pytest.mark.parametrize('token', ['foreground', ''])
 def test_marked_job_recovers_only_the_owners_committed_command(tmp_path: Path, token):
     from core.agent_core.messages import ToolCallBlock
+    from storage import messages_service
     from storage.agent_transcript import SQLiteTranscriptStore
-    from tests.agent_core.fakes import assistant
+    from tests.agent_core.fakes import assistant, user
     from vibe.authorization import AuthorizationContext, invocation_authority
 
     command = 'sleep 60 # private_job_needle'
@@ -785,8 +786,12 @@ def test_marked_job_recovers_only_the_owners_committed_command(tmp_path: Path, t
         store = ManagedWatchStore()
         host = _host(tmp_path, store)
         block = ToolCallBlock('toolu_1', 'bash', {'command': command, 'watch': not token})
-        entry = await SQLiteTranscriptStore(sqlite.engine).append_response(
-            SESSION_ID, assistant('', calls=(block,)), final=False)
+        transcript = SQLiteTranscriptStore(sqlite.engine)
+        with sqlite.engine.begin() as conn:
+            row = messages_service.append(conn, session_id=SESSION_ID, scope_id=None, platform='avibe',
+                                          author='user', message_type='user', text='go')
+        await transcript.consume_input(SESSION_ID, row['id'], user('go'))
+        entry = await transcript.append_response(SESSION_ID, assistant('', calls=(block,)), final=False)
         call = CallInstance(SESSION_ID, entry.row_id, entry.context_seq, block.id)
         job_id = await host.start(command, cwd=str(tmp_path), timeout_s=None, call=call,
                                   env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'AVIBE_SPEECH_CALL': token})
@@ -802,7 +807,15 @@ def test_marked_job_recovers_only_the_owners_committed_command(tmp_path: Path, t
     assert 'private_job_needle' not in str(_sql('SELECT * FROM run_definitions WHERE id=?', watch_id))
     assert not sqlite.list_watches_page(page_request=None, query='private_job_needle').items
     local = sqlite.get_watch(watch_id)
-    assert cli._watch_projection_payload(local)['shell_command'] == command
+    shown = cli._watch_projection_payload(local)
+    assert shown['shell_command'] == command
+    target = shown['metadata']['watch_target']
+    assert target['state_dir']
+    for metadata, allowed in [(local['metadata'], True), ({'resource_user_context': {'vibe_instance_role': 'member'}}, False)]:
+        watch = SimpleNamespace(id=watch_id, metadata=metadata, timeout_seconds=0)
+        report = watches_module._job_outcome(watch, target).report
+        assert (f'vibe watch show {watch_id}' in report) is allowed
+        assert target['state_dir'] not in report and 'private_job_needle' not in report
     for role, source in [('member', 'email'), ('viewer', 'email'), ('owner', 'organization_group'), ('owner', 'owner')]:
         context = AuthorizationContext(instance_role=role, subject=role, is_remote=True, instance_access_source=source)
         reader = SQLiteBackgroundTaskStore(job_reader=context, include_private_metadata=False)

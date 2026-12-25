@@ -1277,9 +1277,14 @@ def _existing_event_payload(
     message_id = event.get("message_id")
     message = None
     if isinstance(message_id, str) and message_id:
+        from vibe.authorization import instance_owner_context
+
+        # Rehydrate only this event's own accepted annotation, never an arbitrary
+        # message selected by the event audience. Project it again below.
         window = messages_service.list_session_messages(
             conn,
             session_id=session_id,
+            authorization_context=instance_owner_context(),
             around_id=message_id,
             limit=1,
         )
