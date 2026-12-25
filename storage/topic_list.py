@@ -54,6 +54,10 @@ def title_from_first_words(conn: Connection, session: dict, text: str, files: li
     """Name an untitled topic once, by its first words or a telling file. The partner is asked for a better name."""
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
         return {}
+    from core.mention_resolution import render_plain_mentions_in_conn
+
+    # ``@<bot:x>`` by its name. The name of a topic is read by its whole Project, so only what anybody may read is filled in.
+    text = render_plain_mentions_in_conn(conn, text, authorization_context=AuthorizationContext(instance_role="viewer", is_remote=True))
     lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
                              and not _UNTELLING_FILE.fullmatch(stem))]
     title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")
