@@ -432,9 +432,11 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
     try:
         with optional_step(conn):
             if completed:
-                # A silent success consumes the wait without a standalone label.
+                # Saved progress promotes its own label. Silent Vibey responses
+                # are real transcript entries, not evidence of a visible reply.
                 if (trial and not _read(conn, sid, current=tid).get("label")
-                        and (_progress(conn, turn, {}, room=True) or store._json_object(turn["terminal_evidence_json"]).get("result_text"))):
+                        and (store.turn_last_reply(conn, tid)
+                             or store._json_object(turn["terminal_evidence_json"]).get("result_text"))):
                     result["label"] = _promote(conn, initial)
                 clear(conn, sid)
             elif owner:

@@ -343,7 +343,45 @@ async def test_empty_attempts_keep_the_work_before_a_failed_question(episode, fa
 
 
 @pytest.mark.asyncio
-async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a_label(episode):
+@pytest.mark.parametrize("case", ["question", "twice", "empty_trial", "begun", "new_work"])
+async def test_an_unanswered_question_joins_the_last_work_without_permitting_silence(episode, case):
+    from tests.test_quota_episode_recovery import _consume
+
+    engine, _ = episode
+    sid = "ses_project"
+    gate = _manager(engine)
+    questions = ["write the report", "how far?"]
+    if case == "twice":
+        questions.append("what remains?")
+    for step, question in enumerate(questions):
+        context, tid = await _accept(gate, sid, question)
+        await _consume(engine, sid, tid)
+        await _fail(gate, context, step, wrote=not step or case == "begun")
+    if case in ("empty_trial", "new_work"):
+        context, tid = await _accept(gate, sid)
+        await _consume(engine, sid, tid)
+        await _fail(gate, context, 3, wrote=case == "new_work")
+    _, tid = await _accept(_manager(engine), sid)
+    transcript = await _consume(engine, sid, tid)
+    inputs = [r.message.content[0].text for r in (await transcript.load_for_run(sid)).entries if r.kind == "input"]
+    assert inputs[:-1] == questions
+    note = inputs[-1]
+    if case in ("begun", "new_work"):
+        assert note.startswith("Your last Turn was cut at ") and "<silent>" in note
+        assert ("Fixture1" if case == "begun" else "Fixture3") in note
+    else:
+        assert note.startswith("Your earlier Turn was cut at ") and "Fixture0" in note
+        assert "Messages that came after it were cut too and are not answered yet.\nThe route" in note
+        assert "<silent>" not in note
+
+
+@pytest.mark.asyncio
+async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a_label(episode, tmp_path):
+    from core.agent_core.ai.provider import Done
+    from modules.agents.base import AgentRequest
+    from tests.agent_core.fakes import assistant
+    from tests.test_vibey_agent import _Harness, _context as vibey_context
+
     engine, pushes = episode
     sid = "ses_main"
     gate = _manager(engine)
@@ -354,12 +392,25 @@ async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a
     with engine.connect() as conn:
         original = messages_service.get_message(conn, pushes[0]["message_id"])
         assert "quota_continuation" in original["content"] and "retry_done" not in original["content"]
-    _, trial = await _accept(gate, sid)
+    observations, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    trial = _claim(gate, next(row for row in observations if row.session_id == sid))
     with engine.connect() as conn:
-        assert store.get_turn(conn, trial)["dispatch_text"].startswith("Your earlier Turn was cut at ")
-    gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
-                                   evidence={"result_text": ""})
+        turn = store.get_turn(conn, trial)
+    assert gate._fence_outage_trial_native_start(trial, turn["start_attempt_id"])
+    body = turn["dispatch_text"]
+    context = vibey_context("avibe", sid, turn_id=trial, delivery_id=turn["initial_delivery_id"])
+    context.platform_specific.update(task_trigger_kind="quota_continuation")
+    request = AgentRequest(context, body, body, str(tmp_path), sid, sid, f"avibe::{sid}", vibe_agent_model="test-model")
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("<silent>done</silent>"))]], session_id=sid)
+    h.controller.session_turns = gate
+    await h.agent.handle_message(request)
+    await gate._join_session_terminal(sid)
+    assert len(h.provider.requests) == 1
+    assert body.startswith("Your earlier Turn was cut at ")
+    assert any(body in block.text for block in h.provider.requests[0].messages[-1].content if isinstance(block, TextBlock))
+    assert "If that work is done by now, output only `<silent>reason</silent>`." in body
     with engine.connect() as conn:
+        assert store.get_turn(conn, trial)["terminal_outcome"] == "completed"
         assert not quota.pending(conn, sid)
         assert "quota_continuation" not in messages_service.get_message(conn, original["id"])["content"]
         rows = messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]

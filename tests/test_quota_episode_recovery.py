@@ -61,6 +61,12 @@ async def test_person_steering_into_quota_trial_keeps_both_input_and_answer(epis
     entries = (await transcript.load_for_run(sid)).entries
     assert [r.message.content[0].text for r in entries if r.kind == "input"] == ["keep this"]
     assert len(_notices(engine, sid)) == 2
+    _, next_tid = await _accept(gate, sid)
+    with engine.connect() as conn:
+        note = store.get_turn(conn, next_tid)["dispatch_text"]
+        assert note.startswith("Your earlier Turn was cut at ") and "Fixture0" in note
+        assert "Messages that came after it were cut too and are not answered yet." in note
+        assert "<silent>" not in note
 
 
 @pytest.mark.asyncio

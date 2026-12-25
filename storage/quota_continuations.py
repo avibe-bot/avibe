@@ -190,19 +190,21 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
     sid = turn["session_id"]
     route = (cut["backend"], cut["requested_model"])
     owner = pending(conn, sid)
-    predecessor = cuts(accepted[0])
+    previous = cuts(owner) if owner else cuts(accepted[0])
     event = {
         "kind": KIND, "version": 1, "cut_turn_id": turn["id"], "original_route": list(route),
         "input_ids": [row["id"] for row in accepted], "at": cut["at"],
-        "episode_turn_id": (cuts(owner)[0]["episode_turn_id"] if owner else
-                            predecessor[0]["episode_turn_id"] if predecessor else turn["id"]),
+        "episode_turn_id": previous[0]["episode_turn_id"] if previous else turn["id"],
     }
-    if (predecessor and turn["initial_delivery_id"] == accepted[0]["id"]
-            and all(row["turn_role"] == "initial" for row in accepted)
-            and cut["model_output_possible"] is False and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])
-            and not store.turn_has_unresolved_steer(conn, turn["id"])):
-        # An empty trial is not work. Name the Turn it tried to continue.
-        event["work_turn_id"] = predecessor[-1].get("work_turn_id") or predecessor[-1]["cut_turn_id"]
+    if (previous and cut["model_output_possible"] is False
+            and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])):
+        # An empty attempt retains the last work. A new input (including a
+        # steer into a trial) also needs an answer, even after another retry.
+        last = previous[-1]
+        event["work_turn_id"] = last.get("work_turn_id") or last["cut_turn_id"]
+        if (owner or last.get("unanswered") or any(row["turn_role"] != "initial" for row in accepted)
+                or store.turn_has_unresolved_steer(conn, turn["id"])):
+            event["unanswered"] = True
     # Do not turn a private reply into a cross-Session quote merely because
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
@@ -270,10 +272,12 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> Harnes
     activity = "may have begun to write" if cut["model_output_possible"] else "had written nothing"
     if parts:
         activity = "had " + (", ".join(parts[:-1]) + " and " if len(parts) > 1 else "") + parts[-1]
-    position = "earlier" if cut.get("intervening_work") else "last"
+    position = "earlier" if cut.get("intervening_work") or cut.get("unanswered") else "last"
+    tail = ("Messages that came after it were cut too and are not answered yet." if cut.get("unanswered") else
+            "If that work is done by now, output only `<silent>reason</silent>`.")
     text = (
         f"Your {position} Turn was cut at {at}: the quota of {source} ran out before it finished. "
-        f"Before the cut it {activity}. If that work is done by now, end without a visible reply.\n"
+        f"Before the cut it {activity}. {tail}\n"
         f"The route is available again since {format_harness_time(available.astimezone())}."
     )
     for caller in callers:
@@ -340,12 +344,13 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
     if not cut:
         store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
         return None
-    if work := cuts(owner)[-1].get("work_turn_id"):
+    latest = cuts(owner)[-1]
+    if work := latest.get("work_turn_id"):
         turn = store.get_turn(conn, work)
         ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
         if (turn and turn["session_id"] == owner["session_id"] and isinstance(ending, dict)
                 and ending.get("cause") == "quota_cut" and ending.get("turn_id") == work):
-            cut = {**ending, "intervening_work": cut["intervening_work"]}
+            cut = {**ending, "intervening_work": cut["intervening_work"], "unanswered": latest.get("unanswered")}
     from storage.quota_callers import callers
 
     value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner))

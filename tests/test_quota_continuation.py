@@ -136,7 +136,7 @@ def test_cut_note_reports_only_recorded_work(reply, calls, results, possible, ac
     cut = {"at": "2026-12-25T00:00:00Z", "source_label": "Fixture", "reply": reply,
            "tool_calls": calls, "tool_results": results, "model_output_possible": possible}
     first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
-    assert first.endswith(f"Before the cut it {activity}. If that work is done by now, end without a visible reply.")
+    assert first.endswith(f"Before the cut it {activity}. If that work is done by now, output only `<silent>reason</silent>`.")
     assert second.startswith("The route is available again since ")
 
 
@@ -871,8 +871,9 @@ def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     with engine.connect() as conn:
         row = quota.pending(conn, SID)
         assert [item["cut_turn_id"] for item in quota.cuts(row)] == [first, second]
-        assert row["dispatch_text"].startswith("Your last Turn was cut at ")
-        assert "the quota of Replacement ran out" in row["dispatch_text"]
+        assert row["dispatch_text"].startswith("Your earlier Turn was cut at ")
+        assert "the quota of Fixture ran out" in row["dispatch_text"]
+        assert "Messages that came after it were cut too and are not answered yet." in row["dispatch_text"]
         assert "written nothing." in row["dispatch_text"]
 
 
