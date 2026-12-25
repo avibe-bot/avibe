@@ -54,7 +54,6 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 
 const words = {
   title: pick('话题', 'Topics'),
-  all: (n: number) => pick(`全部 ${n} 个`, `All ${n}`),
   plus: pick('新建', 'New'),
   newTopic: pick('新话题', 'New topic'),
   newProject: pick('新项目', 'New project'),
@@ -197,16 +196,14 @@ function listOf({ firstDay = false, open = [], unread = calm, older = {}, moved 
       name: project.display_name,
       total: Math.max(TOTAL[project.id] ?? own.length, own.length),
       unread: total,
-      unreadRest: isOpen ? total - sum(rows) : 0,
       open: isOpen,
       rows,
       toggleTo: HERE,
-      allTo: HERE,
       newTo: HERE,
     };
   });
   return {
-    root: { rows: shownAtRoot, total: atRoot.length, unread: sum(atRoot), unreadRest: sum(atRoot) - sum(shownAtRoot), allTo: HERE },
+    root: { rows: shownAtRoot, total: atRoot.length, unread: sum(atRoot) },
     groups,
     all,
   };
@@ -258,7 +255,7 @@ const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>
           className: 'flex flex-col gap-2',
           node: (
             <>
-              <TopicsHome title={words.title} plus={plus(plusOpen)} root={list.root} groups={list.groups} allLabel={words.all} />
+              <TopicsHome title={words.title} plus={plus(plusOpen)} root={list.root} groups={list.groups} />
               {over?.(list)}
             </>
           ),
@@ -347,7 +344,6 @@ function sidePatches(options: SideOptions): Patch[] {
           <SidebarTopics
             root={list.root}
             groups={list.groups}
-            allLabel={words.all}
             selected={options.selected}
             menu={menuOf ? { sessionId: menuOf.sessionId, words: words.menu, places: options.menu?.move ? places(menuOf.home) : undefined } : undefined}
             drag={options.drag ? { ...options.drag, rootLabel: words.noProject } : undefined}
@@ -424,10 +420,10 @@ const designFrames = frames([
   // The phone.
   phone('phone', '手机 · 工作台 · 一个列表：不在项目里的话题，然后是项目', 1180, {}),
   phone('phone-first-day', '手机 · 第一天：原有的对话都在项目里，根上什么都没有', 844, { firstDay: true }),
-  phone('phone-project-open', '手机 · 同一个项目打开：项目不带数字，数字在话题上；最新 8 个，然后「全部」', 1180, { firstDay: true, open: AVIBE }),
-  phone('phone-small-project', '手机 · 小项目打开：没有「全部」那一行；失败的对话在脸上留一个不动的红点', 1080, { firstDay: true, open: ['proj_chainbot'] }),
-  phone('phone-unread-closed', '手机 · 未读很多的一天：合着的项目带总数，下面什么都没有；看不见的在「全部」那一行', 1180, { unread: busy, older: busyOlder }),
-  phone('phone-unread-open', '手机 · 同一天，项目打开：数字在话题上，其余的在「全部 48 个」那一行', 1180, { firstDay: true, open: AVIBE, unread: busy, older: busyOlder }),
+  phone('phone-project-open', '手机 · 同一个项目打开：项目不带数字，数字在话题上；最新 8 个，然后「加载更多」', 1180, { firstDay: true, open: AVIBE }),
+  phone('phone-small-project', '手机 · 小项目打开：没有「加载更多」；失败的对话在脸上留一个不动的红点', 1080, { firstDay: true, open: ['proj_chainbot'] }),
+  phone('phone-unread-closed', '手机 · 未读很多的一天：合着的项目带总数，下面什么都没有', 1180, { unread: busy, older: busyOlder }),
+  phone('phone-unread-open', '手机 · 同一天，项目打开：数字在话题上', 1180, { firstDay: true, open: AVIBE, unread: busy, older: busyOlder }),
   {
     name: 'phone-all',
     title: '手机 · 一个项目的全部话题：还没加载的未读在「加载更多」上',
@@ -474,7 +470,7 @@ const designFrames = frames([
   side('sidebar-first-day', '侧边栏 · 第一天：合着的项目带总数，下面什么都没有', 640, { firstDay: true }),
   side('sidebar-project-open', '侧边栏 · 同一个项目打开：项目不带数字，数字在话题上', 920, { firstDay: true, open: AVIBE }),
   side('sidebar-folded', '侧边栏 · 整段折起：总数在标题上', 420, { folded: true }),
-  side('sidebar-unread', '侧边栏 · 未读很多的一天：看不见的在「全部」那一行，合着的项目带总数', 1100, { open: AVIBE, unread: busy, older: busyOlder }),
+  side('sidebar-unread', '侧边栏 · 未读很多的一天：合着的项目带总数', 1100, { open: AVIBE, unread: busy, older: busyOlder }),
 ]);
 
 export default designFrames;
