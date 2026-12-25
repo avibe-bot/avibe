@@ -841,7 +841,7 @@ vibe inbox read product/50414
   shown. Add an ADDRESS or --q to narrow it.`）。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
-  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed.]`；已过
+  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。
 
@@ -932,7 +932,8 @@ Run 记录替换它；旧记录中的 callback 字段仍可读取。
 向调用方 Session 发送未完成通知。
 
 信息告知可在已有 `--session-id` 或 `--bot` 消息上加 `--no-reply`：接收方看到
-`[No reply needed.]`，这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
+`[No reply needed. If you do not do it, tell the sender.]`
+（不是从 Session 发出时只有 `[No reply needed.]`），这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
 它不禁用失败通知，不能与 `--sync` 或新建/fork Session 一起使用。
 
 `--callback`、`--callback-session-id` 和 `--no-callback` 仍然接受，但不改变行为；stderr

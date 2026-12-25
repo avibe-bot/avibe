@@ -1247,7 +1247,7 @@ vibe inbox read product/50414
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
   untouched). Each header includes `, answers your NUMBER` when answering and a
-  second `[No reply needed.]` line when sent with `--no-reply`; if the text of
+  second `[No reply needed. ...]` line when sent with `--no-reply`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
   its Session id (`ses_read`).
@@ -1371,9 +1371,10 @@ not an explicit progress or completion report. Failed, cancelled, or interrupted
 runs still send an immediate notice to their caller Session.
 
 Use `--no-reply` with an existing `--session-id` or `--bot` for informational work:
-the receiver sees `[No reply needed.]`, and that message does not open or
-re-arm a delegation, but it closes an existing reverse delegation, and emits no
-read receipt. It does not disable failure notices. Combining it with
+the receiver sees `[No reply needed. If you do not do it, tell the sender.]`
+(only `[No reply needed.]` when no Session sent it), and that message does not
+open or re-arm a delegation, but it closes an existing reverse delegation, and
+emits no read receipt. It does not disable failure notices. Combining it with
 `--sync` or a new/forked Session is a usage error.
 
 `--callback`, `--callback-session-id`, and `--no-callback` are accepted no-ops,

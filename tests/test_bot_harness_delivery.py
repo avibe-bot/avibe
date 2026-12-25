@@ -105,7 +105,7 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 request = manager._steer.await_args.args[1]
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
                 assert f"[Harness: message from {sender}/{payload['run']['number']}]" in rendered
-                assert ("[No reply needed.]" in rendered) == ("--no-reply" in flags)
+                assert ("[No reply needed. If you do not do it, tell the sender.]" in rendered) == ("--no-reply" in flags)
                 if "--no-reply" not in flags:
                     assert f"`vibe send {sender}/{payload['run']['number']} <<'MSG_END'`" in rendered
         assert run["metadata"]["callback_mode"] == "failure"

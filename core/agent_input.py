@@ -353,6 +353,15 @@ def send_command(session: str, *, address: str = "", number: Any = None) -> str:
     return f"`vibe send {address} <<'MSG_END'`"
 
 
+def no_reply_hint(*, has_sender: bool) -> str:
+    """The marker of a message that wants no answer.
+
+    The plain words kept Agents silent even about work they had not done. They remain where
+    no Session sent the message, so that nobody can be told.
+    """
+    return "No reply needed. If you do not do it, tell the sender." if has_sender else "No reply needed."
+
+
 def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any) -> bool:
     """Presentation only: match the sender to this input's admission snapshot."""
     if platform != "avibe":
@@ -396,13 +405,13 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     source_kind = _token(spec.get("source_kind"))
     if source_kind not in {"agent", "cli"}:
         return ""
-    if spec.get("no_reply") is True:
-        return "No reply needed."
     receiver = _token(receiver)
     sender = _token(spec.get("source_actor")) if source_kind == "agent" else ""
-    if not sender or sender == receiver:
-        return ""
-    if spec.get("suppress_report_hint") is True:
+    if sender == receiver:
+        sender = ""
+    if spec.get("no_reply") is True:
+        return no_reply_hint(has_sender=bool(sender))
+    if not sender or spec.get("suppress_report_hint") is True:
         return ""
     command = send_command(sender, address=_token(spec.get("message_sender")), number=spec.get("message_number"))
     return (
@@ -414,6 +423,8 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
 def released_harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """``harness_hint`` as releases before ``vibe send`` guidance wrote it, to recognize it in stored inputs."""
     hint = harness_hint(spec, receiver=receiver)
+    if hint.startswith("No reply needed."):
+        return no_reply_hint(has_sender=False)
     if not hint.startswith("Write back with "):
         return hint
     sender = _token(spec.get("source_actor"))

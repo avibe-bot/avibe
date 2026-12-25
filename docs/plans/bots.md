@@ -135,7 +135,8 @@ own. A Session has none of these; a Bot has all three.
   <address>/<number> <<'MSG_END'` when the work is done, when you need a decision,
   or when a problem changes the plan; not for progress.``; a sender-Session's own dispatched
   work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
-  Session or Bot and changes the line to `[No reply needed.]`; it opens no
+  Session or Bot and changes the line to
+  `[No reply needed. If you do not do it, tell the sender.]`; it opens no
   delegation and sends no read receipt. It rejects `--sync` and new/forked
   Sessions. Ordinary and no-reply Deliveries do not share a merged input batch,
   so each keeps its own reply-policy hint; they may join the same running Turn.
@@ -586,7 +587,7 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   `--no-reply` is an exception for an existing Session or Bot: it is durable on
   the Run and Delivery, opens no pair, and does not re-arm a reverse pair. It
   still closes an existing reverse pair, just like any other Agent-authored
-  return. The receiver sees `[No reply needed.]` instead of a report hint, and the
+  return. The receiver sees `[No reply needed. ...]` instead of a report hint, and the
   safety net emits no read receipt for that input.
   Any Agent-authored return, including progress and `--no-reply`, closes the reverse pair without
   opening another delegation. Once B answers A, B's progress, final, and follow-up

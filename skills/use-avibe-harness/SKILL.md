@@ -26,7 +26,7 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 | --- | --- |
 | Write to a Session or a Bot | `vibe send sesabc1234567 <<'MSG_END'`, or `main` |
 | Answer a message | `vibe send main/50414 <<'MSG_END'` |
-| Read what could wait; see your own | `vibe inbox read`; `vibe outbox` |
+| Read what could wait; your own | `vibe inbox read`; `vibe outbox` |
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
 | See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
@@ -43,7 +43,7 @@ Title every new Session; `choose-model` picks Agent, model, effort. Put text und
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
 
-`--no-reply` on `vibe send` tags `[No reply needed.]`: opens no receipt, closes a reverse pair, keeps delivery.
+`--no-reply` on `vibe send` tags `[No reply needed. ...]`: opens no receipt, closes a reverse pair, keeps delivery.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (such as a user-chosen time, explicit low-traffic window, or timeout check)—never to guess when upstream work or a shared resource will finish (have the upstream Session hand off on completion, or use a `Watch`).

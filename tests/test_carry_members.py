@@ -400,11 +400,11 @@ def test_legacy_carried_batch_only_splits_with_known_timing_headers(engine, hint
             assert split == (UserMessage((TextBlock(f"[Harness: {harness_source(SPECS[i])}]\n{kept}"),)) if valid else None)
 
 
-@pytest.mark.parametrize("released", [False, True])
-def test_legacy_batch_keeps_the_report_hint_its_own_release_wrote(engine, released):
+@pytest.mark.parametrize("released,no_reply", [(False, False), (True, False), (False, True), (True, True)])
+def test_legacy_batch_keeps_the_report_hint_its_own_release_wrote(engine, released, no_reply):
     """A stored input is projected again on every load; new hint copy must not change its bytes."""
-    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="agent", source_actor=actor)
-             for i, actor in zip(IDS, ("ses_main", "sescaller01"), strict=True)]
+    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="agent", source_actor=actor,
+                  no_reply=no_reply) for i, actor in zip(IDS, ("ses_main", "sescaller01"), strict=True)]
     hints = [
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; not for "
         f"progress. Report to {name} with `vibe agent run {target} --message-file - <<'MSG_END'`."
@@ -414,10 +414,12 @@ def test_legacy_batch_keeps_the_report_hint_its_own_release_wrote(engine, releas
         for name, target, address in (("@<bot:main>", "--bot main", "main"),
                                       ("#<sescaller01>", "--session-id sescaller01", "sescaller01"))
     ]
+    if no_reply:
+        hints = ["No reply needed." if released else "No reply needed. If you do not do it, tell the sender."] * 2
     with engine.begin() as conn:
         _batch(conn, IDS, [[], []], specs=specs)
         conn.execute(message_deliveries.update().values(delivery_history_json='{"version":1,"events":[]}'))
-        header = "\n".join([f"[Harness: {'; '.join(map(harness_source, specs))}]", *(f"[{hint}]" for hint in hints)])
+        header = "\n".join([f"[Harness: {'; '.join(map(harness_source, specs))}]", *(f"[{hint}]" for hint in dict.fromkeys(hints))])
         original = UserMessage((TextBlock(f"{header}\nleft\n\n---\n\nright"),))
         for spec, hint, kept in zip(specs, hints, IDS, strict=True):
             split = surviving_input(conn, "left", IDS, set(IDS) - {kept}, original)
