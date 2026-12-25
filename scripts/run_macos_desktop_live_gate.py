@@ -556,11 +556,12 @@ def evaluate_single_runtime(rows: list[dict[str, Any]], expected_slot_prefix: st
     return {"app": app_pids[0], "service": svc_pids[0], "ui": ui_pids[0], "slots": slots}
 
 
-def _prepare_env(case_root: Path) -> tuple[Path, Path, dict[str, str]]:
+def _prepare_env(case_root: Path, *, seed_workbench: bool = True) -> tuple[Path, Path, dict[str, str]]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, _, _, _, desktop_env = base._isolated_envs(case_root)
     case_d._seed_disable_auto_update(home)
-    rc8._seed_workbench_config(avibe_home)
+    if seed_workbench:
+        rc8._seed_workbench_config(avibe_home)
     return home, avibe_home, desktop_env
 
 
@@ -1177,17 +1178,19 @@ def _trigger_self_update_install(
 def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
     plan = plan_self_update(previous_tag, target_tag)
     prev_spec, target_spec = plan["previous"], plan["target"]
-    home, avibe_home, desktop_env = _prepare_env(case_root)
+    with_ipc = os.environ.get("MACOS_GATE_IPC_CONTINUITY") == "true"
+    home, avibe_home, desktop_env = _prepare_env(case_root, seed_workbench=not with_ipc)
     ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
     orig = _extract_signed_app(prev_spec, dl_dir, case_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     ipc, extra = None, {}
     try:
-        if os.environ.get("MACOS_GATE_IPC_CONTINUITY") == "true":
+        if with_ipc:
             wheel = base.verified_wheel(prev_spec.tag, prev_spec.package_version, dl_dir, token=token)
             desktop_env.update(AVAULT_STORE="file", AVAULT_HOME=str(home / "ipc-vault"))
             ipc = witness.Row(home, desktop_env, prev_spec.package_version)
             ipc.install(wheel)
+            ipc.command(ipc.bin / "python", "-IB", REPO_ROOT / "scripts/ipc_row/seed.py", str(PORT))
         proc = _launch_and_hydrate(orig, desktop_env, case_root, owned_pids, "_predecessor")
         ps_before = evaluate_single_runtime(_ps_case(case_root), orig["slot_prefix"], proc.pid)
         owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
