@@ -195,6 +195,7 @@ describe('turnCarryLabelKey', () => {
     expect(turnCarryLabelKey({ metadata: { turn_carry: 'stopped' } })).toBe('chat.source.turnCarry.stopped');
     expect(turnCarryLabelKey({ metadata: { turn_carry: 'failed' } })).toBe('chat.source.turnCarry.failed');
     expect(turnCarryLabelKey({ metadata: { turn_carry: 'failed_user' } })).toBe('chat.source.turnCarry.failed_user');
+    expect(turnCarryLabelKey({ metadata: { turn_carry: 'refreshed' } })).toBe('chat.source.turnCarry.refreshed');
   });
 
   it('labels nothing else', () => {

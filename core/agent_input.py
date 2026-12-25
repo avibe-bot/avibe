@@ -74,6 +74,9 @@ def format_harness_time(current: datetime, *, compact: bool = False) -> str:
 
 HARNESS_MARKER = "[Harness:"
 RETRY_HARNESS_SOURCE = "retry"
+#: Harness inputs whose stored text the chat never shows, so no search finds it: a Retry press draws
+#: no row, and a Session that goes on after a failed Turn draws a sentence of the page's own.
+UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).

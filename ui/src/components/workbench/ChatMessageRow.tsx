@@ -340,7 +340,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness' && row.kind !== 'goesOn') {
     return (
       <div
         data-message-id={message.id}
@@ -693,6 +693,19 @@ const MessageRowInner = memo(function MessageRowInner({
           )}
         </span>
         <span className="h-px flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  // ----- The Session goes on by itself after a failed run: the same quiet line -----
+  if (row.kind === 'goesOn') {
+    const goesOnTime = formatLocalClockTime(message.created_at);
+    return (
+      <div data-message-id={message.id} data-goes-on="" className={rowClass('my-1 justify-center')}>
+        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
+          <span className="break-words">{t('chat.source.turnCarry.goesOn')}</span>
+          {goesOnTime && <time dateTime={message.created_at} className="shrink-0 tabular-nums">{goesOnTime}</time>}
+        </span>
       </div>
     );
   }
