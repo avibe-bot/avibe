@@ -71,6 +71,7 @@ class Outcome(str, Enum):
     WAITING = "waiting"
     GIVEN_UP = "given_up"
     WITHDRAWN = "withdrawn"
+    TAKEN_BACK = "taken_back"
     KEY_CHANGED = "key_changed"
     PAIRING_RESET = "pairing_reset"
     NOT_CONFIRMED = "not_confirmed"

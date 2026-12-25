@@ -14,7 +14,7 @@ from core.mail_exchange import Outcome, State
 from core.mail_friends import Friends
 from core.mail_relay import Failure, Mark, Relay, RelayError
 from storage.models import (
-    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_pins,
+    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_numbers, mail_pins,
 )
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_peer import BOB, OTHER, ROTATED, _receive, client as client, clients as clients
@@ -59,7 +59,7 @@ def _ask(homes):
 def _both_ways(homes):
     assert homes.send().outcome == Outcome.ACCEPTED
     assert _next(homes, "Two") == State.READY
-    first, = homes.received()
+    first, = homes.store("Two").store.read_unread("bob", 1, "ses_bob")
     answer = homes.use("Two").send("ses_bob", None, "Re", "answer", reply_to=first.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert _next(homes, "One") == State.READY
@@ -86,6 +86,9 @@ def test_lost_list_ack_and_lost_yes_preserve_the_delivery_and_never_create_an_in
     assert _next(homes, "One") == State.READY
     assert _only(one).state == _only(two).state == "friend" and _only(one).request == _only(two).request
     assert not one.store.log() and not two.store.log() and not homes.relay.notes
+    for book in (one, two):
+        with book.store.engine.connect() as conn:
+            assert not conn.execute(select(mail_numbers)).first()
     with one.store.engine.connect() as conn:
         assert conn.execute(select(mail_decisions.c.receipt)).scalar_one()
     _both_ways(homes)

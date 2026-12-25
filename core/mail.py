@@ -23,12 +23,11 @@ from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, l
 from core.ulid import ulid
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
+from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
 MAX_HOPS = 6
-READ_WINDOW = timedelta(minutes=30)
 SENDER_HOURLY = 30
 SENDER_DAILY = 200
 PAIR_HOURLY = 10
@@ -138,7 +137,10 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, **values) -> None:
+UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
+
+
+def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
     """End one or many receipts and change the sender's unseen set under the same writer."""
     c = mail_outbox.c
     # Only crossing the failed boundary changes membership. In particular, a
@@ -146,10 +148,21 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     crossing = c.state == "failed" if reason is None else c.state != "failed"
     affected = select(letters.c.from_bot, letters.c.id, letters.c.date).join(mail_outbox, c.row_id == letters.c.id).where(
         where, crossing, letters.c.route == "outgoing")
-    mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
+    stamp = _now().isoformat() if reason is not None else None
+    mail_failures.reconcile(conn, affected, failed_at=stamp)
     state = "failed" if reason is not None else "taken" if taken else "accepted"
-    if reason is not None and reason not in RELAY_NOTES:
-        reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+    # The seven days restart on a change of visible outcome, not on a refinement
+    # within it. A late delivery clears the deadline even after the notice was seen.
+    changed = crossing
+    if reason is not None:
+        uncertain = reason in UNCERTAIN
+        if reason not in RELAY_NOTES:
+            reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+            uncertain = reason.in_(UNCERTAIN)
+        changed |= c.reason.in_(UNCERTAIN) != uncertain
+    rows = select(c.row_id).where(where, changed)
+    end = case(ends, value=mail_numbers.c.row_id, else_=stamp) if ends else stamp
+    conn.execute(mail_numbers.update().where(mail_numbers.c.row_id.in_(rows)).values(ended_at=end))
     conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
                                                          sealed_for=None, sealed_at=None, **values))
 
@@ -228,16 +241,6 @@ def _recipient_enabled(conn: Connection, bot: str) -> bool:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _inherited_hops(conn: Connection, session_id: str, now: datetime, *, peer_match=None) -> int:
-    source = letters.c.route == "local"
-    if peer_match is not None:
-        source |= (letters.c.route == "incoming") & peer_match
-    highest = conn.scalar(select(func.max(letters.c.hops)).where(
-        source, letters.c.read_by_session == session_id, letters.c.read_at > (now - READ_WINDOW).isoformat(),
-    ))
-    return 0 if highest is None else highest + 1
 
 
 def _unread_count(conn: Connection, bot: str, *, local_only: bool = False) -> int:
@@ -415,8 +418,7 @@ class MailStore:
                     raise MailError("reply_address", to=to)
                 if parent is None or parent.route != "local":
                     raise LookupError(reply_to)
-            # Replying to an older thread must not reset a recent read's hop floor.
-            hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))
+            hops = parent.hops + 1 if parent else 0
             if hops > MAX_HOPS:
                 raise MailError("hop_limit", hops=hops)
             _check_rates(conn, sender, target.bot, now)
@@ -441,10 +443,6 @@ class MailStore:
         with self._connection() as conn:
             return _unread_count(conn, bot)
 
-    def inherited_hops(self, session_id: str) -> int:
-        with self._connection() as conn:
-            return _inherited_hops(conn, session_id, _now())
-
     def read_unread(self, bot: str, limit: int, session_id: str) -> list[Letter]:
         return self.read_batch(bot, limit, session_id)[0]
 
@@ -454,7 +452,7 @@ class MailStore:
         return self._read(bot, session_id, query.limit(max(0, min(limit, READ_BATCH))))
 
     def read(self, bot: str, ids: Sequence[str], session_id: str) -> list[Letter]:
-        """Explicit rereads also count toward the Session's recent reads."""
+        """An explicit read records who read the letter, never a reply relationship."""
         query = _envelopes(full=True).where(letters.c.id.in_(ids))
         return self._read(bot, session_id, query, ids)[0]
 
@@ -559,6 +557,7 @@ class MailStore:
                     expired, letters.c.route == "outgoing"))
                 from core import mail_quiet
                 mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None)))
+                conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

@@ -316,7 +316,7 @@ async def test_unread_notice_after_close_still_has_readable_history(mailbox):
     item, = _items(handler)
     await handler.process(item)
     assert [row["dispatch_text"] for row in _rows(store.engine)] == [
-        "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
+        "Your mailbox was closed. `vibe inbox --all` and `vibe outbox --all` still show the letters of the last 30 days."]
     assert store.read_batch("bob", 1, "ses_bob")[0][0].id == old.id
 
 
@@ -604,7 +604,7 @@ async def test_private_lines_survive_restart_and_last_close_but_never_revive_unr
     await handler.process(item)
     assert not _items(handler) and not _rows(store.engine)
     lines = ["Your address desk@home was removed.",
-             "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
+             "Your mailbox was closed. `vibe inbox --all` and `vibe outbox --all` still show the letters of the last 30 days."]
     with store.engine.begin() as conn:
         queued = select(mail_lines.work.c.payload_json).filter_by(
             backend_origin="", local_instance_id="bob", kind="notice").order_by(mail_lines.work.c.due_at)

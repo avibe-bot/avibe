@@ -12,7 +12,7 @@ from storage.models import mail_friend_work as work
 OPENED = "You have a mailbox now: {address}."
 ADDED = "You have another address now: {address}."
 ADDED_NOTE = "You have another address now: {address} (note: {note})."
-CLOSED = "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."
+CLOSED = "Your mailbox was closed. `vibe inbox --all` and `vibe outbox --all` still show the letters of the last 30 days."
 REMOVED = "Your address {address} was removed."
 FRIEND = "New friend: {to}."
 ACCEPTED = "Your friend request was accepted: {to}."
