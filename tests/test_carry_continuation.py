@@ -319,11 +319,11 @@ def test_refresh_returns_only_the_joined_letter_even_with_provider_evidence(call
     starter, report = dispatch(h), dispatch(h, 'sesC')
     turn = _accept(h, starter, finish=False)
     _accept(h, report, into_turn=turn, finish=False)
-    assert h.gate._terminalize_durable_turn(
-        turn, outcome, settled_by=settled_by, evidence_kind='terminal_result', resume_successors=False,
-        evidence={'output_provenance': {'error_kind': 'stalled', 'turn_id': turn}},
-    )['changed']
     with h.engine.begin() as conn:
+        assert store.terminalize_turn(
+            conn, turn, outcome=outcome, settled_by=settled_by, evidence_kind='terminal_result',
+            evidence={'output_provenance': {'error_kind': 'stalled', 'turn_id': turn}},
+        )['changed']
         queued = store.list_queued(conn, 'sesB')
         if settled_by == 'backend_disabled':
             assert not queued

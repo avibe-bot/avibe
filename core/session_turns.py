@@ -6478,7 +6478,10 @@ class SessionTurnManager:
                     if request.person_stop and (
                         (current["control_state"] == "pending" and request.early_stop_unknown)
                         or (current["control_state"] == "reconciling" and (
-                            current_id in self._unknown_interrupts or early is not None
+                            # End frees the runtime itself. It must not first wait for the client
+                            # that has already left one interrupt unanswered.
+                            (current_id in self._unknown_interrupts and request.session_id not in self._end_queue_holders)
+                            or early is not None
                         ))
                     ):
                         # Reclaim an unclear interrupt for a fresh press, or
@@ -6780,7 +6783,7 @@ class SessionTurnManager:
             stop_context.platform_specific = {}
         stop_context.platform_specific["suppress_stop_no_active_notice"] = True
         stop_context.platform_specific["report_interrupt_failure"] = not caller_answers
-        if person_turn_id in self._unknown_interrupts:
+        if person_turn_id in self._unknown_interrupts and session_id not in self._end_queue_holders:
             stop_context.platform_specific["retry_interrupt_turn"] = person_turn_id
         stop_context.platform_specific.pop("stop_failure_reason", None)
         if runtime_turn is not None:

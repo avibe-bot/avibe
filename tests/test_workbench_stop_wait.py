@@ -867,7 +867,7 @@ async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unk
         monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 3)
         again = await _press(gate, row)
         assert not again['ok'] and again['error'] == 'stop_failed', again
-        assert client.interrupt.await_count == 2  # a new End, still no receipt
+        client.interrupt.assert_awaited_once()  # End frees the runtime, it does not ask the silent client again
         reply = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
         assert reply.state == 'queued' and not starts
         ready.set()
