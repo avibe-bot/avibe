@@ -754,7 +754,7 @@ class CodexAgentStopTests(unittest.IsolatedAsyncioTestCase):
 
         transport.send_request = exit_during_interrupt
         self.assertFalse(await agent.handle_stop(request))
-        self.assertEqual(request.stop_failure_reason, "runtime_unavailable")
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
         agent._event_handler.clear_pending.assert_not_called()
         agent._remove_ack_reaction.assert_not_awaited()
         # Nothing was stopped, so no later ending may inherit a stopped receipt.

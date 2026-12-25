@@ -1356,7 +1356,7 @@ class CodexAgent(BaseAgent):
             logger.info("Codex turn %s interrupted via /stop", turn_id)
             return True
         except Exception as e:
-            request.stop_failure_reason = "interrupt_failed" if transport.is_alive else "runtime_unavailable"
+            request.stop_failure_reason = "interrupt_failed"
             logger.error("Failed to interrupt Codex turn: %s", e)
             return False
         finally:
