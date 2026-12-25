@@ -10,12 +10,12 @@ import re
 
 from sqlalchemy import func, select
 
-from core.bots import bot_handle_for_session_id, bot_session_id
+from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
 from core.message_mirror import _publish_event
-from storage import messages_service, project_access_service as access, projects_service, topic_list, topic_list_setting
+from storage import messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import agent_sessions, scopes
 from storage.room_numbers import WORD_TYPES
 from vibe.authorization import default_authorization_context
@@ -85,14 +85,10 @@ def topic_operation(operation: str, args: Namespace, invocation):
 
 def _place(conn, caller, address) -> tuple[str, str, str]:
     """(room, its partner, the address to print) of ADDRESS or ADDRESS/NUMBER, as the first line of an input shows it."""
-    from storage import rooms
-
     name = address.strip().partition('/')[0]
-    if is_partner_topic(name):
-        person = rooms.person_of(conn, name, gone=True)
-        if person:
-            return name, bot_handle_for_session_id(person), name
-    elif re.fullmatch('[a-z][a-z0-9-]*', name) and visible_bot_session_agent_id(conn, bot_session_id(name)):
+    if person := rooms.person_of(conn, name, gone=True):
+        return name, bot_handle_for_session_id(person), name
+    if is_valid_handle(name) and visible_bot_session_agent_id(conn, bot_session_id(name)):
         return bot_session_id(name), name, name
     raise TopicRefused('no_topic', address=name)
 
@@ -102,7 +98,7 @@ def _own(conn, caller, args) -> dict:
     room, handle, address = _place(conn, caller, args.address)
     if handle != caller.handle:
         raise TopicRefused('of_another', address=address, handle=handle)
-    if not is_partner_topic(room):
+    if room == caller.sid:
         raise TopicRefused('main_topic', address=address)
     return sessions.get_session(conn, room, authorization_context=caller.authority)
 
@@ -130,7 +126,7 @@ def _list(engine, caller, args, invocation) -> dict:
     with engine.connect() as conn:
         conn.exec_driver_sql('BEGIN')
         main = bot_session_id(handle)
-        agent = visible_bot_session_agent_id(conn, main) if re.fullmatch('[a-z][a-z0-9-]*', handle) else None
+        agent = visible_bot_session_agent_id(conn, main) if is_valid_handle(handle) else None
         if not agent:
             raise TopicRefused('no_bot', handle=handle)
         c = agent_sessions.c

@@ -26,9 +26,9 @@ example: vibe topic read topk7m2x9qf4c
 Open a topic. Its first words come from standard input; the user is notified as by any message.
   --project NAME  put it into a Project, where everybody who reads the Project reads it; without, it is the user's alone
 example:
-  vibe topic new --title 'Voice cards' <<'MSG_END'
-  The first two drafts are ready.
-  MSG_END
+vibe topic new --title 'Voice cards' <<'MSG_END'
+The first two drafts are ready.
+MSG_END
 """,
     "title": """usage: vibe topic title ADDRESS 'short title'
 Name one of your topics. A title the user gave stays unless they ask for another.

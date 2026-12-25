@@ -198,6 +198,25 @@ def test_system_prompt_blocks_and_tier1_rebuild_on_mark_toggle():
     assert turn_off.state.snapshot.prefix.revision == prefix_off.revision
 
 
+def test_a_partner_reads_of_topics_only_where_they_are_on():
+    from vibe import cli
+
+    def read(**switches):
+        blocks = build_system_prompt_blocks(backend="vibey", context=_context(), enabled_agents=_roster(), bot=_bot(),
+                                            projects=[], speaks_by_send=True, **switches)
+        return "\n".join(block.text for block in blocks)
+
+    off, on = read(), read(topics=True)
+    assert "## Speaking\n" in off and "vibe topic" not in off and "a topic" not in off
+    assert "## Topics\n" in on and "## Speaking" not in on and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in on
+    # Every command it names is one the parser takes.
+    parser = cli.build_parser()
+    commands = re.findall(r"`vibe ((?:send|topic)[^`]*)`", speaking_texts.speaking_section("product", topics=True))
+    parsed = [parser.parse_args([word.strip("'") for word in re.findall(r"'[^']*'|\S+", command)]) for command in commands if command != "send"]
+    assert [(a.command, getattr(a, "topic_command", None)) for a in parsed] == [
+        ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
+
+
 def test_checkpoint_request_matches_contract_and_includes_full_reply_only_when_marked():
     contract = CONTRACT_PATH.read_text()
     section = contract[contract.index("## 11. Checkpoint request") :]
