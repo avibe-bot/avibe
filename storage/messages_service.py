@@ -59,7 +59,7 @@ from storage.sender_identity import attach_sender_labels
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, INPUT_TURN_AUTHOR_TYPES, NOTIFY_TYPE, VAULT_TYPE
-from vibe.message_types import types_with
+from vibe.message_types import spec_for, types_with
 
 
 logger = logging.getLogger(__name__)
@@ -1922,6 +1922,8 @@ INBOX_ACTIVITY_TYPES = types_with("inboxActivity")
 # message. Ordinary failure notices do not count as unread replies; new workspace
 # notices opt in at write time, leaving historical notices unchanged.
 TRANSCRIPT_TYPES = types_with("transcript")
+# Quiet lines belong in the display (including restored history), but are not intervening messages.
+CONVERSATION_TYPES = tuple(kind for kind in TRANSCRIPT_TYPES if spec_for(kind)['render'] != 'quiet')
 _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
 _INBOX_SETTLES_REPLY_TYPES = types_with("inboxSettlesReply")
 _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")

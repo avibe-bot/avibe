@@ -506,15 +506,19 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
 
 
 @pytest.mark.parametrize('topic_between', [False, True])
-@pytest.mark.parametrize('profile_change', [False, True])
+@pytest.mark.parametrize('profile_change', [False, True, 'turn_stopped', 'turn_failed_at_rest'])
 async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between, profile_change):
-    """A profile notice is not a new reply. A lost 502 cannot create two successors."""
+    """Neither a profile notice nor a quiet end answers the question or prevents reclaim after a 502."""
     from core.bots import BotService
     from vibe import internal_client
 
     engine, mid = question
     async def unavailable(_payload):
-        if profile_change:
+        if isinstance(profile_change, str):
+            with engine.begin() as conn:
+                messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='system',
+                                        source='system', message_type=profile_change, read_on_insert=True)
+        elif profile_change:
             with BotService() as service:
                 service.update_bot('main', caller_session_id=SID, display_name='Renamed')
         raise internal_client.InternalServerUnavailable('not connected')
@@ -524,8 +528,9 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
     did = _head(engine)['freeze_delivery_id']
     with engine.connect() as conn:
         if profile_change:
-            assert conn.exec_driver_sql("SELECT COUNT(*) FROM messages WHERE type='notify' AND session_id=?",
-                                        (SID,)).scalar_one() == 1
+            kind = profile_change if isinstance(profile_change, str) else 'notify'
+            assert conn.exec_driver_sql('SELECT COUNT(*) FROM messages WHERE type=? AND session_id=?',
+                                        (kind, SID)).scalar_one() == 1
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
