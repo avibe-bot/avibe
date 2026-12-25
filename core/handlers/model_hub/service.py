@@ -6519,8 +6519,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return []
         # The copy is parsed off the loop and outside the lock; the rows are
         # read again under it.
-        described = await asyncio.to_thread(
-            self._models_dev_descriptions, sorted(wanted), _listed_by_subscriptions(config.sources))
+        listed_by = _listed_by_subscriptions(config.sources)
+        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         if not described:
             return []
         async with self._mutation_lock:
@@ -6529,9 +6529,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
+            now_listed_by = _listed_by_subscriptions(config.sources)
             for backend, model in self._rows_lacking_models_dev_limits(config):
                 match = described.get(model.id)
-                if match is None:
+                # Who lists it may have said who made it: if that changed meanwhile, the next pass asks again.
+                if match is None or listed_by.get(model.id) != now_listed_by.get(model.id):
                     continue
                 filled = False
                 for field in ("context_window", "max_output_tokens"):
@@ -6590,7 +6592,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             now_listed_by = _listed_by_subscriptions(config.sources)
             for backend, mid in self._unadded_subscription_models(config):
                 match = matches.get(mid)
-                # Who lists it may have said who made it: if that changed meanwhile, the next pass asks again.
                 if (
                     match is None
                     or listed_by.get(mid) != now_listed_by.get(mid)

@@ -19,6 +19,7 @@ import pytest
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
+    ModelHubBackendModelConfig,
     ModelHubModelConfig,
     V2Config,
     model_hub_fixed_menu_ids,
@@ -429,6 +430,33 @@ def test_only_a_listing_that_still_stands_puts_a_new_family_on_a_menu(tmp_path, 
     before = _menu(service, "codex")
     asyncio.run(service.backfill_subscription_models())
     assert _menu(service, "codex") == before
+
+
+def test_a_new_familys_limits_are_its_present_vendors(tmp_path, monkeypatch):
+    """A row's limits are filled once, so a vendor that stopped listing the model meanwhile does not state them."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    first = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai")
+    then = _source("src_vendor0002", ("claude-opus-9-9",), kind="subscription")
+    config = _config([first, then])
+    config.agents["codex"].models.append(ModelHubBackendModelConfig(id="zephyr-1", origin="provider"))
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+
+    def catalog():
+        later = service._clone_config(store.load())
+        later.sources[0].models[0].retired = True
+        later.sources[1].models.append(ModelHubModelConfig(id="zephyr-1", provenance="discovered"))
+        store.save(later)
+        service.models_dev_catalog = lambda: described
+        return described
+
+    described = {"openai": {"models": {"zephyr-1": {**chat, "limit": {"context": 256000, "output": 64000}}}},
+                 "anthropic": {"models": {"zephyr-1": {**chat, "limit": {"context": 32000, "output": 4000}}}}}
+    service.models_dev_catalog = catalog
+    asyncio.run(service.backfill_models_dev_limits())
+    asyncio.run(service.backfill_models_dev_limits())
+    [row] = [row for row in store.load().agents["codex"].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.context_window, row.max_output_tokens) == ("anthropic/zephyr-1", 32000, 4000)
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
