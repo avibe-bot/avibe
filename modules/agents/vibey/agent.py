@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 import httpx
 from sqlalchemy import and_, literal_column, or_, select, text as sql_text, union
@@ -106,7 +106,7 @@ from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, r
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
-from core.reply_enhancer import process_reply, strip_silent_blocks
+from core.reply_enhancer import process_reply, strip_cut_controls, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
@@ -176,6 +176,11 @@ _LOGGED_DIAGNOSTIC_CHARS = 500
 _LOGGED_HOP_CHARS = 200
 
 
+def _visible(message: AssistantMessage) -> Callable[[str], str]:
+    """What hides a response's controls from its display: one that broke off can end inside a control."""
+    return strip_cut_controls if message.stop_reason in ("error", "aborted") else strip_silent_blocks
+
+
 def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
     """``text`` as one redacted log field: whitespace collapsed, so it cannot start a line of its own, and bounded."""
     from core.agent_core.ai.errors import redact_provider_text
@@ -236,6 +241,8 @@ class _Run:
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
     # The loop's decision for each response whether it replies (``has_reply``), committed with its row.
     replied: dict[str, bool] = field(default_factory=dict)
+    # The row of an answer that broke off, held until a newer response replaces it or the Turn ends on it.
+    half: Optional[str] = None
     # A rerun's final as its row committed it, undelivered: preserves pre-upgrade display text.
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
@@ -386,6 +393,7 @@ class VibeyAgent(BaseAgent):
                 logger.debug(
                     "Vibey turn %s raised in:\n%s", turn_id, "".join(traceback.format_tb(error.__traceback__))
                 )
+                await self._release_half(turn, ended=True)
                 await self._fail(request, type(error).__name__, f"turn failed: {error}", cause=error)
             finally:
                 await self._admit_returned_inputs(turn, defer_continuation=self._service_stopping(turn))
@@ -1598,6 +1606,10 @@ class VibeyAgent(BaseAgent):
             # order, so a later response reusing an id cannot steal an earlier
             # ToolStarted/ToolFinished (or its compatibility trace).
             message = run.responses.get(event.message_id)
+            broke_off = message is not None and message.stop_reason in ("error", "aborted") and not message.tool_calls
+            half = broke_off and bool(self._committed_display(message, final=False).strip())
+            if half or not broke_off:
+                await self._release_half(run)
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
@@ -1612,6 +1624,8 @@ class VibeyAgent(BaseAgent):
             elif event.superseded:
                 if not run.request.context.platform_specific.get('speaks_by_send'):
                     await self._emit_reply(run, event.message_id)
+            elif broke_off:
+                run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
         elif isinstance(event, ToolStarted):
@@ -1704,6 +1718,7 @@ class VibeyAgent(BaseAgent):
         source = cause is not None and cause.origin == "source"
         final = run.responses.get(run.final_row) if run.final_row else None
         if context.platform_specific.get('speaks_by_send') and (final or not run.stop_requested):
+            await self._release_half(run, ended=True)
             if final and run.stop_requested and reason == 'aborted':
                 reason = 'completed'
             explained = final.stop_reason if final and final.stop_reason in _EXPLAINED_STOPS else None
@@ -1765,6 +1780,8 @@ class VibeyAgent(BaseAgent):
                 output = replace(output, metadata={**output.metadata, 'intentional_silence': True})
                 await emit_output(self.controller, context, TurnEnd(output=output))
             return
+        by_design = reason in _COMPLETED and kind is None
+        await self._release_half(run, ended=not by_design)
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
             await self._remove_ack_reaction(request, terminal_emoji=STOPPED_REACTION_EMOJI)
@@ -1774,7 +1791,7 @@ class VibeyAgent(BaseAgent):
                 TurnEnd(outcome=TurnOutcome.STOPPED, silent=True, output=terminal_output_for(request)),
             )
             return
-        if reason in _COMPLETED and kind is None:
+        if by_design:
             # The run ended without a final reply by design (a terminating tool, a hook end).
             await emit_output(self.controller, context, TurnEnd(silent=True, output=terminal_output_for(request)))
             return
@@ -2375,7 +2392,7 @@ class VibeyAgent(BaseAgent):
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return error_text(kind, self._language())
-        return strip_silent_blocks(value)
+        return _visible(message)(value)
 
     async def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
@@ -2522,6 +2539,17 @@ class VibeyAgent(BaseAgent):
         """A non-final response through the same process path as the other backends' narration."""
         await self._emit_non_final(run, row_id, reply=False)
 
+    async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
+        """An answer that broke off is part of the chat only if the Turn ended on it, and nobody stopped it.
+
+        An automatic new try writes the answer again. The beginning it replaces stays process log, and so
+        does one whose Turn was stopped before the new try.
+        """
+        row_id, run.half = run.half, None
+        ended = ended and not run.stop_requested
+        if row_id:
+            await self._emit_non_final(run, row_id, reply=False, process_only=not ended, unfinished=ended)
+
     async def _emit_reply(self, run: _Run, row_id: str) -> None:
         """A completed reply later input took the final word from: a ``result`` that does not end the Turn.
 
@@ -2531,7 +2559,9 @@ class VibeyAgent(BaseAgent):
         """
         await self._emit_non_final(run, row_id, reply=True)
 
-    async def _emit_non_final(self, run: _Run, row_id: str, *, reply: bool) -> None:
+    async def _emit_non_final(
+        self, run: _Run, row_id: str, *, reply: bool, process_only: bool = False, unfinished: bool = False
+    ) -> None:
         message = run.responses.get(row_id)
         body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
         if not body.strip():
@@ -2550,7 +2580,10 @@ class VibeyAgent(BaseAgent):
         else:
             event = Narration(
                 body,
-                process_only=bool((run.request.context.platform_specific or {}).get('speaks_by_send')),
+                # A partner that speaks by sending has shown nobody this text, broken off or not. Without a
+                # bubble the next Turn is not told that it was read either (``append_shown_half``).
+                process_only=process_only or bool((run.request.context.platform_specific or {}).get('speaks_by_send')),
+                unfinished=unfinished,
                 citations=citations,
                 output=MessageOutput(completes_turn=False, completes_run=False, persisted_row_id=row_id),
             )
@@ -2581,7 +2614,7 @@ class VibeyAgent(BaseAgent):
         body, bundle = register_text_citations(
             blocks,
             unresolved_label=i18n_t("message.citationUnresolved", self._language()),
-            transform=strip_silent_blocks,
+            transform=_visible(message),
         )
         if final and not body.strip():
             return self._display_source(message, final=True, replied=replied), None

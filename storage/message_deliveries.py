@@ -682,7 +682,7 @@ def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
     # A topic uses a Harness header to address replies, but the owner's word
-    # keeps its P1 slot after refusal and survives Stop before native write.
+    # keeps its P1 slot after refusal and follows personal Stop semantics.
     # Trust the admission record, never a sender label or Message metadata.
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     topic = snapshot.get("source") == "harness" and _owner_topic(row)
@@ -1382,6 +1382,7 @@ def cas_delivery(
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
     stopped_by: str | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1401,7 +1402,8 @@ def cas_delivery(
         next_values["priority"] = "p1"
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
-            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # A person's Stop of a proven unwritten start leaves an unsent input;
+            # archive, removal and old refusals do not.
             # The original POST handles its own refusal unless another request
             # already acknowledged this same reservation while the wake ran.
             refused = history_event.get("reason") in {
@@ -1410,7 +1412,7 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
-            if (refused or replayed) and is_web_composer_input(current):
+            if (person_stopped or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -1429,7 +1431,7 @@ def cas_delivery(
         revision_replies.transition(conn, current, values['state'], history_event or {})
     if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
         from core import partner_topics
-        partner_topics.retire(conn, current)
+        partner_topics.retire(conn, current, person_stopped=person_stopped)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -2541,6 +2543,7 @@ def record_definitive_attempt(
     next_priority: str | None = None,
     next_turn_id: str | None = None,
     receipt: dict[str, Any] | None = None,
+    person_stopped: bool = False,
 ) -> dict[str, Any] | None:
     delivery = get_delivery(conn, delivery_id)
     if delivery is None:
@@ -2575,6 +2578,7 @@ def record_definitive_attempt(
         expected_version=expected_version,
         expected_states=expected_states,
         values=values,
+        person_stopped=person_stopped,
         history_event={
             "kind": history_kind,
             "attempt_id": delivery.get("current_attempt_id"),

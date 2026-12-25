@@ -19,6 +19,7 @@ from core.services.dispatch import TurnDispatchOutcome
 from core.native_dispatch_phase import (
     DISPATCH_PHASE_ATTEMPTING,
     DISPATCH_PHASE_PREWRITE,
+    claim_prewrite_stop_receipt,
     mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
     prewrite_user_stop_requested,
@@ -3986,13 +3987,25 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
 
 
 @pytest.mark.anyio
-async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(managers):
-    """MESSAGE-DELIVERY-022: a claimed input with no write must not disappear on Stop."""
+@pytest.mark.parametrize("person_stop", [True, False])
+async def test_cancel_without_runtime_resumes_only_eligible_input(managers, person_stop):
+    """MESSAGE-DELIVERY-022: Stop skips this input and starts the next, not a Session pause."""
     manager, _, engine, _, starts = managers
     first = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="please check"), context=_context())
+    if person_stop:
+        later = await manager.deliver(DeliveryRequest(
+            session_id="ses_fsm", priority="p3", content="next question",
+        ), context=_context())
+        assert _row(engine, later.delivery_id)["state"] == "queued"
     manager._active_identity = lambda *_: None
-    assert (await manager.cancel("ses_fsm"))["reason"] == "runtime_gone"
+    assert (await manager.cancel("ses_fsm", person_stop=person_stop))["reason"] == "runtime_gone"
     row = _row(engine, first.delivery_id)
+    if person_stop:
+        assert row["state"] == "retired"
+        successor = _row(engine, later.delivery_id)
+        assert successor["state"] == "claimed"
+        assert starts == [(first.turn_id, "please check"), (successor["turn_id"], "next question")]
+        return
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert row["turn_id"] != first.turn_id
     assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
@@ -4055,9 +4068,9 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert _row(engine, older.delivery_id)["state"] == "queued"
 
 
-@pytest.mark.parametrize("source", ["user", "harness"])
-def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source) -> None:
-    """MESSAGE-DELIVERY-022: Stop ends this dispatch; only the person's input starts again."""
+@pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
+def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source, person_stop) -> None:
+    """MESSAGE-DELIVERY-022: a person's Stop never replays the unwritten input."""
 
     manager, _other, engine, _engine_b, starts = managers
     capture_successor = manager._run
@@ -4072,7 +4085,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         settle_agent_runs_without_result=settle_runs,
     )
     dispatch_entered = asyncio.Event()
-    stop_intent_seen: list[bool] = []
+    stop_intent_seen: list[tuple[bool, bool | None]] = []
 
     async def blocked_prewrite_dispatch(_controller, dispatch_context, *_args, **_kwargs):
         dispatch_evidence = set_dispatch_phase(
@@ -4083,9 +4096,9 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            stop_intent_seen.append(
-                prewrite_user_stop_requested(dispatch_context)
-            )
+            stop_intent_seen.append((
+                prewrite_user_stop_requested(dispatch_context), claim_prewrite_stop_receipt(dispatch_context),
+            ))
             # OpenCode absorbs cancellation after cleaning up its inner request
             # task, so lock that adapter behavior into the shared Stop contract.
             return TurnDispatchOutcome(
@@ -4115,7 +4128,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         manager._run = capture_successor
         if source == "harness":
             manager.in_flight["ses_fsm"].context.platform_specific["task_execution_id"] = "run-stop-prewrite"
-        stopped = await manager.cancel("ses_fsm")
+        stopped = await manager.cancel("ses_fsm", person_stop=person_stop)
         return stopped, str(admitted.turn_id), str(admitted.delivery_id)
 
     stopped, turn_id, delivery_id = asyncio.run(run())
@@ -4129,7 +4142,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert "ses_fsm" not in manager.in_flight
     manager.controller.command_handler.handle_stop.assert_not_awaited()
     manager.controller.emit_agent_message.assert_not_awaited()
-    assert stop_intent_seen == [True]
+    assert stop_intent_seen == [(True, person_stop)]
     assert settle_calls == ([(["run-stop-prewrite"], SETTLED_BY_STOPPED)] if source == "harness" else [])
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
@@ -4137,11 +4150,12 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert turn["state"] == "terminal"
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == SETTLED_BY_STOPPED
-    if source == "user":
+    if source == "user" and not person_stop:
         successor = _row(engine, delivery_id)
         assert (successor["state"], successor["priority"]) == ("claimed", "p1")
         assert starts == [(successor["turn_id"], "stop before native write")]
         return
+    assert not starts
     retired = _row(engine, delivery_id)
     assert retired["state"] == "retired"
     history = json.loads(retired["delivery_history_json"])["events"]
