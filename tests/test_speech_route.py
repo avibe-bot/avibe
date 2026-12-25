@@ -17,7 +17,7 @@ from core.speech_route import ENV, send_room
 from storage import message_deliveries as store, messages_service as messages
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
-from tests.test_partner_topic_talk import accept, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from vibe import ui_server
@@ -77,9 +77,9 @@ async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, 
         req, first, token = requests[0]
         assert await submit(req) == first
         assert await submit(_request('main', speech_call=token, operation_key=uuid4().hex)) == denied
-    with engine.begin() as conn:
+    with engine.connect() as conn:
         assert [s.destination for s in spoken(conn, tid)] == [topic, 'ses_main']
-        conn.exec_driver_sql("UPDATE session_turns SET state='terminal' WHERE id=?", (tid,))
+    assert end(engine, tid)
     assert await submit(req) == first
     assert await submit(_request('main', speech_call=token, operation_key=uuid4().hex)) == dict(
         ok=False, code='room_no_live_turn', handle='main')
