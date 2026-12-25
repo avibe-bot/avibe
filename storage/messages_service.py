@@ -468,15 +468,19 @@ def _marked_trigger(rows):
 
 
 def _search_visibility(rows, context):
-    if context is None or require_instance_role(context, 'viewer').is_instance_owner:
+    from storage.project_access_service import partner_topic_owner
+
+    if partner_topic_owner(context):
         return ()
     return (~_marked_trigger(rows),)
 
 
 def project_triggers(conn, rows, context):
     """One projection for every history window and both live message frames."""
+    from storage.project_access_service import partner_topic_owner
+
     candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
-    if not candidates or context is None or require_instance_role(context, 'viewer').is_instance_owner:
+    if not candidates or partner_topic_owner(context):
         return False
     ids = set(conn.scalars(select(messages.c.id).where(
         messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))

@@ -129,7 +129,8 @@ def _card(handle, context, agents):
             card["directory"] = str(bot.directory)
         if context.can_manage_instance:
             card["running_count"] = _running(conn, bot.session_id, agents)
-            store = SQLiteBackgroundTaskStore(read_only=True, track_changes=False, include_private_metadata=False)
+            store = SQLiteBackgroundTaskStore(read_only=True, track_changes=False, include_private_metadata=False,
+                                              job_reader=context)
             try:
                 card["waits"], card["wait_count"] = next_owned_waits(store, conn, bot.session_id, 3)
             finally:

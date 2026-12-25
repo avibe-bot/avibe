@@ -178,9 +178,10 @@ async def test_later_is_for_letters_only_and_shares_the_same_stamp(talk, monkeyp
         await _tool(tid, call, execute)
 
 
-@pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
+@pytest.mark.parametrize('role,source', [('member', 'email'), ('viewer', 'email'),
+                                        ('owner', 'organization_group'), ('owner', 'owner')])
 @pytest.mark.parametrize('marked', [True, False])
-def test_trigger_projection_in_history_events_and_both_searches(talk, role, marked):
+def test_trigger_projection_in_history_events_and_both_searches(talk, role, source, marked):
     engine, _, _ = talk
     sid, needle = 'ses_main', 'sensitive-trigger-words'
     with engine.begin() as conn:
@@ -189,8 +190,8 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, mark
             platform='avibe', author='harness', source='harness', message_type='harness', text=needle,
             native_message_id='watch:private-definition:run'), dispatch_text=needle)
     tid = start(engine, [row])
-    context = AuthorizationContext(instance_role=role, is_remote=True, subject=role)
-    visible = not marked or role == 'owner'
+    context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
+    visible = not marked or source == 'owner'
     with engine.begin() as conn:
         accept(conn, tid)
         if marked:
