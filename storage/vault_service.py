@@ -1814,8 +1814,6 @@ def _requester_with_authorization(conn: Connection, requester: Any, context: Any
         if not bool(getattr(context, "is_remote", False)):
             return requester
         requester = {}
-    if rooms.is_partner_topic(requester.get("session_id")):
-        raise InvalidRequestError("A topic is where a request is shown. It is made by its partner's Session.")
     if "topic" in requester and rooms.card_topic(conn, context, requester.get("session_id"), requester["topic"]) is None:
         raise InvalidRequestError("The request names no open topic of its Session.")
     return resource_access_service.metadata_with_resource_user_context(requester, context)
@@ -1835,9 +1833,14 @@ def _require_request_session_authority(conn: Connection, session_id: Any, contex
     always been — refusing those would be a new rule about request shape rather
     than about authority. Roles that manage the runtime already reach every
     session, so they are not asked.
+
+    A topic is no Session, whoever names it: it is where a request is shown, and
+    ``requester.topic`` is the one way to ask for that.
     """
 
     identity = str(session_id or "").strip()
+    if rooms.is_partner_topic(identity):
+        raise InvalidRequestError("A topic is where a request is shown. It is made by its partner's Session.")
     if not identity or bool(getattr(context, "can_manage_instance", False)):
         return
     known = conn.execute(
@@ -2151,8 +2154,8 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
 
     Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
     """
-    if rooms.is_partner_topic(session_id):  # Written by hand. It stands there only as if it had been named.
-        session_id, topic = rooms.person_of(conn, session_id, gone=True), session_id
+    if rooms.is_partner_topic(session_id):  # Stored before that was refused. Nobody asked whether it may stand there.
+        session_id = rooms.person_of(conn, session_id, gone=True)
     return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or session_id
 
 

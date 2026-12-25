@@ -106,20 +106,23 @@ def test_a_request_written_by_hand_neither_breaks_the_list_nor_stands_where_it_m
     with engine.begin() as conn:
         create_fixture_secret(conn, name='HAND_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
 
-    def post(**requester):
-        return owner('POST', '/api/vault/requests/access', payload={'name': 'HAND_KEY', 'requester': requester})
+    def post(by=owner, delivery=None, **requester):
+        return by('POST', '/api/vault/requests/access', payload={'name': 'HAND_KEY', 'requester': requester, 'delivery': delivery or {}})
 
-    # A topic is a place. It asks for nothing itself, open or put away.
-    assert {post(session_id=topic).status_code for topic in (here, away)} <= {403, 409} and not cards(owner)
+    # A topic is a place. It asks for nothing itself, open or put away, in whatever field and by whomever.
+    for by in (management_http('member'), management_http('owner', access_source='organization_group'), management_http('owner')):
+        for topic in (here, away, f' {here} '):
+            assert {post(by, session_id=topic).status_code, post(by, {'session_id': topic}).status_code} <= {403, 409}
+    assert not cards(owner)
     # What it says of its origin is anybody's word, and need not be text.
     assert post(session_id=PERSON, topic=here, message_id={'not': 'text'}, turn_id=['nor', 'this']).status_code == 200
     member = management_http('member')
     assert set(cards(owner, here)) == set(cards(owner)) == set(cards(member)) == {'HAND_KEY'}
-    # One stored before the door was there stands with the partner, or in its topic for who may read that.
-    for topic, room in ((here, here), (away, PERSON)):
+    # One stored before that stands with the partner.
+    for stored in ({'requester': json.dumps({'session_id': here})}, {'requester': None, 'delivery': json.dumps({'session_id': away})}):
         with engine.begin() as conn:
-            conn.execute(vault_requests.update().values(requester=json.dumps({'session_id': topic})))
-        assert cards(owner)['HAND_KEY']['session']['id'] == room and cards(member)['HAND_KEY']['session']['id'] == PERSON
+            conn.execute(vault_requests.update().values(**stored))
+        assert cards(owner)['HAND_KEY']['session']['id'] == cards(member)['HAND_KEY']['session']['id'] == PERSON
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])
