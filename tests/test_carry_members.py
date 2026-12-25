@@ -101,7 +101,7 @@ def test_retiring_one_replayed_member_keeps_only_its_sibling_with_the_response(e
     with engine.begin() as conn:
         _fail_turn(conn)
         assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
-    [request] = [r.message for r in asyncio.run(transcript.load(sid)) if r.kind == 'input']
+    [request] = [r.message for r in asyncio.run(transcript.load_for_run(sid)).entries if r.kind == 'input']
     assert request.content[-1].text.endswith('right request')
     assert 'left request' not in request.content[-1].text
 
