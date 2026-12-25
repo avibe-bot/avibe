@@ -12,7 +12,7 @@ from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_identity import synthetic_slots as synthetic_slots
@@ -114,6 +114,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     slot = mail_key_path()
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
+        conn.execute(mail_friend_work.insert(), [dict(id=kind, kind=kind, slot="other", backend_origin="origin",
+                                                      local_instance_id="home", created_at="t", payload_json="{}")
+                                                 for kind in ("yes", "blocked", "incoming", "proposal", "list")])
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
@@ -144,7 +147,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
         assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
         assert not conn.execute(select(mail_decisions)).first()
-        for table in [*PRIVATE, mail_friends]:
+        for table in [*PRIVATE, mail_friends, mail_friend_work]:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
         assert mail_names.mailbox(conn, "main") == box

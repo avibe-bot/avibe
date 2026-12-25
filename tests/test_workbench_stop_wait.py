@@ -778,16 +778,17 @@ async def test_expired_end_cannot_own_a_new_press_or_release_its_queue(managers,
 
     _teardown(gate, 'codex', monkeypatch, tear)
     monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.1)
-    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 0.5)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 2)
     first = asyncio.create_task(_press(gate, row))
     await asyncio.wait_for(entered[0].wait(), 2)
+    # ``rows`` drops the End with its answer, after 0.1 s; ``tasks`` keeps it until it is over.
+    old = gate._end_queue_holders[SID]
+    old_end, = old.tasks
     await _settle(gate)
     _queue_task(engine)
-    old = gate._end_queue_holders[SID]
-    old_end, = old.rows.values()
     assert await first == {'ok': False, 'error': 'stop_failed'}
     assert not starts and not old_end.done()
-    await asyncio.wait_for(old.released.wait(), 2)
+    await asyncio.wait_for(old.released.wait(), 5)
     await old.resumed
     assert not old_end.done() and len(starts) == 1
     assert caplog.text.count('End still running; releasing queue') == 1
