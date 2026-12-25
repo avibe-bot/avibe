@@ -4001,14 +4001,29 @@ class ClaudeAgent(BaseAgent):
 
     @staticmethod
     def _interrupt_result_without_cause(message, diagnostic: str, request: AgentRequest) -> bool:
-        # Older clients omit terminal_reason. Never override an independent
-        # provider, authentication, quota or execution failure in that window.
+        # On an interrupted stream or tool, errors can contain the whole
+        # Turn's log and the fallback diagnostic can be the partial answer.
+        reason = getattr(message, "terminal_reason", None)
+        if reason in ("aborted_streaming", "aborted_tools"):
+            return True
+
+        # Older clients omit the reason. For an execution error require the
+        # user-ending diagnostic alone, never a separate execution failure.
+        errors = getattr(message, "errors", None)
+        subtype = getattr(message, "subtype", None)
+        if subtype == "error_during_execution":
+            if not errors or not all(
+                str(error).split(maxsplit=2)[:2] == ["[ede_diagnostic]", "result_type=user"] for error in errors
+            ):
+                return False
+            # Only the Result itself can name a cause here, not the preceding answer.
+            diagnostic = str(getattr(message, "result", None) or "").strip()
+        elif errors or subtype not in ("success", "error", "failed"):
+            return False
         return (
-            getattr(message, "terminal_reason", None) in (None, "", "aborted_streaming", "aborted_tools")
-            and getattr(message, "subtype", None) in ("success", "error", "failed")
+            reason in (None, "")
             and not getattr(message, "api_error_status", None)
             and not getattr(message, "error", None)
-            and not getattr(message, "errors", None)
             and not getattr(message, "isApiErrorMessage", False)
             and not (getattr(request, "_claude_rejected_window", None) is not None
                      and not getattr(request, "_claude_answered_since_rejection", False))

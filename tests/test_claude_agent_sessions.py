@@ -208,6 +208,7 @@ class _StubController:
 @pytest.mark.parametrize("case", [
     "aborted_streaming", "aborted_tools", "partial", "retry", "provider", "api_text", "quota", "auth",
     "later_turn", "new_client", "budget", "diagnostic", "execution", "no_token",
+    "stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "exec_error", "mixed_errors",
 ])
 async def test_late_claude_result_after_an_unanswered_interrupt(case):
     controller = _StubController()
@@ -238,6 +239,21 @@ async def test_late_claude_result_after_an_unanswered_interrupt(case):
         message.terminal_reason = "max_turns"
     elif case == "diagnostic":
         message.errors = ["Failed to connect to the server"]
+    elif case in {"stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "mixed_errors",
+                  "exec_error", "later_turn", "new_client", "no_token", "retry"}:
+        # Claude Code can send the partial answer only in an Assistant frame.
+        # The error Result has no text and can include unrelated log lines.
+        message.subtype, message.result = "error_during_execution", None
+        message.errors = ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]
+        if case == "exec_error":
+            message.errors = ["queryParams builder failed"]
+        elif case in {"logged", "mixed_errors"}:
+            message.errors.append("Error: connection lost")
+        if case not in {"legacy", "legacy_login_answer", "exec_error", "mixed_errors"}:
+            message.terminal_reason = "aborted_tools" if case == "tool" else "aborted_streaming"
+        agent._last_assistant_text["key"] = (
+            "First open the login page" if case.endswith("login_answer") else "The first words of an answer"
+        )
 
     class Client:
         interrupt = AsyncMock(side_effect=TimeoutError("no acknowledgement"))
@@ -264,7 +280,8 @@ async def test_late_claude_result_after_an_unanswered_interrupt(case):
     await agent._receive_messages(client, "session", "/tmp/work", ctx, composite_key="key")
     calls = controller.emit_agent_message.await_args_list
     assert "key" not in agent._pending_requests and "key" not in agent._ambiguous_interrupt_keys()
-    if case in {"aborted_streaming", "aborted_tools", "partial", "retry"}:
+    if case in {"aborted_streaming", "aborted_tools", "partial", "retry", "stream", "tool", "legacy", "logged",
+                "login_answer", "legacy_login_answer"}:
         assert [c.args[1] for c in calls] == ["result"]
         assert calls[0].kwargs["level"] == "silent" and not calls[0].args[2]
         output = calls[0].kwargs["output"]
