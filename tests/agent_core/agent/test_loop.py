@@ -1680,7 +1680,7 @@ async def test_resolved_nullable_capabilities_gate_each_request(capability):
     request = provider.requests[0]
     assert request.supports_images is (capability is True)
     assert [spec.name for spec in request.tools] == ["echo"]
-    assert request.reasoning_effort == ("high" if capability is True else None)
+    assert request.reasoning_effort == (None if capability is False else "high")  # The menu offers what a row states.
     assert request.max_tokens == (1000 if capability is True else 2000)
 
 
@@ -1747,6 +1747,30 @@ async def test_reasoning_effort_must_be_declared_by_the_route():
     )
     await collect(agent)
     assert provider.requests[0].reasoning_effort is None
+
+
+_REJECTED = ProviderError("invalid_request", "this model does not support thinking", False)
+_CALL = Done(assistant(calls=[ToolCallBlock("a", "echo")]))
+
+
+@pytest.mark.parametrize("capabilities, answers, sent, reason", [
+    # Nobody states the levels: the chosen one is sent, and a rejection costs one request in the Turn, not the Turn.
+    (ModelCapabilities(), [_CALL, Done(assistant())], ["high", "high"], "completed"),
+    (ModelCapabilities(), [_REJECTED, _CALL, Done(assistant())], ["high", None, None], "completed"),
+    (ModelCapabilities(supports_reasoning=True), [_REJECTED, Done(assistant())], ["high", None], "completed"),
+    # A rejection for another reason still ends the Turn, with that reason.
+    (ModelCapabilities(), [_REJECTED, _REJECTED], ["high", None], "error"),
+    # A stated model is taken at its word.
+    (ModelCapabilities(supports_reasoning=False), [Done(assistant())], [None], "completed"),
+    (ModelCapabilities(supports_reasoning=True, reasoning_efforts=("high",)), [_REJECTED], ["high"], "error"),
+])
+async def test_a_level_nobody_states_is_sent_until_the_source_rejects_it(capabilities, answers, sent, reason):
+    provider = ScriptedProvider([[answer] for answer in answers])
+    agent = make_agent(provider, tools=[FakeTool()], reasoning_effort="high")
+    agent.models = FakeModelRouter(provider, [ModelSelection(ENDPOINT, capabilities)] * len(answers))
+    events = await collect(agent)
+    assert [request.reasoning_effort for request in provider.requests] == sent
+    assert events[-1].reason == reason
 
 
 @pytest.mark.parametrize("stop_reason", ["stop", "length", "refusal", "safety"])

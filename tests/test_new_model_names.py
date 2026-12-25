@@ -19,10 +19,12 @@ import pytest
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
+    ModelHubBackendModelConfig,
     ModelHubModelConfig,
     V2Config,
     model_hub_fixed_menu_ids,
 )
+from core.handlers.message_handler import MessageHandler
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
 from core.handlers.model_hub.service import ModelHubError
@@ -30,6 +32,7 @@ from core.native_inventory_refresh import ask_source_cli
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.opencode.utils import normalize_claude_reasoning_effort
 from tests.cli_control_support import lent
+from tests.test_message_handler_typing import _StubController
 from tests.test_model_hub_api import FakeAdapter as OAuthAdapter
 from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _source
 from tests.test_session_model_cli import _row, _run, _seed, _setup
@@ -361,3 +364,32 @@ def test_a_model_only_a_key_lists_is_chosen_and_sent_under_its_own_name(tmp_path
 
     asyncio.run(service.resolve(backend=backend, model_id=name, request={"messages": []}))
     assert adapter.invocations == [(source.id, name)]
+
+
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("states_none", [False, True])
+def test_a_level_nobody_states_is_the_persons_to_choose(tmp_path, monkeypatch, capsys, states_none):
+    """A Vibey menu shows only stated levels, and refuses only where the model is stated to take none."""
+    engine = _setup(monkeypatch, tmp_path)
+    source, name = _source("src_key000001", ("zephyr-1",)), "zephyr-1"
+    config = _config([source])
+    agent = config.agents["vibey"] = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
+    agent.sources.order = [source.id]
+    agent.models = [ModelHubBackendModelConfig(
+        id=name, origin="provider", supports_reasoning=False if states_none else None)]
+    service, _, _ = _service(tmp_path, config)
+
+    [entry] = api._hub_route_menu(service.get_agent_sources("vibey"))
+    assert entry["reasoning_efforts"] == [] and entry.get("efforts_unstated", False) is not states_none
+    _seed(engine, "sesaaa", model="earlier", effort=None)
+    with patch.object(lent, "model_hub_service", service):
+        code, payload = _run(cli.cmd_session_update, [
+            "session", "update", "--session-id", "sesaaa", "--model", name, "--reasoning-effort", "high"], capsys)
+        # An Agent's own model and level were chosen together; the level it keeps for another model was not.
+        controller = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
+        controller.model_hub_service = service
+        inherited = MessageHandler(controller)._inherited_effort_for_model
+        kept = [asyncio.run(inherited("vibey", name, "high", own_model=own)) for own in (name, "earlier")]
+    assert (code == 0) is not states_none, payload
+    assert _row(engine, "sesaaa")[:2] == (("earlier", None) if states_none else (name, "high"))
+    assert kept == [None if states_none else "high", None]

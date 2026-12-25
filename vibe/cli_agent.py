@@ -225,7 +225,7 @@ def _catalog_mismatches(
     """What the backend's model catalog says against ``model`` and ``reasoning_effort``, and whether it is authoritative.
 
     The catalog is ``api.agent_model_options``, the one ``vibe agent models`` and the Web picker read. Vibey's is the
-    Model Hub menu, authoritative: a model it does not list cannot run, and an effort its model does not list is never
+    Model Hub menu, authoritative: a model it does not list cannot run, and an effort outside its model's list is never
     sent, so one it cannot load vouches for nothing and is itself a mismatch. claude and codex catalogs are bundled and
     may lag behind a new release, so a mismatch is advisory. OpenCode's is live (it needs the OpenCode server), so it
     is not checked here, keeping the commands fast; ``vibe agent models`` is the place for the full OpenCode check.
@@ -257,8 +257,8 @@ def _catalog_mismatches(
     if reasoning_effort:
         if model and not model_unknown:
             allowed = _accepted_efforts(by_value[model])
-            # An authoritative model that lists no efforts takes none.
-            constrained = bool(allowed) or authoritative
+            # An authoritative model that lists no efforts takes none, unless nobody states them.
+            constrained = bool(allowed) or (authoritative and not by_value[model].get("efforts_unstated"))
             message = f"reasoning_effort '{reasoning_effort}' is not valid for model '{model}'"
         else:
             # model unset or unknown: accept any effort valid for some model of this backend

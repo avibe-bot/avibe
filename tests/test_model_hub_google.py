@@ -84,7 +84,7 @@ async def _server(handler):
         ("models/gemini-4-hydrogen", True, ["low", "high", "xhigh"], None, "xhigh"),
         ("models/gemini-4-carbon", True, ["low", "high"], {"xhigh": "high"}, "high"),
         ("models/gemini-helium", True, ["low", "high", "xhigh"], None, "xhigh"),
-        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, None),
+        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, "xhigh"),
     ],
 )
 async def test_public_key_inherited_effort_survives_projection_and_launch(
@@ -131,7 +131,7 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(
             [(path, body)] = captured
             assert path.endswith(f"/{target}:streamGenerateContent")
             thinking = body["generationConfig"]["thinkingConfig"]
-            assert thinking == ({"includeThoughts": True, "thinkingLevel": level} if level else {"includeThoughts": True})
+            assert thinking == {"includeThoughts": True, "thinkingLevel": level}
     finally:
         await gateway.close()
 
