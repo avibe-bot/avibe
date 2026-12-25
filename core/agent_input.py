@@ -604,16 +604,6 @@ def stamp_room_number(message: Any, address: str, number: int | None) -> Any:
     return message
 
 
-_ROOM_REF = re.compile(r"[A-Za-z0-9_.-]{1,256}@[1-9][0-9]*", re.ASCII)
-
-
-def _valid_room_ref(value: Any) -> str | None:
-    """Validate ``<message id>@<positive integer>`` before inserting into the offer line."""
-    if isinstance(value, str) and _ROOM_REF.fullmatch(value):
-        return value
-    return None
-
-
 @dataclass(frozen=True)
 class AgentInputMetadata:
     """Stable sender facts; the clock and display switches are evaluated on send.
@@ -640,8 +630,6 @@ class AgentInputMetadata:
     im_origin: Mapping[str, Any] | None = None
     replies: tuple[OwnerReply, ...] = ()
     stop_fact: str | None = None
-    #: Execution-only ``<message id>@<revision>`` offer for eligible Harness batches; never from sender metadata.
-    room_ref: str | None = None
     #: Unread kept-message counts ``(sender, count)`` attached only to new Turn starts (never steers).
     unread_senders: tuple[tuple[str, int], ...] = ()
     #: Total unread kept messages from additional senders beyond ``unread_senders``.
@@ -697,10 +685,6 @@ class AgentInputMetadata:
         if self.harness_source:
             lines.append(f"{HARNESS_MARKER} {self.harness_source}]")
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
-            if self.harness_source != RETRY_HARNESS_SOURCE and not im_input and (room_ref := _valid_room_ref(self.room_ref)):
-                from core.room_texts import OFFER
-
-                lines.append(OFFER.format(ref=room_ref))
         elif self.im_origin:
             lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
         for reply in self.replies:

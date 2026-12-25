@@ -4006,7 +4006,6 @@ class SessionTurnManager:
         )
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
-        context.room_ref = None
         room_input = None
         speaks_by_send = False
         with self._sqlite_engine().connect() as conn:
@@ -4027,11 +4026,6 @@ class SessionTurnManager:
                 from core.agent_input import resolve_room_input
 
                 room_input = resolve_room_input(conn, target_sid, leader, first)
-            if (not speaks_by_send and first.get('platform') == 'avibe'
-                    and _scheduled_provenance(first) is not None and not context.platform_specific['bot_im_origins']):
-                context.room_ref = message_revisions.offer(
-                    conn, leader['session_id'], leader_turn_id,
-                )
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(

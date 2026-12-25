@@ -675,12 +675,19 @@ def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool
     return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
+def _owner_topic(row: Mapping[str, Any]) -> bool:
+    # Skip decoding unrelated Harness histories on the existing queue paths.
+    return OWNER_TOPIC_REASON in (row.get("delivery_history_json") or "") and admitted_by_policy_reason(
+        row, OWNER_TOPIC_REASON
+    )
+
+
 def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # Some older run-owned submissions have user-shaped snapshots. Canceling
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
-    return human and not agent_run_ids_for_delivery(conn, row)
+    return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
 def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
@@ -723,7 +730,7 @@ def _fifo_candidates(
             continue
         if behind_outage and failure_retry_binding(row, unclaimed_only=True) is None:
             snapshot = _json_object(row.get("snapshot_json"))
-            if snapshot.get("author") != "user" or snapshot.get("source") == "harness":
+            if (snapshot.get("author") != "user" or snapshot.get("source") == "harness") and not _owner_topic(row):
                 continue
         if row["priority"] == "p1":
             urgent = True
@@ -2826,6 +2833,7 @@ def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
         or snapshot.get("author_name") == "show_intent"
         or is_quota_row(delivery)
         or (snapshot.get("author_name") == RETRY_HARNESS_SOURCE and failure_retry_binding(delivery))
+        or _owner_topic(delivery)
     ):
         return {}
     return {_CARRY_ENVELOPE_KEY: [delivery["snapshot_json"], delivery.get("dispatch_text") or ""]}

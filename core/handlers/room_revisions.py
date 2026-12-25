@@ -11,7 +11,7 @@ from core.bots import bot_handle_for_session_id
 from core.caller_context import caller_context_from_env
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
-from core.room_texts import OFFER
+from core.room_texts import OFFERED_BODY
 from core.send_address import AddressError, parse_address
 from core.vibe_agents import VibeAgentAccessError
 from storage import message_deliveries, message_revisions as revisions
@@ -37,8 +37,8 @@ def _active_turn_marked(conn, sid: str) -> bool:
 
 
 def _replacement(text, quick_replies):
-    # Copying the complete offer verbatim must not publish its example body.
-    if text.strip() == OFFER.splitlines()[2].strip():
+    # Copying a remembered offer verbatim must not publish its example body.
+    if text.strip() == OFFERED_BODY:
         return _refused('invalid_request')
     if len(text) > DEFAULT_RESULT_MAX_CHARS:
         return _refused('invalid_text', reason='too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)

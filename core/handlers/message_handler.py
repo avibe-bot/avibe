@@ -1754,7 +1754,6 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
-                                      room_ref=getattr(context, 'room_ref', None),
                                       speaks_by_send=spec.get('speaks_by_send') is True,
                                       system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}

@@ -359,7 +359,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
 
 
 def display_target(conn: Connection, sid: str, mid: str):
-    """The same author, branch and visible-row facts for admission, commands and offers."""
+    """The same author, branch and visible-row facts for admission and commands."""
     return conn.exec_driver_sql('''
         SELECT m.id, coalesce(m.delivered_at,m.created_at) AS displayed_at,
                m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
@@ -379,35 +379,6 @@ def visible_revision(row, author, cut, *, pending=False):
         return 0
     if row.author_id == author and row.type == 'result' and type(row.revision) is int:
         return row.revision
-    return None
-
-
-def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
-    """Execution-only hint; never cache a positive read or authorize from it."""
-    if not turn_id or not is_bot_session_id(sid):
-        return None
-    try:
-        generation = writer_generation(conn)
-        if not generation or not (author := revision_author(conn, sid)):
-            return None
-        cut = latest(conn, [(sid, None)])
-        row = conn.exec_driver_sql('''SELECT h.message_id,h.revision FROM message_revision_heads h
-            JOIN session_turns t ON t.id=? AND t.session_id=h.session_id AND t.state IN ('starting','active')
-            WHERE h.session_id=? AND h.author_agent_id=? AND h.generation=? AND h.root_event_id IS ?
-              AND h.state='live' AND h.freeze_delivery_id IS NULL''',
-            (turn_id, sid, author, generation, cut.event_id if cut else None)).first()
-        from storage.session_delegations import turn_took_person_input
-
-        if not row or not row.revision:
-            return None
-        target = display_target(conn, sid, row.message_id)
-        # A callback can share a Turn with a person's input above the result.
-        if (visible_revision(target, author, cut) == row.revision
-                and web_only(conn, sid, turn_id, require_input=True) and not turn_took_person_input(conn, turn_id)
-                and unanswered(conn, sid, target, cut)):
-            return f'{row.message_id}@{row.revision}'
-    except Exception as exc:
-        logging.getLogger(__name__).warning('Optional room reference unavailable: %s', type(exc).__name__)
     return None
 
 

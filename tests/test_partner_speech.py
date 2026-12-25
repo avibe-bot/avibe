@@ -14,11 +14,11 @@ from core.reply_enhancer import process_reply
 from core.speech import prior, speak, spoken
 from core.workbench_media import prepare_reply_media
 from modules.im.base import MessageContext
-from storage import messages_service, revision_display, room_numbers
+from storage import messages_service, revision_display, room_numbers, topic_list_setting, turn_speech
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.background_turn_runs import run_update_event_transaction
+from storage.rooms import shown_id
 from tests.agent_core.fakes import assistant
-from tests.test_avibe_rooms import reply
 from tests.test_partner_topic_talk import accept, consume_topic, create, end, history, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
@@ -28,17 +28,19 @@ async def _consume(talk, *, marked=True, main=False):
     engine, owner, wakes = talk
     if main:
         sid = 'ses_main'
-        question = main_delivery(engine)
+        question = delivery = main_delivery(engine)
     else:
         sid = create(owner, 'main')
-        question = send(owner, sid)
-    delivery = question if main else wakes[0]
+        send(owner, sid)
+        delivery = wakes[0]
+    if not marked:  # Only where topics are off does a partner still answer with its final message.
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [delivery])
     with engine.begin() as conn:
-        assert accept(conn, tid)
-        if marked:
-            conn.exec_driver_sql('''UPDATE session_turns SET terminal_evidence_json=
-                json_set(coalesce(terminal_evidence_json,'{}'),'$.speaks_by_send',json('true')) WHERE id=?''', (tid,))
+        assert accept(conn, tid) and turn_speech.marked(conn, tid) is marked
+        if not main:
+            question = messages_service.get_message(conn, shown_id(delivery['id']))
     await consume_topic(engine, delivery['id'])
     return tid, sid, question
 
@@ -161,24 +163,6 @@ async def test_marked_stop_and_failed_stamp_leave_no_word_or_effect(talk, publis
     with engine.connect() as conn:
         assert not spoken(conn, tid)
     assert history(engine, sid) == [('user', 'A question')]
-
-
-@pytest.mark.asyncio
-async def test_unmarked_late_reply_survives_unavailable_number(talk):
-    engine, owner, wakes = talk
-    sid = create(owner, 'main')
-    send(owner, sid)
-    tid = start(engine, wakes)
-    with engine.begin() as conn:
-        accept(conn, tid)
-    await consume_topic(engine, wakes[0]['id'])
-    assert end(engine, tid, text='first')
-    with engine.begin() as conn:
-        conn.exec_driver_sql("""CREATE TRIGGER refuse_number BEFORE INSERT ON agent_messages
-                             BEGIN SELECT RAISE(ABORT, 'no number'); END""")
-    receipt = await reply(engine, 'avibe::channel::' + sid, 'late', turn=tid)
-    assert receipt['ok'] and receipt['message_id']
-    assert history(engine, sid) == [('user', 'A question'), ('result', 'first'), ('result', 'late')]
 
 
 @pytest.mark.asyncio
