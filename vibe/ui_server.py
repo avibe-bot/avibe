@@ -16081,6 +16081,18 @@ def sessions_mark_read(session_id: str):
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
+            if payload.get('mark_read') is False and 'on_screen' in payload and not seen:
+                if not authorization_context.is_remote or (
+                    authorization_context.subject and user_key == f'remote:{authorization_context.subject}'
+                ):
+                    try:
+                        conn.rollback()  # A concurrent Turn commit can invalidate the access snapshot for writes.
+                        conn.exec_driver_sql('BEGIN IMMEDIATE')
+                        web_push_notifications.record_on_screen(conn, session_id, user_key, payload['on_screen'])
+                        conn.commit()
+                    except Exception:
+                        logger.warning('web push: could not record displayed messages')
+                return jsonify({'updated': 0})
             has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
