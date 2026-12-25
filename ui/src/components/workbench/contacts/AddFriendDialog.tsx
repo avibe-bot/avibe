@@ -50,6 +50,8 @@ type AddRefusalState = {
 
 export interface AddFriendDialogProps {
   open: boolean;
+  /** Filled in as it opens, e.g. from a stranger's letter. */
+  initialAddress?: string;
   onOpenChange: (open: boolean) => void;
   submitting?: boolean;
   onFindFriend?: (address: string, signal?: AbortSignal) => Promise<FriendsFindActionResult>;
@@ -87,6 +89,7 @@ function splitAddressHalves(trimmed: string): { local: string; avibe: string; is
 
 export function AddFriendDialog({
   open,
+  initialAddress = '',
   onOpenChange,
   submitting = false,
   onFindFriend,
@@ -99,7 +102,7 @@ export function AddFriendDialog({
   const addressId = useId();
   const nameId = useId();
   const noteId = useId();
-  const [address, setAddress] = useState('');
+  const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);

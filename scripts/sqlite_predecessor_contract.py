@@ -102,6 +102,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261225_0145',  # Room references require the additional columns on that ledger.
     '20261225_0147',  # Exchange assigns a local message number to each new letter.
     '20261225_0148',  # Every Delivery read names the room column.
+    '20261226_0149',  # Head admission requires mail_known, and every mail read names the stranger column.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

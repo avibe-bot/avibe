@@ -32,7 +32,7 @@ ROTATED = replace(BOB, seal_key="x3", sign_key="a3", key_id="k3")
 ORIGIN = "https://example.test"
 BINDING = Binding(ORIGIN, HOME.instance_id)
 PRIVATE = [models.mail_changes, models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
-           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions]
+           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions, models.mail_known]
 REQUEST = "1d5894ab-1524-454c-a47f-43ec7c3bf431"
 HEADER = dict(v=2, type="letter", **{"from": "bob", "to": "alice"}, from_avibe="there",
               request=REQUEST, receipt="A" * 43, letter=None, head=None, subject="hi", date="2050-01-01T00:00:00Z", hops=0,
@@ -574,6 +574,8 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
         subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at", "stranger"}, models.mail_decisions: {"head_time", "receipt"},
                       models.mail_pins: {"key_since"}}
         for table in PRIVATE:
+            if table is models.mail_known:
+                continue  # Of a later migration.
             original = set(table.c.keys()) - subsequent.get(table, set())
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == original
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):

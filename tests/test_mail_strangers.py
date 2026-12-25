@@ -476,3 +476,26 @@ def test_what_strangers_fill_has_an_end(homes, monkeypatch):  # noqa: F811
         mail_quiet.trim(conn)
     # 100 MB of junk hold two of them, 500 MB of strangers' letters all three. The oldest goes.
     assert sorted(r.body for r in _rows(homes, "Two")) == ["letter 1", "letter 2", "letter 3", "letter 4", "letter 5"]
+
+
+def test_the_migration_only_adds_and_nobody_queries_the_new_table(tmp_path):
+    import sqlite3
+    from pathlib import Path
+
+    from storage import migrations
+    from storage.migration_policy import classify_migration_source, startup_migration_problem
+    from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
+
+    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261226_0149_mail_strangers.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    path = tmp_path / "letters.sqlite"
+    migrations.run_migrations(path, revision="20261225_0148")
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO mail_outbox (letter_id,row_id,queued_at,waiting_since,state) VALUES ('id','row','t','t','waiting')")
+    migrations.run_migrations(path, revision="20261226_0149")
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT stranger, state FROM mail_outbox").fetchall() == [(None, "waiting")]
+        for table in (models.mail_letters, models.mail_outbox, models.mail_known):
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+    with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
+        run_read_only_query("SELECT * FROM mail_known", db_path=path, page_request=None)

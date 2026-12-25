@@ -11019,7 +11019,7 @@
         "unblock": "Unblock",
         "unblocking": "Unblocking…",
         "notFound": "This entry is no longer blocked.",
-        "quietRow": "Its letters in Quiet mail",
+        "quietRow": "Its letters in Junk",
         "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
       },
       "add": {
@@ -11092,14 +11092,14 @@
         "more_other": "{{count}} earlier letters."
       },
       "quiet": {
-        "rowLabel": "Quiet mail",
-        "title": "Quiet mail",
-        "subtitle": "These letters did not notify anyone. Kept for 30 days, then deleted automatically.",
+        "rowLabel": "Junk",
+        "title": "Junk",
+        "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
         "empty": "No quiet letters.",
         "filteredEmpty": "No kept letters from this sender.",
         "showAll": "Show all",
         "loadMore": "Load more",
-        "loadFailed": "Could not read quiet mail right now; try again in a moment.",
+        "loadFailed": "Could not read Junk right now; try again in a moment.",
         "retry": "Try again",
         "reasonBlocked": "Blocked by you",
         "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
@@ -11108,7 +11108,7 @@
         "senderLine_other": "To {{partners}} · {{count}} letters",
         "partnerJoin": "{{first}}, {{second}}",
         "letter": {
-          "backToQuiet": "Quiet mail",
+          "backToQuiet": "Junk",
           "writtenTo": "To {{partner}}",
           "authorFrameLabel": "Written by {{address}}",
           "factsBlockedVerified": "A friend you blocked · Address verified.",
@@ -11129,8 +11129,30 @@
           "autoDeleteDays_other": "Do nothing: deleted automatically in {{count}} days.",
           "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
-          "goneFromQuiet": "This letter is no longer in Quiet mail."
-        }
+          "goneFromQuiet": "This letter is no longer in Junk.",
+          "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
+          "factsBlockedStranger": "Blocked by you · Address verified."
+        },
+        "nobody": "{{address}}",
+        "reasonNoName": "There is no {{name}} here, perhaps a typo"
+      },
+      "strangers": {
+        "title": "Letters from strangers",
+        "subtitle": "They wake no partner; it reads them when it has time.",
+        "empty": "No letters here.",
+        "loadFailed": "Could not read these letters right now; try again in a moment.",
+        "reason": {
+          "avibe": "From another Avibe, not a friend yet",
+          "new_key": "A partner wrote to it before, but its key has changed"
+        },
+        "facts": {
+          "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",
+          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+        },
+        "add": "Add as friend",
+        "block": "Block",
+        "addHint": "Add as friend: once the other side agrees too, its letters wake {{partner}}.",
+        "blockHint": "Block: its letters go straight to Junk. The other side is not told."
       }
     }
   }

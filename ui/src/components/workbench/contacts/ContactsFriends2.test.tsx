@@ -279,7 +279,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
 
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     await waitFor(() => expect(screen.getByText('你的伙伴给它写信，它的回信也不提醒。')).toBeTruthy());
-    expect(screen.getByText('它的信，在不提醒的信里')).toBeTruthy();
+    expect(screen.getByText('它的信，在垃圾箱里')).toBeTruthy();
 
     // 200 broken body on unblock -> NO ANSWER copy + re-read (#1).
     apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
@@ -404,18 +404,18 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect((screen.getByRole('button', { name: '交给奶酪包' }) as HTMLButtonElement).disabled).toBe(false);
 
     // #1 + #4: 200 with broken body on hand_over when letter was actually removed on server ->
-    // re-read sees 409 changed -> button dead, 「这封信已经不在不提醒的信里了。」, and NO auto-delete line!
+    // re-read sees 409 changed -> button dead, 「这封信已经不在垃圾箱里了。」, and NO auto-delete line!
     friendsServer.setState({
       quietLetters: friendsServer.getState().quietLetters!.filter((l) => l.id !== 'ql_1'),
     });
     apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
     fireEvent.click(screen.getByRole('button', { name: '交给奶酪包' }));
-    expect(await screen.findByText('这封信已经不在不提醒的信里了。')).toBeTruthy();
+    expect(await screen.findByText('这封信已经不在垃圾箱里了。')).toBeTruthy();
     expect((screen.getByRole('button', { name: '交给奶酪包' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/什么都不做/)).toBeNull();
 
     // Back arrow from oldest letter leads directly to the list!
-    fireEvent.click(screen.getByRole('button', { name: '不提醒的信' }));
+    fireEvent.click(screen.getByRole('button', { name: '垃圾箱' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
 
     // Reopen newest (ql_3, older = ql_2), remove ql_2 on another device before tapping 「同一个地址还有 1 封。」 -> returns straight to list with NO error page!
@@ -484,7 +484,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     wireServers(friendsServer, mailboxServer);
 
     renderContacts({ letters: true, isDesktop: false });
-    const quietDoor = await screen.findByRole('button', { name: /不提醒的信/ });
+    const quietDoor = await screen.findByRole('button', { name: /垃圾箱/ });
     fireEvent.click(quietDoor);
     await waitFor(() => expect(document.querySelector('[data-quiet-sender-id="fr_blk_1"]')).toBeTruthy());
 
@@ -765,7 +765,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     wireServers(guardServer, mailboxServer);
     guardServer.queueRefusal('quiet', { error: 'later' });
     renderContacts({ initialEntry: '/contacts?view=quiet', letters: true, isDesktop: false });
-    expect(await screen.findByText('暂时读不到不提醒的信，稍后再试。')).toBeTruthy();
+    expect(await screen.findByText('暂时读不到垃圾箱，稍后再试。')).toBeTruthy();
     expect(screen.queryByText('这里没有信。')).toBeNull();
 
     // Retry succeeds -> list loads.
@@ -776,7 +776,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     const heldLetter = guardServer.pauseNext('letter');
     fireEvent.click(document.querySelector('[data-quiet-open-sender="fr_cedar"]')!);
     await heldLetter.entered;
-    fireEvent.click(screen.getByRole('button', { name: '不提醒的信' }));
+    fireEvent.click(screen.getByRole('button', { name: '垃圾箱' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
     await act(async () => {
       heldLetter.release();
@@ -829,7 +829,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.queryByRole('button', { name: '开通邮箱' })).toBeNull();
     expect(screen.queryByRole('button', { name: '关掉邮箱' })).toBeNull();
     expect(screen.queryByRole('button', { name: '添加' })).toBeNull();
-    expect(screen.queryByText('不提醒的信')).toBeNull();
+    expect(screen.queryByText('垃圾箱')).toBeNull();
     expect(apiFetchMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /复制 release@studio/ }));

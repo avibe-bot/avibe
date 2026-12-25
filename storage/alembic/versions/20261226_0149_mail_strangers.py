@@ -11,10 +11,10 @@ MIGRATION_COMPATIBILITY = "additive"
 
 
 def upgrade() -> None:
-    inspector = sa.inspect(op.get_bind())
-    for table, column in (("mail_letters", sa.Column("stranger", sa.String())), ("mail_outbox", sa.Column("stranger", sa.Boolean()))):
-        if column.name not in {existing["name"] for existing in inspector.get_columns(table)}:
-            op.add_column(table, column)
+    if "stranger" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_letters")}:
+        op.add_column("mail_letters", sa.Column("stranger", sa.String()))
+    if "stranger" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_outbox")}:
+        op.add_column("mail_outbox", sa.Column("stranger", sa.Boolean()))
     op.create_table(
         "mail_known",
         sa.Column("backend_origin", sa.String(), primary_key=True),
