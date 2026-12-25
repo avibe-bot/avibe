@@ -657,6 +657,7 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
     first, second = (_source(sid, ("already-there",), vendor="openai") for sid in ("src_key000001", "src_key000002"))
     config = _config([first, second])
+    config.enabled = True
     config.agents["vibey"] = agent = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
     agent.sources.order = [first.id, second.id]
     agent.models = [ModelHubBackendModelConfig(id=name, origin="provider", context_window=length) for name, length in (
@@ -692,9 +693,25 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
     # Nothing of it is in the config, which an earlier release reads too; a restart finds it again.
     assert "1000000" not in json.dumps(store.load().to_payload())
     assert budget("zephyr-1", _service(tmp_path, store.load(), FakeAdapter())[0]) == 1_000_000
-    # A new listing replaces the old one, and another key has yet to list anything.
+    # A new listing replaces the old one, also where nothing else changed; one that is refused does not.
     lists(first, zephyr_1=200_000)
     assert budget("zephyr-1") == 200_000
+
+    async def twice_the_same(*_args, **_kwargs):
+        return [DiscoveredModel(id="zephyr-1", context_window=9_000), DiscoveredModel(id=" zephyr-1 ", context_window=8_000)]
+
+    async def again(*_args, **_kwargs):
+        return [DiscoveredModel(id=model.id, context_window=300_000) for model in store.load().sources[0].models]
+
+    for listing in (again, twice_the_same):
+        monkeypatch.setattr(adapter, "discover_models", listing)
+        asyncio.run(service._refresh_source_in_background(first.id))
+        assert budget("zephyr-1") == 300_000
+    # Where the new lengths cannot be kept, the old ones go; another key has yet to list anything.
+    with patch("core.handlers.model_hub.member_declarations.write_state_document", side_effect=OSError):
+        lists(first, zephyr_1=100_000)
+    assert budget("zephyr-1") is None
+    lists(first, zephyr_1=100_000)
     store.load().sources[0].credential_ref = "cred_another"
     assert budget("zephyr-1") is None
 
@@ -709,4 +726,8 @@ def test_a_newly_connected_source_states_its_lengths_at_once(tmp_path, monkeypat
     asyncio.run(service.create_source({
         "kind": "api_key", "vendor": "custom", "base_url": "https://relay.example/v1", "key": "sk-test-lengths",
         "protocol": "openai_chat"}))
-    assert listed_context(store.load().sources[0], "zephyr-1") == 32_000
+    [source] = store.load().sources
+    assert listed_context(source, "zephyr-1") == 32_000
+    assert [path.stem for path in (tmp_path / "avibe").rglob("listed-context/*")] == [source.id]
+    asyncio.run(service.delete_source(source.id, force=True))
+    assert not list((tmp_path / "avibe").rglob("listed-context/*"))

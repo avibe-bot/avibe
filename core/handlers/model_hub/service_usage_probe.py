@@ -53,7 +53,7 @@ from .identifiers import (
     normalized_model_id,
 )
 from .relay_families import relay_families
-from .member_declarations import record_listing
+from .member_declarations import record_context, record_listing
 from .migration import (
     MigrationConflictError,
     MigrationCredentialsInvalidError,
@@ -665,6 +665,7 @@ class _ModelHubUsageAndProbeMixin:
                 source = self._source(updated, source_id)
                 await run_owned_in_thread(record_listing, source, discovered)
                 overrides = self._merge_discovered_models(source, discovered)
+                await run_owned_in_thread(record_context, source, discovered)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }

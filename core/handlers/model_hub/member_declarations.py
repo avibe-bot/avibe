@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
@@ -115,19 +116,23 @@ def listed_context(source: ModelHubSourceConfig, model_id: str) -> int | None:
     try:
         stat = path.stat()
         identity, lengths = _load_context(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None
     return lengths.get(model_id) if identity == identity_digest(source) else None
 
 
-def _record_context(source: ModelHubSourceConfig, listing) -> None:
+def record_context(source: ModelHubSourceConfig, listing) -> None:
+    """Replace what is kept for ``source`` with the lengths ``listing``, already admitted, states; none leaves none."""
     lengths = {canonical_model_id(row.id): row.context_window for row in listing if row.context_window}
     path = _context_path(source)
     try:
-        if lengths or path.exists():
+        if lengths:
             write_state_document(path, {"source": identity_digest(source), "models": lengths})
+            return
     except OSError:
         logging.getLogger(__name__).warning("Could not retain listed context lengths for %s", source.id)
+    with suppress(OSError):  # An older listing's lengths are no answer.
+        path.unlink(missing_ok=True)
 
 
 def evidence(source):
@@ -135,7 +140,6 @@ def evidence(source):
 
 
 def record_listing(source: ModelHubSourceConfig, listing):
-    _record_context(source, listing)
     path = _path(source)
     if path is None:
         return

@@ -1383,10 +1383,6 @@ class ModelHubRuntimeRouter:
         max_output_tokens = model.max_output_tokens if model is not None else None
         if backend == "vibey" and hub and is_openrouter_source(source) and max_output_tokens is not None:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
-        context_window = model.context_window if model is not None else None
-        if backend == "vibey" and context_window is None:
-            # Vibey budgets the Turn itself. A native CLI knows its models, or keeps its own default.
-            context_window = listed_context(source, resolution.target_model)
         # Capability read only: the resolver already chose this exact Source and transport member.
         metadata = route_metadata(resolution) if hub else {}
         levels = metadata.get("family_efforts")
@@ -1399,7 +1395,7 @@ class ModelHubRuntimeRouter:
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,
             runtime_model=resolution.target_model, source_id=source.id,
-            context_window=context_window,
+            context_window=model.context_window if model is not None else None,
             max_output_tokens=max_output_tokens,
             supports_tools=model.supports_tools if model is not None else None,
             supports_reasoning=True if levels else model.supports_reasoning if model is not None else None,
@@ -1423,6 +1419,17 @@ class ModelHubRuntimeRouter:
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
 
+    @staticmethod
+    async def _with_listed_context(launch: ModelHubLaunch, source: ModelHubSourceConfig) -> ModelHubLaunch:
+        """Vibey budgets the Turn itself: a row without a length takes the one its Source lists for the model.
+
+        A native CLI knows its models or keeps its own default. The Source is the one the Turn starts on; like a
+        row's own number, the length does not change when the gateway falls back within a request.
+        """
+        if launch.backend != "vibey" or launch.context_window is not None:
+            return launch
+        return replace(launch, context_window=await asyncio.to_thread(listed_context, source, launch.target_model))
+
     async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
 
@@ -1437,6 +1444,7 @@ class ModelHubRuntimeRouter:
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, resolution.source)
         frozen = await asyncio.to_thread(
             self.service.freeze_turn_hosted_tools, config,
             primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
@@ -1497,6 +1505,7 @@ class ModelHubRuntimeRouter:
         target_model = resolution.target_model
         source = resolution.source
         description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, source)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():
