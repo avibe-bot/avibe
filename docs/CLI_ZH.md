@@ -166,7 +166,7 @@ Avibe 服务，由服务检查调用方并执行。读取命令（`list`、`show
 - 这些命令需要正在运行且支持它们的 Avibe 服务，不会离线写入，也不会自动启动服务。
   `execution: not_executed` 表示没有任何变更：没有服务应答时是 `service_unavailable`，
   正在运行的服务版本过旧、不认识该命令时是 `unsupported_operation`。请明确启动或更新
-  服务后再试。`vibe send`、`vibe inbox` 和 `vibe outbox` 输出纯文本。
+  服务后再试。`vibe send`、`vibe topic`、`vibe inbox` 和 `vibe outbox` 输出纯文本。
 - `execution_unknown` 表示变更可能已经生效，只是响应丢失。先检查结果（`vibe runs list`、
   `vibe task show`、`vibe watch show`、`vibe session get`），不要盲目重试。
 - `--message-file` 由 CLI 自身读取，包括 stdin（`-`）和 shell 进程替换文件描述符，而且在服务
@@ -812,6 +812,10 @@ vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
 vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send --withdraw product/50415
+vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
+The second draft is ready.
+MSG_END
 ```
 
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
@@ -827,13 +831,53 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
   `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
   下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
-  5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe outbox withdraw NUMBER`。
+  5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe send --withdraw ADDRESS/NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
 - 接收方看到的抬头为 `[Harness: message from product/50414]`、
   `[Harness: message from sesr3l8q5w2n7/50414]`、
   `[Harness: message from product/50414, answers your 50412]` 或
   `[Harness: message 50414 from the CLI]`；同一 Turn 合并多条消息时，各抬头以 `; ` 分隔。
+
+- 伙伴也用这条命令对用户说话：在主对话（`product`）或自己的某个[话题](#vibe-topic)里。
+  这时 `ADDRESS/NUMBER` 表示引用那条消息。
+- `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
+  任何人。用户在它下面写了新消息之后就不能再改；带文件、图片或卡片的消息不能改。发给伙伴或 Session
+  的消息不能改。
+- `--withdraw ADDRESS/NUMBER` 撤回一条消息：在话题里是伙伴自己的最新一条，条件同上；在别处是对方
+  尚未收到的一条，并清除其正文。重复撤回会提示已经撤回，无法撤回时会区分对方已收到、正在投递中或投递结果
+  不明确三种情况。信件只能在离开本机 Avibe 前撤回。
+
+### `vibe topic`
+
+伙伴与用户的话题：有标题、有各自消息的房间。需要正在运行的服务，并且已打开话题。伙伴可以新建和修改自己的
+话题，也可以阅读主人其他伙伴的话题。这些都只属于实例主人：为其他人运行的 Turn 会被拒绝。
+
+```bash
+vibe topic
+vibe topic --archived
+vibe topic --bot research
+vibe topic read topk7m2x9qf4c
+vibe topic read topk7m2x9qf4c/50433
+vibe topic new --title 'Voice cards' <<'MSG_END'
+The first two drafts are ready.
+MSG_END
+vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic move topk7m2x9qf4c --project avibe
+vibe topic move topk7m2x9qf4c --no-project
+vibe topic archive topk7m2x9qf4c
+vibe topic restore topk7m2x9qf4c
+```
+
+- `vibe topic` 列出主话题和最近的 30 个其他话题（`--all` 显示更多）：地址、标题、项目、谁在什么时候
+  说了最后一句，以及伙伴有几条消息用户还没看到。用户起的标题会标出来。
+- `read` 按时间顺序打印最后 20 条消息（或到 `NUMBER` 为止的消息）及其编号，最多 16 KB；最后一行给出
+  阅读更早消息的命令。它不会把任何消息标为已读。写伙伴的 handle 就是阅读它的主话题。
+- `new` 用第一句话打开一个话题。这句话算未读，并像普通消息一样通知用户；伙伴的主对话里会有一行通往这个
+  话题。如果这句话被拒绝，话题也不会打开。不带 `--project` 时话题不在任何项目里，只有主人能看到；放进
+  其他人能阅读的项目，他们也能读到这个话题，回答里会说明。
+- `archive` 把话题移出列表并保留消息；`restore` 把它放回来。
+- 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
 
 ### `vibe inbox`
 
@@ -868,14 +912,12 @@ vibe inbox read product/50414
 
 ### `vibe outbox`
 
-查看当前 Agent Session 发出的消息，或撤回对方尚未收到的消息。需在 Session 内运行，且需要正在运行的服务。
+查看当前 Agent Session 发出的消息。需在 Session 内运行，且需要正在运行的服务。
 
 ```bash
 vibe outbox
 vibe outbox --all
 vibe outbox product --q 'report'
-vibe outbox withdraw 50415
-vibe outbox withdraw product/50415
 ```
 
 - 默认 `vibe outbox [ADDRESS]` 显示等待中的消息，以及最近 7 天内投递失败（`not delivered`）
@@ -883,10 +925,8 @@ vibe outbox withdraw product/50415
   `waiting`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
   `--q WORDS` 在最近 30 天发出的消息中查找包含任意词的消息，不加 `--all` 同样生效。所有列表最多
   显示最新 50 行，超出时在末行提示未显示的条数。
-- `vibe outbox withdraw NUMBER`（接受 `NUMBER` 或 `ADDRESS/NUMBER`）撤回对方尚未收到的消息
-  并清除其正文；重复撤回会提示 `Withdrawn already: ...`，无法撤回时会区分对方已收到、正在投递中
-  或投递结果不明确三种情况。对于有信件的伙伴，发出的信件也在同一列表中（`not delivered` 与
-  `not certain` 下方会缩进显示原因），且只能在离开本机 Avibe 前撤回。
+- 撤回消息请用 [`vibe send --withdraw`](#vibe-send)。对于有信件的伙伴，发出的信件也在同一列表中
+  （`not delivered` 与 `not certain` 下方会缩进显示原因）。
 
 ### `vibe agent run`
 

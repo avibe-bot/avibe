@@ -209,8 +209,8 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
   write offline or start the service. `execution: not_executed` means nothing
   was applied: `service_unavailable` when no service answered, and
   `unsupported_operation` from a running service too old for the command. Start
-  or update the service explicitly, then try again. `vibe send`, `vibe inbox`,
-  and `vibe outbox` print plain text instead.
+  or update the service explicitly, then try again. `vibe send`, `vibe topic`,
+  `vibe inbox`, and `vibe outbox` print plain text instead.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
@@ -1212,6 +1212,10 @@ vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
 vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send --withdraw product/50415
+vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
+The second draft is ready.
+MSG_END
 ```
 
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
@@ -1234,7 +1238,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `product's when: ...`. If older messages from your Session are still waiting
   at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
-  `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
+  `vibe send --withdraw ADDRESS/NUMBER`. Refusals (`Not sent: ...`) and uncertain
   outcomes (`Not certain: ...`, exit 1; inside a Session, points to
   `vibe outbox --all` before sending again) print one line on stderr.
 - The receiver sees `[Harness: message from product/50414]`,
@@ -1242,6 +1246,58 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `[Harness: message from product/50414, answers your 50412]`, or
   `[Harness: message 50414 from the CLI]`; several messages merged into one Turn
   list their labels separated by `; `.
+
+- A Bot also speaks to its user with this command, in its main chat (`product`)
+  or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
+  message.
+- `--edit ADDRESS/NUMBER` replaces the Bot's latest message to the user in place
+  with the text from standard input. The number stays and nobody is notified. It
+  works until the user writes below that message; messages with a file, a picture
+  or a card cannot be changed. A message to a Bot or a Session cannot be changed.
+- `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
+  one, on the same conditions; elsewhere one the receiver has not received yet,
+  whose stored text is erased. Repeated withdrawal reports it as withdrawn
+  already; refusals distinguish whether the receiver already has it, it is being
+  handed over now, or its delivery is not certain. A letter can be withdrawn only
+  until it leaves this Avibe.
+
+### `vibe topic`
+
+A Bot's topics with the user: rooms with a title and their own messages. Needs
+the running service, and topics turned on. A Bot opens and changes its own topics
+and reads those of the owner's other Bots. All of it is the instance owner's: a
+Turn that runs for somebody else is refused.
+
+```bash
+vibe topic
+vibe topic --archived
+vibe topic --bot research
+vibe topic read topk7m2x9qf4c
+vibe topic read topk7m2x9qf4c/50433
+vibe topic new --title 'Voice cards' <<'MSG_END'
+The first two drafts are ready.
+MSG_END
+vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic move topk7m2x9qf4c --project avibe
+vibe topic move topk7m2x9qf4c --no-project
+vibe topic archive topk7m2x9qf4c
+vibe topic restore topk7m2x9qf4c
+```
+
+- `vibe topic` lists the main topic and the latest 30 others (`--all` for more):
+  address, title, Project, who spoke last and when, and how many of the Bot's
+  messages the user has not seen yet. A title the user gave is marked.
+- `read` prints the last 20 messages, or those up to `NUMBER`, oldest first and
+  with their numbers, up to 16 KB; its last line names the command for the ones
+  before. It marks nothing as seen. A handle reads that Bot's main topic.
+- `new` opens a topic with its first words. They count as unread and notify like
+  any message, and one line in the Bot's main chat leads to the topic. Nothing is
+  opened when the words are refused. Without `--project` the topic stands outside
+  of every Project and is the owner's alone; in a Project that other people can
+  read, they read the topic too, and the answer says so.
+- `archive` takes a topic out of the list and keeps its messages; `restore`
+  brings it back.
+- `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
 
 ### `vibe inbox`
 
@@ -1287,16 +1343,13 @@ vibe inbox read product/50414
 
 ### `vibe outbox`
 
-Inspect messages sent by the current Agent Session or take back a message the
-receiver has not received yet. Run from inside a Session; needs the running
-service.
+Inspect messages sent by the current Agent Session. Run from inside a Session;
+needs the running service.
 
 ```bash
 vibe outbox
 vibe outbox --all
 vibe outbox product --q 'report'
-vibe outbox withdraw 50415
-vibe outbox withdraw product/50415
 ```
 
 - Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
@@ -1306,15 +1359,11 @@ vibe outbox withdraw product/50415
   any of the words among what you sent in the last 30 days even without `--all`.
   Lists show up to the newest 50 rows and report omitted older rows on the last
   line.
-- `vibe outbox withdraw NUMBER` (accepting `NUMBER` or `ADDRESS/NUMBER`) takes
-  back a message the receiver has not received yet and erases its stored text.
-  Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
-  whether the receiver already has it, it is being handed over now, or its
-  delivery is not certain. For a Bot with letters, outgoing letters share the
-  same list (with an indented reason line under `not delivered` and
-  `not certain`), and can be withdrawn only until they leave this Avibe. A letter
-  to an Avibe that is no friend ends as `left` (at avibe.bot): whether it was
-  taken is never told, and only an answer shows it (`answered`).
+- To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
+  letters, outgoing letters share the same list, with an indented reason line
+  under `not delivered` and `not certain`. A letter to an Avibe that is no friend
+  ends as `left` (at avibe.bot): whether it was taken is never told, and only an
+  answer shows it (`answered`).
 
 ### `vibe agent run`
 

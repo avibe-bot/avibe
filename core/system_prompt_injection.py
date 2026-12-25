@@ -359,10 +359,19 @@ def _format_project_catalog(projects: Iterable[Any]) -> str:
 _SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", re.DOTALL)
 
 
-def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str) -> RenderedPromptBlock:
+_MENTIONS = "`@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session;"
+_TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;"
+
+
+def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
+    """A Bot with topics can name one so that it is a link. Nobody else reads another byte."""
+    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
+
+
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str, topics: bool) -> RenderedPromptBlock:
     from core.speaking_texts import speaking_section
 
-    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle), block.text, count=1)
+    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics), block.text, count=1)
     if count != 1:
         raise ValueError("base-capabilities-body missing expected '## Silent replies' section")
     return RenderedPromptBlock(block.module_id, updated)
@@ -384,11 +393,13 @@ def build_system_prompt_blocks(
     projects: Optional[Iterable[Any]] = None,
     model: str = "",
     speaks_by_send: bool = False,
+    topics: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
 
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
+    ``topics``: this Avibe has topics. A Bot that speaks by send where they are off reads nothing of them.
     """
 
     if isinstance(bot, dict):
@@ -426,7 +437,7 @@ def build_system_prompt_blocks(
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     capabilities_block = render_prompt_block("base-capabilities-body")
     if speaks_by_send and bot is not None:
-        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle)
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle, topics)
     blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
@@ -439,14 +450,13 @@ def build_system_prompt_blocks(
         agent_rows = _format_enabled_agents_rows(roster)
         bots_rows = _format_bots_rows(roster)
         if agent_rows or bots_rows:
-            blocks.append(
-                render_prompt_block(
-                    "harness-agents-prompt",
-                    bots_rows=bots_rows,
-                    enabled_agents_rows=agent_rows,
-                    own_work="" if bot is not None else _OWN_WORK,
-                )
+            block = render_prompt_block(
+                "harness-agents-prompt",
+                bots_rows=bots_rows,
+                enabled_agents_rows=agent_rows,
+                own_work="" if bot is not None else _OWN_WORK,
             )
+            blocks.append(_with_topic_mentions(block) if topics else block)
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

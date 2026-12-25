@@ -6077,6 +6077,61 @@ def test_adapter_uses_origin_protocol_for_engine_translation(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    "text, tool_result, unchanged",
+    [
+        pytest.param("请继续读这段文字。" * 128, False, False, id="chinese"),
+        pytest.param("🦊" * 256, False, False, id="emoji"),
+        pytest.param("结果：这是中英文混合的工具输出 OK 🦊\n" * 96, True, False, id="mixed-tool-result"),
+        pytest.param('Reply "OK".\n', False, True, id="ascii"),
+        pytest.param("保留原文\ud800🦊", True, True, id="lone-surrogate"),
+    ],
+)
+async def test_engine_client_sends_utf8_without_changing_the_request(stream, text, tool_result, unchanged):
+    """Check engine-bound bytes: a JSON round trip alone hides doubled Chinese uploads."""
+    from aiohttp import web
+
+    received = []
+
+    async def respond(request: web.Request) -> web.Response:
+        received.append(await request.read())
+        if stream:
+            return web.Response(
+                body=b'event: message_stop\ndata: {"type":"message_stop"}\n\n', content_type="text/event-stream",
+            )
+        return web.json_response({"type": "message", "content": []})
+
+    content = [{"type": "tool_result", "tool_use_id": "tool_1", "content": text}] if tool_result else text
+    request = {"messages": [{"role": "user", "content": content}]}
+    source = _detail_source()
+    expected = {**request, "model": f"{source.prefix}/model-a", "stream": stream}
+    previous = json.dumps(expected).encode("utf-8")
+    app = web.Application()
+    app.router.add_post("/v1/messages", respond)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        root = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        client = EngineClient(EngineConnection(root, "fixture-management", "fixture-gateway"))
+        handle = await client.invoke(source, "model-a", request, stream=stream)
+        if handle.stream is not None:
+            async for _ in handle.stream:
+                pass
+        await handle.outcome()
+    finally:
+        await runner.cleanup()
+
+    (wire,) = received
+    assert json.loads(wire.decode("utf-8")) == expected
+    if unchanged:
+        assert wire == previous
+    else:
+        assert len(wire) < 0.55 * len(previous)
+        assert wire == json.dumps(expected, ensure_ascii=False).encode("utf-8")
+
+
 def test_engine_client_sends_the_caller_user_agent_instead_of_its_own() -> None:
     """Upstream gateways key Claude Code system-prompt handling on User-Agent."""
 

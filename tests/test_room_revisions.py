@@ -533,7 +533,7 @@ async def test_unsupported_source_never_graduates_by_command(live, bot):
 
 async def test_the_example_body_of_a_remembered_offer_is_not_a_replacement(live):
     """Copying the offered heredoc without editing it must leave the reply intact."""
-    from core.room_texts import OFFERED_BODY as placeholder
+    from core.handlers.room_revisions import OFFERED_BODY as placeholder
 
     engine, mid = live
     _start(engine)

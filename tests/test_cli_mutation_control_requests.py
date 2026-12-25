@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from core import control_ipc
+from core.handlers.topic_directory import OPERATIONS as TOPIC_OPERATIONS
 from core.control_requests import (
     ADMISSION_SECONDS,
     EXECUTION_SECONDS,
@@ -40,14 +41,6 @@ from core.handlers.cli_requests import _command_arguments, handle_control_reques
 from vibe import cli, internal_client
 
 _ARGV = {
-    "topic.new": ["topic", "new", "--bot", "main", "--text", "hi", "--json"],
-    "topic.list": ["topic", "list", "--json"],
-    "topic.show": ["topic", "show", "top_1", "--before", "3", "--json"],
-    "topic.send": ["topic", "send", "top_1", "--text", "hi", "--json"],
-    "topic.rename": ["topic", "rename", "top_1", "--title", "Title", "--json"],
-    "topic.archive": ["topic", "archive", "top_1", "--json"],
-    "topic.unarchive": ["topic", "unarchive", "top_1", "--json"],
-    "topic.read": ["topic", "read", "top_1", "--seq", "2", "--json"],
     "mail.log": ["mail", "log", "--json"],
     "mail.purge": ["mail", "purge", "--older-than", "5", "--yes", "--json"],
     "task.add": ["task", "add", "--cron", "0 * * * *", "--message", "hi"],
@@ -97,11 +90,11 @@ def _request(operation: str, argv: list[str], *, env=None, cwd: str | None = Non
 
 def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
-    # test_cli_control_requests, test_cli_send and test_room_cli; test_room_revisions exercises
-    # the latter two through the real controller, including their closed schema.
+    # test_cli_control_requests and test_cli_send; test_room_revisions and test_topic_commands go
+    # through the real controller, including its closed schema.
     assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
                          "inbox.read", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
-                         "mail.propose", "bot.speaking"} == set(OPERATIONS)
+                         "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
 
 def _spoken_setting(args, response, capsys):

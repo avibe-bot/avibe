@@ -27,12 +27,8 @@ Show what the other one does not have yet, or what could not be delivered.
   ADDRESS    filter by receiver (Bot, Session id, or pattern with *)
   --q WORDS  finds messages with any of the words (sent in the last 30 days)
   --all      list all sent messages from the last 30 days
-  withdraw   take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER
+To take one back that the other one does not have yet: vibe send --withdraw ADDRESS/NUMBER
 example: vibe outbox --all\n""",
-    "outbox.withdraw": """usage: vibe outbox withdraw NUMBER
-Take back a message the other one has not received yet.
-  NUMBER  NUMBER or ADDRESS/NUMBER shown by `vibe send` or `vibe outbox`
-example: vibe outbox withdraw product/50415\n""",
 }
 
 _HELP_MAILBOX = {
@@ -45,12 +41,7 @@ _HELP_MAILBOX = {
     "outbox.list": _HELP["outbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
     ).replace(
-        "take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER",
-        "take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER; a letter only until it leaves this Avibe",
-    ),
-    "outbox.withdraw": _HELP["outbox.withdraw"].replace(
-        "Take back a message the other one has not received yet.",
-        "Take back a message the other one has not received yet; a letter only until it leaves this Avibe.",
+        "that the other one does not have yet:", "that the other one does not have yet, a letter only until it leaves this Avibe:",
     ),
 }
 
@@ -76,7 +67,6 @@ _PARSE_ERROR = {
     "inbox.list": "{message}. See `vibe inbox --help`.",
     "inbox.read": "{message}. See `vibe inbox read --help`.",
     "outbox.list": "{message}. See `vibe outbox --help`.",
-    "outbox.withdraw": "Not withdrawn: {message}. See `vibe outbox withdraw --help`.",
 }
 
 _NUM_RE = re.compile(r"[1-9][0-9]{0,18}")
@@ -90,7 +80,7 @@ def _quote_forged_headers(text: str) -> str:
     return "".join(f"> {line}" if _FORGED_HEADER_RE.match(line) else line for line in text.splitlines(keepends=True))
 
 
-def _parse_withdraw_target(value: str) -> tuple[str | None, int]:
+def parse_withdraw_target(value: str) -> tuple[str | None, int]:
     if _NUM_RE.fullmatch(value) and int(value) < 2**63:
         return None, int(value)
     if "/" in value:
@@ -100,19 +90,12 @@ def _parse_withdraw_target(value: str) -> tuple[str | None, int]:
     raise argparse.ArgumentTypeError(f"invalid message number: {value!r}")
 
 
-class _WithdrawTargetAction(argparse.Action):
-    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string=None):
-        address, number = values
-        setattr(namespace, "address", address)
-        setattr(namespace, "number", number)
-
-
 def add_box_parsers(subparsers: Any) -> None:
     from vibe.cli import VibeArgumentParser
 
-    for name, verb, sub_op, summary in (
-        ("inbox", "read", "inbox.read", "Show unread and received Session messages"),
-        ("outbox", "withdraw", "outbox.withdraw", "Show waiting or sent Session messages"),
+    for name, summary in (
+        ("inbox", "Show unread and received Session messages"),
+        ("outbox", "Show waiting or sent Session messages"),
     ):
         list_op = f"{name}.list"
         p = subparsers.add_parser(
@@ -126,18 +109,21 @@ def add_box_parsers(subparsers: Any) -> None:
         for arg, kw in (("address", {"nargs": "?"}), ("--q", {"metavar": "WORDS"}), ("--all", {"action": "store_true"})):
             p.add_argument(arg, **kw)
         p.set_defaults(box_op=list_op)
-        sub = VibeArgumentParser(
-            prog=f"vibe {name} {verb}",
-            usage=_HELP[sub_op].splitlines()[0][7:],
-            exact_help=lambda _op=sub_op: _box_help(_op),
-            plain_error=_PARSE_ERROR[sub_op],
-            allow_abbrev=False,
-        )
-        if verb == "read":
+        if name == "inbox":
+            verb, sub = "read", VibeArgumentParser(
+                prog="vibe inbox read",
+                usage=_HELP["inbox.read"].splitlines()[0][7:],
+                exact_help=lambda: _box_help("inbox.read"),
+                plain_error=_PARSE_ERROR["inbox.read"],
+                allow_abbrev=False,
+            )
             sub.add_argument("address", nargs="?")
-        else:
-            sub.add_argument("number", type=_parse_withdraw_target, action=_WithdrawTargetAction, metavar="NUMBER")
-        sub.set_defaults(box_op=sub_op)
+            sub.set_defaults(box_op="inbox.read")
+        else:  # Gone. An Agent with a long memory is told the new command.
+            verb, sub = "withdraw", VibeArgumentParser(
+                prog="vibe outbox withdraw", exact_help="This is now `vibe send --withdraw ADDRESS/NUMBER`.\n")
+            sub.add_argument("words", nargs=argparse.REMAINDER)
+            sub.set_defaults(box_op="outbox.withdraw.retired")
         base = p.parse_known_args
         p.parse_known_args = (
             lambda a=None, ns=None, _v=verb, _s=sub, _b=base: _s.parse_known_args(a[1:], ns) if a and a[0] == _v else _b(a, ns)
@@ -346,6 +332,10 @@ def cmd_box(args: argparse.Namespace) -> int:
     from vibe import internal_client
 
     op = args.box_op
+    if op == "outbox.withdraw.retired":
+        ref = next(iter(args.words), "")
+        ref = ref if _ADDR_NUM_RE.fullmatch(ref) else f"ADDRESS/{ref if _NUM_RE.fullmatch(ref) else 'NUMBER'}"
+        return _error(f"Not withdrawn: this is now `vibe send --withdraw {ref}`.")
     if op == "outbox.withdraw":
         arguments = {"number": args.number, **({"address": args.address} if getattr(args, "address", None) is not None else {})}
     elif op == "inbox.read":

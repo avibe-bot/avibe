@@ -33,7 +33,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "outbox.withdraw": ("outbox",),
     "room.rewrite": ("room", "rewrite"),
     "room.withdraw": ("room", "withdraw"),
-    **{f"topic.{verb}": ("topic", verb) for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    **{f"topic.{verb}": ("topic", verb) for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
     "mail.log": ("mail", "log"),
     "mail.purge": ("mail", "purge"),
     "task.add": ("task", "add"),
