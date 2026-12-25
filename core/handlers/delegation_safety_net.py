@@ -34,21 +34,21 @@ def notice_message(session_id: str, reply: str, *, took_user_input: bool = False
     Otherwise keep the last reply's formatting up to the shared result cap, and
     give the sender a read-only query escape hatch when it exceeds the inline cap.
     """
-    from core.agent_input import _address
+    from core.agent_input import send_command
 
     if took_user_input:
         reason = "personInput" if on_record else "unknown"
         return f"Read. {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
-    address = _address(session_id)[1]
+    command = send_command(session_id)
     body = str(reply or "")
     if not body:
         return (
             "[The dispatched Turn ended without writing back. "
-            f"Follow up with {address} only if you were waiting on it.]"
+            f"Follow up with {command} only if you were waiting on it.]"
         )
     header = (
         "[The dispatched Turn ended without writing back; its last reply is below. "
-        f"Follow up with {address} only if you were waiting on it.]"
+        f"Follow up with {command} only if you were waiting on it.]"
     )
     pointer = f"\n\n[Reply truncated; use `vibe data query` to read #<{session_id}>'s transcript in full.]"
     if len(body) > DEFAULT_RESULT_MAX_CHARS:

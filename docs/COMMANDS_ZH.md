@@ -1008,7 +1008,7 @@ vibe
 vibe status
 vibe doctor
 vibe task list --global
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
+vibe send sesk8m4q2p7x <<'MSG_END'
 Share the latest build summary.
 MSG_END
 ```

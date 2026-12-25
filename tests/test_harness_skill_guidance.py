@@ -87,8 +87,13 @@ def test_harness_guidance_examples_parse_against_the_real_cli() -> None:
 
     dispatches = re.findall(r"`(vibe agent run [^`\n]+)`", harness_skill)
     assert any("--title" in example for example in dispatches)
+    roster = _read("core/prompts/harness-agents.md")
+    taught = "\n".join([roster, harness_skill, *(path.read_text() for path in _use_avibe_references())])
+    messages = re.findall(r"`(vibe (?:send|inbox|outbox)\b[^`\n]*)`", taught)
+    assert "vibe send sesabc1234567 <<'MSG_END'" in messages
+    messages = [re.sub(r"<[^<>]+>", "1", re.sub(r"\s*<<'MSG_END'$", "", example)) for example in messages if example != "vibe send"]
     parser = cli.build_parser()
-    for example in examples + dispatches:
+    for example in examples + dispatches + messages:
         argv = shlex.split(re.sub(r"\s*<<'MSG_END'$", "", example))[1:]  # the heredoc text is not an argument
         try:
             parser.parse_args(argv)
@@ -168,8 +173,8 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "### Mental model" in body
     assert "### Choosing the shape" in body
     assert "Watch waiter contract" in body
-    assert "`--queue` waits for the running Turn instead" in body
-    assert "`vibe agent run --bot <bot> --message-file - <<'MSG_END'`" in body
+    assert "`--when next` lets that Turn finish first" in body
+    assert "`vibe send sesabc1234567 <<'MSG_END'`" in body
     assert "`vibe who set - <<'MSG_END'`" in body
     assert "Use `--at` only for real clock constraints" in body
     assert "hand off on completion, or use a `Watch`" in body

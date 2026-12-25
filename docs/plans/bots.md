@@ -131,9 +131,9 @@ own. A Session has none of these; a Bot has all three.
   shaped delivery machinery.
 - **Progressive disclosure, not system prompt guidance.** The line after a
   dispatched Run's `[Harness: ...]` label says where an answer goes: when the
-  receiver may need to answer, it says `Write back when the work is done, when
-  you need a decision, or when a problem changes the plan; not for progress.
-  Report to X with ...` (updated 2026-12-23 to drop the rigid opening template); a sender-Session's own dispatched
+  receiver may need to answer, it says ``Write back with `vibe send
+  <address>/<number> <<'MSG_END'` when the work is done, when you need a decision,
+  or when a problem changes the plan; not for progress.``; a sender-Session's own dispatched
   work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
   Session or Bot and changes the line to `[No reply needed.]`; it opens no
   delegation and sends no read receipt. It rejects `--sync` and new/forked
@@ -673,7 +673,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model`). Load `use-avibe-harness` for forks and read receipts.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.

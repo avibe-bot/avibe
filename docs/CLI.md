@@ -892,7 +892,7 @@ any `notes`:
   or stop it. The Turn keeps its tool list and system prompt until it ends.
 - `applies_from: "next_turn"` on a Claude Code, Codex, OpenCode, or Antigravity Session. A
   running Turn keeps its settings, and so does a message that joins it, so
-  send the next message with `vibe agent run --session-id <id> --queue`, or
+  send the next message with `vibe send <id> --when next`, or
   stop the Turn with `vibe runs cancel <run-id>` first.
 
 Like the Web picker, a new model whose
@@ -1281,8 +1281,10 @@ vibe outbox withdraw product/50415
 
 ### `vibe agent run`
 
-Run an Agent directly. Runs are async by default and do not store a scheduled
-task definition. Use `--sync` only when the terminal should wait for completion.
+Start an Agent on a job in a fresh or forked Session. Runs are async by default and
+do not store a scheduled task definition. Use `--sync` only when the terminal should
+wait for completion. To write to a Bot or an existing Session, use
+[`vibe send`](#vibe-send); `--bot` and `--session-id` do the same here and still work.
 
 This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
@@ -1293,17 +1295,10 @@ Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
-The export finished. Share the summary.
-MSG_END
-vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message-file - <<'MSG_END'
-Review the new login flow for security risks.
-MSG_END
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
+vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
@@ -1365,7 +1360,7 @@ replaces this with the finished run record; historical callback fields remain
 readable in stored records.
 
 Successful final callbacks are retired. The target's input tells it to
-report to the sender with `vibe agent run` when the work is done, it needs a
+report to the sender with `vibe send` when the work is done, it needs a
 decision, or a problem changes the plan, except when the sender is a Session
 that the receiver itself dispatched. If the target handles the message without
 writing back, Avibe sends the sender one read receipt once the target is idle

@@ -620,7 +620,7 @@ def test_idle_notice_once_restart_and_new_message_rearms(harness, recipient):
     assert notice["prompt"].split("\n", 1)[1] == reply
     assert "Last reply:" not in notice["prompt"]
     assert "Which option do you prefer?" in notice["prompt"]
-    assert ("--bot main" if recipient == "ses_main" else "--session-id sesB") in notice["prompt"]
+    assert f"`vibe send {'main' if recipient == 'ses_main' else 'sesB'} <<'MSG_END'`" in notice["prompt"]
     assert not DelegationSafetyNet(h.service)._notify(pair)
     assert len(_notices(h)) == 1
     from core.scheduled_tasks import TaskExecutionRequest
@@ -764,7 +764,7 @@ async def test_silent_only_reply_is_not_forwarded(harness, mixed):
     assert notice["prompt"] == (
         "Read. The Turn also held a message from the user, so its text is not shown here."
         if mixed else "[The dispatched Turn ended without writing back. Follow up with "
-        "vibe agent run --session-id sesB --message-file - <<'MSG_END' only if you were waiting on it.]"
+        "`vibe send sesB <<'MSG_END'` only if you were waiting on it.]"
     )
 
 
@@ -819,7 +819,7 @@ def test_no_reply_delivery_provenance_survives_queued_merge_and_acceptance(harne
         for run in runs
     ]
     assert harness_hint(sources[0], receiver="sesB") == "No reply needed."
-    assert "Report to #<sesD>" in harness_hint(sources[1], receiver="sesB")
+    assert f"`vibe send sesD/{runs[1].metadata['message_number']} <<'MSG_END'`" in harness_hint(sources[1], receiver="sesB")
     assert _pair(h) is None and _pair(h, sender="sesD") is not None
 
 

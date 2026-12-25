@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage
-from core.agent_input import harness_hint, harness_source, im_dispatch_text
+from core.agent_input import harness_hint, harness_source, im_dispatch_text, released_harness_hint
 from storage.models import message_deliveries, messages
 
 
@@ -171,7 +171,14 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
 
     labels = [harness_source(s) for s in sources]
     merged_label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    allowed = {f"[{harness_hint(s, receiver=session)}]" for s in sources}
+    # These rows predate the stored member records, so they carry the hint their own release wrote.
+    lines = header.splitlines()
+    hints = [
+        next((h for h in (harness_hint(s, receiver=session), released_harness_hint(s, receiver=session))
+              if f"[{h}]" in lines), "")
+        for s in sources
+    ]
+    allowed = {f"[{hint}]" for hint in hints if hint}
     allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
     allowed.add(f"[Harness: {merged_label}]")
     written = re.compile(
@@ -187,8 +194,8 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
         return None
     return (
         [
-            dict(text=t, source=harness_source(s), hint=harness_hint(s, receiver=session), tokens=[])
-            for t, s in zip(parts, sources)
+            dict(text=t, source=harness_source(s), hint=hint, tokens=[])
+            for t, s, hint in zip(parts, sources, hints)
         ],
         header,
         sep,
