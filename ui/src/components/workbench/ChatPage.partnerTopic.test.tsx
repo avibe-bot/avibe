@@ -452,62 +452,6 @@ describe('a topic with a partner', () => {
     await waitFor(() => expect(mocks.composer!.busy).toBe(true));
   });
 
-  it('rests the sign of work once the partner has spoken, and shows it again with its next step', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
-    const status = (spoken: boolean) => {
-      mocks.api.getTurnState.mockResolvedValue({ ...state('running'), spoken });
-      return act(async () => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running', spoken }));
-    };
-    await status(true);
-    expect(screen.queryByText('bots.conversation.busy')).toBeNull();
-    // It is still at work: only the sign rests, and the input says no more that it is busy.
-    expect(mocks.composer).toMatchObject({ busy: true, busyPlaceholder: 'bots.conversation.placeholder' });
-
-    await status(false);
-    expect(screen.getByText('bots.conversation.busy')).toBeTruthy();
-    expect(mocks.composer!.busyPlaceholder).toBe('bots.conversation.working');
-  });
-
-  it('keeps the sign of work until the end where the server does not say who has spoken', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
-    await act(async () => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
-    expect(screen.getByText('bots.conversation.busy')).toBeTruthy();
-  });
-
-  it('says under his message that the work ended without an answer, until one comes', async () => {
-    const asked = (fields: Partial<WorkbenchMessage> = {}) => message('u1', TOPIC, { author: 'user', type: 'user', source: 'user', text: 'Can you hear me?', ...fields });
-    mount(topic, [asked()]);
-    await screen.findByText('Can you hear me?');
-    const mark = () => document.querySelector('[data-unanswered]')?.textContent ?? null;
-    expect(mark()).toBeNull();
-    act(() => mocks.events!.onMessageUpdated(asked({ unanswered: true })));
-    expect(mark()).toBe('chat.endings.unanswered');
-    act(() => mocks.events!.onMessageUpdated(asked()));
-    expect(mark()).toBeNull();
-  });
-
-  it.each([['turn_stopped', 'chat.endings.stopped'], ['turn_failed_at_rest', 'chat.endings.failedAtRest']])('says in one quiet line where the work ended: %s', async (type, words) => {
-    mount(topic, [message('m1', TOPIC, { text: 'Let me look first.' }), message('q1', TOPIC, { type, author: 'system', source: 'system', text: null as never, created_at: '2026-12-25T01:00:00Z' })]);
-    const line = (await screen.findByText(words)).closest('[data-message-id]')!;
-    expect(line.getAttribute('data-message-id')).toBe('q1');
-    expect(line.querySelector('time')?.dateTime).toBe('2026-12-25T01:00:00Z');
-    expect(line.querySelector('button')).toBeNull();
-    // No stand-in for a missing text, and no bubble.
-    expect(line.textContent).not.toContain('—');
-  });
-
-  it('draws one line, with its time, behind the last of the messages the same end left open', async () => {
-    const asked = (id: string, at: string) => message(id, TOPIC, { author: 'user', type: 'user', source: 'user', text: id, unanswered: true, unanswered_at: at });
-    mount(topic, [asked('first', '2026-12-25T01:00:00Z'), asked('second', '2026-12-25T01:00:00Z'), asked('third', '2026-12-25T02:00:00Z')]);
-    await screen.findByText('third');
-    const lines = [...document.querySelectorAll('[data-unanswered]')];
-    expect(lines.map((line) => line.querySelector('time')?.dateTime)).toEqual(['2026-12-25T01:00:00Z', '2026-12-25T02:00:00Z']);
-    expect(screen.getByText('second').compareDocumentPosition(lines[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText('third').compareDocumentPosition(lines[0]!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
-  });
-
   it('offers no mention, which a partner could not be sent', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');

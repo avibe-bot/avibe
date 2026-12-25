@@ -58,13 +58,11 @@ export interface ComposeProps {
   /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
    *  conversation, so the composer promises no queue. */
   sendsNow?: boolean;
-  /** The Bot has spoken and has begun nothing since: its line no longer says that it is busy. */
-  resting?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, resting, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -114,7 +112,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         // D4), so its conversation names who is working and promises no queue. Any
         // Session says the same, without a name, while the steer setting is on.
         busyPlaceholder={botName
-          ? t(resting ? 'bots.conversation.placeholder' : 'bots.conversation.working', { name: botName })
+          ? t('bots.conversation.working', { name: botName })
           : sendsNow ? t('chat.compose.placeholderBusySteer') : undefined}
         busySendsNow={botName != null || sendsNow === true}
         // Where a hold would record, the Bot's line also names the gesture.

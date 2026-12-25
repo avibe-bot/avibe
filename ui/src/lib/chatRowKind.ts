@@ -39,9 +39,8 @@ export type ChatRowKind =
   | { kind: 'agent' }
   | { kind: 'system' }
   | { kind: 'harness' }
-  // How a piece of work ended or went on, as one quiet line of the page's own words: a Stop, an error
-  // after the last words, or the input with which a Session goes on by itself after a failed run. It is
-  // never folded among the triggers nor hidden with them, and it is nobody's message.
+  // What became of the Session's work, as one quiet line of the page's own words: a Stop, or the input
+  // with which it goes on by itself after a failed run. It is never folded among the triggers nor hidden with them, and it is nobody's message.
   | { kind: 'quiet'; line: string }
   | { kind: 'user' };
 

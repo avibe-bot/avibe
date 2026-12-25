@@ -99,9 +99,8 @@ def test_transcript_types_match_current_constant() -> None:
         "error",
         "interim",
         "turn_stopped",
-        "turn_failed_at_rest",
     )
-    assert messages_service.CONVERSATION_TYPES == expected[:-2]
+    assert messages_service.CONVERSATION_TYPES == expected[:-1]
     assert types_with("transcript") == expected
     assert messages_service.TRANSCRIPT_TYPES == expected
 

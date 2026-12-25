@@ -1396,19 +1396,6 @@ describe('ChatPage transcript hydration', () => {
       expect(screen.getByText('chat.thinking')).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
 
-      // A server that says who has spoken: the sign rests, Stop stays, and the next step brings it back.
-      act(() => mocks.events?.onSessionStatus?.({ session_id: 'session-new', agent_status: 'running', spoken: true }));
-      expect(screen.queryByText('chat.thinking')).toBeNull();
-      expect(mocks.composer?.busy).toBe(true);
-      // A read asked before the next step says "at rest" still: the step stands.
-      let late!: (value: unknown) => void;
-      mocks.api.getTurnState.mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
-      act(() => mocks.events?.onConnected?.());
-      act(() => mocks.events?.onSessionStatus?.({ session_id: 'session-new', agent_status: 'running', spoken: false }));
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
-      await act(async () => late({ ...idleTurnState, foreground: 'running', in_flight: true, spoken: true }));
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
-
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
       expect(screen.queryByText('chat.thinking')).toBeNull();
     });

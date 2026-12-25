@@ -26,7 +26,6 @@ import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, 
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
-import { QuietLine } from './QuietLine';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -197,8 +196,6 @@ interface TranscriptProps {
   /** The Agents a reply's recorded author is resolved against (``messageAuthorAgent``). */
   agents?: VibeAgentBrief[];
   working: boolean;
-  /** The partner has spoken and has begun nothing since: the sign of work rests until it does. */
-  resting?: boolean;
   modelRecovery?: SessionRuntimeState['model_recovery'];
   hasOlder: boolean;
   loadingOlder: boolean;
@@ -331,7 +328,6 @@ export const Transcript = memo(function Transcript({
   agentBackend = null,
   agents = NO_AGENTS,
   working,
-  resting = false,
   modelRecovery,
   hasOlder,
   loadingOlder,
@@ -715,9 +711,8 @@ export const Transcript = memo(function Transcript({
   // (round-4 clause). Gating on ``working`` makes a stale buffer — e.g. one left by
   // a dropped turn.end that the idle poll recovered — invisible by construction.
   const liveActive = !!activity?.enabled && activity.liveRows.length > 0;
-  const atRest = resting && !recovery.active;
-  const showActivityCard = !atRest && shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
-  const showThinking = working && !atRest && (!lastIsAgentTerminal || recovery.active) && !liveActive;
+  const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
+  const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
   // to its message a chip is a transcript item of its own, keyed by its group for
@@ -802,12 +797,6 @@ export const Transcript = memo(function Transcript({
     const map = new Map<string, WorkbenchMessage>();
     for (const message of messages) map.set(message.id, message);
     return map;
-  }, [messages]);
-  // Work that ended without an answer says so once, behind the last message it left open.
-  const unansweredEnds = useMemo(() => {
-    const lastByEnd = new Map<string, string>();
-    for (const message of messages) if (message.unanswered) lastByEnd.set(message.unanswered_at ?? message.id, message.id);
-    return new Set(lastByEnd.values());
   }, [messages]);
   const removedFallback = t('common.removedAssistant');
   const rowAuthorMetaById = useMemo(() => {
@@ -1037,7 +1026,6 @@ export const Transcript = memo(function Transcript({
           followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
-        {unansweredEnds.has(message.id) && <div data-unanswered="" className="flex w-full"><QuietLine line="unanswered" at={message.unanswered_at} /></div>}
       </>
     );
   };
