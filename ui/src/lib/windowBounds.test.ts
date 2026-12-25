@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { clampToLayer, resizeBounds, EDGE_KEEP, TITLE_KEEP, MIN_H, MIN_W } from './windowBounds';
+import { clampToLayer, fitNewWindow, resizeBounds, EDGE_KEEP, TITLE_KEEP, MIN_H, MIN_W } from './windowBounds';
 
 // Geometry behind the windowing fixes: a window's grabbable titlebar must stay
 // reachable no matter how it is moved (drag), resized, or how the layer shrinks.
@@ -83,5 +83,22 @@ describe('resizeBounds + clampToLayer (north/west edge past the minimum size)', 
     const out = resizeBounds(start, 'se', -5000, -5000);
     expect(out.width).toBe(MIN_W);
     expect(out.height).toBe(MIN_H);
+  });
+});
+
+describe('fitNewWindow', () => {
+  const asked = { x: 264, y: 32, width: 1040, height: 720 };
+
+  it('keeps the size its app asks for where there is room', () => {
+    expect(fitNewWindow(asked, 1440, 900)).toEqual(asked);
+  });
+
+  it('opens smaller, clear of the sidebar, where the right edge or the bottom would be cut', () => {
+    expect(fitNewWindow(asked, 1280, 800)).toEqual({ ...asked, width: 1000 });
+    expect(fitNewWindow(asked, 1440, 700)).toEqual({ ...asked, height: 652 });
+  });
+
+  it('moves in where even the smallest window does not fit', () => {
+    expect(fitNewWindow({ ...asked, x: 1200, y: 790 }, 1280, 800)).toEqual({ x: 904, y: 544, width: MIN_W, height: MIN_H });
   });
 });

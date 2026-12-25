@@ -21,6 +21,23 @@ export function clampToLayer(b: WindowBounds, layerW: number, layerH: number): W
   };
 }
 
+/** What a new window leaves free at the right and at the bottom. */
+const NEW_WINDOW_MARGIN = 16;
+
+// A new window is drawn whole: on a small screen it opens smaller than its app asks for, and only
+// where even the smallest one does not fit does it move left or up. A window he has placed or sized
+// himself is not touched by this.
+export function fitNewWindow(b: WindowBounds, layerW: number, layerH: number): WindowBounds {
+  const width = Math.min(b.width, Math.max(MIN_W, layerW - NEW_WINDOW_MARGIN - b.x));
+  const height = Math.min(b.height, Math.max(MIN_H, layerH - NEW_WINDOW_MARGIN - b.y));
+  return {
+    x: Math.max(TITLE_KEEP, Math.min(b.x, layerW - NEW_WINDOW_MARGIN - width)),
+    y: Math.max(TITLE_KEEP, Math.min(b.y, layerH - NEW_WINDOW_MARGIN - height)),
+    width,
+    height,
+  };
+}
+
 // New bounds for a resize gesture, measured from a fixed gesture start. The N/W
 // edges move the origin (the opposite edge stays anchored), which is why the
 // result still has to be run through clampToLayer before it is applied.
