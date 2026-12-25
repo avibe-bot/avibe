@@ -104,16 +104,20 @@ class Connection:
     def request(self, method, path, data, headers):
         _, api, version, instances, caller, mail, action = path.split("/")
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
+        assert headers.pop("X-Avibe-Mail-Client") == "3"
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
             assert not data
         else:
             assert headers.pop("Content-Type") == "application/json"
-            assert len(data) <= {"send": 98_304, "ack": 16_384, "refuse": 16_384, "notes": 16_384}.get(action, 2048)
+            assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
+                                 "refuse": 16_384, "notes": 16_384}.get(action, 2048)
         assert not headers
         if action == "key":
             action = method.lower()
+        elif action == "friends":
+            assert method == "PUT"
         else:
             assert method == "POST"
         status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
@@ -156,6 +160,8 @@ class RelayDouble:
         self.registered = {}
         self.keys = {}
         self.state = {}
+        self.marks = {}
+        self.friends_state = {}
         self.rows = {}
         self.notes = {}
         self.receipts = {}
@@ -200,6 +206,7 @@ class RelayDouble:
         account = self.accounts.get(name, name)
         scopes = ((account, name), (account,))
         changes = {}
+        limits["friends"] = limits["key"]
         for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
             key = (bucket, scope)
             when, remaining = self.buckets.get(key, (self.now, cap))
@@ -277,6 +284,34 @@ class RelayDouble:
                 self.registered.pop(name, None)
             self.state[name] = uuid4().hex
             return 200, record()
+        if action == "friends":
+            assert self.live(name)
+            state = self.friends_state.get(name, "none")
+            if body["state"] != state:
+                return 409, dict(error="state_changed", state=state)
+            current = self.marks.get(name, set())
+
+            def marks(field):
+                values = {(row["instance_id"], row["key_id"]) for row in body[field]}
+                assert len(values) == len(body[field]) <= 5000 and all(i != name for i, _ in values)
+                return values
+
+            if "all" in body:
+                assert set(body) == {"state", "all"}
+                wanted = marks("all")
+                return 200, dict(state=state, unknown=[dict(instance_id=i, key_id=k) for i, k in wanted - current],
+                                 unsent=[dict(instance_id=i, key_id=k) for i, k in current - wanted])
+            assert set(body) == {"state", "add", "remove"}
+            add, remove = marks("add"), marks("remove")
+            assert not (add & remove)
+            updated = (current - remove) | add
+            gone = {i for i, _ in current} - {i for i, _ in updated}
+            for key, row in list(self.rows.items()):
+                if (row.to == name and row.sender in gone) or (row.sender == name and row.to in gone):
+                    del self.rows[key]
+            self.marks[name] = updated
+            self.friends_state[name] = uuid4().hex
+            return 200, dict(state=self.friends_state[name])
         if action == "lookup":
             for other, peer in self.keys.items():
                 if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
@@ -298,7 +333,9 @@ class RelayDouble:
             return 409, {"error": "state_changed"}
         if action == "send":
             to = body["recipient_id"]
-            if not self.live(to):
+            request = body.get("request", False)
+            assert "request" not in body or request is True
+            if not self.live(to) or (not request and (name, body["key_id"]) not in self.marks.get(to, set())):
                 return 404, {"error": "no_mailbox"}
             if self.keys[to].key_id != body["recipient_key_id"]:
                 return 409, {"error": "key_changed"}
@@ -317,12 +354,22 @@ class RelayDouble:
             for group, cap, mib in ((waiting, 500, 16), ([r for r in waiting if r.account == account], 100, 4)):
                 if len(group) >= cap or sum(r.size for r in group) + size > mib * 1024**2:
                     return 409, {"error": "mailbox_full"}
+            if request:
+                assert size == 4144
+                if any(r.sender == name and r.row["request"] for r in waiting):
+                    return 200, {"accepted": True}
             key = uid()
+            source = (dict(same_owner=account == self.accounts.get(to, to)) if request else
+                      dict(sender=dict(instance_id=name, key_id=body["key_id"])))
             self.rows[key] = SimpleNamespace(sender=name, to=to, lease=self.now, next=self.now, delay=120, size=size,
                 account=account, expires=self.now + timedelta(days=14),
-                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
+                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"],
+                         request=request, **source))
             return 200, {"accepted": True}
         if action == "pull":
+            state = self.friends_state.get(name, "none")
+            if body["friends_state"] != state:
+                return 409, dict(error="friends_changed", friends_state=state)
             letters = []
             for row in self.rows.values():
                 left = (row.expires - self.now).total_seconds()
@@ -337,7 +384,7 @@ class RelayDouble:
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, poll_after_seconds=self.poll_after_seconds)
+            return 200, dict(letters=letters, friends_state=state, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

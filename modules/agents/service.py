@@ -751,21 +751,23 @@ class AgentService:
         runtime_key = stamped_key or self._runtime_turn_key(current_agent, request)
         gate = self._turn_gates.get(runtime_key)
         agent = gate.agent if gate is not None and gate.agent is not None else current_agent
-        if gate is not None and gate.token:
-            self._stamp_runtime_turn(request, runtime_key, gate.token)
+        # The terminal can hand this same gate to a successor while Stop awaits the adapter.
+        stop_token = gate.token if gate is not None else None
+        if stop_token:
+            self._stamp_runtime_turn(request, runtime_key, stop_token)
         handled = await agent.handle_stop(request)
         if (
             not handled
             and getattr(request, "stop_failure_reason", None) in STALE_STOP_REASONS
             and gate is not None
-            and gate.token
+            and stop_token
             and gate.runtime_started
         ):
             # A stale Stop result proves only that this process-local gate no
             # longer owns a stoppable runtime.  It is not terminal evidence for
             # the durable Turn: ``not_active`` is consumed by the Turn control
             # receipt, while ``runtime_unavailable`` remains ambiguous.
-            self.release_runtime_turn_key(runtime_key, gate.token)
+            self.release_runtime_turn_key(runtime_key, stop_token)
         return handled
 
     def mark_runtime_turn_started(

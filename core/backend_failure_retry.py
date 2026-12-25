@@ -17,7 +17,7 @@ from sqlalchemy.engine import Connection
 from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputSender, admit_input
 from storage import message_deliveries as deliveries, messages_service
-from storage.delivery_states import policy_for
+from storage.delivery_states import DELIVERY_STATES, policy_for
 from storage.message_deliveries import (
     FAILURE_RETRY_HISTORY_KIND,
     failure_retry_binding as retry_binding,
@@ -229,19 +229,34 @@ def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: 
         raise RetryUnavailable("retry_acceptance_unknown")
     # A reserved/unknown input is just as important as an active Turn: it may
     # already have an owner on its way to admission.
+    c = message_deliveries.c
+    live = [state for state in DELIVERY_STATES if policy_for(state).ordering != "terminal"]
     pending = conn.execute(
-        select(message_deliveries.c.id, message_deliveries.c.state, message_deliveries.c.delivery_history_json)
-        .where(message_deliveries.c.session_id == session_id)
-        .where(message_deliveries.c.id.not_in(exclude_ids))
-        .where(message_deliveries.c.state.not_in(("accepted", "retired")))
-    ).all()
-    # Inputs parked behind a failing model wait for exactly this: the next start.
-    if any(
-        policy_for(row.state).ordering != "terminal"
-        and not deliveries.waiting_for_external_input(dict(row._mapping))
-        for row in pending
-    ):
-        raise RetryUnavailable("retry_pending_input")
+        select(c.id, c.state, c.delivery_history_json, c.priority, c.submitted_at)
+        .where(c.session_id == session_id, c.state.in_(live))
+    ).mappings().all()
+
+    # Only an unwritten retry keeps its place. Check the entire retained prefix
+    # both on the press and at admission; later queued inputs wait for that head.
+    def position(row):
+        return row["priority"] != "p1", row["submitted_at"], row["id"]
+
+    last = None
+    if turn["terminal_outcome"] == "not_written":
+        # A sibling removed from the queue meanwhile is terminal, not another owner.
+        retained = [row for row in pending if row["id"] in exclude_ids]
+        if (not retained or any(row["state"] != "queued" for row in retained)
+                or deliveries.active_turn(conn, session_id)):
+            raise RetryUnavailable("retry_pending_input")
+        last = max(map(position, retained))
+    for row in pending:
+        if row["id"] in exclude_ids:
+            continue
+        if last and position(row) > last and deliveries.failure_retry_state(row) == "queued":
+            continue
+        # Inputs parked behind a failing model wait for exactly this: the next start.
+        if row["state"] != "queued" or not deliveries.waiting_for_external_input(row):
+            raise RetryUnavailable("retry_pending_input")
     return turn
 
 

@@ -42,10 +42,10 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     assert parent.arrival.to_bot == "alice" and parent.arrival.to_addr == alias + "@here.avibe.email"
     assert parent.arrival.from_addr == "other-desk@there.avibe.email"
     with pytest.raises(MailError, match="reply_address") as wrong:
-        client.queue("ses_alice", BOB, "different", "", "", reply_to=parent.row_id)
+        client.queue("ses_alice", BOB, "different", "", "letter", reply_to=parent.row_id)
     assert wrong.value.details == {"to": "different@there.avibe.email"}
-    new = client.queue("ses_alice", BOB, "other-desk", "", "")
-    answer = client.queue("ses_alice", BOB, "other-desk", "", "", reply_to=parent.row_id)
+    new = client.queue("ses_alice", BOB, "other-desk", "", "letter")
+    answer = client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
     receipts = set()
     for item, name in ((new, "desk"), (answer, alias)):
         data = client.prepare(item.letter_id, BOB)
@@ -58,7 +58,7 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     with client.store.engine.begin() as conn:
         mail_names.edit(conn, "close", {"bot": "alice", "name": alias})
     with pytest.raises(MailError, match="reply_name_closed") as exc:
-        client.preflight("ses_alice", None, "", "", reply_to=parent.row_id)
+        client.preflight("ses_alice", None, "", "letter", reply_to=parent.row_id)
     assert exc.value.details == {"name": alias}
     assert not client.save_seal(answer.letter_id, BOB, b"reply")
     assert client.attempting(answer.letter_id, b"reply") is None
@@ -70,7 +70,7 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     with client.store.engine.begin() as conn:
         conn.execute(names.update().filter_by(name=alias).values(bot="bob", closed_at=None))
     with pytest.raises(MailError, match="reply_name_closed"):
-        client.queue("ses_alice", BOB, "other-desk", "", "", reply_to=parent.row_id)
+        client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
 
 
 def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client):
@@ -79,7 +79,7 @@ def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client)
     with engine.begin() as conn:
         conn.execute(mail_friends.update().where(peer).values(state="asked"))
     with pytest.raises(MailError, match="asked"):
-        client.preflight("ses_alice", Address("bob", "there"), "", "")
+        client.preflight("ses_alice", Address("bob", "there"), "", "letter")
     assert _receive(client, ROTATED) == Decision("refused", "unreadable")
     assert _receive(client, request=str(uuid4())) == Decision("refused", "refused")
     assert _receive(client, to="absent") == Decision("refused", "refused")
@@ -138,7 +138,7 @@ def test_matching_answer_after_readding_a_changed_friend_replaces_the_old_pin(cl
 
 @pytest.mark.parametrize("closed", ["name", "friend"])
 def test_withdrawn_sender_cannot_open_a_key_question(client, closed):
-    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    key = client.queue("ses_alice", BOB, "bob", "", "letter").letter_id
     with client.store.engine.begin() as conn:
         if closed == "name":
             mail_names.edit(conn, "close", {"bot": "alice"})
@@ -161,15 +161,26 @@ def test_legacy_decisions_prefer_the_stored_letter_across_receiving_keys(client)
     assert not client.store.log()
 
 
+def test_confirmation_name_is_bounded_and_bots_cannot_send_one(client):
+    assert _receive(client, content=_frame(HEADER | {"subject": "x" * 65}, b"")) == Decision("refused", "unreadable")
+    assert _receive(client, content=_frame(HEADER, b"")) == Decision("discarded", receipt=HEADER["receipt"])
+    for body in ("", " \n\t "):
+        with pytest.raises(MailError, match="no_text"):
+            client.preflight("ses_alice", Address("bob", BOB.label), "subject", body)
+        with pytest.raises(MailError, match="no_text"):
+            client.queue("ses_alice", BOB, "bob", "", body)
+    assert not client.store.log()
+
+
 def test_dispatch_rechecks_the_friend_in_the_writer_transaction(client):
     for state in ("paused", "ended", "stopped"):
-        key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+        key = client.queue("ses_alice", BOB, "bob", "", "letter").letter_id
         assert client.prepare(key, BOB)
         with client.store.engine.begin() as conn:
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state=state))
         assert client.save_seal(key, BOB, b"sealed")
         assert client.attempting(key, b"sealed") is None
-        assert client.status(key).reason == "withdrawn"
+        assert client.status(key).reason == ("key_changed" if state == "stopped" else "withdrawn")
         assert _receive(client) == Decision("refused", "refused")
         with client.store.engine.begin() as conn:
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state="friend"))
@@ -221,7 +232,7 @@ def test_sent_open_counts_only_live_acceptances_across_writers_in_one_seek(clien
     from tests.test_mail import _at
 
     def send(session="ses_alice"):
-        key = client.queue(session, BOB, "bob", "", "").letter_id
+        key = client.queue(session, BOB, "bob", "", "letter").letter_id
         client.finish(key)
         return key
 
@@ -257,7 +268,7 @@ def test_sent_open_counts_only_live_acceptances_across_writers_in_one_seek(clien
 
 
 def test_certain_refusal_after_a_close_is_not_an_owner_block(client):
-    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    key = client.queue("ses_alice", BOB, "bob", "", "letter").letter_id
     assert client.save_seal(key, BOB, b"sealed")
     dispatch = client.attempting(key, b"sealed")
     with client.store.engine.begin() as conn:
@@ -288,7 +299,7 @@ def test_retired_pair_and_local_label_can_never_replace_the_current_pin(client):
 def test_legacy_material_never_becomes_a_submission_or_a_timeout(client, boundary):
     for missing in ("request", "receipt"):
         for attempted in (False, True):
-            key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+            key = client.queue("ses_alice", BOB, "bob", "", "letter").letter_id
             assert client.save_seal(key, BOB, b"sealed")
             if attempted:
                 assert client.attempting(key, b"sealed")

@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING
 from sqlalchemy import or_, select, union
 from sqlalchemy.engine import Connection, Engine
 
-from core import mail_failures
+from core import mail_failures, mail_lines, mail_names
 from core.agent_input import mail_failure_notice_text, mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread_count, mailbox_enabled
+from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread, _unread_count, mailbox_enabled
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
@@ -45,7 +45,7 @@ def _count_value(payload: dict, key: str) -> int | None:
 
 def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
     row = conn.execute(select(letters.c.date, letters.c.id).where(
-        _inbox(bot), letters.c.read_at.is_(None),
+        _inbox(bot), _unread(),
     ).order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
     return {"date": row.date, "id": row.id} if row else None
 
@@ -126,7 +126,8 @@ def after_read(engine: Engine, bot_handle: str) -> None:
 
 
 def _eligible(conn: Connection, bot: str) -> bool:
-    return bool(mailbox_enabled(conn) and visible_bot_session_agent_id(conn, bot_session_id(bot)))
+    return bool(mail_names.letters_released(conn) and visible_bot_session_agent_id(conn, bot_session_id(bot))
+                and (mail_names.open_generation(conn) or conn.scalar(mail_lines.pending(bot))))
 
 
 def _owed(conn: Connection, bot: str, *, failed: bool = False) -> bool:
@@ -172,6 +173,8 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
     # This runs under the P3 writer reservation, *after* the idle/FIFO guard.
     if not _eligible(conn, bot):
         return None
+    if line := mail_lines.take(conn, bot):
+        return _admit(conn, bot, line, deliveries.new_delivery_id())
     marker_id = _next_notice(conn, bot)
     if marker_id is None:
         return None
@@ -202,6 +205,10 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
         }),
     ))
     text = mail_failure_notice_text(count) if failed else mail_notice_text(count)
+    return _admit(conn, bot, text, delivery_id)
+
+
+def _admit(conn: Connection, bot: str, text: str, delivery_id: str) -> dict:
     envelope = InputEnvelope(
         session_id=bot_session_id(bot), scope_id=None, sender=InputSender("harness"), kind="harness",
         provenance=InputProvenance(source="harness", origin="harness", trigger="mail"),
@@ -217,20 +224,26 @@ class MailNoticeHandler:
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         with self.manager._sqlite_engine().connect() as conn:
-            if not mailbox_enabled(conn):
+            if not mail_names.letters_released(conn):
                 return [], False
-            key = records.c.record_key
-            # Merge indexed ranges, yielding a Bot with both notices only once.
-            page = select(key).where(key > (cursor or ""))
-            if occupied:
-                page = page.where(key.not_in(occupied))
-            query = union(*(page.where(records.c.record_type == kind) for kind in (
-                NOTICE_WAITING, NOTICE_DELIVERED, mail_failures.WAITING, mail_failures.DELIVERED)))
-            bots = conn.scalars(query.order_by(key).limit(limit + 1)).all()
+            # A closed mailbox can still owe a line, but never an unread count.
+            ordinary = bool(mail_names.open_generation(conn))
+
+            def page(key):
+                return select(key.label("bot")).where(key > (cursor or ""), key.not_in(occupied) if occupied else True)
+
+            work = mail_lines.work.c
+            lines = page(work.local_instance_id).where(work.backend_origin == "", work.kind == "notice").distinct()
+            query = lines
+            if ordinary:
+                query = union(lines, *(page(records.c.record_key).where(records.c.record_type == kind) for kind in (
+                    NOTICE_WAITING, NOTICE_DELIVERED, mail_failures.WAITING, mail_failures.DELIVERED)))
+            bots = conn.scalars(query.order_by("bot").limit(limit + 1)).all()
             items = []
             for bot in bots[:limit]:
                 sid = bot_session_id(bot)
-                blocked = (not _next_notice(conn, bot) or not visible_bot_session_agent_id(conn, sid)
+                owed = not ordinary or conn.scalar(mail_lines.pending(bot)) or _next_notice(conn, bot)
+                blocked = (not owed or not visible_bot_session_agent_id(conn, sid)
                            or deliveries.active_turn(conn, sid) is not None
                            or deliveries.ordering_head(conn, sid) is not None)
                 items.append(RuntimeWorkItem(bot, bot, cursor_only=blocked, rearm_after_process=len(bots) > limit))

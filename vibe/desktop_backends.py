@@ -1633,8 +1633,8 @@ _EXITING_PROCESS_CONFIRM_TIMEOUT_SECONDS = 0.5
 _EXITING_PROCESS_POLL_INTERVAL_SECONDS = 0.02
 
 
-def _process_stopped_after_access_denied(process: psutil.Process) -> bool:
-    """Confirm that an unreadable process (same pid + create_time) is exiting."""
+def _process_stopped_shortly(process: psutil.Process) -> bool:
+    """Confirm that an unreadable or empty-environ process (same pid + create_time) is exiting."""
     deadline = time.monotonic() + _EXITING_PROCESS_CONFIRM_TIMEOUT_SECONDS
     while True:
         try:
@@ -1675,12 +1675,17 @@ def reap_abandoned_desktop_backend_installs(runtime_id: str | None = None) -> bo
         except psutil.NoSuchProcess:
             continue
         except psutil.AccessDenied:
-            if _process_stopped_after_access_denied(process):
+            if _process_stopped_shortly(process):
                 continue
             logger.error("Could not inspect the %s pid=%s", DESKTOP_BACKEND_INSTALL_LABEL, process.pid, exc_info=True)
             return False
         except (psutil.Error, OSError):
             logger.error("Could not inspect the %s pid=%s", DESKTOP_BACKEND_INSTALL_LABEL, process.pid, exc_info=True)
+            return False
+        if not env:
+            if _process_stopped_shortly(process):
+                continue
+            logger.error("The %s pid=%s carries no identity marker", DESKTOP_BACKEND_INSTALL_LABEL, process.pid)
             return False
         if desktop_runtime_id(env) != runtime_id:
             continue

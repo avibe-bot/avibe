@@ -15,9 +15,11 @@ import {
   ContactsActionLink,
   ContactsGroup,
   ContactsMoreRow,
+  ContactsRow,
   ContactsValueRow,
   PartnerCardBodySkeleton,
 } from './contactsPrimitives';
+import { monogramInitial, type PartnerDealingRowModel } from './friendsModel';
 
 export interface PartnerCardViewProps {
   /** Resolved partner card model; `null` while the partner itself is still loading or not found. */
@@ -34,8 +36,12 @@ export interface PartnerCardViewProps {
   onNavigate?: (href: string) => void;
   /** Renders one wait row from P3 (`workbench/waits/`). Omitted until P3's row is wired in. */
   renderWaitRow?: (wait: BotCardWait) => ReactNode;
-  /** Reserved slot for the later 「邮箱」 line; renders nothing when absent. */
+  /** Reserved slot for the 「邮箱」 section; renders nothing when absent. */
   emailSlot?: ReactNode;
+  /** Outside friends that have exchanged letters with this partner (`在和谁来往`), newest first. */
+  dealings?: readonly PartnerDealingRowModel[];
+  /** Called when the user clicks a dealing row to open that friend's card. */
+  onSelectDealingFriend?: (friendId: string) => void;
 }
 
 /** A partner's own words, plain text only (no Markdown, no links), with optional relative timestamp. */
@@ -64,6 +70,8 @@ export function PartnerCardView({
   onNavigate,
   renderWaitRow,
   emailSlot,
+  dealings = [],
+  onSelectDealingFriend,
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
 
@@ -183,7 +191,41 @@ export function PartnerCardView({
         </section>
       ) : null}
 
-      {model.running ? (
+      {dealings.length > 0 ? (
+        <section className="flex flex-col gap-1.5">
+          <PageSectionTitle title={t('contacts.card.dealings')} />
+          <ContactsGroup>
+            {dealings.map((item) => (
+              <ContactsRow
+                key={item.friendId}
+                dataHandle={`partner-dealing:${item.friendId}`}
+                lead={
+                  <span
+                    aria-hidden="true"
+                    className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
+                  >
+                    {monogramInitial(item.name)}
+                  </span>
+                }
+                title={item.name}
+                mono={item.mono}
+                line={item.line}
+                onSelect={
+                  onSelectDealingFriend ? () => onSelectDealingFriend(item.friendId) : undefined
+                }
+              />
+            ))}
+            {model.running ? (
+              <ContactsValueRow
+                label={t('contacts.card.runningSessions')}
+                value={String(model.running.count)}
+                href={model.running.href}
+                onNavigate={onNavigate}
+              />
+            ) : null}
+          </ContactsGroup>
+        </section>
+      ) : model.running ? (
         <ContactsGroup>
           <ContactsValueRow
             label={t('contacts.card.runningSessions')}

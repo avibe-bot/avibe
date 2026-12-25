@@ -2772,6 +2772,8 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_remote_session_authorization_config("personal")
+    remote_access_authorization_service.reconcile_instance_binding(instance_id="inst_123", instance_kind="personal")
+    proof_name = "__Host-avibe_device_proof"
     ui_dist = tmp_path / "dist"
     ui_dist.mkdir()
     (ui_dist / "index.html").write_text("<!doctype html><title>Avibe</title>", encoding="utf-8")
@@ -2822,6 +2824,7 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
         assert response.status_code == 200
         assert _remote_session_set_cookie(response) is None
         assert expiry(current) == current.expires_at
+        assert proof_name not in current.client._client.cookies
 
     def the_page_load_renews_on_its_own_response(current):
         response = current.client.get("/inbox", base_url=base_url, headers=page_load)
@@ -2829,6 +2832,7 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
         assert response.headers["Content-Type"].startswith("text/html")
         renewed = _remote_session_set_cookie(response)
         assert renewed is not None
+        assert proof_name in current.client._client.cookies
         assert renewed[1] == idle
         current.expires_at = clock["now"] + idle
         assert expiry(current) == current.expires_at
@@ -7133,10 +7137,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
 
     initial_health = client.get("/api/health")
     assert initial_health.status_code == 200
-    assert initial_health.get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
-    }
+    initial_body = initial_health.get_json()
+    assert initial_body["ok"] is True
+    assert initial_body["system_credentials"]["state"] == "needs_mac_approval"
+    assert initial_body["system_credentials"]["affected_platforms"] == ["slack"]
+    assert initial_body["system_credentials"]["remote_access"] == "ok"
     status = client.get("/api/vault/avault-authorization").get_json()
     assert status["required"] is True and status["attempt"] is None
     assert "key authorize" not in avault.calls()
@@ -7157,10 +7162,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
     assert denied_attempt["reason"] == "not_completed"
     asyncio.run(controller._recover_platform_credentials())
     assert "slack" not in controller.im_clients
-    assert client.get("/api/health").get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
-    }
+    denied_health = client.get("/api/health").get_json()
+    assert denied_health["ok"] is True
+    assert denied_health["system_credentials"]["state"] == "needs_mac_approval"
+    assert denied_health["system_credentials"]["affected_platforms"] == ["slack"]
+    assert denied_health["system_credentials"]["remote_access"] == "ok"
 
     # Approved dialog: attempt succeeds, controller reconciles Slack online, health clears.
     avault.flag("deny", False)
@@ -7172,10 +7178,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
     assert controller.im_clients["slack"].config.bot_token == "xoxb-scenario-recovery-token"
     assert controller.im_clients["discord"] is discord_client
     assert controller.im_clients["avibe"] is web_client
-    assert client.get("/api/health").get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "ok", "affected_platforms": []},
-    }
+    recovered_health = client.get("/api/health").get_json()
+    assert recovered_health["ok"] is True
+    assert recovered_health["system_credentials"]["state"] == "ok"
+    assert recovered_health["system_credentials"]["affected_platforms"] == []
+    assert recovered_health["system_credentials"]["remote_access"] == "ok"
     assert avault.calls().count("key authorize") == 2
     assert store.config_path.read_bytes() == persisted_before
 

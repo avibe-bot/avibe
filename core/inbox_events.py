@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 RUNTIME_ACTIVITY_EVENT = "runtime.activity"
 BOTS_CHANGED_EVENT = "bots.changed"
 MAILBOXES_UPDATED_EVENT = "mail.mailboxes.updated"
+MAIL_FRIENDS_UPDATED_EVENT = "mail.friends.updated"
 RUNS_UPDATED_EVENT = "runs.updated"
 VAULTS_UPDATED_EVENT = "vaults.updated"
 DEVICE_REQUESTS_UPDATED_EVENT = "device_requests.updated"
@@ -234,6 +235,10 @@ def publish_bots_changed(handle: str) -> None:
     echo suppression as Vault updates. No route or CLI command publishes again.
     """
     _publish_change(BOTS_CHANGED_EVENT, {"handle": handle})
+
+
+def publish_mail_friends_updated() -> None:
+    _publish_change(MAIL_FRIENDS_UPDATED_EVENT, {})
 
 
 def publish_mailboxes_updated() -> None:

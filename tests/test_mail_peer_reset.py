@@ -6,13 +6,13 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import config_file_lock
-from core import mail_failures, mail_names
+from core import mail, mail_failures, mail_names, mail_quiet
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_letters, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_identity import synthetic_slots as synthetic_slots
@@ -114,9 +114,18 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     slot = mail_key_path()
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
+        conn.execute(mail_friend_work.insert(), [dict(id=kind, kind=kind, slot="other", backend_origin="origin",
+                                                      local_instance_id="home", created_at="t", payload_json="{}")
+                                                 for kind in ("yes", "blocked", "incoming", "proposal", "list")])
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
+        # A quiet letter is local history, but its pairing reference is not.
+        then = mail._now()
+        conn.execute(mail_letters.update().filter_by(id=stored.row_id).values(quiet="blocked"))
+        mail_quiet.keep(conn, stored.row_id, then)
+        conn.execute(mail_friend_work.insert().values(id="scoped", kind="quiet", slot="scoped", backend_origin="",
+                                                       local_instance_id="old", created_at="t", payload_json="{}"))
     with gate.admitted("reset"), config_file_lock():
         reset._seal(cfg)
     # A failed unlink must not erase replay protection. A restart resumes
@@ -144,6 +153,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
         assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
         assert not conn.execute(select(mail_decisions)).first()
+        remaining, = conn.execute(select(mail_friend_work)).all()
+        assert (remaining.kind, remaining.slot, remaining.backend_origin, remaining.local_instance_id) == (
+            "quiet", stored.row_id, "", "")
         for table in [*PRIVATE, mail_friends]:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
@@ -159,3 +171,17 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert status.state == "failed" and status.reason == "pairing_reset"
     assert status in [letter.outgoing for letter in client.store.list_for("main", sent=True)]
     assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"
+    from core.mail_exchange_work import ExchangeWork
+    from core.mail_friends import Friends
+
+    # Even if the same number pairs again, it has no reference to this row.
+    with engine.begin() as conn:
+        assert mail_quiet.read(conn, Friends(client), {}) == {"count": 0, "senders": []}
+        with pytest.raises(mail.MailError, match="changed"):
+            mail_quiet.change(conn, Friends(client), "hand_over", stored.row_id)
+    assert client.store.list_for("main", letter_id=stored.row_id)[0].quiet == "blocked"
+    assert not client.store.list_for("main", letter_id=stored.row_id, unread=True)
+    monkeypatch.setattr(mail, "_now", lambda: then + mail_quiet.KEEP)
+    lane = ExchangeWork(engine, None)
+    assert lane.scan(limit=1, occupied=set(), cursor=None) == ([], False) and lane.service is None
+    assert not client.store.list_for("main", letter_id=stored.row_id)

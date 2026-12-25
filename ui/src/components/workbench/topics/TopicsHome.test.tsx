@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
@@ -40,7 +40,6 @@ vi.mock('../useSessionActions', () => ({ useSessionActions: () => ({ actions: []
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
-      if (key === 'topics.all') return `All ${opts?.count}`;
       if (key === 'topics.unreadCount') return `${opts?.count} unread`;
       return key;
     },
@@ -259,7 +258,7 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
               <TopicUnreadContext.Provider value={unread}>
                 <MemoryRouter initialEntries={['/projects']}>
                   <Routes>
-                    <Route path="/projects" element={<ProjectsPage />} />
+                    <Route path="/projects" element={<><ProjectsPage /><Link to={`/topics/${PROJ_A.id}`}>kept address</Link></>} />
                     <Route path="/topics/:place" element={<TopicsPlacePage />} />
                     <Route path="/chat/:sessionId" element={<div data-testid="chat-view" />} />
                   </Routes>
@@ -274,16 +273,14 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       expect(document.querySelector('[data-topic-root]')).toBeNull();
       expect(screen.getByText('topics.title')).toBeTruthy();
 
-      // Open Project Cedar: NO unread number on header; 8 rows shown; All 14 carries beyond(5).
+      // Open Project Cedar: NO unread number on header; 8 rows shown; no number at their end.
       const cedarCard = document.querySelector(`[data-topic-group="${PROJ_A.id}"]`) as HTMLElement;
       const cedarHeader = within(cedarCard).getByRole('button', { expanded: true });
       expect(cedarHeader.querySelector('[data-unread-count]')).toBeNull();
       // Folder drag icon keeps pointer events so `.project-drag-icon` grab cursor stays active.
       expect(cedarHeader.querySelector('.project-drag-icon')?.getAttribute('class')).not.toContain('pointer-events-none');
       expect(cedarCard.querySelectorAll('[data-topic]').length).toBe(8);
-      const cedarAllLink = cedarCard.querySelector('[data-topics-all]') as HTMLAnchorElement;
-      expect(cedarAllLink.textContent).toContain('All 14');
-      expect(cedarAllLink.querySelector('[data-unread-count]')?.textContent).toBe('5');
+      expect(within(cedarCard).getByRole('button', { name: 'projects.loadMore' }).textContent).toBe('projects.loadMore');
 
       // Closed Project Birch: carries total(5) on header; NOTHING stands below it (even though cached rows exist).
       const birchCard = document.querySelector(`[data-topic-group="${PROJ_B.id}"]`) as HTMLElement;
@@ -291,10 +288,10 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       expect(birchHeader.querySelector('[data-unread-count]')?.textContent).toBe('5');
       expect(birchCard.querySelectorAll('[data-topic]').length).toBe(0);
 
-      // User scrolls down, then taps 「All 14」 -> navigates to /topics/proj_cedar and preserves scroll memory.
+      // Nothing in the list leads to a place's own page any more; its address still opens it.
       scroller.scrollTop = 240;
       fireEvent.scroll(scroller);
-      fireEvent.click(cedarAllLink);
+      fireEvent.click(screen.getByText('kept address'));
       forgetMobileProjectsListUnlessPreserved(`/topics/${PROJ_A.id}`);
       expect(readMobileProjectsListSnapshot().scrollTop).toBe(240);
 

@@ -24,7 +24,8 @@ def pairing_epoch(config, *, instance_id=None):
     """Identity of the authenticated issuer pairing, even while remote access is Off."""
     if config is None:
         return None
-    cloud = config.remote_access.vibe_cloud
+    from vibe.system_secrets import resolve_remote_access
+    cloud, _ = resolve_remote_access(config)
     if not cloud.instance_id:
         return None
     return pairing_epoch_for_identity(

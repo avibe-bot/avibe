@@ -685,6 +685,7 @@ pub(crate) async fn handle_launch_failure(
         host: std::sync::Arc<RuntimeHost>,
         origin: Option<LoopbackOrigin>,
         data_dir: PathBuf,
+        swapped_bundle: Mutex<Option<PathBuf>>,
     }
     impl RollbackOps for MacOps {
         fn is_exiting(&self) -> bool {
@@ -729,10 +730,12 @@ pub(crate) async fn handle_launch_failure(
             persist_skipped_version(&path, bad_version)
         }
         fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<(), String> {
-            super::update_install::rollback_macos_and_restart(&self.app, backup, version, || {
+            let current = super::update_install::swap_macos_rollback_bundle(backup, version, || {
                 settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
                 promote_startup_failed_remote_app(&self.app, RemoteRequestPhase::Failed, Some("rolled_back"));
-            })
+            })?;
+            *self.swapped_bundle.lock().unwrap_or_else(|e| e.into_inner()) = Some(current);
+            Ok(())
         }
         fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
             let _fs_lock = super::update_install::install_fs_lock()
@@ -755,17 +758,25 @@ pub(crate) async fn handle_launch_failure(
         host: host.clone(),
         origin: LoopbackOrigin::parse(&status.origin).ok(),
         data_dir,
+        swapped_bundle: Mutex::new(None),
     };
-    let decision = tokio::task::spawn_blocking(move || {
-        run_rollback_if_eligible(&store, &current, trigger, &status_owned, app_parent.as_deref(), &ops)
+    let (decision, swapped_bundle) = tokio::task::spawn_blocking(move || {
+        let decision = run_rollback_if_eligible(&store, &current, trigger, &status_owned, app_parent.as_deref(), &ops);
+        let bundle = ops.swapped_bundle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        (decision, bundle)
     })
     .await
-    .unwrap_or(RollbackDecision::NotPending);
+    .unwrap_or((RollbackDecision::NotPending, None));
     if !matches!(decision, RollbackDecision::NotPending | RollbackDecision::Exiting) {
         if let Some(shell) = app.try_state::<super::Shell>() {
             shell
                 .diagnostics
                 .record("update.rollback", &[("decision", format!("{decision:?}"))]);
+        }
+    }
+    if decision == RollbackDecision::RolledBack {
+        if let Some(bundle) = swapped_bundle {
+            super::restart_after_rollback(app.clone(), bundle);
         }
     }
     decision

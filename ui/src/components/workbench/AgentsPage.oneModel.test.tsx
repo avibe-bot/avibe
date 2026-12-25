@@ -83,6 +83,7 @@ const defaultCatalog: FakeModelCatalog = {
 
 let activeCatalog: FakeModelCatalog = defaultCatalog;
 let deferCatalog = false;
+let catalogDelivered = 0;
 const pendingCatalogResolvers: Array<() => void> = [];
 
 vi.mock('../../lib/backendModels', async (importOriginal) => ({
@@ -90,7 +91,11 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
   loadBackendModelsWithRefresh: (_api: unknown, _backend: string, onLoaded: (payload: FakeModelCatalog) => void) => {
     const payload = activeCatalog;
     let cancelled = false;
-    const deliver = () => { if (!cancelled) onLoaded(payload); };
+    const deliver = () => {
+      if (cancelled) return;
+      catalogDelivered += 1;
+      onLoaded(payload);
+    };
     if (deferCatalog) pendingCatalogResolvers.push(deliver);
     else deliver();
     return () => { cancelled = true; };
@@ -233,6 +238,17 @@ const renderAgents = (
 
 const panel = () => document.querySelector('aside') as HTMLElement;
 
+// AgentDetailPanel loads its backend model catalog in a passive useEffect; wait
+// for that effect and its commit before interacting with catalog-backed controls.
+const waitForCatalogReady = () => waitFor(() => {
+  expect(catalogDelivered).toBeGreaterThan(0);
+  const effortField = panel().querySelector('[data-effort-field]');
+  if (effortField) {
+    const buttons = within(effortField as HTMLElement).queryAllByRole('button') as HTMLButtonElement[];
+    expect(buttons.every((button) => !button.disabled)).toBe(true);
+  }
+});
+
 const chooseModelInPanel = async (modelId: string) => {
   fireEvent.click(within(panel()).getByRole('combobox'));
   fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: modelId } });
@@ -244,6 +260,7 @@ beforeEach(() => {
   handlers = null;
   activeCatalog = defaultCatalog;
   deferCatalog = false;
+  catalogDelivered = 0;
   pendingCatalogResolvers.length = 0;
   rememberFastModels('vibey', { offered: ['claude-opus-5-5'], unconfirmed: ['claude-sonnet-5-6'] });
 });
@@ -266,14 +283,21 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
     await waitFor(() => expect(within(panel()).getByText('chat.picker.speed')).toBeTruthy());
+    // Wait for AgentDetailPanel's passive useEffect to actually start the catalog read
+    // before checking the pending state and delivering its answer.
+    await waitFor(() => expect(pendingCatalogResolvers.length).toBeGreaterThan(0));
     const speedField = panel().querySelector('[data-speed-field]') as HTMLElement;
     expect(within(speedField).getAllByText('chat.picker.fastDescription').length).toBeGreaterThanOrEqual(1);
     const speedBtn = within(speedField).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
     // Before catalog answers (!effortsAnswered), Fast stays disabled.
     expect(speedBtn.disabled).toBe(true);
 
+    // A read that begins from here on is answered at once, not held for good.
+    deferCatalog = false;
+    const resolvers = pendingCatalogResolvers.splice(0);
+    expect(resolvers.length).toBeGreaterThan(0);
     act(() => {
-      for (const deliver of pendingCatalogResolvers.splice(0)) deliver();
+      for (const deliver of resolvers) deliver();
     });
     await waitFor(() => expect(speedBtn.disabled).toBe(false));
     expect(speedBtn.getAttribute('aria-pressed')).toBe('false');
@@ -366,6 +390,7 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
     await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
 
     // Pick first model (PATCH held back), then pick second model while first is still in flight.
     await chooseModelInPanel('gpt-6-astra');
@@ -394,6 +419,7 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
     await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
 
     await chooseModelInPanel('gpt-6-astra');
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(1));
@@ -432,6 +458,7 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     const view = renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
     await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
     await chooseModelInPanel('gpt-6-astra');
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(1));
     fireEvent.click(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }));

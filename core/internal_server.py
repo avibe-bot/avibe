@@ -543,7 +543,7 @@ def create_app(
         # it is the submission's answer; falling through means admitted.
         def _admit_delivery() -> Any:
             nonlocal delivery_id, delivery_owner_transferred, delivery_request
-            nonlocal decision, effective_delivery_intent, execution_id, scope_id, target_was_busy
+            nonlocal effective_delivery_intent, execution_id, scope_id, target_was_busy
             with run_update_event_transaction(get_cached_sqlite_engine()) as conn:
                 from sqlalchemy import select
                 from storage.agent_session_rows import reserve_write_lock
@@ -702,22 +702,12 @@ def create_app(
                             persisted_spec.get("task_execution_id") or execution_id
                         ).strip()
                 else:
-                    from core.partner_topics import admit_wake
-
-                    wake = admit_wake(conn, session_id, execution_id)
                     delivery_id = message_deliveries.new_delivery_id()
-                    if wake:
-                        delivery_id = message_deliveries.TOPIC_INPUT + delivery_id
-                        decision = decide_admission(replace(envelope, requested_intent='queue'))
-                        effective_delivery_intent = decision.intent
-                        # FIFO compares snapshots, not histories. Never merge wakes across rooms.
-                        envelope.metadata[SCHEDULED_PROVENANCE_KEY]['platform_specific']['wake_topic_id'] = wake['wake_topic_id']
                     reserve_input(
                         conn,
                         replace(envelope, scope_id=scope_id),
                         decision,
                         delivery_id=delivery_id,
-                        admission_context=wake,
                         dedupe_key=dedupe_key,
                     )
                 if execution_id and not delivery_owner_transferred:
@@ -733,11 +723,17 @@ def create_app(
                         },
                     ):
                         if agent_run_cancellation_won_in_connection(conn, execution_id):
+                            # The scheduler can still hold a stale copy after an unbound withdrawal.
+                            withdrawn = conn.exec_driver_sql(
+                                "SELECT 1 FROM agent_messages WHERE run_id=? AND held_state='withdrawn'",
+                                (execution_id,),
+                            ).first() is not None
                             message_deliveries.retire_not_written(
                                 conn,
                                 session_id,
                                 delivery_id,
                                 reason="agent_run_canceled",
+                                withdrawn=withdrawn,
                             )
                             return TurnSubmissionResult(
                                 route="enqueued",
@@ -1021,7 +1017,9 @@ def create_app(
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
-            payload["system_credentials"] = health.summary()
+            from vibe.system_secrets import controller_health
+            payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
+            payload['remote_restart_proof'] = True
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1041,6 +1039,12 @@ def create_app(
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
+
+    @app.post('/internal/restart/readiness')
+    async def _restart_readiness(request: Request) -> dict:
+        generation = (await _safe_json(request)).get('generation')
+        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
+        return {'ready': ready}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
@@ -1730,7 +1734,18 @@ def create_app(
     @app.post("/internal/dispatch_async")
     async def _dispatch_async(request: Request) -> Any:
         """Admit one already-persisted Delivery on the controller loop."""
+        from storage.db import _is_sqlite_busy
 
+        try:
+            return await _dispatch_persisted(request)
+        except Exception as exc:
+            if _is_sqlite_busy(exc):
+                # Recheck durable owners, not the original HTTP request: the
+                # reservation may already have advanced when the write failed.
+                manager._schedule_delivery_recovery_recheck()
+            raise
+
+    async def _dispatch_persisted(request: Request) -> Any:
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
@@ -1945,6 +1960,8 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
+            from vibe.system_secrets import invalidate_remote_access_cache
+            invalidate_remote_access_cache()
             result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
@@ -2401,6 +2418,7 @@ def create_app(
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2417,6 +2435,7 @@ def create_app(
         if event_type not in {
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,

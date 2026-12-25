@@ -1,0 +1,381 @@
+// Outside friend card (`spec-contacts.md`: friend 1-7, 9-10 without labels/block;
+// `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
+import { useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Check, ChevronLeft, Copy } from 'lucide-react';
+
+import { BotAvatar } from '@/components/ui/bot-avatar';
+import { Button } from '@/components/ui/button';
+import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
+import type {
+  FriendsEditOutcome,
+  LetterFriend,
+} from '@/components/workbench/letters/friendsApi';
+import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
+import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
+import type { Bot } from '@/lib/bots';
+import { cn } from '@/lib/utils';
+
+import { formatRelativeTimestamp } from './contactsModel';
+import { ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { EditFriendDialog } from './EditFriendDialog';
+import {
+  formatFriendsRefusal,
+  formatShortLocalDate,
+  monogramInitial,
+  resolveActorPartnerName,
+  resolvePartnerDisplayName,
+  sanitizeStrangerName,
+} from './friendsModel';
+
+// Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
+// only when its key changed and traffic is stopped (one condition, easy to widen).
+function canRemoveOwnAvibeFriend(friend: LetterFriend): boolean {
+  return friend.state === 'stopped';
+}
+
+export interface FriendCardViewProps {
+  friend: LetterFriend | null;
+  pending?: boolean;
+  /** True while the first friends read is still in flight. */
+  loading?: boolean;
+  /** True when the friends list has never loaded and failed to read (never claim "not found"). */
+  unreadError?: boolean;
+  now: number;
+  resolveBotName: (handle: string) => string;
+  botForHandle?: (handle: string) => Bot | undefined;
+  onSelectPartner?: (handle: string) => void;
+  onEditFriend?: (input: {
+    id: string;
+    name?: string;
+    remark?: string;
+  }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
+  onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
+  onBack?: () => void;
+}
+
+export function FriendCardView({
+  friend,
+  pending = false,
+  loading = false,
+  unreadError = false,
+  now,
+  resolveBotName,
+  botForHandle,
+  onSelectPartner,
+  onEditFriend,
+  onRemoveFriend,
+  onBack,
+}: FriendCardViewProps) {
+  const { t, i18n } = useTranslation();
+  const copyFeedback = useCopyAddressFeedback();
+  const addressRef = useRef<HTMLSpanElement | null>(null);
+  const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
+  const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+
+  if (!friend) {
+    return (
+      <div className="flex w-full flex-col gap-5">
+        {onBack ? <BackButton onBack={onBack} /> : null}
+        {loading ? (
+          <PartnerCardBodySkeleton label={t('common.loading')} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
+            {unreadError
+              ? t('contacts.mailFriends.card.loadFailed')
+              : t('contacts.mailFriends.card.notFound')}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const cleanName = friend.name
+    ? (friend.named ? friend.name : sanitizeStrangerName(friend.name)).trim()
+    : '';
+  const displayName = cleanName || friend.address;
+  const monoTitle = !cleanName;
+  const isOwnOtherAvibe = friend.same_owner === true;
+
+  // 「我的另一台」 ONLY when `same_owner === true`; `null` never guesses ownership.
+  const kindLine =
+    friend.same_owner === true
+      ? t('contacts.mailFriends.card.kindOwn')
+      : friend.same_owner === false
+        ? t('contacts.mailFriends.card.kindOther', { avibe: friend.avibe })
+        : t('contacts.mailFriends.card.kindUnknown', { avibe: friend.avibe });
+
+  const dealings = (friend.with ?? [])
+    .filter((d) => d.letters > 0)
+    .slice()
+    .sort((a, b) => {
+      const aMs = a.last ? Date.parse(a.last) : Number.NEGATIVE_INFINITY;
+      const bMs = b.last ? Date.parse(b.last) : Number.NEGATIVE_INFINITY;
+      const aNorm = Number.isNaN(aMs) ? Number.NEGATIVE_INFINITY : aMs;
+      const bNorm = Number.isNaN(bMs) ? Number.NEGATIVE_INFINITY : bMs;
+      if (aNorm === bNorm) return 0;
+      return bNorm > aNorm ? 1 : -1;
+    });
+
+  const keySinceDate = formatShortLocalDate(friend.key_since, i18n.language, now);
+  const showKeyRow = friend.state === 'stopped' || Boolean(keySinceDate);
+
+  const sinceDate = formatShortLocalDate(friend.since, i18n.language, now);
+  let sinceLine: string;
+  if (friend.added_by.kind === 'bot' && friend.added_by.bot) {
+    const botLabel = resolveActorPartnerName(friend.added_by, resolveBotName);
+    sinceLine = sinceDate
+      ? t('contacts.mailFriends.card.addedByBot', { date: sinceDate, bot: botLabel })
+      : t('contacts.mailFriends.card.addedByBotNoDate', { bot: botLabel });
+  } else if (friend.added_by.kind === 'them') {
+    sinceLine = sinceDate
+      ? t('contacts.mailFriends.card.addedByThem', { date: sinceDate })
+      : t('contacts.mailFriends.card.addedByThemNoDate');
+  } else {
+    sinceLine = sinceDate
+      ? t('contacts.mailFriends.card.addedByOwner', { date: sinceDate })
+      : t('contacts.mailFriends.card.addedByOwnerNoDate');
+  }
+
+  const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
+  const isCopied = copyFeedback.copiedKey === friend.id;
+  const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
+  const editOpen = editOpenForId === friend.id;
+  const isRemoving = removingId === friend.id;
+
+  const handleRemove = async () => {
+    if (!onRemoveFriend || pending || isRemoving) return;
+    const targetId = friend.id;
+    setActionErrorState(null);
+    setRemovingId(targetId);
+    try {
+      const res = await onRemoveFriend(targetId);
+      if (!res.ok) {
+        setActionErrorState({
+          id: targetId,
+          message: formatFriendsRefusal(res.refusal, t, {
+            context: 'remove',
+            timedOut: res.timedOut,
+          }),
+        });
+      }
+    } finally {
+      setRemovingId((cur) => (cur === targetId ? null : cur));
+    }
+  };
+
+  return (
+    <div className="flex w-full flex-col gap-5">
+      {onBack ? <BackButton onBack={onBack} /> : null}
+
+      <div className="flex items-center gap-3.5">
+        <span
+          aria-hidden="true"
+          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted"
+        >
+          {monogramInitial(displayName)}
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h2
+            className={cn(
+              'truncate font-bold leading-tight text-foreground',
+              monoTitle ? 'font-mono text-lg' : 'text-xl',
+            )}
+          >
+            {displayName}
+          </h2>
+          <span className="truncate text-sm text-muted">{kindLine}</span>
+        </div>
+      </div>
+
+      {friend.remark ? (
+        <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          {friend.remark}
+        </p>
+      ) : null}
+
+      {friend.state === 'stopped' ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-gold-ink shadow-elevation-0"
+        >
+          {t('contacts.mailFriends.card.stoppedNotice')}
+        </div>
+      ) : null}
+
+      <section className="flex flex-col gap-1.5">
+        <PageSectionTitle title={t('contacts.mailFriends.card.dealingsTitle')} />
+        {dealings.length > 0 ? (
+          <ContactsGroup>
+            {dealings.map((dealing) => {
+              const localBot = botForHandle?.(dealing.bot);
+              const partnerLabel = resolvePartnerDisplayName(dealing.bot, dealing.name, resolveBotName);
+              const rel = formatRelativeTimestamp(dealing.last, t, now);
+              const line = rel
+                ? t('contacts.mailFriends.card.dealingLettersWithTime', {
+                    count: dealing.letters,
+                    time: rel,
+                  })
+                : t('contacts.mailFriends.card.dealingLetters', {
+                    count: dealing.letters,
+                  });
+              return (
+                <ContactsRow
+                  key={dealing.bot}
+                  dataHandle={`dealing:${dealing.bot}`}
+                  lead={
+                    localBot ? (
+                      <BotAvatar avatar={localBot.avatar} name={partnerLabel} size={40} inList />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
+                      >
+                        {monogramInitial(partnerLabel)}
+                      </span>
+                    )
+                  }
+                  title={partnerLabel}
+                  line={line}
+                  onSelect={
+                    localBot && onSelectPartner ? () => onSelectPartner(localBot.handle) : undefined
+                  }
+                  hideChevron={!localBot || !onSelectPartner}
+                />
+              );
+            })}
+          </ContactsGroup>
+        ) : (
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
+            {t('contacts.mailFriends.card.noDealings')}
+          </div>
+        )}
+      </section>
+
+      <ContactsGroup>
+        <div className="flex items-center gap-3 px-3.5 py-2.5">
+          <span className="w-20 shrink-0 text-xs text-muted">
+            {t('contacts.mailFriends.card.addressLabel')}
+          </span>
+          <span
+            ref={addressRef}
+            className="min-w-0 flex-1 break-all font-mono text-sm leading-relaxed text-foreground"
+          >
+            {friend.address}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
+            aria-label={
+              isCopied
+                ? t('letters.mailbox.card.copiedAddressAria', { address: friend.address })
+                : t('letters.mailbox.card.copyAddressAria', { address: friend.address })
+            }
+            onClick={() => void copyFeedback.copy(friend.address, friend.id, addressRef.current)}
+          >
+            {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
+          </Button>
+        </div>
+
+        {showKeyRow ? (
+          <div className="flex items-center gap-3 px-3.5 py-2.5">
+            <span className="w-20 shrink-0 text-xs text-muted">
+              {t('contacts.mailFriends.card.keyLabel')}
+            </span>
+            <span
+              className={cn(
+                'min-w-0 flex-1 text-sm leading-relaxed',
+                friend.state === 'stopped' ? 'text-gold-ink' : 'text-foreground',
+              )}
+            >
+              {friend.state === 'stopped'
+                ? t('contacts.mailFriends.card.keyStoppedShort')
+                : t('contacts.mailFriends.card.keySince', { date: keySinceDate! })}
+            </span>
+          </div>
+        ) : null}
+
+        <div className="flex items-center gap-3 px-3.5 py-2.5">
+          <span className="w-20 shrink-0 text-xs text-muted">
+            {t('contacts.mailFriends.card.sinceLabel')}
+          </span>
+          <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
+            {sinceLine}
+          </span>
+        </div>
+      </ContactsGroup>
+
+      {copyFeedback.selectFallback ? (
+        <p role="status" className="px-1 text-xs text-muted">
+          {t('letters.mailbox.card.selectToCopy')}
+        </p>
+      ) : null}
+
+      {isOwnOtherAvibe ? (
+        <p className="px-1 text-xs leading-relaxed text-muted">
+          {t('contacts.mailFriends.card.ownUnknown')}
+        </p>
+      ) : null}
+
+      {onEditFriend || (onRemoveFriend && canRemoveFriend) ? (
+        <div className="flex flex-wrap gap-2">
+          {onEditFriend ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pending || isRemoving}
+              onClick={() => setEditOpenForId(friend.id)}
+            >
+              {t('contacts.mailFriends.card.edit')}
+            </Button>
+          ) : null}
+          {onRemoveFriend && canRemoveFriend ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pending || isRemoving}
+              onClick={() => void handleRemove()}
+            >
+              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+          {actionError}
+        </p>
+      ) : null}
+
+      {onEditFriend ? (
+        <EditFriendDialog
+          open={editOpen}
+          onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}
+          friend={friend}
+          saving={pending && !isRemoving}
+          onSave={onEditFriend}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function BackButton({ onBack }: { onBack: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      onClick={onBack}
+      className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+    >
+      <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+      <span>{t('contacts.title')}</span>
+    </button>
+  );
+}

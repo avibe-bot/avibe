@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import im_name
 from core.bots import bot_session_id, is_valid_handle
+from core.first_prompt import first_prompt_title
 from core.im_input import admit_room_input
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -26,12 +27,7 @@ from storage.settings_service import SETTINGS_VERSION, make_scope_id, room_handl
 
 def auto_title(text: str) -> str:
     line = (text.splitlines() or [""])[0].strip()
-    if not line:
-        return "New topic"
-    if len(line) <= 40 or line[39].isspace() or line[40].isspace():
-        return line[:40].rstrip()
-    # A long first word or an unspaced script still gets a useful title.
-    return line[:40].rsplit(None, 1)[0]
+    return first_prompt_title(line) or "New topic"
 
 
 def _validate_text(text: str) -> None:

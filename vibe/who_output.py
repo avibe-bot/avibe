@@ -46,7 +46,9 @@ def _doing(row):
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
-    return f"doing: {row['doing']} (goal)"
+    if row.get("doing_source") == "none" or not row.get("doing"):
+        return None
+    return f"last asked: {_say(row['doing'])}"
 
 
 def _brief(row, *, lead=None, facts=None):
@@ -56,7 +58,8 @@ def _brief(row, *, lead=None, facts=None):
         parts.append(facts)
     if lead:
         return " · ".join([*parts, lead])
-    parts.append(_doing(row))
+    if doing := _doing(row):
+        parts.append(doing)
     return " · ".join(parts)
 
 
@@ -72,8 +75,10 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        last = f" · last: {_quote(row['last'])}" if row["last"] else ""
-        lines.append(f"  doing: {row['doing']} (goal){last}")
+        if row.get("doing_source") != "none" and row.get("doing"):
+            lines.append(f"  last asked: {_say(row['doing'])}")
+        if row["last"]:
+            lines.append(f"  last: {_quote(row['last'])}")
         if own:
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
     if show_waits and (full or row["waits"]):
@@ -117,27 +122,49 @@ def _tree(snapshot):
     else:
         sections.append("Waiting on you: nothing")
     dispatched = snapshot["dispatched"]
+    recent_dispatched = snapshot.get("recent_dispatched") or []
     if dispatched:
-        lines = [f"You dispatched (live, or active in the last {hours} h)"]
+        open_total = len(dispatched) + snapshot["dispatched_more"]
+        lines = [f"You dispatched, still open ({open_total}{'+' if snapshot['dispatched_is_lower_bound'] else ''})"]
         lines.extend("  " + _brief(r) for r in dispatched)
         if snapshot["dispatched_more"]:
             lines.append("  " + _more(snapshot["dispatched_more"], snapshot["dispatched_is_lower_bound"]))
         sections.append("\n".join(lines))
-    else:
-        sections.append(f"You dispatched: nothing live or active in the last {hours} h")
+    if recent_dispatched:
+        recent_more = snapshot.get("recent_dispatched_more", 0)
+        recent_total = len(recent_dispatched) + recent_more
+        lines = [f"Active in the last {hours} hours ({recent_total})"]
+        lines.extend("  " + _brief(r) for r in recent_dispatched)
+        if recent_more:
+            lines.append("  " + _more(recent_more, False))
+        sections.append("\n".join(lines))
+    if not dispatched and not recent_dispatched:
+        sections.append(f"You dispatched: nothing live or active in the last {hours} hours")
     waits = snapshot["waiting_on"]["waits"]
     sections.append("You wait on: " + (" · ".join(waits) if waits else "nothing"))
     return sections
 
 
 def render(snapshot):
+    if "query" in snapshot:
+        lines = [_brief(r) for r in snapshot.get("sessions") or ()]
+        for b in snapshot.get("bots") or ():
+            matters = b.get("matching_matters") or ()
+            tail = f" · matters: {' · '.join(matters)}" if matters else ""
+            lines.append(_bot(b) + tail)
+        if not lines:
+            return "Nothing found."
+        if snapshot.get("remaining"):
+            n = snapshot["remaining"]
+            lines.append(f"{n} more {'match' if n == 1 else 'matches'} not shown.")
+        return "\n".join(lines)
     if "session" in snapshot:
         return "\n".join(_session(snapshot["session"], full=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
         lines = [_bot(bot)]
         if bot["matters"]:
-            tail = f" · … (vibe who --bot {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
+            tail = f" · … (vibe who {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
             lines.append(f"  matters ({bot['matter_count']}): {' · '.join(bot['matters'])}{tail}")
         if bot["dispatched"]:
             lines.append(
@@ -147,13 +174,22 @@ def render(snapshot):
                 lines.append("    " + _brief(r, facts="waits: " + " · ".join(r["waits"]) if r["waits"] else None))
             if len(bot["dispatched"]) < bot["open_count"]:
                 lines.append("    …")
+        if bot.get("recent"):
+            hours = bot.get("recent_hours", 6)
+            rcount = bot.get("recent_count", len(bot["recent"]))
+            rlower = "+" if bot.get("recent_count_is_lower_bound") else ""
+            lines.append(f"  active in the last {hours} hours ({rcount}{rlower}):")
+            for r in bot["recent"]:
+                lines.append("    " + _brief(r, facts="waits: " + " · ".join(r["waits"]) if r["waits"] else None))
+            if len(bot["recent"]) < rcount:
+                lines.append("    …")
         return "\n".join(lines)
     sections = []
     if "you" in snapshot:
         sections.extend(_tree(snapshot))
         if snapshot.get("others"):
             sections.append(
-                f"{snapshot['others']} other {_sessions(snapshot['others'])} live or active in the last {snapshot['hours']} h: "
+                f"{snapshot['others']} other {_sessions(snapshot['others'])} live or active in the last {snapshot['hours']} hours: "
                 "vibe who --all"
             )
     if "bots" in snapshot:
@@ -172,14 +208,18 @@ def render(snapshot):
                     "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)",
                 )
             ]
-        titles += [("live", "Others, live"), ("recent", "Others, active in the last 24 h")]
+        titles += [
+            ("live", "Others, live"),
+            ("recent_6h", "Others, active in the last 6 hours"),
+            ("recent", "Others, active in the last 24 hours"),
+        ]
         for group, title in titles:
             if rows := snapshot["sessions"].get(group):
-                sections.append("\n".join([title, *("  " + line for r in rows for line in _session(r))]))
+                sections.append("\n".join([title, *("  " + _brief(r) for r in rows)]))
         if snapshot["remaining"]:
             n = f"{snapshot['remaining']}{'+' if snapshot['remaining_is_lower_bound'] else ''}"
             more = ": vibe who --all" if snapshot["hours"] == 6 else ""
-            sections.append(f"{n} more active in the last {snapshot['hours']} h{more}")
+            sections.append(f"{n} more active in the last {snapshot['hours']} hours{more}")
         elif "you" not in snapshot and not any(snapshot["sessions"].values()):
-            sections.append(f"No Session is live or active in the last {snapshot['hours']} h.")
+            sections.append(f"No Session is live or active in the last {snapshot['hours']} hours.")
     return "\n\n".join(sections)

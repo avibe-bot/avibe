@@ -20,7 +20,7 @@ from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from storage import message_deliveries as deliveries
-from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
+from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations
 from storage.session_delegations import (
     _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query, dispatched_turn_query,
     has_dispatch_pair, pending_return_queries, pending_wake_queries,
@@ -620,7 +620,8 @@ def test_idle_notice_once_restart_and_new_message_rearms(harness, recipient):
     assert notice["prompt"].split("\n", 1)[1] == reply
     assert "Last reply:" not in notice["prompt"]
     assert "Which option do you prefer?" in notice["prompt"]
-    assert ("--bot main" if recipient == "ses_main" else "--session-id sesB") in notice["prompt"]
+    # No Bot record here: the exact Session, never a handle read off its id.
+    assert f"`vibe send {recipient} <<'MSG_END'`" in notice["prompt"]
     assert not DelegationSafetyNet(h.service)._notify(pair)
     assert len(_notices(h)) == 1
     from core.scheduled_tasks import TaskExecutionRequest
@@ -643,6 +644,31 @@ def test_receipt_preserves_full_reply_until_shared_cap_and_points_to_history(len
     else:
         assert body.startswith(reply[:30_000])
         assert "vibe data query" in body and "#<sesB>" in body
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_receipt_names_a_bot_by_its_handle_only_where_the_handle_reaches_it(harness, shadowed):
+    h = harness
+    with h.engine.begin() as conn:
+        conn.execute(agents.insert().values(
+            id="agent-product", name="product", normalized_name="product", backend="vibey", enabled=1, source="user",
+            metadata_json=json.dumps({"bot": {"handle": "product"}}), created_at=NOW, updated_at=NOW,
+        ))
+        # An existing Session of the handle's spelling, even an archived one, receives what is sent to it.
+        for session_id in ("ses_product", *(["product"] if shadowed else [])):
+            conn.execute(agent_sessions.insert().values(
+                id=session_id, session_anchor=session_id, native_session_id="", agent_backend="vibey",
+                agent_variant="vibey", agent_name="product", title=session_id, visibility="foreground",
+                status="active" if session_id == "ses_product" else "archived", agent_id="agent-product",
+                agent_status="idle", metadata_json='{"kind": "bot"}', created_at=NOW, updated_at=NOW,
+            ))
+    run = _send(h, recipient="ses_product")
+    turn = _accept(h, run, finish=False)
+    _turn_reply(h, turn, "Done.")
+    _finish(h, turn, [run])
+    assert h.lane._notify(_pair(h, recipient="ses_product"))
+    address = "ses_product" if shadowed else "product"
+    assert f"Follow up with `vibe send {address} <<'MSG_END'` only if" in _notices(h)[0]["prompt"]
 
 
 @pytest.mark.parametrize("state", [None, "open", "notified", "answered"])
@@ -734,7 +760,7 @@ def test_a_mixed_turn_sends_one_receipt_without_reply_or_title(harness, scenario
     assert not h.lane._notify(pair)
     [notice] = _notices(h)
     assert notice["session_id"] == "sesA"
-    assert notice["prompt"] == "Read. The Turn that took your message replied to the user; nothing was written back to you."
+    assert notice["prompt"] == "Read. The Turn also held a message from the user, so its text is not shown here."
     assert "source_session_title" not in json.loads(notice["metadata_json"])
 
 
@@ -762,9 +788,9 @@ async def test_silent_only_reply_is_not_forwarded(harness, mixed):
     assert h.lane._notify(_pair(h))
     [notice] = _notices(h)
     assert notice["prompt"] == (
-        "Read. The Turn that took your message replied to the user; nothing was written back to you."
+        "Read. The Turn also held a message from the user, so its text is not shown here."
         if mixed else "[The dispatched Turn ended without writing back. Follow up with "
-        "vibe agent run --session-id sesB --message-file - <<'MSG_END' only if you were waiting on it.]"
+        "`vibe send sesB <<'MSG_END'` only if you were waiting on it.]"
     )
 
 
@@ -818,8 +844,8 @@ def test_no_reply_delivery_provenance_survives_queued_merge_and_acceptance(harne
         {k: v for k, v in provenance[run.id]["platform_specific"].items() if k in HARNESS_SOURCE_FIELDS and v is not None}
         for run in runs
     ]
-    assert harness_hint(sources[0], receiver="sesB") == "No reply needed."
-    assert "Report to #<sesD>" in harness_hint(sources[1], receiver="sesB")
+    assert harness_hint(sources[0], receiver="sesB") == "No reply needed. If you do not do it, tell the sender."
+    assert f"`vibe send sesD/{runs[1].metadata['message_number']} <<'MSG_END'`" in harness_hint(sources[1], receiver="sesB")
     assert _pair(h) is None and _pair(h, sender="sesD") is not None
 
 
@@ -1009,7 +1035,7 @@ def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, s
     assert {row["callback_run_id"] for row in rows} == {callback["id"]}
     if mixed:
         assert callback["message"] == (
-            f"{public_status} The Turn that took your message replied to the user; nothing was written back to you."
+            f"{public_status} The Turn also held a message from the user, so its text is not shown here."
         )
     elif status == "failed":
         assert callback["message"] == (
@@ -1066,7 +1092,7 @@ def test_outage_held_failure_notice_stays_private_after_recovery(harness, monkey
     [released] = dispatched
     assert released.id == callback_id
     assert released.prompt == (
-        "The run failed. The Turn that took your message replied to the user; nothing was written back to you."
+        "The run failed. The Turn also held a message from the user, so its text is not shown here."
     )
 
 
@@ -1120,7 +1146,7 @@ def test_callback_waits_for_a_native_steer_to_report_acceptance(harness, person,
     original = h.requests.get_run(run.id)
     assert original["callback_status"] == "sent"
     assert h.requests.get_run(original["callback_run_id"])["message"] == (
-        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+        "The run ended. The Turn also held a message from the user, so its text is not shown here."
         if person else "The completed reply"
     )
 
@@ -1149,7 +1175,7 @@ def test_callback_deadline_sends_only_the_outcome_when_input_is_unresolved(harne
     original = h.requests.get_run(run.id)
     assert original["callback_status"] == "sent"
     assert h.requests.get_run(original["callback_run_id"])["message"] == (
-        "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+        "The run was canceled. The Turn may also hold a message from the user, so its text is not shown here."
     )
 
 
@@ -1186,8 +1212,51 @@ def test_callback_without_resolved_turn_preserves_only_unbound_legacy_text(harne
         child = h.service._enqueue_callback_run(stored)
     assert child.prompt == (
         "Return text" if binding == "legacy-no-turn" else
-        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+        "The run ended. The Turn may also hold a message from the user, so its text is not shown here."
     )
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("kind,mark", [
+    ("failure_continuation", "continued_person_input"), ("quota_continuation", "quota_person_input"),
+])
+@pytest.mark.parametrize("route", ["callback", "receipt"])
+def test_an_inherited_mark_withholds_the_text_without_claiming_a_message(harness, route, kind, mark, own):
+    """A predecessor's unresolved steer sets the mark too, so only a message of this Turn is told as held."""
+    from vibe.cli import _cli_run_result_payload
+
+    h = harness
+    run = _send(h, **({"callback_session_id": "sesA"} if route == "callback" else {}))
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        continued = deliveries.insert_delivery(
+            conn, delivery_id="continued", session_id="sesB", priority="p1", state="queued", dispatch_text="Go on",
+            snapshot=deliveries.message_snapshot(
+                scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                message_type="harness", author_name=kind, text="Go on",
+            ),
+            history_event={"kind": kind, mark: True},
+        )
+        _steer_turn(conn, turn, [continued])
+        if own:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    _turn_reply(h, turn, "Private reply")
+    _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(run.id, text="Private reply")
+    if route == "callback":
+        asyncio.run(h.service._drain_callbacks())
+        said = h.requests.get_run(h.requests.get_run(run.id)["callback_run_id"])["message"]
+    else:
+        assert h.lane._notify(_pair(h))
+        [notice] = _notices(h)
+        assert "source_session_title" not in json.loads(notice["metadata_json"])
+        said = notice["prompt"]
+    start = "The run ended." if route == "callback" else "Read."
+    held = "also held" if own else "may also hold"
+    assert said == f"{start} The Turn {held} a message from the user, so its text is not shown here."
+    shown = _cli_run_result_payload(h.requests, h.requests.get_run(run.id))
+    assert "Private reply" not in json.dumps(shown)
+    assert shown.get("result_withheld", False) is not own
 
 
 @pytest.mark.parametrize("binding", ["terminal-metadata", "foreign-metadata"])
@@ -1207,7 +1276,7 @@ def test_callback_resolves_the_turn_that_produced_its_reply(harness, binding):
     asyncio.run(h.service._drain_callbacks())
     original = h.requests.get_run(run.id)
     assert h.requests.get_run(original["callback_run_id"])["message"] == (
-        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+        "The run ended. The Turn also held a message from the user, so its text is not shown here."
     )
 
 
@@ -1392,7 +1461,7 @@ async def test_sync_wait_is_pending_then_terminal_read_durably_answers_pair(harn
 
 def _private_return(status):
     outcome = {"succeeded": "ended", "failed": "failed", "canceled": "was canceled"}[status]
-    return f"The run {outcome}. The Turn that took your message replied to the user; nothing was written back to you."
+    return f"The run {outcome}. The Turn also held a message from the user, so its text is not shown here."
 
 
 @pytest.mark.parametrize("status", ["failed", "canceled"])

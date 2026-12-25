@@ -22,7 +22,9 @@ SUBTREE = (
 )
 HEADER = (
     "Project-specific instructions and guidelines:\n"
-    f"More general files come first; where two conflict, the later, more specific one wins.\n{SUBTREE}"
+    "More general files come first; where two conflict, the later, more specific one wins. "
+    "These are copies: a file changed on disk since then replaces its copy here, in what it forbids and in what it allows.\n"
+    f"{SUBTREE}"
 )
 
 

@@ -115,6 +115,8 @@ def _deliver_remote(
     to_addr = getattr(outcome_result, "to_addr", None) or fallback_to_addr
     if code in NON_ERROR_OUTCOMES:
         payload = {"schema_version": 1, "ok": True, "kind": f"mail.{verb}", "outcome": code, "to_addr": to_addr}
+        if getattr(outcome_result, "answers_quiet", False):
+            payload["answers_quiet"] = True
         if code == "waiting":
             payload["attempted_at"] = getattr(outcome_result, "attempted_at", None)
         if letter_id:
@@ -136,6 +138,9 @@ def _execute(
     send_executor: Any = None,
 ):
     verb = args.mail_command
+    if verb == "propose":
+        from vibe.mail_friends import propose
+        return propose(store, session_id, args)
     if verb == "addresses":
         return {"addresses": store.addresses(session_id)}
     if verb in ("send", "reply"):

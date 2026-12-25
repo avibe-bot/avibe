@@ -223,6 +223,13 @@ class BaseAgent(ABC):
 
         return None
 
+    @staticmethod
+    def record_run_route(context, model, effort):
+        """Capture the adapter's resolved selection before native start, not a later gateway hop."""
+        payload = getattr(context, "platform_specific", None)
+        if isinstance(payload, dict) and isinstance(model, str) and model:
+            payload["run_route"] = {"model": model, "reasoning_effort": effort}
+
     def mark_runtime_turn_started(
         self,
         context: Any,

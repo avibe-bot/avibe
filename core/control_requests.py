@@ -22,6 +22,11 @@ ADMISSION_SECONDS = 30.0
 #: own parser leaf; no other command, path or query is reachable.
 OPERATIONS: dict[str, tuple[str, ...]] = {
     "agent.run": ("agent", "run"),
+    "message.send": ("send",),
+    "inbox.list": ("inbox",),
+    "inbox.read": ("inbox",),
+    "outbox.list": ("outbox",),
+    "outbox.withdraw": ("outbox",),
     "room.rewrite": ("room", "rewrite"),
     "room.withdraw": ("room", "withdraw"),
     **{f"topic.{verb}": ("topic", verb) for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},

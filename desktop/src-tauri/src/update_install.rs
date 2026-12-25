@@ -101,14 +101,37 @@ pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool
     verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ)).is_ok()
 }
 
-/// Caller holds `install_fs_lock()`.
 #[cfg(target_os = "macos")]
-pub(crate) fn rollback_macos_and_restart(
-    app: &AppHandle,
+fn spawn_detached_open(program: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_macos_bundle_for_rollback(bundle: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    spawn_detached_open(
+        Path::new("/usr/bin/open"),
+        &[OsStr::new("-n"), OsStr::new("-g"), bundle.as_os_str()],
+    )
+    .map(|_| ())
+}
+
+/// Caller holds `install_fs_lock()`. Returns the swapped application bundle path
+/// so the caller can finish rollback bookkeeping before spawning `/usr/bin/open`.
+#[cfg(target_os = "macos")]
+pub(crate) fn swap_macos_rollback_bundle(
     backup: &Path,
     version: &str,
     before_restart: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     use avibe_runtime_host::update_rollback::SwapFs;
     let current = current_macos_bundle()?;
     verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ))?;
@@ -116,8 +139,7 @@ pub(crate) fn rollback_macos_and_restart(
         .atomic_swap(&current, backup)
         .map_err(|e| format!("rollback swap failed: {e}"))?;
     before_restart();
-    super::restart_after_computer_use_shutdown(app.clone());
-    Ok(())
+    Ok(current)
 }
 
 #[cfg(target_os = "macos")]
@@ -579,5 +601,26 @@ mod tests {
         assert!(install_fs_lock().try_lock().is_err());
         drop(guard);
         assert!(install_fs_lock().try_lock().is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detached_open_child_runs_in_its_own_process_group() {
+        use std::ffi::OsStr;
+
+        let mut child = spawn_detached_open(Path::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new("exec sleep 5")])
+            .expect("spawn detached child");
+        let child_pid = child.id() as libc::pid_t;
+        // SAFETY: `getpgid` with valid PIDs (`0` for self, live child PID) has no memory side effects.
+        let parent_pgid = unsafe { libc::getpgid(0) };
+        let child_pgid = unsafe { libc::getpgid(child_pid) };
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            child_pgid, child_pid,
+            "detached open must lead its own process group so launchd Start at Login does not kill it"
+        );
+        assert_ne!(child_pgid, parent_pgid);
     }
 }

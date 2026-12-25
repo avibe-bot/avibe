@@ -16,6 +16,7 @@ import {
   markMobileProjectsListRestored,
   readAppShellScrollTop,
   readMobileProjectsListSnapshot,
+  rememberMobileProjectsListCounts,
   rememberMobileProjectsListOnPageLeave,
   rememberMobileProjectsListScroll,
   writeAppShellScrollTop,
@@ -35,17 +36,15 @@ import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
-import { TopicAllRow } from './TopicAllRow';
-import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
+import { TopicGroup } from './TopicGroup';
+import { TopicMoreRow } from './TopicMoreRow';
 import { TopicPlusMenu } from './TopicPlusMenu';
-import { TopicRow } from './TopicRow';
+import { TopicRow, TopicRowsSkeleton } from './TopicRow';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
-
-/** How many root topics stand on the phone before 「全部 N 个 ›」. */
-export const PHONE_ROOT_PREVIEW_LIMIT = 5;
+import { useTopicPaging } from './useTopicPaging';
 
 export interface TopicsHomeProps {
   /** The section's one plus (provided by C1's PlusMenu; falls back to today's New Project button). */
@@ -109,8 +108,12 @@ export function TopicsHome({
     getScrollElement: appShellScrollElement,
   });
 
-  // Scroll restore: same contract as ProjectsPage so Back from a chat or 「全部」
-  // returns to the exact scroll position and open Projects.
+  const [countsOnMount] = useState(() => readMobileProjectsListSnapshot().visibleCounts);
+  const paging = useTopicPaging(topicList, hold, countsOnMount);
+  const { counts, forget: forgetPaging, loadMore } = paging;
+
+  // Scroll restore: same contract as ProjectsPage so Back from a chat returns to
+  // the exact scroll position, open Projects and rows.
   const [inheritedOnMount] = useState(() => inheritedProjectsListScroll() !== null);
   useEffect(() => {
     const inherited = inheritedOnMount;
@@ -156,13 +159,14 @@ export function TopicsHome({
   });
 
   useEffect(() => {
+    rememberMobileProjectsListCounts(counts);
     return () => {
       rememberMobileProjectsListOnPageLeave({
-        visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+        visibleCounts: counts,
         scrollTop: readMobileProjectsListSnapshot().scrollTop,
       });
     };
-  }, []);
+  }, [counts]);
 
   const captureListForReturn = useCallback(() => {
     holdMobileProjectsListForChatReturn({
@@ -175,9 +179,10 @@ export function TopicsHome({
     (projectId: string) => {
       // Opening/closing a Project is adopted per-group by `useHeldTopicTree`
       // without disturbing waiting rows in the root or other Projects.
+      if (topicList.isOpen(projectId)) forgetPaging(projectId);
       topicList.toggle(projectId);
     },
-    [topicList],
+    [forgetPaging, topicList],
   );
 
   const handleReorderProjects = useCallback(
@@ -193,41 +198,18 @@ export function TopicsHome({
   );
 
   const liveRoot = topicList.group(null);
-  const liveRootShownCount = liveRoot.rows ? Math.min(liveRoot.rows.length, PHONE_ROOT_PREVIEW_LIMIT) : 0;
-
   const held = useHeldTopicTree(hold, {
-    root: {
-      rows: liveRoot.rows,
-      limit: PHONE_ROOT_PREVIEW_LIMIT,
-      total: liveRoot.total,
-      hasMore: liveRoot.hasMore,
-      showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
-    },
+    root: paging.slice(null),
     projects: topicList.projects
       ? topicList.projects.map((project) => {
           const open = topicList.isOpen(project.id);
-          const group = topicList.group(project.id);
-          const rows = open ? group.rows : [];
-          const shownCount = rows ? Math.min(rows.length, PHONE_PROJECT_PREVIEW_LIMIT) : 0;
-          return {
-            project,
-            open,
-            slice: {
-              rows,
-              limit: PHONE_PROJECT_PREVIEW_LIMIT,
-              total: group.total,
-              hasMore: group.hasMore,
-              showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
-            },
-          };
+          return { project, open, slice: paging.slice(project.id, open) };
         })
       : null,
   });
 
   const heldProjects = held.projects ?? [];
   const rootRows = held.root.rows ?? [];
-  const rootShownIds = rootRows.map((row) => row.id);
-  const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
 
   const rootPending = liveRoot.rows === null && !liveRoot.error;
   const projectsSkeleton =
@@ -346,15 +328,9 @@ export function TopicsHome({
                       onRenameDone={effectiveOnRenameDone}
                     />
                   ))}
-                  {held.root.showAll && (
-                    <TopicAllRow
-                      to="/topics/root"
-                      flipId="more:root"
-                      total={Math.max(held.root.total, rootRows.length)}
-                      unread={rootBeyondUnread}
-                      onOpen={captureListForReturn}
-                    />
-                  )}
+                  {held.root.showAll && (liveRoot.loadingMore
+                    ? <TopicRowsSkeleton rows={2} />
+                    : <TopicMoreRow label={t('projects.loadMore')} flipId="more:root" onMore={() => loadMore(null)} />)}
                 </div>
               </div>
             )}
@@ -377,14 +353,14 @@ export function TopicsHome({
                       project={project}
                       open={entry?.open ?? false}
                       rows={entry?.slice.rows ?? null}
-                      total={entry?.slice.total ?? liveGroup.total}
                       loading={liveGroup.loading}
+                      loadingMore={liveGroup.loadingMore}
                       error={liveGroup.error}
-                      showAll={entry?.slice.showAll ?? false}
+                      showMore={entry?.slice.showAll ?? false}
                       onToggle={handleToggleProject}
                       onReload={topicList.reload}
                       onLeaveToChat={captureListForReturn}
-                      onOpenAll={captureListForReturn}
+                      onLoadMore={loadMore}
                       onTopicMenu={effectiveOnTopicMenu}
                       renamingSessionId={effectiveRenamingId}
                       onRenameDone={effectiveOnRenameDone}

@@ -429,3 +429,45 @@ def test_watch_retry_health_depends_on_enabled_state_not_mode(
     assert retired["lifecycle_state"] == "finished"
     assert retired["health"] == "failing"
     assert retired["consecutive_failures"] == 1
+
+
+def test_paused_healthy_retry_watch_remains_healthy(tmp_path, monkeypatch) -> None:
+    """Pausing a clean stateless-poll/retry Watch must not flip health to failing."""
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    watch_store = ManagedWatchStore()
+    watch = watch_store.add_watch(
+        name="stateless pr watch",
+        session_key="slack::channel::C123",
+        command=[],
+        shell_command="exit 75",
+        prefix=None,
+        cwd=None,
+        mode="forever",
+        timeout_seconds=0,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=30,
+        post_to=None,
+        deliver_key=None,
+    )
+    assert watch_store.mark_cycle_start(watch.id)
+    assert watch_store.mark_cycle_result(
+        watch.id,
+        exit_code=75,
+        error=None,
+        disable=False,
+    )
+    watch_store.set_enabled(watch.id, False)
+
+    sqlite = SQLiteBackgroundTaskStore()
+    try:
+        paused = sqlite.get_watch(watch.id)
+    finally:
+        sqlite.close()
+
+    assert paused is not None
+    assert paused["enabled"] is False
+    assert paused["lifecycle_state"] == "paused"
+    assert paused["health"] == "healthy"
+    assert paused["consecutive_failures"] == 0

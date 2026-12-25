@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from config import paths
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe import binding_admission as gate, binding_reset as reset, desktop_local_instance as local, remote_access as remote
 from vibe.personal_claim_client import ClaimError
 
@@ -102,7 +102,7 @@ def _approved_hostname(record):
 
 def _repair(*, confirm, keep_pairing, expected_hostname=None, allow_cloud=False):
     reset._require_local_terminal()
-    with gate.admitted('reset'), config_file_lock():
+    with reset._admitted_reset(), config_file_lock():
         _, before, record, replay = _repair_snapshot(allow_cloud=allow_cloud)
         if replay and expected_hostname is not None and expected_hostname != _approved_hostname(record):
             raise ClaimError('local_binding_changed')
@@ -113,7 +113,7 @@ def _repair(*, confirm, keep_pairing, expected_hostname=None, allow_cloud=False)
     if not callable(confirm) or not _consents(confirm):
         return {'state': 'declined'}
     reset._require_local_terminal()
-    with gate.admitted('reset'):
+    with reset._admitted_reset():
         with config_file_lock():
             cfg, after, record, replay = _repair_snapshot(allow_cloud=allow_cloud)
             if before != after:
@@ -177,14 +177,14 @@ def resume_interactively(*, confirm_pairing=None, expected_hostname=None):
             return result if result['state'] != 'declined' else {'state': 'reset_repair_required'}
         if gate.reset_in_progress():
             observed = reset._file_stamp(gate.reset_intent_path())
-            with gate.admitted('reset'):
+            with reset._admitted_reset():
                 if observed is None or reset._file_stamp(gate.reset_intent_path()) != observed:
                     return {'state': 'idle'}
                 return _resume_reset()
         observed = reset._file_stamp(remote._pending_pairing_path())
         if observed is None:
             return {'state': 'idle'}
-        with gate.admitted('pairing'):
+        with config_file_lock(before_lock=lambda: gate.admitted('pairing'), release_config=True):
             if reset._file_stamp(remote._pending_pairing_path()) != observed:
                 return {'state': 'idle'}
             record, error = remote._read_pending_pairing_record()

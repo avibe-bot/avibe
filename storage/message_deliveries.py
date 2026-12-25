@@ -384,7 +384,7 @@ def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | N
 
 def retryable_composer_rejection(event: dict[str, Any]) -> bool:
     reason = event.get('reason') or ''
-    return event.get('kind') == 'retire' and (
+    return event.get('kind') == 'retire' and not event.get('web_unsent') and (
         reason == 'internal_dispatch_unavailable' or reason.startswith('internal_dispatch_rejected_')
     )
 
@@ -778,6 +778,8 @@ def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
         return None
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
+    if isinstance(last, dict) and last.get("web_unsent") is True and is_web_composer_input(row):
+        return {**delivery_payload(row), "unconfirmed": True, "unsent": True}
     if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
         ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
     ):
@@ -810,18 +812,26 @@ def count_queued(conn: Connection, session_id: str) -> int:
     return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
 
 
+def is_web_composer_input(row: Mapping[str, Any]) -> bool:
+    """Only the stored admission policy can identify a person's Web reservation."""
+    return any(admitted_by_policy_reason(row, reason) for reason in (
+        "source:web_composer", "bot_conversation", STEER_SESSION_MESSAGES_REASON,
+    ))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
-    """Operational reads stay queued-only. Web also shows live steers, then unconfirmed inputs."""
+    """Operational reads stay queued-only. Web includes waiting sends, steers and unconfirmed inputs."""
     c = message_deliveries.c
     query = select(message_deliveries).where(c.session_id == session_id)
     if include_steering:
         # Use the Session/state index and prefilter history before decoding snapshots.
         query = query.where(
-            c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
+            c.state.in_(("reserved", "queued", "pending_steer", "steering", "reconciling_steer", "retired")),
             or_(c.state != "retired", and_(
-                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED)),
+                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED),
+                    c.delivery_history_json.contains('"web_unsent":true')),
                 func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
             )),
         ).order_by(c.state == "retired")
@@ -834,6 +844,8 @@ def list_queued(
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
         if is_quota_row(row):
             continue  # A wait has its own Stop, not a queue item to edit or send.
+        if row["state"] == "reserved" and not is_web_composer_input(row):
+            continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
@@ -889,10 +901,11 @@ def _delivery_payload_from_snapshot(
 
 
 def delivery_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return _delivery_payload_from_snapshot(
-        row,
-        _json_object(row.get("snapshot_json")),
-    )
+    snapshot = _json_object(row.get("snapshot_json"))
+    if snapshot and continues_context(row):
+        snapshot = _continuation_snapshot(snapshot)
+        row = {**row, 'dispatch_text': snapshot['content_text']}
+    return _delivery_payload_from_snapshot(row, snapshot)
 
 
 def execution_delivery_payload(conn: Connection, delivery: dict[str, Any]) -> dict[str, Any]:
@@ -1387,6 +1400,18 @@ def cas_delivery(
             and current["priority"] == "p1" and _person_to_bot(conn, current)):
         next_values["priority"] = "p1"
     if history_event is not None:
+        if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
+            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # The original POST handles its own refusal unless another request
+            # already acknowledged this same reservation while the wake ran.
+            refused = history_event.get("reason") in {
+                "empty_or_invalid_reserved_submission", "invalid_input_before_fifo_claim", "invalid_input",
+                "remote_chat_access_forbidden", "remote_project_access_forbidden",
+                "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
+            } or history_event.get("outcome") in ("invalid_input", "refused")
+            replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
+            if (refused or replayed) and is_web_composer_input(current):
+                history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
             history_event,
@@ -1519,6 +1544,8 @@ def claim_start_batch(
                 "turn_id": turn_id,
                 "position": position,
                 "outcome": "claimed",
+                **({"continue_context": True} if delivery.get("continue_context") else {}),
+                **({"continued_person_input": True} if delivery.get("continued_person_input") else {}),
             },
         )
         if row is None:
@@ -1694,7 +1721,7 @@ def bind_native_start(
     native_turn_id: str | None,
     execution: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Accept a Turn's native start; ``execution`` records the request a Vibey Turn runs with.
+    """Accept a native start. Record its route, plus the full restart request for Vibey.
 
     A Turn rerun after a restart keeps its restart streak and recorded execution across
     its rebind (``vibey-restart-auto-resume.md``).
@@ -1711,6 +1738,12 @@ def bind_native_start(
         candidate = str(observed or "").strip()
         if persisted and candidate and persisted != candidate:
             return None
+    receipt = _carried_receipt(turn)
+    if execution:
+        if turn["backend"] == "vibey":
+            receipt["vibey_execution"] = dict(execution)
+        else:
+            receipt.setdefault("run_route", dict(execution))
     bound = cas_turn(
         conn,
         turn_id,
@@ -1722,13 +1755,7 @@ def bind_native_start(
             "runtime_turn_id": runtime_turn_id or turn.get("runtime_turn_id"),
             "native_turn_id": native_turn_id or turn.get("native_turn_id"),
             "start_receipt_outcome": "accepted",
-            "start_receipt_json": _canonical_json(
-                {
-                    "kind": "native_start",
-                    **_carried_receipt(turn),
-                    **({"vibey_execution": dict(execution)} if execution else {}),
-                }
-            ),
+            "start_receipt_json": _canonical_json({"kind": "native_start", **receipt}),
             "started_at": turn.get("started_at") or turn_now_iso(),
         },
     )
@@ -1767,7 +1794,7 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution") if key in receipt}
+    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route") if key in receipt}
 
 
 def rotate_restart_generation(
@@ -1910,12 +1937,29 @@ def _verified_snapshot(delivery: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
+def _record_run_route(conn, turn, members):
+    # A steer joins the original Turn even if the Session's selection has changed.
+    # Every member of a merged batch has its own Delivery, unlike its shared Message.
+    receipt = _start_receipt(turn)
+    route = receipt.get("run_route") or receipt.get("vibey_execution")
+    if not isinstance(route, dict) or not route.get("model"):
+        return
+    try:
+        with optional_step(conn):
+            conn.execute(update(agent_runs).where(
+                agent_runs.c.delivery_id.in_([row["id"] for row in members]),
+            ).values(model=route["model"], reasoning_effort=route.get("reasoning_effort")))
+    except StepFailed:
+        logging.getLogger(__name__).warning("Run attribution unavailable for Turn=%s", turn["id"])
+
+
 def _insert_message(
     conn: Connection,
     *,
     message_id: str,
     snapshot: dict[str, Any],
     members: list[dict[str, Any]],
+    turn: dict[str, Any],
     accepted_at: str,
 ) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
@@ -1981,7 +2025,12 @@ def _insert_message(
             values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
+        from storage import room_numbers
+
+        room_numbers.record(conn, values)
         stamp_message(conn, snapshot["session_id"], message_id)
+        if snapshot.get("source") == "harness":
+            _record_run_route(conn, turn, members)
         from storage.session_delegations import record_accepted_exchange
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
@@ -1999,6 +2048,8 @@ def _insert_message(
 
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     snapshots = [_verified_snapshot(delivery) for delivery in deliveries]
+    if continues_context(deliveries[0]):
+        return _continuation_snapshot(snapshots[0])
     expected_identity = message_merge_identity(snapshots[0])
     if any(message_merge_identity(snapshot) != expected_identity for snapshot in snapshots[1:]):
         raise RuntimeError("Delivery batch contains incompatible Message identities")
@@ -2150,6 +2201,7 @@ def materialize_start_acceptance(
         message_id=message_id,
         snapshot=snapshot,
         members=rows,
+        turn=turn,
         accepted_at=accepted_at,
     )
     accepted: list[dict[str, Any]] = []
@@ -2270,7 +2322,7 @@ def materialize_acceptance(
     if accepted is None:
         return None
 
-    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, members=[delivery], accepted_at=now)
+    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, members=[delivery], turn=target_turn, accepted_at=now)
     conn.execute(
         update(show_session_events)
         .where(show_session_events.c.delivery_id == delivery_id)
@@ -2325,7 +2377,7 @@ def materialize_steer_acceptance(
             )
         ).scalar_one()
     ) + 1
-    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
+    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, turn=target_turn, accepted_at=now)
     accepted: list[dict[str, Any]] = []
     for offset, row in enumerate(rows):
         saved = cas_delivery(
@@ -2642,6 +2694,13 @@ def terminalize_turn(
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+            try:
+                with optional_step(conn):
+                    from storage.person_stop import mark
+
+                    mark(conn, settled, accepted_inputs)
+            except StepFailed:
+                logging.getLogger(__name__).warning("Stop mark failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         from storage.browser_handover_receipts import has_grant_storage
@@ -2687,8 +2746,15 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
-    "failed": "The previous Turn failed before handling the messages below.",
-    "failed_user": "The previous Turn failed before answering the user's last message and before handling the messages below.",
+    "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
+    # An Agent canceled its Run, or nothing recorded who stopped it.
+    "stopped_unattributed": (
+        "The previous Turn was stopped. The messages below arrived during it. "
+        "Do not resume the stopped work unless one of them asks for it."
+    ),
+    "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
+    "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
+    "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
 _STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
 #: ``Connection.info`` key: notices a late acceptance owes, by Turn, for the Turn owner.
@@ -2716,7 +2782,7 @@ TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
 
 
 def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
-    if len(rows) > 1:
+    if len(rows) > 1 and not continues_context(row):
         payload = delivery_payload(row)
         if payload['source'] == 'harness':
             from storage.carry_members import member_record
@@ -2773,7 +2839,11 @@ def turn_carry_line(rows: Iterable[Mapping[str, Any]]) -> str | None:
 
 def _carry_reason(turn: dict[str, Any]) -> str | None:
     if turn.get("settled_by") in _STOP_SETTLEMENTS:
-        return "stopped"
+        ending = _json_object(turn.get("terminal_evidence_json")).get("ending")
+        by_person = {"cause": "person_stop", "at": turn.get("terminal_at"), "turn_id": turn["id"]}
+        return "stopped" if ending == by_person else "stopped_unattributed"
+    if turn.get("settled_by") == "backend_refresh":
+        return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
     # terminal result, a restart that found no runtime, a native terminal (#4010 review).
     if turn.get("terminal_outcome") == "failed":
@@ -3276,6 +3346,101 @@ def _vibey_empty_reply_consumed_input(
     )
 
 
+def continues_context(row: Mapping[str, Any]) -> bool:
+    if row.get('state') not in ('claimed', 'accepted') or not str(row.get('id')).endswith('~carry'):
+        return False
+    return any(
+        event.get('turn_id') == row['turn_id'] and event.get('continue_context')
+        for event in _history(row.get('delivery_history_json'))['events']
+    )
+
+
+def _continuation_snapshot(snapshot):
+    # Keep the claimed envelopes intact for rollback, cancellation and a later failure.
+    meta = _json_object(snapshot['metadata_json'])
+    kept = {k: meta[k] for k in ('resource_user_context', 'delegated_memory_owner') if k in meta}
+    kept['scheduled_provenance'] = {'platform_specific': {}}
+    return message_snapshot(session_id=snapshot['session_id'], scope_id=snapshot.get('scope_id'), platform='avibe',
+                            source='harness', author='harness', author_name='failure_continuation', message_type='harness',
+                            text=TURN_CARRY_LINES['continue'], metadata=kept)
+
+
+def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only the actual FIFO head may collect the same failed Turn's still waiting letters."""
+    origin = turn_carry(head) or {}
+    if not origin.get('context_input') or head['state'] != 'queued':
+        return []
+    sid = head['session_id']
+    prefix = claimable_fifo_prefix(conn, sid)
+    if not prefix or prefix[0]['id'] != head['id']:
+        return []
+    group = []
+    authority = _delegated_authority_merge_identity(prefix[0]['metadata'])
+    # A rewind or compaction after the input may have replaced it. Don't read
+    # the checkpoint body or assume the summary kept this particular request.
+    floor = 0
+    for kind in ('context_return', 'context_compaction'):
+        floor = max(floor, conn.scalar(select(agent_events.c.context_seq).where(
+            agent_events.c.session_id == sid, agent_events.c.event_type == kind, agent_events.c.context_seq.is_not(None),
+        ).order_by(agent_events.c.context_seq.desc()).limit(1)) or 0)
+    for payload in prefix:
+        if not payload['id'].endswith('~carry') or payload['requires_explicit_retry']:
+            continue
+        row = get_delivery(conn, payload['id'])
+        carry = turn_carry(row) or {}
+        if carry.get('source_turn_id') != origin['source_turn_id'] or not carry.get('context_input'):
+            continue
+        if (payload['scope_id'] != prefix[0]['scope_id']
+                or _delegated_authority_merge_identity(payload['metadata']) != authority):
+            continue
+        if not _carriable_run_ids(conn, row):
+            return []
+        mid, seq = carry['context_input']
+        if seq <= floor or not conn.scalar(select(messages.c.id).where(
+            messages.c.id == mid, messages.c.session_id == sid, messages.c.context_seq == seq,
+        )):
+            return []
+        group.append(dict(row, continue_context=True))
+    if not group or group[0]['id'] != head['id']:
+        return []
+    from storage.session_delegations import turn_took_person_input
+
+    source = origin['source_turn_id']
+    if turn_took_person_input(conn, source) or turn_has_unresolved_steer(conn, source):
+        group[0]['continued_person_input'] = True
+    return group
+
+
+def _carry_context(conn, turn, row, prior, snapshot, metadata):
+    if continues_context(row):
+        return prior.get('context_input')
+    spec = _json_object(metadata.get('scheduled_provenance')).get('platform_specific') or {}
+    if (turn['backend'] != 'vibey' or snapshot.get('platform') != 'avibe' or not row.get('message_id')
+            or not isinstance(spec, dict) or spec.get('im_origin') or spec.get('source_kind') == 'harness_failure_report'
+            or metadata.get('im_origin') or metadata.get('delegated_memory_owner')
+            or spec.get('task_trigger_kind') not in ('agent_run', 'scheduled', 'watch')
+            or row['id'].startswith(TOPIC_INPUT) or admitted_authority(snapshot) is not None):
+        return None
+    mid = row['message_id']
+    c = messages.c
+    proof = [c.id == mid, c.session_id == turn['session_id']]
+    if '"carry_member":' in row['delivery_history_json']:
+        proof.append(func.json_type(c.metadata_json, '$.carry_render') == 'object')
+    seq = conn.scalar(select(c.context_seq).where(*proof))
+    return [mid, seq] if seq else None
+
+
+def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
+    # A tool call is part of its assistant response. Its result alone may
+    # follow a later steer that the model never saw. Seek the Turn once;
+    # unary + keeps Session-wide indexes out of the max() query.
+    return conn.scalar(text(
+        'SELECT max(context_seq) FROM messages '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND +session_id = :session '
+        "AND +type IN ('assistant','output','result','error')"
+    ), {'turn': turn['id'], 'session': turn['session_id']}) or 0
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3337,6 +3502,10 @@ def carry_accepted_inputs(
             user_started = conn.execute(select(messages.c.author).where(messages.c.id == initial["message_id"])).scalar() == "user"
             if user_started:
                 reason = "failed_user"
+    ordinary = (provider_failed and not owns_outage_failure and not quota_owned
+                and not str(turn.get('initial_delivery_id')).startswith('~quota_')
+                and _json_object(ending).get('cause') != 'quota_cut')
+    last_response = None
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3368,7 +3537,8 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
+            (not owns_outage_failure or reason in {"stopped", "stopped_unattributed", "refreshed"})
+            and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing
         # terminal result must not dispatch its other members a second time.
@@ -3404,6 +3574,20 @@ def carry_accepted_inputs(
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             snapshot = _json_object(envelope[0])
             metadata = _json_object(snapshot.get("metadata_json"))
+            retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
+                        if ordinary and run_ids and depth <= 3 else None)
+            # Keep the request with the response it preceded, even on a real
+            # replay. A shared continuation fact is never the original request.
+            keep_request = False
+            if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
+                    and row['message_id'] and not continues_context(row)):
+                if last_response is None:
+                    last_response = _last_carry_response(conn, turn)
+                if last_response:
+                    seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
+                        messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
+                    ))
+                    keep_request = seq is not None and seq < last_response
             metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -3434,6 +3618,8 @@ def carry_accepted_inputs(
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
+                    **({'context_input': retained} if retained else {}),
+                    **({'keep_request': True} if keep_request else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
@@ -4051,7 +4237,7 @@ def retire_reserved(
 
 def retire_not_written(
     conn: Connection, session_id: str, delivery_id: str, *, reason: str, inline_return: str | None = None,
-    stopped_by: str | None = None,
+    stopped_by: str | None = None, withdrawn: bool = False,
 ) -> bool:
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -4078,6 +4264,7 @@ def retire_not_written(
             "current_receipt_outcome": None,
             "current_receipt_json": "{}",
             "current_attempt_opened_at": None,
+            **({"snapshot_json": None, "dispatch_text": None} if withdrawn else {}),
         },
         history_event={"kind": "retire", "reason": reason},
         inline_return=inline_return,
@@ -4325,7 +4512,8 @@ def topic_only(conn, turn_id, *, read=False):
         ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
     # Callers have established a topic start. Before acceptance, including
     # start failure and recovery, no shared input has opened this Turn.
-    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
+    # Read to the end: a short-circuited result can pin a WAL snapshot even after pool check-in.
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids).all())
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

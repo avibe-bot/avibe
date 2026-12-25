@@ -692,8 +692,7 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     }
     app.set_menu(application_menu)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(TrayRuntimeState::Starting.icon())
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(TrayRuntimeState::Starting.icon())
         .tooltip(&catalog.starting)
         .menu(&tray)
         .build(app)?;
@@ -1007,9 +1006,9 @@ fn refresh_native_controls(app: &AppHandle, requested: Option<TrayRuntimeState>)
             }
             if let Some(tray) = handle.tray_by_id(TRAY_ID) {
                 tray.set_tooltip(Some(&label))?;
-                // Plain set_icon resets the template flag on macOS. Update both
-                // atomically so each status keeps native contrast without flicker.
-                tray.set_icon_with_as_template(Some(state.icon()), cfg!(target_os = "macos"))?;
+                // Plain set_icon resets the template flag on macOS. set_icon_templated
+                // updates both atomically on macOS and falls back to set_icon elsewhere.
+                tray.set_icon_templated(Some(state.icon()))?;
             }
             Ok(())
         };
@@ -1183,6 +1182,83 @@ pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         shutdown_computer_use(&app).await;
         app.restart();
+    });
+}
+
+/// Upper bound for waiting on Computer Use teardown before spawning `/usr/bin/open`
+/// after a macOS rollback swap.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ROLLBACK_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const MACOS_ROLLBACK_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+
+/// Releases single-instance ownership before spawning the restored app after
+/// rollback. Unregistering `"single-instance"` BEFORE removing the socket
+/// guarantees our own later `RunEvent::Exit` cannot delete the successor's socket.
+#[cfg(target_os = "macos")]
+fn release_single_instance_for_restart<R: Runtime>(app: &AppHandle<R>) {
+    app.remove_plugin("single-instance");
+    tauri_plugin_single_instance::destroy(app);
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn run_rollback_restart_steps<ShutdownFut>(
+    shutdown_limit: Duration,
+    shutdown: impl FnOnce() -> ShutdownFut,
+    release_single_instance: impl FnOnce(),
+    spawn_open: impl FnOnce() -> Result<(), String>,
+) -> (bool, Result<(), String>)
+where
+    ShutdownFut: std::future::Future<Output = ()>,
+{
+    let shutdown_timed_out = tokio::time::timeout(shutdown_limit, shutdown()).await.is_err();
+    release_single_instance();
+    let spawn_result = spawn_open();
+    (shutdown_timed_out, spawn_result)
+}
+
+/// Restarts the restored bundle after macOS rollback without waiting for
+/// `/usr/bin/open` to return, so a macOS prompt cannot hold the old app alive.
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_after_rollback(app: AppHandle, bundle: std::path::PathBuf) {
+    if !claim_exit_cleanup(&app) {
+        return;
+    }
+    authorize_exit(&app);
+    tauri::async_runtime::spawn(async move {
+        let shutdown_app = app.clone();
+        let release_app = app.clone();
+        let (shutdown_timed_out, spawn_result) = run_rollback_restart_steps(
+            MACOS_ROLLBACK_SHUTDOWN_LIMIT,
+            move || async move {
+                shutdown_computer_use(&shutdown_app).await;
+            },
+            || release_single_instance_for_restart(&release_app),
+            || update_install::spawn_macos_bundle_for_rollback(&bundle).map_err(|e| e.to_string()),
+        )
+        .await;
+        if shutdown_timed_out {
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.diagnostics.record(
+                    "update.restart_shutdown_timeout",
+                    &[("limit_s", MACOS_ROLLBACK_SHUTDOWN_LIMIT.as_secs().to_string())],
+                );
+            }
+        }
+        if let Some(shell) = app.try_state::<Shell>() {
+            match spawn_result {
+                Ok(()) => shell
+                    .diagnostics
+                    .record("update.restart", &[("outcome", "spawned".to_owned())]),
+                Err(error) => shell.diagnostics.record("update.restart_failed", &[("error", error)]),
+            }
+        }
+        app.exit(0);
+        std::thread::spawn(|| {
+            std::thread::sleep(MACOS_ROLLBACK_EXIT_WATCHDOG);
+            std::process::exit(0);
+        });
     });
 }
 
@@ -4215,6 +4291,185 @@ mod tests {
         let started = AtomicBool::new(false);
         assert!(claim_exit_cleanup_flag(&started));
         assert!(!claim_exit_cleanup_flag(&started));
+    }
+
+    #[tokio::test]
+    async fn bounded_rollback_restart_proceeds_when_computer_use_shutdown_hangs() {
+        assert!(MACOS_ROLLBACK_SHUTDOWN_LIMIT >= Duration::from_secs(3));
+        let released = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicBool::new(false));
+        let released_c = released.clone();
+        let spawned_c = spawned.clone();
+        let (timed_out, spawn_result) = run_rollback_restart_steps(
+            Duration::from_millis(25),
+            std::future::pending::<()>,
+            move || released_c.store(true, Ordering::SeqCst),
+            move || {
+                spawned_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(timed_out);
+        assert!(released.load(Ordering::SeqCst));
+        assert!(spawned.load(Ordering::SeqCst));
+        assert_eq!(spawn_result, Ok(()));
+
+        // Spawn failure is surfaced cleanly without hanging.
+        let (err_timed_out, err_result) = run_rollback_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            || {},
+            || Err("open not found".to_owned()),
+        )
+        .await;
+        assert!(!err_timed_out);
+        assert_eq!(err_result, Err("open not found".to_owned()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn single_instance_release_gap_leaves_one_app_and_service_untouched() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        struct SocketCleanup(std::path::PathBuf);
+        impl Drop for SocketCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let identifier = format!("bot.avibe.test.si.{}.{suffix}", std::process::id());
+        let sock = std::path::PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")));
+        let _cleanup = SocketCleanup(sock.clone());
+        let _ = std::fs::remove_file(&sock);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(
+            AppHandle<tauri::test::MockRuntime>,
+            WebviewWindow<tauri::test::MockRuntime>,
+        )>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+        let id_thread = identifier.clone();
+        let app_thread = std::thread::spawn(move || {
+            let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+            ctx.config_mut().identifier = id_thread;
+            let app_a = tauri::test::mock_builder()
+                .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+                .build(ctx)
+                .expect("build mock app with real single-instance plugin");
+            let window_a = WebviewWindowBuilder::new(&app_a, "main", Default::default())
+                .build()
+                .expect("build dummy window for MockRuntime exit");
+            let handle_a = app_a.handle().clone();
+            let mut ready_pair = Some((ready_tx, handle_a, window_a));
+            let mut exit_tx = Some(exit_tx);
+            let _ = app_a.run_return(move |_, event| match event {
+                RunEvent::Ready => {
+                    if let Some((tx, h, w)) = ready_pair.take() {
+                        let _ = tx.send((h, w));
+                    }
+                }
+                RunEvent::Exit => {
+                    if let Some(tx) = exit_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            });
+        });
+
+        let (handle_a, window_a) = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("app_a should reach RunEvent::Ready")
+            .expect("ready channel");
+
+        let bind_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&sock).is_err() {
+            assert!(
+                std::time::Instant::now() < bind_deadline,
+                "real single-instance plugin did not bind {}",
+                sock.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let runtime_activity = Arc::new(AtomicU8::new(ACTIVITY_MONITOR));
+        let interloper_handle: Arc<Mutex<Option<std::thread::JoinHandle<Vec<String>>>>> = Arc::new(Mutex::new(None));
+        let c_forwarded = Arc::new(AtomicBool::new(false));
+
+        let handle_release = handle_a.clone();
+        let sock_release = sock.clone();
+        let sock_relaunch = sock.clone();
+        let interloper_slot = interloper_handle.clone();
+        let c_forwarded_c = c_forwarded.clone();
+
+        let (shutdown_timed_out, spawn_result) = run_rollback_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            move || {
+                // Exercise the REAL production single-instance release boundary.
+                release_single_instance_for_restart(&handle_release);
+                assert!(!sock_release.exists(), "production release must unlink old A's socket");
+
+                // Right in the gap before A opens C, interloper B (second click or Start at Login)
+                // binds the same single-instance socket path.
+                let listener_b = UnixListener::bind(&sock_release).expect("interloper B binds socket in release gap");
+                *interloper_slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let mut received = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, _) = listener_b.accept().expect("B accepts forwarded launch");
+                        let mut msg = String::new();
+                        stream.read_to_string(&mut msg).expect("read forwarded payload");
+                        received.push(msg);
+                    }
+                    received
+                }));
+            },
+            move || {
+                // Restart-launched C connects to the socket held by B, forwards, and exits.
+                let mut stream = UnixStream::connect(&sock_relaunch).expect("C forwards to interloper B");
+                stream.write_all(b"c-from-restart").expect("write C launch payload");
+                drop(stream);
+                c_forwarded_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!shutdown_timed_out);
+        assert_eq!(spawn_result, Ok(()));
+        window_a.close().expect("close dummy window to trigger RunEvent::Exit");
+
+        tokio::time::timeout(Duration::from_secs(5), exit_rx)
+            .await
+            .expect("app_a should deliver RunEvent::Exit promptly")
+            .expect("exit signal");
+        app_thread.join().expect("app_a thread exit");
+
+        assert!(c_forwarded.load(Ordering::SeqCst));
+        // If production release_single_instance_for_restart omitted remove_plugin("single-instance"),
+        // app_a's real RunEvent::Exit above would invoke single-instance's on_event(Exit) -> destroy()
+        // and unlink interloper B's live socket here.
+        assert!(
+            sock.exists(),
+            "old A's real RunEvent::Exit must not unlink interloper B's live socket"
+        );
+        let mut later_d = UnixStream::connect(&sock).expect("subsequent launch D must still reach B");
+        later_d.write_all(b"d-later").expect("write D launch payload");
+        drop(later_d);
+
+        let received = interloper_handle
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .expect("B accepted both forwarded launches");
+        assert_eq!(received, vec!["c-from-restart", "d-later"]);
+        assert_eq!(runtime_activity.load(Ordering::SeqCst), ACTIVITY_MONITOR);
     }
 
     #[test]

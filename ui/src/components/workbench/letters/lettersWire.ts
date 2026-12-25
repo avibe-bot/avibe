@@ -138,8 +138,9 @@ export const postLettersJson = <TRefusal extends { error: string }>(
   payload: Record<string, unknown>,
   makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
   parseRefusal: (status: number, body: unknown) => TRefusal,
+  externalSignal?: AbortSignal,
 ) =>
-  withApiDeadline(LETTERS_POST_DEADLINE_MS, undefined, (signal) =>
+  withApiDeadline(LETTERS_POST_DEADLINE_MS, externalSignal, (signal) =>
     fetchLettersJson(
       path,
       {

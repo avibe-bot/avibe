@@ -2292,6 +2292,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     and fences.get(request.base_session_id) is dispatch_fence
                 ):
                     fences.pop(request.base_session_id, None)
+            self.record_run_route(request.context, requested_model_str, reasoning_effort)
             self.mark_runtime_turn_started(
                 request.context,
                 activation_identity=activation_identity,
