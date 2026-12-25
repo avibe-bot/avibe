@@ -8,10 +8,7 @@ Extracts special syntaxes from agent reply text:
 2. **File links** – Markdown links whose URL starts with ``file://``
    e.g. ``[screenshot](file:///tmp/shot.png)``
 
-3. **Message envelopes** – one standalone ``<envelope .../>`` declaration whose
-   line is removed from the displayed body and returned as structured metadata.
-
-4. **Quick-reply buttons** – A trailing row of ``[button text]`` tokens
+3. **Quick-reply buttons** – A trailing row of ``[button text]`` tokens
    separated by ``|``. The preferred form starts with a ``---`` separator;
    pipe-separated rows are also accepted without it for compatibility.
    e.g. ``---\\n[👌好的] | [✅提交PR] | [先review一下]``
@@ -398,7 +395,6 @@ class EnhancedReply:
     files: List[FileLink] = field(default_factory=list)
     buttons: List[QuickReplyButton] = field(default_factory=list)
     secret_requests: List[SecretRequest] = field(default_factory=list)
-    envelope: Optional[dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -630,7 +626,7 @@ def process_reply(
     explicit ``---`` button blocks retain their existing behavior.
     """
     text, markdown_mask = _strip_silent_blocks_with_mask(text)
-    envelope, text, markdown_mask = _extract_envelope(text, markdown_mask)
+    text, markdown_mask = _strip_legacy_envelope(text, markdown_mask)
     visible_text = text
     secret_requests = _extract_secret_requests(text, markdown_mask)
     files = _extract_file_links(text, markdown_mask)
@@ -654,14 +650,13 @@ def process_reply(
         files=files,
         buttons=buttons,
         secret_requests=secret_requests,
-        envelope=envelope,
     )
 
 
-def _extract_envelope(
+def _strip_legacy_envelope(
     text: str, markdown_mask: str
-) -> tuple[dict[str, str] | None, str, str]:
-    """Extract one eligible message envelope and remove only its source line.
+) -> tuple[str, str]:
+    """Hide retired declarations for as long as old replies can be displayed.
 
     A second well-formed line deliberately disables extraction for the whole
     message. Malformed lines remain ordinary message text so an author can see
@@ -670,19 +665,19 @@ def _extract_envelope(
     """
     candidate = _find_envelope_candidate(text, markdown_mask)
     if candidate is None:
-        return None, text, markdown_mask
-    start, end, envelope = candidate
+        return text, markdown_mask
+    start, end = candidate
     # Keep one newline before a bodyless rule: the existing button grammar
     # starts with it. Otherwise remove exactly the declaration's source line.
     after = end + (2 if text.startswith("\r\n", end) else int(text.startswith("\n", end)))
     if start or not text.startswith("---", after):
         end = after
-    return envelope, text[:start] + text[end:], markdown_mask[:start] + markdown_mask[end:]
+    return text[:start] + text[end:], markdown_mask[:start] + markdown_mask[end:]
 
 
 def _find_envelope_candidate(
     text: str, markdown_mask: str,
-) -> tuple[int, int, dict[str, str]] | None:
+) -> tuple[int, int] | None:
     """Find one valid top-level envelope without mutating its source."""
     if "<envelope" not in markdown_mask:
         return None
@@ -728,20 +723,9 @@ def _find_envelope_candidate(
         closes = _clean_envelope_value(attrs.get("closes", ""))
         if duplicate or unknown or (not subject and not closes):
             continue
-        cleaned: dict[str, str] = {}
-        if subject:
-            cleaned["subject"] = subject[:120].rstrip()
-        if closes:
-            cleaned["closes"] = closes[:120].rstrip()
-        cleaned["expects"] = attrs.get("expects", "reply")
-        if cleaned["expects"] not in {"reply", "read"}:
-            cleaned["expects"] = "reply"
-        cleaned["when"] = attrs.get("when", "whenever")
-        if cleaned["when"] not in {"blocked", "today", "whenever"}:
-            cleaned["when"] = "whenever"
         if candidate is not None:
             return None
-        candidate = start, end, cleaned
+        candidate = start, end
     return candidate
 
 
@@ -781,7 +765,7 @@ def add_reply_attachments(text: str, links: str) -> str:
     envelope_candidate = _find_envelope_candidate(body_source, mask)
     envelope_range = None
     if envelope_candidate is not None:
-        envelope_start, envelope_end, _ = envelope_candidate
+        envelope_start, envelope_end = envelope_candidate
         remove_end = envelope_end + (
             2 if body_source.startswith("\r\n", envelope_end)
             else int(body_source.startswith("\n", envelope_end))
@@ -812,6 +796,29 @@ def add_reply_attachments(text: str, links: str) -> str:
 def strip_silent_blocks(text: str) -> str:
     """Remove silent directives outside Markdown code spans and fences."""
     return _strip_silent_blocks_with_mask(text)[0]
+
+
+#: A whole envelope is taken in one piece: what its values quote opens nothing.
+_CONTROL_RE = re.compile(
+    r'(?P<whole><envelope(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*/>)|<(?:silent|envelope)(?![\w-])',
+    re.IGNORECASE,
+)
+#: The name of a control cut at the very end, down to two letters of it, or its closing tag.
+_CUT_CONTROL_NAME_RE = re.compile(
+    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?|(?<=/)(?:silent|envelope)\s*)\Z", re.IGNORECASE
+)
+
+
+def strip_cut_controls(text: str) -> str:
+    """What a reader may see of an answer that broke off, which can end anywhere inside a private control.
+
+    From a ``<silent`` or ``<envelope`` that is no complete, well-formed tag, everything goes: better a few
+    harmless words lost than a private one shown.
+    """
+    visible, markdown_mask = _strip_silent_blocks_with_mask(text)
+    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
+    cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    return visible[:cut.start()].rstrip() if cut else visible
 
 
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:

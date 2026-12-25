@@ -1,10 +1,11 @@
 """A topic is a private transcript; its Bot's one Session owns every Turn."""
 import asyncio
+import gc
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
 
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
@@ -59,6 +60,74 @@ def send(owner, sid, text='A question', key='one'):
     return row
 
 
+@pytest.mark.parametrize('fault', ['publish', 'decode', 'unavailable', 'timeout', 'status'])
+def test_committed_send_survives_publication_or_wake_failure(talk, monkeypatch, fault):
+    """The normal wake fixture always succeeds. Failure after commit must not invite a second send."""
+    from vibe.sse_broker import broker
+
+    engine, owner, wakes = talk
+    sid = create(owner)
+    wake = internal_client.dispatch_async
+
+    async def dispatch(payload):
+        result = await wake(payload)
+        if fault == 'decode':
+            raise json.JSONDecodeError('not JSON', 'Internal Server Error', 0)
+        if fault == 'unavailable':
+            raise internal_client.InternalServerUnavailable('offline')
+        if fault == 'timeout':
+            raise internal_client.InternalServerTimeout('timeout')
+        if fault == 'status':
+            return {'status_code': 500, 'body': {}}
+        return result
+
+    monkeypatch.setattr(internal_client, 'dispatch_async', dispatch)
+    if fault == 'publish':
+        monkeypatch.setattr(broker, 'publish', Mock(side_effect=RuntimeError('offline')))
+    response = owner('POST', f'/api/sessions/{sid}/messages', payload={
+        'text': 'A question', 'metadata': {'client_message_id': 'one'}})
+    assert response.status_code == 200, response.text
+    row = response.get_json()
+    assert row['delivery_pending'] and row['dispatch_pending'] and row['draft_advanced'] and not row['draft']['text']
+    assert row['metadata']['client_message_id'] == 'one' and row['delivery_id'] == wakes[0]['id']
+    assert send(owner, sid)['id'] == row['id']
+    assert history(engine, sid) == [('user', 'A question')]
+    assert len({w['id'] for w in wakes}) == 1
+
+
+def test_removed_partner_keeps_topic_history_and_restores_only_its_wakes(talk, partner, management_http):
+    from storage.models import run_definitions as d
+
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    first = send(owner, sid)
+    url = f'/api/sessions/{sid}/messages'
+    metadata = {'created_by': {'caller': {'session_id': bot.session_id}}, 'wake_topic_id': sid}
+    with engine.begin() as conn:
+        for kind in ('scheduled', 'watch'):
+            conn.execute(d.insert().values(id=kind, definition_type=kind, session_policy='create_per_run',
+                                           enabled=1, created_at='2025-01-01', updated_at='2025-01-01',
+                                           metadata_json=json.dumps(metadata)))
+    preview = '/api/bots/research/remove-preview'
+    assert management_http('member')('GET', preview).status_code == 403
+    counts = owner('GET', preview).get_json()['counts']
+    assert counts['tasks'] == counts['watches'] == 1
+    assert bots.remove_bot(bot.handle).removal_counts == counts
+    with engine.connect() as conn:
+        assert conn.scalars(select(d.c.enabled)).all() == [0, 0]
+    assert owner('GET', url).get_json()['messages'][0]['id'] == first['id']
+    refused = owner('POST', url, payload={'text': 'not sent'})
+    assert refused.get_json()['code'] == 'bot_unavailable'
+    assert len(wakes) == 1
+    bots.set_bot(bot.agent.name, display_name='Again')
+    with engine.connect() as conn:
+        assert [(row.enabled, json.loads(row.metadata_json)['wake_topic_id']) for row in conn.execute(select(d))] == [
+            (1, sid), (1, sid)]
+    send(owner, sid, text='back', key='two')
+    assert [row['session_id'] for row in wakes] == [bot.session_id, bot.session_id]
+
+
 def status(owner, sid):
     return owner('GET', f'/api/sessions/{sid}').get_json()['agent_status']
 
@@ -87,6 +156,153 @@ def end(engine, tid, outcome='completed', text='final'):
     with run_update_event_transaction(engine) as conn:
         return store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result',
                                       evidence={'result_text': text})['changed']
+
+
+def definition_facts():
+    from core.caller_context import CallerContext
+    from vibe.cli import _definition_metadata_with_scope
+
+    return _definition_metadata_with_scope(CallerContext(session_id='ses_main'), scope_id=None)
+
+
+def test_task_and_watch_creation_do_not_infer_a_topic(talk):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    assert 'wake_topic_id' not in definition_facts()
+
+
+async def submit_wake(engine, trigger, sid, *, admitted=False):
+    from unittest.mock import MagicMock
+    from core import internal_server
+    from core.scheduled_tasks import ScheduledTaskStore, TaskExecutionStore
+    from core.session_turns import capture_scheduled_provenance
+    from modules.im import MessageContext
+    from storage.background import attach_agent_run_delivery_in_connection
+
+    target = 'ses_main'
+    metadata = {'wake_topic_id': sid}
+    tasks = ScheduledTaskStore()
+    requests = TaskExecutionStore()
+    if trigger == 'scheduled':
+        task = tasks.add_task(session_key='', prompt='wake', schedule_type='cron', cron='* * * * *',
+                              timezone_name='UTC', session_id=target, session_policy='existing', metadata=metadata)
+        tasks.load()
+        task = tasks.get_task(task.id)
+        assert task.metadata['wake_topic_id'] == sid
+        run = requests.enqueue_task_run(task.id, task=task)
+    elif trigger == 'agent_run':
+        run = requests.enqueue_agent_run(session_id=target, session_policy='existing', message='wake',
+            source_kind='harness_failure_report', source_actor='delivery_action', metadata=metadata)
+    else:
+        run = requests.enqueue_hook_send(session_key='', session_id=target, post_to=None, deliver_key=None,
+            prompt='wake', agent_name=None, session_policy='existing', run_type='watch' if trigger == 'watch' else 'task_escalation',
+            definition_id='watch', source_kind='watch', metadata=metadata)
+    assert requests.claim(run.id)
+    assert requests.get_run(run.id)['metadata']['wake_topic_id'] == sid
+    controller = MagicMock(computer_script_sessions=None, computer_script_interactions=None)
+    internal_server.create_app(controller)
+    context = MessageContext(user_id='workbench', channel_id=target, platform='avibe',
+        message_id=f'{trigger}:wake:{run.id}', platform_specific={'agent_session_id': target,
+            'task_trigger_kind': trigger, 'task_execution_id': run.id, 'task_definition_id': run.task_id,
+            'source_kind': run.source_kind, 'agent_session_target': {'agent_backend': 'vibey'}})
+    if admitted:
+        # Frozen rc20 shape. Only a Delivery has these three facts; a stored
+        # Run by itself must pass through today's actual admission instead.
+        did = 'topic:' + store.new_delivery_id()
+        provenance = capture_scheduled_provenance(context)
+        provenance['platform_specific']['wake_topic_id'] = sid
+        with run_update_event_transaction(engine) as conn:
+            store.insert_delivery(conn, delivery_id=did, session_id=target, priority='p3', state='queued',
+                snapshot=store.message_snapshot(scope_id=None, session_id=target, platform='avibe', author='harness',
+                    source='harness', message_type='harness', text='wake', native_message_id=context.message_id,
+                    metadata={'scheduled_provenance': provenance}), dispatch_text='wake',
+                history_event={'kind': 'admission', 'priority': 'p3', 'state': 'reserved',
+                               'context': {'wake_topic_id': sid, 'wake_topic_title': 'A question'}})
+            assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=target, delivery_id=did)
+    else:
+        await controller.session_turn_gate.submit_scheduled(target, context, 'wake')
+        did = context.platform_specific['delivery_id']
+    with engine.connect() as conn:
+        row = store.get_delivery(conn, did)
+    # The partner is idle, so an ordinary wake is already being started; a private one from rc20 only waits.
+    assert row['state'] == 'queued' or (row['state'] == 'claimed' and not admitted)
+    return row, controller.session_turns, context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trigger', ['scheduled', 'watch', 'hook', 'agent_run'])
+async def test_rc20_mark_does_not_route_a_new_delivery(talk, trigger):
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    row, manager, context = await submit_wake(engine, trigger, sid)
+    manager._hydrate_delivery_batch_context(context, [row])
+    header, = context.platform_specific['harness_sources']
+    assert not row['id'].startswith('topic:') and 'room=' not in header
+    assert 'wake_topic_id' not in store.delivery_admission_context(row)
+    assert store.initial_delivery_event(row)['priority'] == ('p3' if trigger == 'scheduled' else 'p1')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['startup', 'sweep', 'failed'])
+async def test_private_delivery_queued_at_upgrade_never_publishes(talk, management_http, case):
+    from types import SimpleNamespace
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from core.session_turns import _collect_delivery_segment
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from storage.models import agent_runs
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    row, gate, context = await submit_wake(engine, 'scheduled', sid, admitted=True)
+    rid = context.platform_specific['task_execution_id']
+    with engine.connect() as conn:
+        queued, = store.claimable_fifo_prefix(conn, 'ses_main')
+    # An ordinary neighbour from the same Task cannot take the private input
+    # into a shared Turn, in either FIFO order.
+    public = dict(queued, id='msg_public', delivery_id='msg_public')
+    assert _collect_delivery_segment([public, queued]) == [public]
+    assert _collect_delivery_segment([queued, public]) == [queued]
+    gate._hydrate_delivery_batch_context(context, [row])
+    header, = context.platform_specific['harness_sources']
+    assert 'room=' not in header
+    tid = start(engine, [row], 'wake')
+    with engine.begin() as conn:
+        assert accept(conn, tid) and store.topic_only(conn, tid)
+    await consume_topic(engine, row['id'])
+    answer = 'Zebrafink private answer'
+    await SQLiteTranscriptStore(engine).append_response('ses_main', assistant(answer), final=True, turn_id=tid)
+    evidence = {'result_text': answer, 'settles_run': True}
+    if case == 'failed':
+        evidence['terminal_error'] = 'Zebrafink private diagnostic'
+    with run_update_event_transaction(engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome='failed' if case == 'failed' else 'completed',
+            settled_by='terminal_result', evidence_kind='terminal_result', evidence=evidence)['changed']
+    # The Turn is terminal but its Run has not settled at the restart.
+    requests = TaskExecutionStore()
+    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}, agent_service=None),
+                                   store=ScheduledTaskStore(), request_store=requests)
+    gate.controller.scheduled_task_service = service
+    if case == 'sweep':
+        gate._reconcile_terminal_agent_runs()
+    else:
+        await gate.recover_durable_delivery_state(service_restart=True)
+    if case == 'failed':
+        await service._drain_failure_notices()
+        notice = requests.sqlite_backend.owed_failure_notice(rid)
+        assert notice['state'] == 'skipped' and notice['skip_reason'] == 'private_delivery'
+    with engine.connect() as conn:
+        run, = conn.execute(select(agent_runs)).mappings().all()
+    assert run['status'] == ('failed' if case == 'failed' else 'succeeded')
+    assert not run['result_text'] and 'Zebrafink' not in str(dict(run))
+    response = management_http('member')('GET', f'/api/harness/runs/{rid}')
+    assert response.status_code == 200 and 'Zebrafink' not in response.text
+    assert owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'] == []
+    assert not history(engine, sid)
 
 
 @pytest.mark.asyncio
@@ -250,6 +466,29 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
     assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
 
 
+def test_person_stop_retires_unwritten_topic_privately(talk):
+    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from vibe.i18n import t
+
+    engine, owner, wakes = talk
+    sid = create(owner)
+    send(owner, sid)
+    start(engine, wakes)
+    partner_id = wakes[0]['session_id']
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock()
+    assert asyncio.run(manager.cancel(partner_id, person_stop=True))['ok']
+    manager._run.assert_not_awaited()
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, wakes[0]['id'])['state'] == 'retired'
+        assert not store.list_queued(conn, partner_id, include_steering=True)
+    assert status(owner, sid) == 'idle'
+    assert history(engine, sid)[1] == ('error', t('partnerTopic.personStopped', 'en'))
+
+
 @pytest.mark.parametrize('claimed', [False, True])
 def test_retiring_an_unwritten_delivery_settles_the_topic(talk, claimed, published):
     engine, owner, wakes = talk
@@ -317,13 +556,18 @@ def test_only_owner_keeps_a_topic_draft_and_replay_does_not_clear_the_next(talk,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('final', ['PrivateAnswer', '<silent>thanks</silent>'])
+@pytest.mark.parametrize('final', ['PrivateAnswer', '<silent>thanks</silent>', 'media'])
 async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, management_http, tmp_path, final, published):
     engine, owner, wakes = talk
     bot, bots = partner
     sid = create(owner)
     send(owner, sid, 'PrivateQuestion')
     tid = start(engine, wakes)
+    with_file = final == 'media'
+    if with_file:
+        doc = tmp_path / 'PrivateAnswer.txt'
+        doc.write_text('private')
+        final = f'PrivateAnswer [download]({doc.as_uri()})'
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))]], session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     delivery, = wakes
@@ -351,7 +595,14 @@ async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, manageme
         assert 'PrivateQuestion' not in read('GET', '/api/inbox').text or role == 'owner'
     assert not [r for e, r in published if e == 'message.new' and r.get('session_id') == bot.session_id]
     assert status(owner, sid) == 'idle'
-    assert history(engine, sid)[1:] == ([] if final.startswith('<silent>') else [('result', final)])
+    if with_file:
+        (kind, text), = history(engine, sid)[1:]
+        assert kind == 'result' and text.startswith('PrivateAnswer [download](/api/media/') and text.endswith(')')
+        url = text.split('](')[1][:-1]
+        assert owner('GET', url).status_code == 200
+        assert management_http('member')('GET', url).status_code == 404
+    else:
+        assert history(engine, sid)[1:] == ([] if final.startswith('<silent>') else [('result', final)])
 
 
 def main_delivery(engine):
@@ -442,6 +693,45 @@ async def test_reply_does_not_settle_same_topic_steer_still_outside_context(talk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('read', [False, True])
+async def test_mixed_turn_check_returns_its_connection_without_an_old_snapshot(talk, read):
+    """The check stops at the first shared input. Its unread rows must not follow the connection into the pool."""
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    direct = main_delivery(engine)
+    with run_update_event_transaction(engine) as conn:
+        accept(conn, tid)
+        assert store.open_steer_attempt(conn, direct['id'], expected_version=direct['version'], turn_id=tid,
+                                        attempt_id='steer', expected_native_turn_id='native')
+        assert store.materialize_acceptance(conn, delivery_id=direct['id'], expected_attempt_id='steer', turn_id=tid,
+                                            evidence={'kind': 'accepted'})
+    await consume_topic(engine, wakes[0]['id'])
+    with engine.connect() as conn:
+        shared = store.get_delivery(conn, direct['id'])['message_id']
+    await SQLiteTranscriptStore(engine).consume_input('ses_main', shared, user('direct'))
+    one = create_engine(engine.url, pool_size=1, max_overflow=0)
+    collecting = gc.isenabled()
+    gc.disable()  # The service collects cycles rarely; reference counting alone must release the read.
+    try:
+        with one.connect() as conn:
+            assert not store.topic_only(conn, tid, read=read)
+        with engine.begin() as other:
+            other.execute(text("INSERT INTO state_meta(key, value_json, updated_at) VALUES ('later', '1', 'now')"))
+        with one.begin() as conn:
+            assert conn.scalar(text("SELECT 1 FROM state_meta WHERE key = 'later'")) == 1
+            reserve_write_lock(conn)
+    finally:
+        if collecting:
+            gc.enable()
+        one.dispose()
+
+
+@pytest.mark.asyncio
 async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, management_http, published):
     engine, owner, wakes = talk
     sid = create(owner, 'main')
@@ -456,6 +746,7 @@ async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, manage
         assert store.materialize_acceptance(conn, delivery_id=direct['id'], expected_attempt_id='steer', turn_id=tid,
                                             evidence={'kind': 'accepted'})
         assert not store.topic_only(conn, tid)
+    assert 'wake_topic_id' not in definition_facts()
     from core.message_dispatcher import ConsolidatedMessageDispatcher
     from core.message_output import MessageOutput
     from core.tool_activity import SOURCE_KEY, source_link
@@ -617,18 +908,40 @@ async def test_a_wait_of_the_main_chat_survives_a_topic_that_is_cut_too(talk, ma
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["during the private answer", "during the narration before a tool"])
 async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, management_http, tmp_path, published, when):
-    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
-
     engine, owner, wakes = talk
-    bot, bots = partner
+    bot, _ = partner
     sid = create(owner)
     send(owner, sid, "Zebrafink question")
+    doc = tmp_path / 'Zebrafink.txt'
+    doc.write_text('private')
+    private = 'Zebrafink is the private answer. ' * 10 + f'[download]({doc.as_uri()})'
+    calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {"text": "Zebrafink confidential argument"}),)
+    tid = await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant(private, calls=calls),
+                                      "Public answer for the member")
+    answer = history(engine, sid)[1][1]
+    assert answer.startswith("Zebrafink" if when.startswith("during the private") else "Public")
+    member = management_http("member")
+    if when.startswith('during the private'):
+        assert '[download](/api/media/' in answer and 'file://' not in answer
+        url = answer.split('](')[-1][:-1]
+        assert owner('GET', url).status_code == 200
+        assert member('GET', url).status_code == 404
+    seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
+    acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
+    assert seen.status_code == acts.status_code == 200
+    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
+    assert "Public answer for the member" in seen.text
+    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+
+
+async def steer_main_into_topic(engine, partner, tmp_path, wakes, initial, final):
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+
+    bot, bots = partner
     delivery, = wakes
     tid = start(engine, wakes)
     writing, go = asyncio.Event(), asyncio.Event()
-    private = "Zebrafink is the private answer. " * 10
-    calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {"text": "Zebrafink confidential argument"}),)
-    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant(private, calls=calls))], [Done(assistant("Public answer for the member"))]], session_id=bot.session_id)
+    h = _Harness(engine, tmp_path, "avibe", [[Done(initial)], [Done(assistant(final))]], session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     real = h.provider.stream
     first = [True]
@@ -667,11 +980,4 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     await asyncio.wait_for(running, 10)
     with run_update_event_transaction(engine) as conn:
         store.terminalize_turn(conn, tid, outcome="completed", settled_by="done", evidence_kind="result", evidence=h.controller.terminal_evidence[-1])
-    assert history(engine, sid)[1][1].startswith("Zebrafink" if when.startswith("during the private") else "Public")
-    member = management_http("member")
-    seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
-    acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
-    assert seen.status_code == acts.status_code == 200
-    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
-    assert "Public answer for the member" in seen.text
-    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+    return tid

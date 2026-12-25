@@ -63,7 +63,7 @@ def setup(tmp_path):
 async def test_ordinary_workbench_message_uses_member_and_separate_effort(
     tmp_path, monkeypatch, bot_service, saved, effort
 ):
-    # Master materializes a previously inherited member at first send. An effort click does not.
+    # A Bot's settings already chose its member before the first send. Effort never selects one.
     bot = bot_service.create_bot(display_name="Fixture", handle="fixture")
     bot_service.store.update(bot.agent.name, model="opaque-low", reasoning_effort=None)
     agent = bot_service.store.get(bot.agent.name)
@@ -111,7 +111,9 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
                     update_session(conn, sid, model=saved)
                 update_session(conn, sid, reasoning_effort=effort)
             row = sessions.get_agent_session_by_id(sid)
-            assert (row["model"], row["reasoning_effort"]) == (saved, effort)
+            exact = saved or "opaque-low"
+            assert (row["model"], row["reasoning_effort"]) == (exact, effort)
+            assert bot_service.store.require(bot.agent.name).model == exact
             ctx = MessageContext(
                 user_id="fixture",
                 channel_id=sid,
@@ -121,7 +123,6 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             )
             await handler.handle_user_message(ctx, "hello")
             [(backend, msg)] = handler_owner.agent_service.requests
-            exact = saved or "opaque-low"
             assert (backend, msg.vibe_agent_model) == ("vibey", exact)
             harness = _Harness(
                 sessions._service.engine,

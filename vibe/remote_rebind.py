@@ -549,7 +549,7 @@ def _context() -> _Context:
         cloud = config.remote_access.vibe_cloud
         url = str(cloud.public_url or "")
         port = int(config.ui.setup_port)
-        bound = bool(cloud.instance_id and cloud.instance_secret)
+        bound = bool(cloud.instance_id and cloud.has_credential('instance_secret'))
     except Exception:
         return _Context("", "", 5123)
     host = ""

@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Callable
@@ -19,14 +19,16 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
+from core.mail_friend_exchange import FriendExchange
 from core.mail_exchange_work import binding_tag, read_marker
-from core.mail_peer import Decision, Opened, PeerMailStore, Wait
+from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.agent_session_rows import reserve_write_lock
@@ -55,6 +57,7 @@ class State(str, Enum):
 
 class Outcome(str, Enum):
     ACCEPTED = "accepted"
+    TAKEN = "taken"
     REFUSED = "refused"
     NO_SUCH_BOT = "no_such_bot"
     UNREADABLE = "unreadable"
@@ -83,6 +86,7 @@ class Result:
     row_id: str | None = None
     to_addr: str | None = None
     attempted_at: str | None = None
+    answers_quiet: bool = False
 
 
 class _NotWaiting(Exception):
@@ -97,7 +101,6 @@ class _Pause(Exception):
 _SUBMIT_WAIT = 30
 _SUBMIT_BUDGET = 95  # Shared by lock wait, registration, lookup and one send.
 _MARKER = "mail.exchange"
-_TTL = timedelta(hours=24)
 _SLOW = {State.ABSENT: 3600, State.REBIND: 900, State.OWNER: 900, State.AUTH: 600,
          State.KEYCHAIN: 300, State.CUSTODY: 120, State.UNPAIRED: 30, State.OFF: 30}
 
@@ -119,18 +122,18 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
     status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
-    if status.state in ("accepted", "waiting", "held"):
+    if status.state in ("accepted", "taken", "waiting", "held"):
         outcome = Outcome(status.state)
     elif status.state == "failed":
         try:
             outcome = Outcome.FAILED if status.reason == "address_changed" else Outcome(status.reason)
         except ValueError:
             outcome = Outcome.UNKNOWN
-        if outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
+        if outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED, Outcome.TAKEN):
             outcome = Outcome.UNKNOWN
     else:
         outcome = Outcome.UNKNOWN
-    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at, status.answers_quiet)
 
 
 @dataclass
@@ -202,6 +205,13 @@ class _InHand:
             del self.sealed[next(iter(self.sealed))]
 
 
+def _check_custody(*errors):
+    if 'remote_access_credentials_locked' in errors:
+        raise _Pause(State.KEYCHAIN)
+    if any(errors):
+        raise _Pause(State.CUSTODY)
+
+
 @dataclass(frozen=True)
 class _Delay:
     until: float = 0
@@ -219,7 +229,8 @@ class _Round:
             if not letters_released(conn):
                 raise _Pause(State.OFF)
         self.config = V2Config.load(recover=False)
-        cloud = self.config.remote_access.vibe_cloud
+        cloud, status = resolve_remote_access(self.config)
+        _check_custody(status.error)
         credentials = cloud.runtime_credentials()
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
@@ -228,7 +239,17 @@ class _Round:
         origin, instance, _ = credentials
         if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
             raise _Pause(State.UNPAIRED)
-        self.scope = identity.MailScope(origin, instance, pairing_epoch(self.config), device_binding(self.config))
+        self._credentials = credentials
+        self._session_secret = cloud.session_secret
+        self._public_url = cloud.public_url
+        try:
+            epoch = pairing_epoch(self.config)
+            binding = device_binding(self.config)
+        except RemoteCredentialUnavailable as exc:
+            raise _Pause(State.KEYCHAIN if str(exc) == 'remote_access_credentials_locked' else State.CUSTODY) from None
+        if not epoch:
+            raise _Pause(State.CUSTODY)
+        self.scope = identity.MailScope(origin, instance, epoch, binding)
         self.label = mail.instance_label(self.config)
         self.binding = Binding(origin, instance)
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
@@ -236,6 +257,7 @@ class _Round:
         self.network_failed = False
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
+        self.friends = FriendExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -258,10 +280,11 @@ class _Round:
                 raise _Pause(State.OFF)
             if reset_in_progress() or pairing_retired(conn, binding=self.scope.device_binding, epoch=self.scope.pairing_epoch):
                 raise _Pause(State.UNPAIRED)
-            live = V2Config.read_network(recover=False).remote_access.vibe_cloud
-            cloud = self.config.remote_access.vibe_cloud
-            if (live.runtime_credentials() != cloud.runtime_credentials() or live.session_secret != cloud.session_secret
-                    or live.public_url != cloud.public_url):
+            live, current = resolve_remote_access(V2Config.read_network(recover=False))
+            _check_custody(current.error)
+            if (live.runtime_credentials() != self._credentials
+                    or live.session_secret != self._session_secret
+                    or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)
             if self.generation != open_generation(conn):
                 raise _Pause(State.RETRY)
@@ -458,9 +481,14 @@ class _Round:
         if isinstance(opened, custody.MailOpenUnavailable):
             raise custody.MailCustodyError(authorization_required=opened.authorization_required)
         if isinstance(opened, custody.MailOpenRejected):
-            return Decision("refused", "unreadable")
+            return Decision("discarded") if row.request else Decision("refused", "unreadable")
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
                        opened.sender_sign_key, opened.sender_key_id)
+        if row.request:
+            self.friends.receive(facts, opened.content, row.same_owner)
+            return Decision("discarded")
+        if (facts.sender_id, facts.sender_key_id) != (row.sender.instance_id, row.sender.key_id):
+            return Decision("refused", "unreadable")
         return self.commit(self.store.receive, facts, opened.content, relay_row_id=row.id)
 
     def pull(self) -> None:
@@ -478,7 +506,7 @@ class _Round:
             self.check()
             identity.attest_snapshot(self.snapshot, target="current", config=self.config)
         self.attested = True
-        answer = self.relay.pull(key)
+        answer = self.friends.pull(key)
         if answer.letters:
             # Even a short page can be byte-limited. Drain until an empty
             # answer, observing the same quiet window as a fresh wake.
@@ -506,7 +534,7 @@ class _Round:
                 if self.store.open_budget():
                     return  # Local capacity, keep the original lease for refill.
             else:
-                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason)
+                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason, result.receipt)
                 if result.arrival:
                     mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
             del pending.sealed[row.id]
@@ -550,7 +578,10 @@ class _Round:
                 break
 
     def _record_note(self, note) -> None:
-        self.commit(self.store.finish, note.letter_id, reason=note.reason)
+        if isinstance(note, Returned):
+            self.commit(self.store.confirm, note.letter_id, note.receipt)
+        else:
+            self.commit(self.store.finish, note.letter_id, reason=note.reason)
 
     def _recipient(self, peer: Peer) -> custody.MailRecipient:
         return custody.MailRecipient(peer.instance_id, *peer.keys())
@@ -575,11 +606,12 @@ class _Round:
     def unqueued(self, outcome: Outcome) -> Result:
         return Result(outcome, to_addr=str(self.target) if self.target else None)
 
-    def enqueue(self, session_id, peer, subject, body, reply_to) -> Result:
+    def enqueue(self, session_id, peer, subject, body, reply_to, *, from_pin=False) -> Result:
         if self.author and peer.instance_id != self.author:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
-        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
+                             from_pin=from_pin)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -594,7 +626,7 @@ class _Round:
                 if not peer or conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
                         **asdict(self.binding), label=peer.label)) != self.author:
                     return self.unqueued(Outcome.UNAVAILABLE)
-            return self.enqueue(session_id, peer, subject, body, reply_to)
+            return self.enqueue(session_id, peer, subject, body, reply_to, from_pin=True)
 
     def queue(self, session_id: str, address: Address | None, subject: str, body: str, reply_to: str | None) -> Result:
         # Failed selectors spend no sender slots. Bound these separately per
@@ -623,12 +655,17 @@ class _Round:
         status = self.store.status(letter_id)
         if not status or status.state != "waiting":
             return
-        deadline = datetime.fromisoformat(status.waiting_since) + _TTL
+        if mail._now() >= retry_deadline(status.queued_at, status.waiting_since):
+            self.commit(self.store.expire_waiting, letter_id)
+            status = self.store.status(letter_id)
+            if not status or status.state != "waiting":
+                return
+        deadline = retry_deadline(status.queued_at, status.waiting_since)
         dispatch = None
 
         def before_write(request_deadline: float) -> None:
             nonlocal dispatch
-            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since, peer=peer)
+            dispatch = self.commit(self.store.attempting, letter_id, raw, waiting_since=status.waiting_since, peer=peer)
             if dispatch is None:
                 raise _NotWaiting
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
@@ -641,7 +678,7 @@ class _Round:
         for attempt in range(2):
             dispatch = None
             if mail._now() >= deadline:
-                self.expire_one(letter_id)
+                self.commit(self.store.expire_waiting, letter_id)
                 return
             try:
                 # The address is resolved once, when writing. A later owner of
@@ -652,13 +689,20 @@ class _Round:
                 if content is None:
                     return
                 self.check()
-                sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
-                                              content=content, config=self.config)
+                if isinstance(content, Sealed):
+                    raw = content.data
+                    sealed = custody.encode_field(raw)
+                else:
+                    sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
+                                                  content=content, config=self.config)
+                    raw = custody.decode_field(sealed, len(sealed) * 3 // 4)
+                    if not self.commit(self.store.save_seal, letter_id, peer, raw):
+                        return
                 self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
                 self.commit(self.store.finish, letter_id)
                 return
             except _NotWaiting:
-                self.expire_one(letter_id)
+                self.commit(self.store.expire_waiting, letter_id)
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
@@ -716,14 +760,9 @@ class _Round:
         if result and result.arrival:
             mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
 
-    def expire_one(self, letter_id: str) -> None:
-        status = self.store.status(letter_id)
-        if status and status.state == "waiting" and mail._now() >= datetime.fromisoformat(status.waiting_since) + _TTL:
-            self.commit(self.store.finish, letter_id, reason=Outcome.GIVEN_UP.value)
-
     def expire(self) -> None:
-        for letter_id, _ in self.store.pending(limit=20):
-            self.work("expire", self.expire_one, letter_id, item=letter_id)
+        self.commit(self.store.expire_acceptances)
+        self.commit(self.store.expire_waiting)
         if not _future(self.exchange.cleanup_at):
             self.commit(self.store.expire_holds)
             self.exchange.cleanup_at = _now() + 3600
@@ -794,6 +833,8 @@ class _Round:
                 # Count from completion, including a slow or ambiguous answer.
                 # A wake during this window stays due for the trailing edge.
                 service.quiet_until = suspend_elapsed() + 5
+        if not self.network_failed:
+            self.work("friends", self.friends.run)
         self.work("outbox", self.outbox)
         if not self.network_failed:
             self.work("expiry", self.expire)
@@ -829,6 +870,17 @@ class MailExchange:
         self.polled_at: float | None = None
         self.lane_busy = False
         self._scope = None
+
+    def friends_dirty(self) -> bool:
+        # Only a changed grant may shorten a network deadline. The owner
+        # event also covers purely local edits, including quiet arrivals.
+        from core.mail_friends import revision
+
+        if self._scope is None:
+            return False
+        scope = self._scope[0]
+        with self.engine.connect() as conn:
+            return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
 
     def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
         self.network_pause = network and not retry

@@ -93,9 +93,18 @@ class Homes:
         self.make_friends()
 
     def make_friends(self):
+        from core.mail_friends import Friends
+
         for name, peer in (("One", "Two"), ("Two", "One")):
-            with self.services[name].engine.begin() as conn:
-                _friend(conn, self.relay.keys[peer], Binding("https://backend.test", name))
+            mark = self.relay.keys[peer]
+            self.relay.marks[name] = {(peer, mark.key_id)}
+            state = self.relay.friends_state[name] = uid().replace("-", "")
+            binding = Binding("https://backend.test", name)
+            local = MailStore(self.services[name].engine)
+            with local.engine.begin() as conn:
+                _friend(conn, mark, binding)
+            book = Friends(PeerMailStore(local, binding, name.lower()))
+            assert book.synchronized(book.current(), state)
 
     def send(self, bot="bob"):
         return self.use("One").send("ses_alice", Address(bot, "two"), "subject", "private message")
@@ -136,6 +145,7 @@ def _round_trip(homes):
     original, = store.list_for("alice", sent=True)
     reply, = store.read_unread("alice", 1, "ses_alice")
     assert reply.body == "acknowledged" and reply.in_reply_to == original.message_id
+    assert original.outgoing.state == "taken"
     assert not homes.relay.rows and not homes.relay.notes
 
 
@@ -267,6 +277,9 @@ def test_lost_answers_and_restarts(homes, side):
     assert homes.tick("One", restart=True) == State.RETRY
     assert homes.tick("One", restart=True) == State.READY
     assert {r.row["letter_id"] for r in server.rows.values()} == {good.letter_id, refused.letter_id}
+    copies = [sealed for sealed, (_, key, _) in homes.pipes.letters.items() if key == good.letter_id]
+    assert len(copies) == 1  # A lost reply and a restart must reuse the original envelope.
+    assert all(r.row["sealed"] == copies[0] for r in server.rows.values() if r.row["letter_id"] == good.letter_id)
     server.losses.update(pull=side, ack=side, refuse=side)
     for _ in range(4):
         server.advance(600)
@@ -277,9 +290,9 @@ def test_lost_answers_and_restarts(homes, side):
     server.losses.update(notes=side, kept=side)
     for _ in range(3):
         homes.tick("One", restart=True)
-    assert homes.outcome("One", good.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", good.letter_id) == Outcome.TAKEN
     assert homes.outcome("One", refused.letter_id) == Outcome.REFUSED
-    assert not server.notes
+    assert not server.notes and not server.receipts
     homes.switch_off("One")
     server.losses["delete"] = side
     assert homes.tick("One") == State.RETRY
@@ -288,6 +301,33 @@ def test_lost_answers_and_restarts(homes, side):
     before = server.calls.copy()
     homes.tick("One", restart=True)
     assert server.calls == before
+
+
+def test_envelope_and_departure_committed_before_send_and_cleared_on_acceptance(homes, monkeypatch):
+    from sqlalchemy import select
+
+    homes.start()
+    table = models.mail_outbox
+    engine = homes.use("One").engine
+    recorded = []
+    original = Connection.request
+
+    def observe(conn, method, path, data, headers):
+        if path.endswith("/send"):
+            body = json.loads(data)
+            with engine.connect() as db:
+                row = db.execute(select(table).filter_by(letter_id=body["letter_id"])).one()
+                recorded.append((row.attempted_at, row.sealed_at, row.sealed_for, row.sealed, body))
+        return original(conn, method, path, data, headers)
+
+    monkeypatch.setattr(Connection, "request", observe)
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    (attempted, at, key, sealed, body), = recorded
+    assert attempted and at and key == body["recipient_key_id"] and custody.encode_field(sealed) == body["sealed"]
+    with engine.connect() as db:
+        row = db.execute(select(table).filter_by(letter_id=sent.letter_id)).one()
+        assert row.sealed is row.sealed_for is row.sealed_at is None
 
 
 def test_unusable_slot_defers_but_friend_delivery_needs_no_directory(homes):
@@ -493,15 +533,35 @@ def test_a3_malformed_inner_fields_are_not_ambiguous_leases(homes):
     homes.start()
     server = homes.relay
     key = server.keys["Two"].key_id
-    server.override["pull"] = 200, (f'{{"letters":[{{"id":"{uid()}","key_id":"{key}","lease_token":"{uid()}",'
+    sender = dict(instance_id="One", key_id=server.keys["One"].key_id)
+    state = server.friends_state["Two"]
+    server.override["pull"] = 200, (f'{{"friends_state":"{state}","letters":[{{"request":false,"sender":{json.dumps(sender)},'
+        f'"id":"{uid()}","key_id":"{key}","lease_token":"{uid()}",'
         f'"sealed":"x","sealed":"y","letter_id":"{uid()}"}}],"poll_after_seconds":30}}').encode()
     homes.tick("Two")
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1
-    base = dict(id=uid(), lease_token=uid(), key_id=key, sealed="x", letter_id=uid())
-    for rows in ([base, base], [dict(base, key_id=server.keys["One"].key_id)], [dict(base, lease_token=None)]):
-        server.override["pull"] = 200, dict(letters=rows, poll_after_seconds=30)
+    base = dict(id=uid(), lease_token=uid(), key_id=key, sealed="x", letter_id=uid(), request=False, sender=sender)
+    for rows in ([base, base], [dict(base, key_id=server.keys["One"].key_id)], [dict(base, lease_token=None)],
+                 [dict(base, request=True)], [dict(base, same_owner=False)], [dict(base, sender={})]):
+        server.override["pull"] = 200, dict(letters=rows, friends_state=state, poll_after_seconds=30)
         assert homes.tick("Two", restart=True) == State.RETRY
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1 and not server.calls["ack"]
+
+
+def test_both_news_batches_can_be_returned_and_collected_together(homes):
+    homes.start()
+    server = homes.relay
+    relay = Relay(("https://backend.test", "One", server.devices["One"]), lambda: None)
+    for _ in range(64):
+        key = uid()
+        server.notes[key] = "One", dict(id=key, letter_id=uid(), reason="key_replaced")
+        key = uid()
+        item = dict(id=key, letter_id=uid(), receipt=custody.encode_field(bytes(32)))
+        server.receipts[key] = "One", item, server.now + timedelta(days=21)
+    news = relay.notes([])
+    assert len(news) == 128 and {n.id for n in news} == server.notes.keys() | server.receipts.keys()
+    assert not relay.notes([n.id for n in news])
+    assert not server.receipts and not server.notes
 
 
 def test_reject_crossed_and_unbounded_answers(homes):
@@ -633,7 +693,7 @@ def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
 
 def test_send_failure_certainty_is_exhaustive():
     certain = {Failure.INVALID, Failure.UNAUTHORIZED, Failure.FORBIDDEN, Failure.ABSENT, Failure.NO_MAILBOX,
-               Failure.METHOD, Failure.REBIND, Failure.STATE, Failure.REPLACE, Failure.KEY, Failure.FULL,
+               Failure.METHOD, Failure.REBIND, Failure.STATE, Failure.FRIENDS, Failure.REPLACE, Failure.KEY, Failure.FULL,
                Failure.NOTES, Failure.MEDIA, Failure.LIMIT}
     uncertain = {Failure.UNAVAILABLE, Failure.NETWORK, Failure.PROTOCOL}
     assert certain | uncertain == set(Failure)
@@ -665,7 +725,9 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
         server.override["send"] = {"key_changed": 409, "unavailable": 503, "broken": 200}[failure], {"error": failure}
     sent = homes.send()
     store = homes.store("One")
-    assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
+    assert sent.outcome == Outcome.WAITING
+    if failure == "deadline":
+        assert store.status(sent.letter_id).waiting_since == server.now.isoformat()
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
     assert bool(sent.attempted_at) == possible
@@ -718,7 +780,7 @@ def test_outbox_stops_at_first_network_failure(homes):
     assert not server.rows
 
 
-def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
+def test_certain_refusal_renews_only_the_envelope_until_the_original_day_fourteen(homes):
     homes.start()
     server = homes.relay
     server.override["send"] = 429, {"error": "rate_limited"}
@@ -733,8 +795,21 @@ def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
     server.advance(86400)
     server.override["get"] = 503, {"error": "unavailable"}
     homes.tick("One", restart=True)
-    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    status = homes.store("One").status(pending.letter_id)
+    assert status.state == "waiting" and not status.attempted_at and status.waiting_since == server.now.isoformat()
     assert server.calls["send"] == 2
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 1
+    del server.override["get"]
+    homes.tick("One", restart=True)
+    assert server.calls["send"] == 3
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 2
+    server.advance(13 * 86400 - 74)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.WAITING
+    server.advance(1)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    assert server.calls["send"] == 4
 
 
 def test_state_notes_and_key_change_relookup(homes):
@@ -788,11 +863,13 @@ def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     homes.send()
     homes.tick("Two")
     assert server.calls["lookup"] == lookups + 2
-    for reason in ("expired", "key_replaced"):
+    # Discard this letter's positive evidence to test the order of negative notes alone.
+    server.receipts = {k: v for k, v in server.receipts.items() if v[1]["letter_id"] != sent.letter_id}
+    for reason in ("unreadable", "key_replaced"):
         key = uid()
         server.notes[key] = ("One", dict(id=key, letter_id=sent.letter_id, reason=reason))
     homes.tick("One")
-    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.UNREADABLE
 
 
 @pytest.mark.parametrize("code,outcome", [("no_mailbox", Outcome.NO_MAILBOX), ("mailbox_full", Outcome.MAILBOX_FULL)])
@@ -805,6 +882,25 @@ def test_terminal_send_reasons(homes, code, outcome):
         assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+def test_submission_returns_receipt_that_arrived_before_send_finished(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    store = homes.store("One")
+
+    def arrived():
+        # The sender has committed possible departure, but not relay acceptance.
+        with store.store.engine.connect() as conn:
+            row = conn.execute(select(models.mail_outbox)).one()
+        assert row.attempted_at and row.state == "waiting"
+        store.confirm(row.letter_id, row.receipt)
+
+    homes.relay.after["send"] = arrived
+    sent = homes.send()
+    assert sent.outcome == Outcome.TAKEN and sent.attempted_at is None
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
 
 
 @pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])
@@ -889,8 +985,8 @@ def _hold_after_rotation(homes):
     identity.install_candidate(identity.create_candidate())
     del homes.relay.keys["One"], homes.relay.registered["One"]
     assert homes.tick("One", restart=True) == State.READY
+    homes.make_friends()  # The relay now routes only to the authorized sender pair.
     assert homes.send().outcome == Outcome.ACCEPTED
-    homes.make_friends()
     store = homes.store("Two")
     row, = homes.relay.rows.values()
     peer = homes.relay.keys["One"]
@@ -1390,6 +1486,7 @@ def test_bad_curve_cannot_pin_or_stall_retries(homes):
     relay.keys["Third"] = replace(old, instance_id="Third", label="third")
     relay.devices["Third"] = relay.registered["Third"] = uid()
     relay.global_bytes = 1024**3
+    relay.marks["Third"] = {("One", relay.keys["One"].key_id)}
     bad = homes.send()
     service = homes.use("One")
     with service.engine.begin() as conn:
@@ -1501,7 +1598,7 @@ def test_off_after_pairing_change_retires_old_obligation_without_relay_call(home
     assert homes.relay.calls == calls
 
 
-def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
+def test_lost_send_then_full_then_off_still_collects_proof(homes):
     homes.start()
     relay = homes.relay
     relay.losses["send"] = "after"
@@ -1515,7 +1612,113 @@ def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
     homes.tick("Two")
     relay.advance()
     homes.tick("One")
-    assert homes.outcome("One", sent.letter_id) == Outcome.NOT_CONFIRMED
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+
+
+@pytest.mark.parametrize("lost_send", [True, False])
+def test_late_receipt_clears_uncertainty_and_failure_notice_after_outage(homes, lost_send):
+    homes.start()
+    server = homes.relay
+    if lost_send:
+        server.losses["send"] = "after"
+    sent = homes.send()
+    homes.tick("Two")
+    assert len(server.receipts) == 1 and len(homes.received()) == 1
+    server.advance(14 * 86400)
+    server.losses["get"] = "before"
+    assert homes.tick("One", restart=True) == State.RETRY
+    server.advance(31)
+    server.losses["get"] = "before"
+    assert homes.tick("One") == State.RETRY
+    expected = Outcome.NOT_CONFIRMED if lost_send else Outcome.EXPIRED
+    assert homes.outcome("One", sent.letter_id) == expected
+    store = homes.store("One").store
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+    server.advance(6 * 86400)
+    assert store.purge(1) == 0
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN and not server.receipts
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    assert store.purge(1) == 1
+
+
+@pytest.mark.parametrize("receipt_first", [True, False])
+@pytest.mark.parametrize("lose_retry", [True, False])
+def test_receipt_outweighs_a_failure_for_a_second_copy_in_either_order(homes, receipt_first, lose_retry):
+    homes.start()
+    server = homes.relay
+    server.losses["send"] = "after"
+    sent = homes.send()
+    server.advance(120)
+    if lose_retry:
+        server.losses["send"] = "after"
+    homes.tick("One", restart=True)
+    first, second = server.rows
+    assert {row.row["letter_id"] for row in server.rows.values()} == {sent.letter_id}
+    store = homes.store("One").store
+    if receipt_first:
+        server.rows[second].lease = server.now + timedelta(minutes=5)
+        homes.tick("Two")
+        homes.tick("One", restart=True)
+        assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+        homes.send()  # Unrelated mail keeps collection active after the receipt.
+    server.note(second, "key_replaced")
+    homes.tick("One", restart=True)
+    assert not server.notes
+    if not receipt_first:
+        assert homes.outcome("One", sent.letter_id) == Outcome.KEY_REPLACED
+        with store.engine.connect() as conn:
+            assert mail_failures.count(conn, "alice") == 1
+        homes.tick("Two")
+        assert first in server.receipts
+        # Only the most recent possible departure still has a live window.
+        server.advance(21 * 86400 - 1)
+        assert not store.purge(1)
+        homes.tick("One", restart=True)
+    assert not server.receipts and homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
+def test_late_refusal_refines_local_expiry_without_another_notice(homes):
+    homes.start()
+    sent = homes.send("absent")
+    homes.relay.advance(13 * 86400)
+    homes.tick("Two")
+    assert homes.relay.notes
+    homes.relay.advance(86400)
+    client = homes.store("One")
+    client.expire_acceptances()
+    assert homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    client.receipt(sent.letter_id, session_id="ses_alice", answering=True)
+    homes.relay.advance(86400)
+    homes.tick("One", restart=True)
+    assert not homes.relay.notes and homes.outcome("One", sent.letter_id) == Outcome.REFUSED
+    with client.store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
+def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
+    homes.start()
+    first, second = homes.send(), homes.send()
+    homes.tick("Two")
+    relay = homes.relay
+    answers = {item["letter_id"]: item for _, item, _ in relay.receipts.values()}
+    left, right = answers[first.letter_id], answers[second.letter_id]
+    assert left["receipt"] != right["receipt"]
+    left["receipt"] = right["receipt"]
+    homes.tick("One")
+    assert not relay.receipts
+    assert homes.outcome("One", first.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
+    with homes.use("One").engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    relay.advance(14 * 86400)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", first.letter_id) == Outcome.EXPIRED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
 
 
 def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes):
@@ -1548,6 +1751,11 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
+    assert server.calls["notes"] > polls
+    assert not MailStore(service.engine).purge(1)
+    polls = server.calls["notes"]
+    server.advance(20 * 86400)
+    homes.tick("One", restart=True)
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
     with service.engine.connect() as conn:
@@ -1674,14 +1882,14 @@ def test_day_fourteen_is_expired_not_delivered(homes):
     row.next = row.expires
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
     key = server.keys["Two"].key_id
-    first, = relay.pull(key).letters
-    assert not relay.pull(key).letters
+    first, = relay.pull(key, server.friends_state["Two"]).letters
+    assert not relay.pull(key, server.friends_state["Two"]).letters
     server.advance(121)
-    last, = relay.pull(key).letters
+    last, = relay.pull(key, server.friends_state["Two"]).letters
     stale = relay.settle(key, [Receipt(first.id, first.lease_token, None)])
     assert stale == {first.id}
     server.advance(310)
-    assert not relay.pull(key).letters
+    assert not relay.pull(key, server.friends_state["Two"]).letters
     server.advance(120)
     assert relay.settle(key, [Receipt(last.id, last.lease_token, None)]) == {last.id}
     homes.tick("One")
@@ -1696,7 +1904,7 @@ def test_same_owner_repair_can_settle_while_withdrawn(homes):
     server = homes.relay
     key = server.keys["Two"].key_id
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
-    first, second = relay.pull(key).letters
+    first, second = relay.pull(key, server.friends_state["Two"]).letters
     relay.delete(relay.get().state)
     server.devices["Two"] = uid()
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)

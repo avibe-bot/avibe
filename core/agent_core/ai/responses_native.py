@@ -254,9 +254,6 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                         if isinstance(e, Done):
                             if not receipt or cancel.cancelled:
                                 raise ValueError
-                            if req.on_upload is not None:
-                                from core.agent_core.ai.message_threads import encoded
-                                await req.on_upload(await asyncio.to_thread(encoded, full), ep.source_id)
                             if req.successful_wires is not None:
                                 # A clean commit matched this endpoint's verified served origin before Done.
                                 req.successful_wires.append(

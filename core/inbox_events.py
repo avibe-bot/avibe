@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 RUNTIME_ACTIVITY_EVENT = "runtime.activity"
 BOTS_CHANGED_EVENT = "bots.changed"
 MAILBOXES_UPDATED_EVENT = "mail.mailboxes.updated"
+MAIL_FRIENDS_UPDATED_EVENT = "mail.friends.updated"
 RUNS_UPDATED_EVENT = "runs.updated"
 VAULTS_UPDATED_EVENT = "vaults.updated"
 DEVICE_REQUESTS_UPDATED_EVENT = "device_requests.updated"
@@ -236,6 +237,10 @@ def publish_bots_changed(handle: str) -> None:
     _publish_change(BOTS_CHANGED_EVENT, {"handle": handle})
 
 
+def publish_mail_friends_updated() -> None:
+    _publish_change(MAIL_FRIENDS_UPDATED_EVENT, {})
+
+
 def publish_mailboxes_updated() -> None:
     _publish_change(MAILBOXES_UPDATED_EVENT, {})
 
@@ -247,12 +252,15 @@ def _publish_change(topic: str, payload: dict) -> None:
 
     from uuid import uuid4
 
-    from vibe.inbox_bridge import remember_local_event
+    from vibe.inbox_bridge import publish_bot_update, remember_local_event
     from vibe.sse_broker import broker
 
     event_id = uuid4().hex
     remember_local_event(event_id)
-    broker.publish(topic, payload)
+    if topic == BOTS_CHANGED_EVENT:
+        publish_bot_update(payload.get("handle"))
+    else:
+        broker.publish(topic, payload)
     try:
         from vibe import internal_client
 

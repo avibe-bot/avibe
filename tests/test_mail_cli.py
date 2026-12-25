@@ -331,8 +331,8 @@ class _FakeExchange:
 
 def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
     to_addr, stamp = "bob@other.avibe.email", "2026-12-23T00:00:00+00:00"
-    unsent = "Not sent yet. Avibe keeps trying by itself for 24 hours."
-    unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
+    unsent = "Not sent yet. Avibe keeps trying by itself for up to 14 days."
+    unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for up to 24 hours."
     for attempted_at, want in ((None, unsent), (stamp, unconfirmed)):
         sent = {"ok": True, "outcome": "waiting", "to_addr": to_addr, "attempted_at": attempted_at}
         assert mail_cli.render_response(SimpleNamespace(mail_command="send", json=True), sent) is False
@@ -350,10 +350,8 @@ def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
 
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
-        Outcome.ACCEPTED: (
-            "Accepted for bob@other. You are not told when it is collected or read; "
-            "`vibe mail list --sent` shows a failure once it is known."
-        ),
+        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
+        Outcome.TAKEN: "The Avibe of bob@other has taken the letter. Whether it was read is never told.",
         Outcome.NO_SUCH_BOT: (
             "Not delivered: bob@other does not take it. "
             "The name may be wrong or closed, or its Avibe no longer lets this one in; which of these is not told."
@@ -384,8 +382,8 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
             "Your user has to remove it from the friends and add it again; then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
-        Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
-        Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
+        Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
+        Outcome.GIVEN_UP: "Not sent: it could not go out within 14 days.",
         Outcome.WITHDRAWN: (
             "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
             "It is not sent again by itself."
@@ -408,7 +406,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
     expected[Outcome.HELD] = expected[Outcome.KEY_CHANGED]  # Rows of an earlier version.
     assert set(expected) == set(Outcome)
 
-    non_errors = {Outcome.ACCEPTED, Outcome.WAITING, Outcome.HELD}
+    non_errors = {Outcome.ACCEPTED, Outcome.TAKEN, Outcome.WAITING, Outcome.HELD}
     for member in Outcome:
         want = expected[member]
         assert mail_cli.outcome_sentence(member.value, "bob@other.avibe.email") == want
@@ -496,14 +494,14 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     in_process_cli_control.mail_exchange = renamed_exchange
     replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
     assert replied_human == (
-        "Accepted for bob@renamed. You are not told when it is collected or read; "
-        "`vibe mail list --sent` shows a failure once it is known.\nid: 01JREPLY000000000000000000\n"
+        "Left at avibe.bot for bob@renamed. "
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.\nid: 01JREPLY000000000000000000\n"
     )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
     assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
     assert replied["message"] == (
-        "Accepted for bob@renamed. You are not told when it is collected or read; "
-        "`vibe mail list --sent` shows a failure once it is known."
+        "Left at avibe.bot for bob@renamed. "
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so."
     )
     assert renamed_exchange.calls == [
         ("ses_alice", None, "Re: topic", "answer", incoming_id),
@@ -544,6 +542,7 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     cases = [
         ("01JOUT01", "accepted", None, "accepted"),
         ("01JOUT02", "waiting", None, "waiting"),
+        ("01JOUT11", "taken", None, "taken"),
         ("01JOUT03", "held", None, "held"),
         ("01JOUT04", "failed", "no_such_bot", "no_such_bot"),
         ("01JOUT05", "failed", "expired", "expired"),
@@ -639,6 +638,40 @@ def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
     assert all(ch not in err_lines[0] for ch in ("\r", "\u2028", "\u2029", "\u202e", "\x1b"))
 
 
+@pytest.mark.parametrize("verb", ("list", "log", "read"))
+def test_a_blocked_senders_letter_is_never_called_unread(capsys, verb):
+    quiet = ("Your user has blocked harbor; harbor is not told. "
+             "This letter came without a notice and is deleted 30 days after it came.")
+    letter = dict(id="01JQUIET000000000000000000", route="incoming", from_addr="mia@harbor", to_addr="bob@local",
+                  date="2026-12-25T00:00:00+00:00", subject="", hops=1, read_at=None, quiet="blocked")
+    if verb == "read":
+        letter["body"] = "hello"
+    for read_at, kept, state in ((None, "blocked", "quiet"), ("2026-12-25T01:00:00+00:00", "blocked", "read"),
+                                 (None, None, "unread")):
+        payload = {"ok": True, "letters": [{**letter, "read_at": read_at, "quiet": kept}]}
+        assert not mail_cli.render_response(SimpleNamespace(mail_command=verb, json=True), payload)
+        assert payload["letters"][0].get("status") == (quiet if kept else None)
+        mail_cli.print_result(verb, payload)
+        out = capsys.readouterr().out
+        assert (quiet in out) == bool(kept)
+        if verb != "read":
+            assert out.split()[1] == state
+
+
+@pytest.mark.parametrize("verb", ("send", "reply"))
+def test_writing_to_a_blocked_friend_says_that_the_answer_comes_quietly(capsys, verb):
+    quiet = ("Your user has blocked harbor; harbor is not told. As long as the block stands, "
+             "its answers come without a notice and are deleted after 30 days.")
+    for blocked in (True, False):
+        payload = dict(ok=True, outcome="accepted", to_addr="mia@harbor", id="01JSENT0000000000000000000")
+        if blocked:
+            payload["answers_quiet"] = True
+        assert not mail_cli.render_response(SimpleNamespace(mail_command=verb, json=True), payload)
+        assert payload["message"].endswith(quiet) == blocked
+        mail_cli.print_result(verb, payload)
+        assert capsys.readouterr().out.splitlines() == [payload["message"], f"id: {payload['id']}"]
+
+
 def test_lost_connection_to_local_service_for_remote_send_and_reply(monkeypatch, capsys):
     def lost(*_a, **_kw):
         raise internal_client.InternalServerTimeout()
@@ -730,8 +763,8 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
     reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
     want_renamed = (
-        "Accepted for alice@one-renamed. "
-        "You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known."
+        "Left at avibe.bot for alice@one-renamed. "
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so."
     )
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
@@ -1081,6 +1114,7 @@ def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
          f"harbor is an Avibe, not an address; those look like <name>@<avibe>. {nothing}"),
         ("reply_name_closed", {"name": "jobs@alex.avibe.email"},
          f"The letter came to jobs@alex, and that is no longer a name of yours. An answer never goes out under another name. {nothing}"),
+        ("no_text", {}, f"There is no text in the letter. {nothing}"),
         ("reply_address", {"to": "bob@harbor.avibe.email"},
          "That letter came from another address than bob@harbor. "
          f"`vibe mail reply ID` answers it where it came from. {nothing}"),

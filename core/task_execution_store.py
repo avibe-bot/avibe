@@ -424,11 +424,13 @@ class TaskExecutionStore:
         expected_reference_agent_id: Optional[str] = None,
     ) -> TaskExecutionRequest:
         if self._sqlite is not None:
-            self._sqlite.enqueue_run(
+            number = self._sqlite.enqueue_run(
                 self.queued_run_payload(request),
                 expected_enabled_agent_id=expected_enabled_agent_id,
                 expected_reference_agent_id=expected_reference_agent_id,
             )
+            if number is not None:
+                request.metadata = {**(request.metadata or {}), "message_number": number}
             if expected_reference_agent_id is not None:
                 stored = self._sqlite.get_run(request.id)
                 if stored is not None:

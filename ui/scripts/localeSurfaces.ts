@@ -82,6 +82,7 @@ export const SURFACES: Record<string, string[]> = {
   inbox: ['src/components/workbench/InboxPage.tsx'],
   projects: [
     'src/components/workbench/ProjectsPage.tsx',
+    'src/components/workbench/ArchivedChatsPage.tsx',
     'src/components/workbench/topics/TopicsPlacePage.tsx',
   ],
   sidebar: ['src/components/workbench/WorkbenchSidebar.tsx'],

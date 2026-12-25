@@ -261,11 +261,13 @@ export async function fetchBackendModels(
  */
 /**
  * The models a backend's turns would run on at their vendor's fast tier, read
- * from Model Hub's persisted catalog only. A backend Hub does not serve, or
- * whose catalog it cannot answer, offers none.
+ * from Model Hub's persisted catalog only. Returns null when Model Hub did not
+ * answer so callers keep any previously known good answer.
  */
-export async function fetchBackendFastModels(api: ApiContextType, backend: string): Promise<FastModels> {
-  const hub = hubCatalogModels(await api.readModelHubAgentCatalogForModelPicker(backend), backend);
+export async function fetchBackendFastModels(api: ApiContextType, backend: string): Promise<FastModels | null> {
+  const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
+  if (agent === null) return null;
+  const hub = hubCatalogModels(agent, backend);
   return { offered: hub?.fastModels ?? [], unconfirmed: hub?.fastUnconfirmed ?? [] };
 }
 

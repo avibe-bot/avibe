@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -196,7 +197,9 @@ async def test_model_and_dependent_effort_applied_in_order_and_fails_explicitly(
             assert expected in h.controller.events("notify")[0][1] and h.controller.events("result")[0][2].get("is_error") is True
         assert len(h.rpcs("session/prompt")) == prompts_before
         h.controller.emitted.clear()
-        await h.agent.handle_message(make_request(message="hello", workdir=h.workdir, model="model-beta", effort="ultra-invalid"))
+        adjusted = make_request(message="hello", workdir=h.workdir, model="model-beta", effort="ultra-invalid")
+        await h.agent.handle_message(adjusted)
+        assert adjusted.context.platform_specific["run_route"] == {"model": "model-beta", "reasoning_effort": "medium"}
         assert not h.controller.events("result")[0][2].get("is_error")
         assert "uses reasoning effort" in h.controller.events("notify")[0][1]
 
@@ -475,6 +478,31 @@ async def test_strict_stop_reason_settlement_preserves_partial_text_and_fails(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Half.", "\n".join(f"Point {n}." for n in range(1, 8))], ids=["short", "long"])
+@pytest.mark.parametrize("raises", [False, True], ids=["cancelled", "fails_while_stopping"])
+async def test_a_stopped_answer_leaves_no_half(tmp_path: Path, monkeypatch, said, raises) -> None:
+    async with make_agent_harness(tmp_path) as h:
+        if raises:
+            wait = h.agent._wait_prompt_chain
+
+            async def fail_after(turn):
+                await wait(turn)
+                raise RuntimeError("late failure")
+
+            monkeypatch.setattr(h.agent, "_wait_prompt_chain", fail_after)
+            # The Stop must not settle the Turn first: the late failure does.
+            monkeypatch.setattr(h.agent, "_settle_turn_stopped", AsyncMock())
+        request = make_request(message=f"say_then_wait:{said}", workdir=h.workdir)
+        running = h.start_turn(request)
+        await h.wait_for_signal(h.controller.token_noted, running)
+        assert "".join(h.agent._sessions[request.composite_session_id].active_turn.reply_chunks) == said
+        assert await h.agent.handle_stop(request) is True
+        await asyncio.wait_for(running, 15)
+        assert not h.controller.events("assistant")
+        assert bool(h.controller.events("result")[0][2].get("is_error")) is raises
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_drain", [False, True])
 async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(tmp_path: Path, monkeypatch, blocked_drain) -> None:
     monkeypatch.setattr(agy_agent_module, "_STOP_CANCEL_GRACE_SECONDS", 0.2)
@@ -500,6 +528,7 @@ async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(t
         crash_req = make_request(message="crash_mid_prompt", workdir=h.workdir)
         await h.agent.handle_message(crash_req)
         assert h.controller.events("assistant")[0][1] == "starting before crash"
+        assert h.controller.events("assistant")[0][2]["level"] == "unfinished"
         assert h.controller.emitted[0][0] == "assistant"
         assert "simulated peer crash" in h.controller.events("notify")[0][1] or "exited with code 2" in h.controller.events("notify")[0][1]
         assert h.controller.events("result")[0][2].get("is_error") is True and crash_req.composite_session_id not in h.agent._sessions

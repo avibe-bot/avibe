@@ -208,10 +208,16 @@ def test_an_unnamed_error_on_a_half_open_attempt_releases_the_claim_and_spares_t
 
 
 @pytest.mark.parametrize("backend", ["codex", "claude"])
-@pytest.mark.parametrize("diagnostic,delay", [
-    ("503 server error", 30), ("429 rate limit", 60), ("quota exhausted", 300), ("connection failed", 0),
+@pytest.mark.parametrize("diagnostic,kind,delay", [
+    ("503 server error", None, 30), ("429 rate limit", None, 60), ("quota exhausted", None, 300),
+    ("usage quota exceeded", None, 300), ("The usage limit has been reached", None, 300),
+    ("connection failed", None, 0), ("Disk quota exceeded", None, 0), ("line 512", None, 0),
+    ("tool timed out", None, 0), ('tool printed "usage quota exceeded"', None, 0),
+    ("429 rate limit", "quota_exhausted", 300), ("quota exhausted", "rate_limited", 60),
+    ("quota exhausted", "server_error", 30), ("quota exhausted", "network", 0),
+    ("quota exhausted", "unclassified_error", 0), ("quota exhausted", "new_kind", 0),
 ])
-def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, diagnostic, delay):
+def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, diagnostic, kind, delay):
     """MH-RETRY-NATIVE-002: native success has no Hub handle to clear a streak."""
     async def run():
         source = _source(
@@ -223,18 +229,30 @@ def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, dia
         service.store.config.agents[backend].routes[models[backend]] = ModelHubRouteConfig(
             hops=(ModelHubRouteHopConfig(source.id, models[backend]),),
         )
+        gateway = ModelHubTurnGateway(service)
         router = ModelHubRuntimeRouter(
             service=service, native_cli_ready=lambda _backend: True, overlay_path=tmp_path / "overlay.json",
+            turn_gateway=gateway,
         )
-        for _ in range(3):
-            launch = await router.resolve(backend, models[backend])
+        for index in range(3):
+            turn_id = f"native-{index}"
+            launch = await router.resolve(backend, models[backend], process_scope="native", turn_id=turn_id)
             assert launch.channel == "native_cli"
-            context = SimpleNamespace(platform_specific={})
+            context = SimpleNamespace(platform_specific={"turn_token": turn_id})
             bind_launch(context, launch)
-            assert await router.record_native_failure(context, diagnostic) is bool(delay)
+            assert await router.record_native_failure(context, diagnostic, error_kind=kind) is bool(delay)
+            # A native cooldown is not a quota wait. Check before settlement
+            # retires the trace, then prove the attempt was actually correlated.
+            assert gateway.correlation.quota_cut_facts(turn_id, backend=backend) is None
+            gateway.correlation.settle(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT)
+            [attempt] = service.provenance.get(turn_id)["failed_attempts"]
+            expected = {30: "server_error", 60: "rate_limited", 300: "quota_exhausted"}
+            assert attempt["reason"] == expected.get(delay, "network" if kind == "network" else "unclassified_error")
             current = service.store.load().sources[0]
             if delay:
                 assert current.state_for(models[backend]).retry_at == (clock.now() + timedelta(seconds=delay)).isoformat()
+            else:
+                assert current.state_for(models[backend]).retry_at is None
             assert service.recovery.annotations(service.store.load()) == {}
             assert service.recovery._sources == {}
             clock.advance(delay)
@@ -761,16 +779,21 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("code,detail,expected,expected_zh", [
+@pytest.mark.parametrize("code,detail,wire_expected,expected,expected_zh", [
     ("rate_limit_error", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h46m40s.",
-     "Team quota used up. Expected back Dec 18, 00:05.", "Team 额度已用完，预计 12 月 18 日 00:05 恢复。"),
-    ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.", "Team quota used up.", "Team 额度已用完。"),
-    ("usage_limit_reached", "private provider text", "Team quota used up. Expected back Dec 15, 13:18.",
-     "Team 额度已用完，预计 12 月 15 日 13:18 恢复。"),
-    ("insufficient_quota", "private provider text", "Team quota used up.", "Team 额度已用完。"),
-    ("rate_limit_error", "Too many requests. Resets in 59h46m40s.", RECOVERY_EXHAUSTED_MESSAGE, None),
+     "Team quota used up.", "Team quota used up. Back in about 3 days.", "Team 额度已用完，约 3 天后恢复。"),
+    ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.",
+     "Team quota used up.", "Team quota used up.", "Team 额度已用完。"),
+    ("usage_limit_reached", "private provider text",
+     "Team quota used up.", "Team quota used up. Back in about an hour.", "Team 额度已用完，约 1 小时后恢复。"),
+    ("insufficient_quota", "private provider text",
+     "Team quota used up.", "Team quota used up.", "Team 额度已用完。"),
+    ("rate_limit_error", "Too many requests. Resets in 59h46m40s.",
+     RECOVERY_EXHAUSTED_MESSAGE, RECOVERY_EXHAUSTED_MESSAGE, None),
 ])
-async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, monkeypatch, code, detail, expected, expected_zh):
+async def test_quota_ending_and_cooldown_share_only_verified_reset(
+    tmp_path, monkeypatch, code, detail, wire_expected, expected, expected_zh,
+):
     """MH-RETRY-COPY-001: the wire and the shared notice must not substitute backoff for a reset."""
     monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
     service, clock, models = configured_service(tmp_path, sources=[_source("src_quota0001", "Team")])
@@ -783,6 +806,7 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
             return clock.now()
 
     monkeypatch.setattr(engine_client_module, "datetime", ReceiptClock)
+    monkeypatch.setattr("core.handlers.model_hub.provenance.datetime", ReceiptClock)
     calls = []
 
     async def respond(request):
@@ -798,7 +822,7 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     ending = (await response.json())["error"]
                     assert response.status == 400 and ending["code"] == RECOVERY_EXHAUSTED_CODE
-                    assert ending["message"] == expected
+                    assert ending["message"] == wire_expected
                 if expected_zh:
                     projection = gateway.correlation.terminal_projection("turn_lifecycle", backend="codex")
                     assert render_turn_outcome_copy(projection, "zh") == expected_zh

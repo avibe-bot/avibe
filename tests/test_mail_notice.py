@@ -12,7 +12,7 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
-from core import mail, mail_failures
+from core import mail, mail_failures, mail_lines
 from core.agent_input import harness_label, mail_failure_notice_text, mail_notice_text
 from core.handlers.mail import execute_mail
 from core.inbox_events import bus
@@ -34,6 +34,7 @@ def mailbox(managers):
     manager, _, engine, _, _ = managers
     with engine.begin() as conn:
         _seed(conn)
+        mail_lines.work.create(conn, checkfirst=True)
         _friend(conn, BOB)
     return MailStore(engine, V2Config.default()), MailNoticeHandler(manager)
 
@@ -216,10 +217,11 @@ def test_failure_scan_and_unseen_count_use_marker_indexes(mailbox):
 async def test_overturned_and_refined_failures_do_not_reappear(mailbox):
     store, handler = mailbox
     client = PeerMailStore(store, BINDING, HOME.label)
-    keys = [client.queue("ses_alice", BOB, "bob", "", "").letter_id for _ in range(2)]
+    keys = [client.queue("ses_alice", BOB, "bob", "", "letter").letter_id for _ in range(2)]
     for key in keys:
         assert client.prepare(key, BOB)
-        client.attempting(key)
+        assert client.save_seal(key, BOB, b"sealed")
+        assert client.attempting(key, b"sealed")
         client.finish(key, reason="given_up")
         assert client.status(key).reason == "not_confirmed"
     stale, = _items(handler)
@@ -313,7 +315,8 @@ async def test_unread_notice_after_close_still_has_readable_history(mailbox):
     assert not store.addresses("ses_bob")
     item, = _items(handler)
     await handler.process(item)
-    assert [row["dispatch_text"] for row in _rows(store.engine)] == [mail_notice_text(1)]
+    assert [row["dispatch_text"] for row in _rows(store.engine)] == [
+        "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
     assert store.read_batch("bob", 1, "ses_bob")[0][0].id == old.id
 
 
@@ -567,10 +570,12 @@ async def test_retry_counter_survives_restart(mailbox, managers):
     assert _marker_payload(store)["renotice_count"] == 2
 
 
-async def _accept_notice(store, handler):
+async def _accept_notice(store, handler, *, expected=None):
     item, = _items(handler)
     await handler.process(item)
     claimed, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    if expected is not None:
+        assert claimed["dispatch_text"] == expected
     _accept(handler.manager, _context("ses_bob"), claimed["turn_id"])
     return claimed["turn_id"]
 
@@ -583,6 +588,58 @@ async def _stop_notice(handler, turn_id):
         turn_id, "canceled", settled_by=SETTLED_BY_STOPPED, evidence_kind="native_terminal",
     )
     assert result["changed"]
+
+
+async def test_private_lines_survive_restart_and_last_close_but_never_revive_unread_notices(mailbox, managers):
+    store, handler = mailbox
+    _send(store)
+    with store.engine.begin() as conn:
+        conn.execute(mail_names.update().values(closed_at="now"))
+        mail_lines.enqueue(conn, "bob", mail_lines.REMOVED.format(address="desk@home"))
+        mail_lines.enqueue(conn, "bob", mail_lines.CLOSED)
+    item, = _items(handler)
+    from storage.models import state_meta
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
+    await handler.process(item)
+    assert not _items(handler) and not _rows(store.engine)
+    lines = ["Your address desk@home was removed.",
+             "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
+    with store.engine.begin() as conn:
+        queued = select(mail_lines.work.c.payload_json).filter_by(
+            backend_origin="", local_instance_id="bob", kind="notice").order_by(mail_lines.work.c.due_at)
+        assert [json.loads(raw) for raw in conn.scalars(queued)] == lines
+        conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
+    for index, expected in enumerate(lines):
+        handler = MailNoticeHandler(managers[1 - index])
+        turn = await _accept_notice(store, handler, expected=expected)
+        # Acceptance materializes the message and clears the dispatch snapshot.
+        accepted, = [row for row in _rows(store.engine) if row["turn_id"] == turn]
+        assert accepted["state"] == "accepted" and accepted["dispatch_text"] is None
+        assert not _items(handler)
+        await _stop_notice(handler, turn)
+    assert not _items(handler)
+    with store.engine.connect() as conn:
+        assert not conn.scalar(mail_lines.pending("bob"))
+        assert conn.scalar(select(runtime_records.c.id).where(runtime_records.c.id == "mail_notice:bob"))
+
+
+def test_line_dequeue_and_p3_admission_share_the_rollback(mailbox, monkeypatch):
+    from core import mail_notice
+
+    store, handler = mailbox
+    with store.engine.begin() as conn:
+        mail_lines.enqueue(conn, "bob", mail_lines.CLOSED)
+    original = mail_notice.admit_input
+
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(mail_notice, "admit_input", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"), store.engine.begin() as conn:
+        mail_notice._reserve(conn, "bob")
+    assert not _rows(store.engine) and len(_items(handler)) == 1
 
 
 async def test_stop_after_acceptance_then_arrival_during_owner_turn_notifies_once_when_idle(mailbox):

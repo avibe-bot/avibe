@@ -72,6 +72,27 @@ def record(conn: Connection, turn: Row) -> None:
     conn.execute(insert(state_meta).values(key=_key(sid), **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
+#: The quiet word a reader sees where a person's Stop ended a Turn. The row holds no sentence: each page words it
+#: in its reader's language. ``vibe/message_types.json`` does not list it yet, so no page, search, Inbox or push reads it.
+STOPPED_TYPE = "turn_stopped"
+
+
+def mark(conn: Connection, turn: Row, inputs: list[Row]) -> None:
+    """Leave one row where the Turn ended, inside the winning terminal transaction.
+
+    The partner's chat has other readers than a private topic. A Turn that also took a topic's input leaves none.
+    """
+    if any(row["id"].startswith(store.TOPIC_INPUT) for row in inputs):
+        return
+    from storage import messages_service
+
+    # Not ``turn_id``: readers of a Turn's own rows look that key up without asking for a type.
+    messages_service.append(
+        conn, scope_id=None, session_id=turn["session_id"], platform="avibe", author="system", source="system",
+        message_type=STOPPED_TYPE, metadata={"stopped_turn_id": turn["id"]}, read_on_insert=True,
+    )
+
+
 def _source(conn: Connection, sid: str, pending: Row) -> Row | None:
     # Neither the same Session nor the same backend proves that the stopped
     # Turn still ends its history after recovery.

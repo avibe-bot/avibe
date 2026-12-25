@@ -23,8 +23,8 @@ import { isDesktopViewport } from './useIsDesktop';
 
 export type NavMotion = 'push' | 'pop' | 'fade';
 
-/** The phone's lists a conversation is opened from: the tab pages, Search, and the home. */
-const LIST_PATHS = new Set(['/', '/inbox', '/projects', '/search', '/agents', '/skills', '/harness', '/vaults']);
+/** The phone's lists a conversation is opened from: the tab pages, Search, Archived, and the home. */
+const LIST_PATHS = new Set(['/', '/inbox', '/projects', '/archived', '/search', '/agents', '/skills', '/harness', '/vaults']);
 
 /** How long after our own Back asks for a history step that step may land and still count as ours. */
 export const APP_TRAVERSAL_WINDOW_MS = 1000;

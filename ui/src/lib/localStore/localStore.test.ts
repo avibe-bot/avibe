@@ -22,6 +22,7 @@ import {
   recordLocalStoreMediaMeta,
   recordLocalStorePage,
   recordLocalStoreStreamRow,
+  patchLocalStoreSessionRoute,
   wipeLocalStore,
 } from '.';
 
@@ -648,6 +649,37 @@ describe('session rows', () => {
     const stored = (await readLocalStoreWindow('ses_a'))?.session;
     expect(stored?.pinned).toBe(true);
     expect(stored?.title).toBe('renamed');
+  });
+
+  it('patches model, effort, and speed when an updated event carries them, and clears stale Bot route fields when omitted', async () => {
+    await tail(rows(1, 2, 'ses_cso'), null, Date.now(), 'ses_cso');
+    patchLocalStoreSessionRoute('ses_cso', {
+      agent_name: 'cso',
+      model: 'claude-opus-5-5',
+      reasoning_effort: 'medium',
+      speed: 'fast',
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBe('claude-opus-5-5'), SETTLE);
+
+    applyLocalStoreSessionActivity({
+      session_id: 'ses_cso',
+      event: 'updated',
+      model: 'gpt-6-astra',
+      reasoning_effort: 'high',
+      speed: null,
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBe('gpt-6-astra'), SETTLE);
+    const patched = (await readLocalStoreWindow('ses_cso'))?.session;
+    expect(patched?.reasoning_effort).toBe('high');
+    expect(patched?.speed).toBeNull();
+
+    // A server updated event for a Bot without route fields drops stale cached route fields.
+    applyLocalStoreSessionActivity({ session_id: 'ses_cso', event: 'updated', title: 'CSO', pinned: false });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBeNull(), SETTLE);
+    const cleared = (await readLocalStoreWindow('ses_cso'))?.session;
+    expect(cleared?.agent_name).toBeNull();
+    expect(cleared?.reasoning_effort).toBeNull();
+    expect(cleared?.speed).toBeNull();
   });
 });
 

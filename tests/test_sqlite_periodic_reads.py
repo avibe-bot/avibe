@@ -126,7 +126,7 @@ def _seed(conn, seed):
 def _legacy():
     owners = f"""FROM agent_runs r JOIN message_deliveries d ON d.id=r.delivery_id
         JOIN session_turns t ON t.id=d.turn_id WHERE r.status IN {_LIVE} AND d.state='accepted'"""
-    recovery = f"""SELECT t.id AS turn_id,t.terminal_outcome,t.settled_by,t.terminal_evidence_kind,
+    recovery = f"""SELECT t.id AS turn_id,t.initial_delivery_id,t.terminal_outcome,t.settled_by,t.terminal_evidence_kind,
         t.terminal_evidence_json,t.terminal_at,r.id AS run_id FROM session_turns t
         JOIN message_deliveries d ON d.turn_id=t.id JOIN agent_runs r ON r.delivery_id=d.id
         WHERE t.state='terminal' AND d.state='accepted' AND t.id IN (

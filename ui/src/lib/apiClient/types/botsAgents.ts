@@ -1,4 +1,6 @@
-import type { AgentBotSummary } from '../../bots';
+import type { AgentBotSummary, BotRooms, BotTurnError } from '../../bots';
+import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
+import type { SessionSpeed } from './settings';
 
 export interface McpServerSummary {
   name: string;
@@ -52,6 +54,8 @@ export type VibeAgentBrief = {
   backend: string;
   model: string | null;
   reasoning_effort: string | null;
+  /** Processing tier for a Bot's conversation ("fast" or null); absent on non-Bot Agents. */
+  speed?: SessionSpeed;
   enabled: boolean;
   archived: boolean;
   archived_at: string | null;
@@ -209,6 +213,7 @@ export type VibeAgentUpdatePayload = {
   description?: string | null;
   model?: string | null;
   reasoning_effort?: string | null;
+  speed?: SessionSpeed;
   system_prompt?: string | null;
   metadata?: Record<string, unknown>;
   enabled?: boolean;
@@ -254,3 +259,62 @@ export type RunningAgentCounts = {
 export type RunningAgentsResult =
   | { ok: true; agents: RunningAgent[]; counts: RunningAgentCounts; unreachable?: false }
   | { ok: false; unreachable: true; agents: RunningAgent[]; counts: Partial<RunningAgentCounts> };
+
+/** Owner metadata on a unified wait row (`GET /api/harness/waits`, `GET /api/bots/<handle>/card`). */
+export type BotCardWaitOwner = {
+  session_id: string | null;
+  title: string | null;
+  handle: string | null;
+  deleted: boolean;
+};
+
+/** Runtime process summary on a Watch wait row; `running` is `null` when unknown. */
+export type BotCardWaitRuntime = {
+  running: boolean | null;
+};
+
+/** One wait row in a partner card's `waits` preview (at most 3 items). */
+export type BotCardWait = {
+  kind: 'task' | 'watch';
+  id: string;
+  name: string;
+  owner: BotCardWaitOwner | null;
+  lifecycle_state: HarnessLifecycleState | null;
+  health: HarnessDefinitionHealth | null;
+  consecutive_failures: number | null;
+  problem: boolean;
+  next_run_at: string | null;
+  waiting_since: string | null;
+  finished_at: string | null;
+  runtime: BotCardWaitRuntime | null;
+};
+
+/** Partner card returned by `GET /api/bots/<handle>/card` (`vibe/ui_bot_card.py`).
+ *  Carries activity and scoped card facts only (identity fields live on `GET /api/bots`).
+ *  Fields omitted by the server (due to viewer permissions or older server versions)
+ *  stay `undefined` ("not known"), never fabricated as empty or zero. */
+export type BotCard = {
+  handle: string;
+  session_id: string;
+  /** Interruption sentence (`null` under the current server contract). */
+  when?: null;
+  /** Partner's own status line (`vibe who set`). Absent when not permitted or not known. */
+  line?: string | null;
+  /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
+  line_set_at?: string | null;
+  /** Whether the partner's latest settled turn failed. Absent when not permitted or not known. */
+  last_turn_failed?: boolean;
+  /** Error summary for the latest failed turn, or `null` when none. Absent when not permitted or not known. */
+  last_turn_error?: BotTurnError | null;
+  /** Bound IM rooms (`groups` and `direct`). Absent when not permitted or not known. */
+  rooms?: BotRooms | null;
+  /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
+  waits?: BotCardWait[];
+  /** Total active waits for this partner. Absent when not known or not permitted. */
+  wait_count?: number;
+  /** Currently running Sessions spawned by this partner; `null` when controller is unreachable;
+   *  absent when not permitted or not known. */
+  running_count?: number | null;
+  /** Memory directory path (owner only). Absent when not permitted or not known. */
+  directory?: string | null;
+};

@@ -949,5 +949,39 @@ async def test_timed_room_line_uses_existing_localized_projection(room):
     await room.person("go")
     reset = datetime.now(timezone.utc) + timedelta(minutes=12)
     await room.cut(reset=reset)
-    assert len(room.sends) == 1 and reset.astimezone().strftime("%H:%M") in room.sends[0][2]
-    assert "届时自动继续" in room.sends[0][2]
+    assert len(room.sends) == 1
+    assert room.sends[0][2] == "Fixture 额度已用完，约 15 分钟后恢复，届时自动继续。"
+    assert reset.astimezone().strftime("%H:%M") not in room.sends[0][2]
+    with room.engine.connect() as conn:
+        stored = conn.execute(
+            select(messages.c.content_text).where(messages.c.session_id == SID, messages.c.type == "notify")
+        ).scalar_one()
+        assert stored == "Fixture 额度已用完。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language,timeless,timed_15m", [
+    ("zh", "Fixture 额度已用完。", "Fixture 额度已用完，约 15 分钟后恢复。"),
+    ("en", "Fixture quota used up.", "Fixture quota used up. Back in about 15 minutes."),
+])
+async def test_immediate_room_quota_send_computes_duration_and_stores_timeless(room, language, timeless, timed_15m):
+    room.controller.config.language = language
+    await room.person("go")
+    token = room.current.platform_specific["turn_token"]
+    reset = datetime.now(timezone.utc) + timedelta(minutes=12)
+    room.controller.model_hub_turn_gateway = SimpleNamespace(correlation=SimpleNamespace(
+        quota_cut_facts=lambda t, backend: None,
+        terminal_projection=lambda t, backend: replace(EXHAUSTED, quota_notice=QuotaNotice("Fixture", reset_at=reset)),
+    ))
+    await emit_backend_failure(room.controller, room.current, "vibey", "raw provider text")
+    for _ in range(150):
+        with room.engine.connect() as conn:
+            if store.get_turn(conn, token)["state"] == "terminal":
+                break
+        await asyncio.sleep(0.01)
+    assert room.sends == [("C1", THREAD, timed_15m)]
+    with room.engine.connect() as conn:
+        stored = conn.execute(
+            select(messages.c.content_text).where(messages.c.session_id == SID, messages.c.type == "notify")
+        ).scalar_one()
+        assert stored == timeless

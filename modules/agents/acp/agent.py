@@ -25,6 +25,7 @@ from core.native_dispatch_phase import (
     prewrite_user_stop_requested,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
 from core.system_prompt_injection import build_system_prompt_injection, get_enabled_agents_for_prompt
 from modules.agents.base import AgentRequest
@@ -261,6 +262,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                 mark_backend_dispatch_attempted(request.context)
                 turn.written = True
                 s.fresh = s.summary_needed = False
+                self.record_run_route(request.context, model, effort)
                 self.mark_runtime_turn_started(request.context, activation_identity=s.activation)
 
             response = await s.client.session_prompt(
@@ -299,8 +301,8 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         request, terminal_emoji=STOPPED_REACTION_EMOJI if outcome == TurnOutcome.STOPPED else None
                     )
                 elif failure:
-                    if turn.reply_chunks:
-                        await emit_output(self.controller, request.context, Narration(text="".join(turn.reply_chunks)))
+                    if half := strip_cut_controls("".join(turn.reply_chunks)).strip():
+                        await emit_output(self.controller, request.context, Narration(text=half, unfinished=True))
                     # Peer-supplied RPC messages and transport exceptions can contain argv or credentials.
                     detail = (
                         "needs_sign_in"

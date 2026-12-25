@@ -687,6 +687,9 @@ describe('direct assistant_trial catalog', () => {
     });
     await expect(fetchBackendFastModels(api, 'acp_kimi')).resolves.toEqual({ offered: [], unconfirmed: [] });
     await expect(readHubBackendModels(api, 'acp_kimi')).resolves.toBeNull();
+
+    const unreadApi = { readModelHubAgentCatalogForModelPicker: noHubCatalog() } as unknown as ApiContextType;
+    await expect(fetchBackendFastModels(unreadApi, 'vibey')).resolves.toBeNull();
   });
 
   it('treats an empty direct assistant_trial catalog as authoritative with no models or efforts', async () => {

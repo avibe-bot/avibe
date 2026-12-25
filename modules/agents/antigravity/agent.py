@@ -37,6 +37,7 @@ from core.native_dispatch_phase import (
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -1132,10 +1133,10 @@ class AntigravityAgent(AcpRuntimeBase):
             self._maybe_backfill_session_title(turn.request, session.native_session_id)
 
     async def _flush_partial_reply(self, turn: _ActiveTurn) -> None:
-        text = "".join(turn.reply_chunks).strip()
+        text = strip_cut_controls("".join(turn.reply_chunks)).strip()
         turn.reply_chunks.clear()
         if text and not is_antigravity_verification_required_reply(text):
-            await emit_output(self.controller, turn.request.context, Narration(text=text))
+            await emit_output(self.controller, turn.request.context, Narration(text=text, unfinished=True))
 
     async def _settle_turn_incomplete(
         self, session: _RuntimeSession, turn: _ActiveTurn, *, stop_reason: str,
@@ -1398,6 +1399,7 @@ class AntigravityAgent(AcpRuntimeBase):
         turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
 
         mark_backend_dispatch_attempted(request.context)
+        self.record_run_route(request.context, applied.model, applied.effort)
         self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
 
         if skill_catalog is not None:
@@ -1508,6 +1510,8 @@ class AntigravityAgent(AcpRuntimeBase):
         except Exception as exc:
             if turn.prompt_accepted:
                 await _mark_fork_handoff_delivered()
+            if turn.cancelled:  # Asked before the reclaim, which sets it too: a stopped answer leaves no half.
+                turn.reply_chunks.clear()
             await self._reclaim_orphaned_prompts(session, turn)
             await self._settle_turn_failure(session, turn, request, exc)
         finally:

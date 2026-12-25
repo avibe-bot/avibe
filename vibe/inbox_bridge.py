@@ -81,6 +81,29 @@ def _set_bridge_connected(connected: bool) -> None:
     broker.publish(WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT, {"connected": connected})
 
 
+def publish_bot_update(handle, *, from_chat=False) -> bool:
+    """Only a handle crosses processes. Derive the chat invalidation from the current visible row."""
+    from core.bots import bot_session_id, is_valid_handle
+    from storage.agent_session_rows import bot_route_row
+    from storage.db import get_cached_sqlite_engine
+
+    if not is_valid_handle(handle):
+        return False
+    row = None
+    try:
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            row = bot_route_row(conn, bot_session_id(handle))
+    except Exception:
+        logger.debug("Bot session invalidation unavailable", exc_info=True)
+    if from_chat and not row:
+        return False
+    broker.publish("bots.changed", {"handle": handle})
+    if row:
+        broker.publish("session.activity", dict(event="updated", session_id=row.id, scope_id=None,
+                                                title=row.title, visibility=row.visibility, pinned=bool(row.pinned)))
+    return True
+
+
 async def run_inbox_bridge() -> None:
     """Relay controller inbox events to the local SSE broker until cancelled.
 
@@ -120,6 +143,9 @@ async def run_inbox_bridge() -> None:
                         and data == {"definition_type": "device-channel"}):
                     from core import device_poll_wake
                     device_poll_wake.changed()
+                if event_type == "bots.changed":
+                    await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
+                    continue
                 broker.publish(event_type, data)
         except asyncio.CancelledError:
             _set_bridge_connected(False)

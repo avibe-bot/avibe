@@ -150,6 +150,8 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if path[0] in ('inbox', 'outbox'):
+        return Namespace(**arguments)  # exact schema checked by execute_box
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
@@ -435,12 +437,26 @@ async def handle_control_request(
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
-        args = _agent_run_arguments(request.arguments) if request.operation == "agent.run" else None
+        args = None
+        if request.operation == "message.send":
+            from core.send_address import send_arguments
+
+            address, arguments = send_arguments(request.arguments)
+            args = _agent_run_arguments(arguments)
+            args.send_address = address
+            args.later = request.arguments.get('later', False)
+        elif request.operation == "agent.run":
+            arguments = dict(request.arguments)
+            if 'speech_call' in arguments:
+                token = arguments.pop('speech_call')
+                if not isinstance(token, str) or not 0 < len(token) <= 8192:
+                    raise ValueError('Invalid Agent Run arguments')
+            args = _agent_run_arguments(arguments)
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
         return failure("deadline_expired", "Control request expired before execution")
-    if request.operation == "agent.run":
+    if args is not None:
         return await _agent_run(controller, request, args, run_sync)
     return await _command(controller, request, path, run_sync)
 
@@ -482,6 +498,10 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
                     stores=stores,
                     home=getattr(args, "invocation_home", None),
                 )
+                if path[0] in ('inbox', 'outbox'):
+                    from core.handlers.agent_mailbox import execute_box
+
+                    return result(execute_box(request.operation, args, invocation)), None
                 outcome = cli._SERVICE_COMMANDS[request.operation](args, invocation)
                 if callable(outcome):
                     return None, (authority, outcome)
@@ -534,6 +554,7 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
     # second deadline check is inside the worker, after any executor queue wait.
     @track_read_op("cli_admit")
     def enqueue():
+        from core.send_address import SendConfirmationLost
         from vibe import cli
         from vibe.authorization import invocation_authority
 
@@ -543,19 +564,37 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             authority = cli._cli_invocation_authority(request.caller_env)
             with invocation_authority(authority):
                 try:
-                    cli._require_command_path_admission(("agent", "run"))
+                    cli._require_command_path_admission(OPERATIONS[request.operation])
                 except cli.TaskCliError as exc:
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
                     return failure("deadline_expired", "Control request expired before execution"), None
+                if request.operation == 'message.send':
+                    from core.speech_route import send_room
+                    try:
+                        room = send_room(controller, request)
+                    except Exception:
+                        # A commit may already have landed. Never serialize SQL parameters or tool text.
+                        return failure('execution_unknown', 'execution_unknown', execution='execution_unknown'), None
+                    if room is not None:
+                        return result(room), None
                 agent_store = controller.vibe_agent_store
                 request_store = controller.scheduled_task_service.request_store
-                response, callback_session_id = cli._enqueue_agent_run(
-                    args, caller_env=request.caller_env, invocation_cwd=request.cwd,
-                    agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
-                    hub_agent_reader=_bound_hub_agent_reader(controller, loop),
-                )
+                from storage.agent_messages import speech_call
+
+                token = speech_call.set(request.arguments.get('speech_call'))
+                try:
+                    response, callback_session_id = cli._enqueue_agent_run(
+                        args, caller_env=request.caller_env, invocation_cwd=request.cwd,
+                        agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
+                        hub_agent_reader=_bound_hub_agent_reader(controller, loop),
+                    )
+                finally:
+                    speech_call.reset(token)
                 return result(response), (authority, request_store, callback_session_id)
+        except SendConfirmationLost:
+            return failure("execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
+                           execution="execution_unknown"), None
         except Exception as exc:
             return result(cli._task_error_payload(exc, help_command="vibe agent run --help")), None
 
@@ -597,6 +636,10 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             if callback_session_id and cli._sync_run_detached(run_payload):
                 await asyncio.to_thread(request_store.mark_callback_pending, run_id)
                 run_payload["callback_status"] = "pending"
+        admission = response["payload"]["run"]
+        for key in ("number", "waiting", "waiting_remaining"):
+            if key in admission:
+                run_payload[key] = admission[key]
         response["payload"]["run"] = run_payload
         return response
     except asyncio.CancelledError:
@@ -830,6 +873,8 @@ async def handle_fast_cli_dispatch(
                             engine=stores.read_only_session_engine,
                         )
                     except Exception as exc:
+                        if sentence := cli._who_not_found(exc, args):
+                            return 200, {"version": FAST_CLI_VERSION, "exit_code": 1, "stdout": "", "stderr": f"{sentence}\n"}
                         return err_response(exc, help_command="vibe who --help")
                     return ok_json(data) if is_json else ok_text(f"{data}\n")
 

@@ -46,7 +46,7 @@ _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
 _REFUSED = (
     "Not delivered: {to_addr} does not take it. The name may be wrong or closed, "
     "or its Avibe no longer lets this one in; which of these is not told."
@@ -58,7 +58,8 @@ _KEY_CHANGED = (
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
+    "accepted": "Left at avibe.bot for {to_addr}. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
+    "taken": "The Avibe of {to_addr} has taken the letter. Whether it was read is never told.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
     "unreadable": (
@@ -83,8 +84,8 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "key_changed": _KEY_CHANGED,
     "held": _KEY_CHANGED,
     "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
-    "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
-    "given_up": "Not sent: it could not go out within 24 hours.",
+    "waiting": "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
+    "given_up": "Not sent: it could not go out within 14 days.",
     "withdrawn": (
         "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
         "It is not sent again by itself."
@@ -101,7 +102,15 @@ OUTCOME_SENTENCES: dict[str, str] = {
     # A state or reason of a version this one does not know.
     "unknown": _UNKNOWN,
 }
-WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
+QUIET = (
+    "Your user has blocked {avibe}; {avibe} is not told. "
+    "This letter came without a notice and is deleted 30 days after it came."
+)
+ANSWERS_QUIET = (
+    "Your user has blocked {avibe}; {avibe} is not told. "
+    "As long as the block stands, its answers come without a notice and are deleted after 30 days."
+)
+WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for up to 24 hours."
 _NO_OWN_MAILBOX = "You have no mailbox. Your user can open one on your card."
 _ERRORS = {
     "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
@@ -118,6 +127,7 @@ _ERRORS = {
         "An address on another Avibe looks like <name>@<avibe>."
     ),
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
+    "no_text": "There is no text in the letter.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",
     "not_found": "No matching letter was found in this Bot's mailbox.",
@@ -237,6 +247,10 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
     return template.format(to_addr=shown, avibe=shown.rpartition("@")[2])
 
 
+def _quiet_sentence(template: str, address: str) -> str:
+    return template.format(avibe=_shown_addr(address).rpartition("@")[2])
+
+
 def outgoing_outcome(outgoing: dict | None) -> str:
     """Resolve an ``OutgoingEnvelope.outgoing`` record to its outcome code."""
     if not isinstance(outgoing, dict):
@@ -276,8 +290,8 @@ def print_result(verb: str, result: dict) -> None:
                 state = item.get("outcome") or outgoing_outcome(item.get("outgoing"))
                 status = item.get("status") or outcome_sentence(state, item["to_addr"])
             else:
-                state = "read" if item["read_at"] else "unread"
-                status = None
+                state = "read" if item["read_at"] else "quiet" if item.get("quiet") else "unread"
+                status = item.get("status")
             hops = f"  hops={item['hops']}" if is_log else ""
             subject = _quote_subject(item["subject"])
             from_addr = _shown_addr(item["from_addr"], item.get("route"))
@@ -295,6 +309,8 @@ def print_result(verb: str, result: dict) -> None:
             if i:
                 print()
             print(item.get("source") or source_line(item))
+            if item.get("status"):
+                print(item["status"])
             if item.get("subject"):
                 print(f"subject: {_quote_subject(item['subject'])}")
             print(_quote(item["body"]))
@@ -345,6 +361,7 @@ def render_response(args: Any, payload: dict) -> bool:
             {
                 "source": source_line(letter),
                 **{k: v for k, v in letter.items() if k != "source"},
+                **({"status": _quiet_sentence(QUIET, letter["from_addr"])} if letter.get("quiet") else {}),
             }
             for letter in payload.get("letters", ())
         ]
@@ -360,6 +377,8 @@ def render_response(args: Any, payload: dict) -> bool:
                     "outcome": code,
                     "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at),
                 })
+            elif letter.get("quiet"):
+                letters.append({**letter, "status": _quiet_sentence(QUIET, letter["from_addr"])})
             else:
                 letters.append(letter)
         payload["letters"] = letters
@@ -367,6 +386,8 @@ def render_response(args: Any, payload: dict) -> bool:
         payload["message"] = outcome_sentence(
             payload["outcome"], payload.get("to_addr", ""), attempted_at=payload.get("attempted_at"),
         )
+        if payload.get("answers_quiet"):
+            payload["message"] += " " + _quiet_sentence(ANSWERS_QUIET, payload["to_addr"])
     if not payload.get("ok"):
         if isinstance(payload.get("outcome"), str) and payload["outcome"]:
             code = payload["outcome"]

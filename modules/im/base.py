@@ -34,6 +34,7 @@ class FileAttachment:
     local_path: Optional[str] = None  # Local path after download
     size: Optional[int] = None  # File size in bytes
     media_token: Optional[str] = None  # Session-scoped upload identity, before model snapshotting
+    media_topic_id: Optional[str] = None  # A private upload keeps its owner through model snapshotting
 
 
 @dataclass
@@ -68,6 +69,7 @@ class MessageContext:
     on_inbound_result: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
     inbound_retry_available: bool = field(default=False, repr=False, compare=False)
     # Computed from the durable dispatch batch, never from sender metadata.
+    topic_reply_facts: list | None = field(default=None, repr=False, compare=False)
     room_ref: str | None = field(default=None, repr=False, compare=False)
 
     def resolve_inbound(self, *, received: bool) -> None:

@@ -23,9 +23,9 @@
 //  * Best effort. A missing, blocked, full, or corrupt database means the client
 //    behaves as it did without this store; nothing here throws to a caller.
 
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
-import { MAIN_BOT_SESSION_ID } from '../bots';
+import { isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
@@ -622,7 +622,7 @@ export async function recordLocalStorePage(
   chrome?: LocalStoreChatChrome,
 ): Promise<void> {
   if (session?.status === 'archived') {
-    await forgetLocalStoreSession(ticket.sessionId);
+    await forgetLocalStoreSession(ticket.sessionId, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   // Only rows the server stored decide the reach. A claimed-input projection is
@@ -749,7 +749,7 @@ async function putSession(
 export async function recordLocalStoreSession(ticket: LocalStoreTicket, session: WorkbenchSession | null | undefined): Promise<void> {
   if (!session || session.id !== ticket.sessionId) return;
   if (session.status === 'archived') {
-    await forgetLocalStoreSession(session.id);
+    await forgetLocalStoreSession(session.id, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   const writer = await writerFor(ticket);
@@ -1113,18 +1113,30 @@ export function noteLocalStoreStreamState(live: boolean): void {
 // Forgetting one session
 
 /** Delete everything stored for ``sessionId`` and void every read of it still
- *  in flight: it was archived, left the reader's Inbox, or the server refused it. */
-export async function forgetLocalStoreSession(sessionId: string): Promise<void> {
-  dropHot(sessionId);
+ *  in flight: it was archived, left the reader's Inbox, or the server refused it.
+ *  When ``ifNotNewerThan`` is given (a read that observed ``archived``), skip the
+ *  forget if a newer active session row has already landed (e.g. restored). */
+export async function forgetLocalStoreSession(
+  sessionId: string,
+  options?: { ifNotNewerThan?: number },
+): Promise<void> {
+  const ifNotNewerThan = options?.ifNotNewerThan;
+  if (ifNotNewerThan === undefined) dropHot(sessionId);
   if (pendingStreamRows.size > 0 || inFlightStreamFlush) {
     await flushStreamRows();
     // Re-drop in case the flushed batch scheduled a hot refresh for this session
     // before the forget transaction below removes it from disk.
-    dropHot(sessionId);
+    if (ifNotNewerThan === undefined) dropHot(sessionId);
   }
   // The marker this leaves also stops reads started before it, here or in any
   // tab, from admitting the session's streamed rows.
+  let forgot = false;
   await transact('readwrite', [SESSIONS, MESSAGES, RANGES, TOMBSTONES], async (tx) => {
+    const sessions = tx.objectStore(SESSIONS);
+    if (ifNotNewerThan !== undefined) {
+      const existing = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (existing && existing.observedAt > ifNotNewerThan) return;
+    }
     const messages = tx.objectStore(MESSAGES);
     const keys = await settle(messages.index(BY_SESSION).getAllKeys(sessionKeyRange(sessionId, null, null)));
     for (const key of keys) messages.delete(key);
@@ -1133,23 +1145,73 @@ export async function forgetLocalStoreSession(sessionId: string): Promise<void> 
     for (const key of tombstoneKeys) tombstones.delete(key);
     // The marker other tabs' reads of it are checked against.
     tx.objectStore(RANGES).put({ sessionId, ranges: [], forgottenAt: Date.now() } satisfies StoredRanges);
-    tx.objectStore(SESSIONS).delete(sessionId);
+    sessions.delete(sessionId);
+    forgot = true;
   }, { onQuota: 'wipe' });
+  if (forgot && ifNotNewerThan !== undefined) dropHot(sessionId);
 }
 
-type SessionActivity = { session_id?: string | null; event?: string; visibility?: string; title?: string | null; pinned?: boolean };
+/** Clear an empty forget tombstone when an archived session is brought back so
+ *  immediate post-restore reads and streamed rows are admitted even within the
+ *  same millisecond as the prior forget. */
+export async function reopenLocalStoreSession(sessionId: string): Promise<void> {
+  await transact('readwrite', [RANGES], async (tx) => {
+    const rangesStore = tx.objectStore(RANGES);
+    const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (!current || current.forgottenAt == null) return;
+    if (current.ranges.length === 0) {
+      rangesStore.delete(sessionId);
+    } else {
+      const { forgottenAt: _cleared, ...rest } = current;
+      rangesStore.put(rest satisfies StoredRanges);
+    }
+  });
+}
+
+type SessionActivity = {
+  session_id?: string | null;
+  event?: string;
+  visibility?: string;
+  title?: string | null;
+  pinned?: boolean;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  speed?: SessionSpeed;
+};
 
 /** A ``session.activity`` event. One that takes the Session out of the
  *  reader's Inbox (archived, or moved to the background) deletes it from the
- *  store. An update patches the stored row's title and pin, which decide how it
- *  is shown and whether eviction spares it. */
+ *  store. A restore clears its empty forget tombstone so fresh reads can land.
+ *  An update patches the stored row's title, pin, and route fields; if a
+ *  Bot update omits route fields, clear stale cached route fields so opening
+ *  the chat never paints the old model first. */
 export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (!data.session_id) return;
   if (data.event === 'archived' || data.visibility === 'background') {
     void forgetLocalStoreSession(data.session_id);
     return;
   }
+  if (data.event === 'restored') {
+    void reopenLocalStoreSession(data.session_id);
+    return;
+  }
   if (data.event === 'updated') void patchStoredSession(data.session_id, data);
+}
+
+/** Patch a cached session's route fields immediately (e.g. after saving partner
+ *  settings on this device) so "Open conversation" paints the new route at 0ms. */
+export function patchLocalStoreSessionRoute(
+  sessionId: string,
+  route: { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null; speed?: SessionSpeed },
+): void {
+  void writeStoredSessionPatch(sessionId, route);
+}
+
+function applyHotSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): void {
+  const entry = hot.get(sessionId);
+  if (!entry) return;
+  hotPatches.set(sessionId, (hotPatches.get(sessionId) ?? 0) + 1);
+  hot.set(sessionId, { ...entry, session: { ...entry.session, ...patch } });
 }
 
 async function patchStoredSession(sessionId: string, data: SessionActivity): Promise<void> {
@@ -1157,7 +1219,24 @@ async function patchStoredSession(sessionId: string, data: SessionActivity): Pro
   if (typeof data.pinned === 'boolean') patch.pinned = data.pinned;
   if (Object.prototype.hasOwnProperty.call(data, 'title')) patch.title = data.title ?? null;
   if (data.visibility === 'foreground' || data.visibility === 'system') patch.visibility = data.visibility;
+  const hasModel = Object.prototype.hasOwnProperty.call(data, 'model');
+  const hasEffort = Object.prototype.hasOwnProperty.call(data, 'reasoning_effort');
+  const hasSpeed = Object.prototype.hasOwnProperty.call(data, 'speed');
+  if (hasModel) patch.model = data.model ?? null;
+  if (hasEffort) patch.reasoning_effort = data.reasoning_effort ?? null;
+  if (hasSpeed) patch.speed = data.speed ?? null;
+  if (!hasModel && !hasEffort && !hasSpeed && isBotSessionId(sessionId)) {
+    patch.agent_name = null;
+    patch.model = null;
+    patch.reasoning_effort = null;
+    patch.speed = null;
+  }
   if (Object.keys(patch).length === 0) return;
+  await writeStoredSessionPatch(sessionId, patch);
+}
+
+async function writeStoredSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): Promise<void> {
+  applyHotSessionPatch(sessionId, patch);
   const ticket = ticketFor(sessionId, Date.now());
   const writer = await writerFor(ticket);
   if (!writer) return;

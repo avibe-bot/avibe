@@ -8,8 +8,8 @@ export type DesignLang = 'zh' | 'en';
 export type FrameStatus = 'proposed' | 'approved' | 'shipped';
 /** Where a frame's router starts. */
 export type FrameRoute = string | { pathname: string; search?: string; state?: unknown };
-/** One `click` step: a selector to click, or a field to type into. */
-export type FrameStep = string | { fill: string; text: string };
+/** One `click` step: a selector to click, a field to type into, or an element to hover first. */
+export type FrameStep = string | { fill: string; text: string } | { hover: string };
 /** A phone's safe-area insets in CSS px: the status bar or Dynamic Island above, the home indicator below. */
 export type FrameSafeArea = { top: number; bottom: number };
 

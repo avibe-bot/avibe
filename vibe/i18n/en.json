@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "Another conversation",
+      "other": {
+        "name": "{actor} renamed \"{old}\" to \"{new}\"",
+        "avatar": "{actor} changed the avatar of \"{old}\"",
+        "both": "{actor} renamed \"{old}\" to \"{new}\" and changed the avatar"
+      },
+      "self": {
+        "name": "{actor} renamed itself to \"{new}\"",
+        "avatar": "{actor} changed its own avatar",
+        "both": "{actor} renamed itself to \"{new}\" and changed its avatar"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Who the Agent is",
@@ -396,9 +411,11 @@
         "queueHoldExpired": "[Avibe Harness] This run stayed queued behind its session's turn queue for too long and was never started. Check whether that session has a stuck turn, then trigger this run again."
       },
       "privateCallback": {
-        "ended": "The run ended. The Turn that took your message replied to the user; nothing was written back to you.",
-        "failed": "The run failed. The Turn that took your message replied to the user; nothing was written back to you.",
-        "canceled": "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+        "ended": "The run ended.",
+        "failed": "The run failed.",
+        "canceled": "The run was canceled.",
+        "personInput": "The Turn also held a message from the user, so its text is not shown here.",
+        "unknown": "The Turn may also hold a message from the user, so its text is not shown here."
       },
       "fallbackResult": {
         "canceled": "The run was canceled before producing a result.",
@@ -617,6 +634,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "This Bot's chat is not set up yet, so its speed cannot be changed.",
     "settingsConflict": {
       "message": "Agent routing changed while these settings were open.",
       "hint": "Reload the settings and apply your change again."
@@ -668,7 +686,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -681,6 +699,8 @@
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
+    "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one on the Agents page.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -824,6 +844,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
     "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
     "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
+    "backendProcessTerminatedRetryable": "{backend} quit unexpectedly. You can retry.",
+    "backendProcessTerminated": "{backend} quit unexpectedly.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
@@ -1155,6 +1177,7 @@
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
+      "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
       "waitCanceled": "Stopped. It will not continue when the quota returns."
     }
   },
@@ -1315,7 +1338,7 @@
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the Mac desktop. Ask the user to check the Computer Use permissions, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -1604,9 +1627,15 @@
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
-      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
+      "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
-      "quota_continue_reset": "{source} quota used up. Expected back {month} {day}, {time}; this Session continues by itself then.",
+      "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "quota_duration_few_minutes": "in a few minutes",
+      "quota_duration_minutes": "in about {count} minutes",
+      "quota_duration_hour": "in about an hour",
+      "quota_duration_hours": "in about {count} hours",
+      "quota_duration_day": "in about a day",
+      "quota_duration_days": "in about {count} days",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {
@@ -2382,11 +2411,15 @@
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
   },
+  "partnerTopic": {
+    "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
+    "personStopped": "This run was stopped before it answered you. Send your message again if you still need it."
+  },
   "topicList": {
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
-      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchived": "This topic is archived.",
       "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
       "sessionFork": {
         "agentUnavailable": {

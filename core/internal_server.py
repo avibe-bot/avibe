@@ -723,11 +723,17 @@ def create_app(
                         },
                     ):
                         if agent_run_cancellation_won_in_connection(conn, execution_id):
+                            # The scheduler can still hold a stale copy after an unbound withdrawal.
+                            withdrawn = conn.exec_driver_sql(
+                                "SELECT 1 FROM agent_messages WHERE run_id=? AND held_state='withdrawn'",
+                                (execution_id,),
+                            ).first() is not None
                             message_deliveries.retire_not_written(
                                 conn,
                                 session_id,
                                 delivery_id,
                                 reason="agent_run_canceled",
+                                withdrawn=withdrawn,
                             )
                             return TurnSubmissionResult(
                                 route="enqueued",
@@ -1011,7 +1017,9 @@ def create_app(
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
-            payload["system_credentials"] = health.summary()
+            from vibe.system_secrets import controller_health
+            payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
+            payload['remote_restart_proof'] = True
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1031,6 +1039,12 @@ def create_app(
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
+
+    @app.post('/internal/restart/readiness')
+    async def _restart_readiness(request: Request) -> dict:
+        generation = (await _safe_json(request)).get('generation')
+        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
+        return {'ready': ready}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
@@ -1058,7 +1072,7 @@ def create_app(
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
             COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
-            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+            COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
         result = {
@@ -1074,6 +1088,8 @@ def create_app(
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
             result["computer_use_windows_schema"] = int(windows_computer_use_supported())
+            if result["computer_use_windows_schema"] == 1:
+                result["computer_use_desktop_profile"] = COMPUTER_USE_WINDOWS_DESKTOP_PROFILE
         return result
 
     @app.post("/internal/computer-use")
@@ -1720,7 +1736,18 @@ def create_app(
     @app.post("/internal/dispatch_async")
     async def _dispatch_async(request: Request) -> Any:
         """Admit one already-persisted Delivery on the controller loop."""
+        from storage.db import _is_sqlite_busy
 
+        try:
+            return await _dispatch_persisted(request)
+        except Exception as exc:
+            if _is_sqlite_busy(exc):
+                # Recheck durable owners, not the original HTTP request: the
+                # reservation may already have advanced when the write failed.
+                manager._schedule_delivery_recovery_recheck()
+            raise
+
+    async def _dispatch_persisted(request: Request) -> Any:
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
@@ -1749,7 +1776,7 @@ def create_app(
             dict[str, Any] | None,
             list[dict[str, Any]],
         ]:
-            from core.workbench_media import resolve_attachment_specs
+            from core.workbench_media import resolve_delivery_attachments
             from storage.agent_session_rows import reserve_write_lock
 
             def _extract_payload(
@@ -1764,13 +1791,8 @@ def create_app(
                 )
                 loaded_attachments: list[dict[str, Any]] = []
                 if not is_archived and loaded_payload is not None:
-                    loaded_attachments = resolve_attachment_specs(
-                        conn,
-                        session_id=session_id,
-                        attachments=(loaded_payload.get("content") or {}).get(
-                            "attachments"
-                        )
-                        or [],
+                    loaded_attachments = resolve_delivery_attachments(
+                        conn, loaded_delivery, (loaded_payload.get("content") or {}).get("attachments")
                     )
                 return loaded_delivery, is_archived, loaded_payload, loaded_attachments
 
@@ -1940,6 +1962,8 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
+            from vibe.system_secrets import invalidate_remote_access_cache
+            invalidate_remote_access_cache()
             result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
@@ -2396,6 +2420,7 @@ def create_app(
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2412,6 +2437,7 @@ def create_app(
         if event_type not in {
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2503,12 +2529,23 @@ def create_app(
         return {"ok": True, "status": "canceled"}
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False) -> Any:
+    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False,
+                      archive_turn_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
         result ``code`` to a status — ``not_in_flight`` -> 404, ``stop_failed`` ->
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
-        result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
+        if archive_turn_id is not None:
+            # Recheck the exact target inside Stop, after joining outstanding
+            # writes. Archive already retired the quota queue. Unlike a Bot
+            # reset, this Stop must never grant replay of the stopped Turn.
+            try:
+                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
+            finally:
+                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
+                    manager._reset_stopped_turns.pop(session_id, None)
+        else:
+            result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
         return result if status_code == 200 else JSONResponse(status_code=status_code, content=result)
 

@@ -295,7 +295,7 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
     Session (one left over from an earlier deletion too) archives like any other, still hidden as a Bot's Session."""
     from storage.agent_session_rows import hidden_bot_session_ids
     from storage.db import create_sqlite_engine
-    from storage.workbench_sessions_service import ReservedSessionError, archive_session
+    from storage.workbench_sessions_service import ReservedSessionError, RestoreError, archive_session, restore_session
     from vibe.authorization import AuthorizationContext
 
     gone = service.create_bot(display_name="Gone")
@@ -316,6 +316,10 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
     with create_sqlite_engine().begin() as conn:
         archive_session(conn, gone.session_id)
         assert gone.session_id in hidden_bot_session_ids(conn, can_read=True)
+        for sid in (gone.session_id, kept.session_id):
+            for context in (None, editor):
+                with pytest.raises(RestoreError, match="reserved_session"):
+                    restore_session(conn, sid, authorization_context=context)
     assert _session(gone.session_id)["status"] == "archived"
     assert _session(kept.session_id)["status"] == "active"
 
@@ -550,6 +554,84 @@ def test_bot_operations_are_the_owners(service):
 # --- Bot Sessions -------------------------------------------------------------------------------------------------
 
 
+def test_bot_route_writes_rollback_together_and_only_read_the_pair(service):
+    from sqlalchemy import event
+    from sqlalchemy.exc import IntegrityError
+
+    bot = service.create_bot(display_name="Writer", model="one")
+    plans = []
+
+    def inspect_pair(conn, cursor, statement, params, context, executemany):
+        if statement.startswith("SELECT") and "JOIN agents" in statement and "agent_sessions" in statement:
+            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, params).fetchall())
+
+    with service.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER refuse_mirror BEFORE UPDATE OF model ON agent_sessions "
+                             "BEGIN SELECT RAISE(ABORT, 'refused mirror'); END")
+    event.listen(service.engine, "before_cursor_execute", inspect_pair)
+    try:
+        with pytest.raises(IntegrityError, match="refused mirror"):
+            service.store.update(bot.agent.name, model="two")
+    finally:
+        event.remove(service.engine, "before_cursor_execute", inspect_pair)
+    for table in ("agent_sessions", "agents"):
+        assert any(f"SEARCH {table} " in step and "(id=?)" in step for step in plans), plans
+    assert service.store.require(bot.agent.name).model == _session(bot.session_id)["model"] == "one"
+
+
+def test_bot_route_is_owner_only_even_for_a_manager(service, monkeypatch):
+    from storage import resource_access_service, workbench_sessions_service
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, invocation_authority
+
+    bot = service.create_bot(display_name="Writer", model="initial")
+    member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
+    monkeypatch.setattr(resource_access_service, "can_manage_resource_acl", lambda *a, **kw: True)
+    with invocation_authority(member):
+        for fields in ({"model": "other"}, {"reasoning_effort": "high"}, {"speed": "fast"}):
+            with pytest.raises(InstanceAuthorizationError):
+                service.store.update(bot.agent.name, **fields)
+            with service.engine.begin() as conn, pytest.raises(InstanceAuthorizationError):
+                workbench_sessions_service.update_session(conn, bot.session_id, **fields)
+    assert service.store.require(bot.agent.name).model == _session(bot.session_id)["model"] == "initial"
+
+
+def test_bot_session_fork_keeps_even_a_cleared_effort(service):
+    from core.services.session_fork import reserve_forked_session
+    from storage.session_reclaim import explicit_override_names
+
+    bot = service.create_bot(display_name="Writer", model="one", reasoning_effort="high")
+    with service.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET native_session_id=id WHERE id=?", (bot.session_id,))
+    service.store.update(bot.agent.name, reasoning_effort=None)
+    fork = reserve_forked_session(source_session_id=bot.session_id)
+    service.store.update(bot.agent.name, model="two", reasoning_effort="low")
+    child = _session(fork.session_id)
+    assert (child["model"], child["reasoning_effort"]) == ("one", None)
+    assert "reasoning_effort" in explicit_override_names(child["metadata"])
+    assert _session(bot.session_id)["model"] == "two"
+
+
+def test_bot_route_reconnect_rename_and_seed(service):
+    from storage.model_selection_rename import rename_selections
+    from storage.workbench_sessions_service import update_session
+
+    main = service.ensure_main_bot()
+    service.store.update(main.agent.name, model="one", reasoning_effort="high", only_if_model_unset=True)
+    assert _session(main.session_id)["model"] == "one"
+    bot = service.create_bot(display_name="Writer")
+    assert _session(bot.session_id)["reasoning_effort"] == "high"
+    rename_selections("vibey", {"one": "renamed"}, engine=service.engine)
+    assert _session(bot.session_id)["model"] == service.store.require(bot.agent.name).model == "renamed"
+    service.remove_bot(bot.handle)
+    service.store.update(bot.agent.name, model="independent")
+    assert _session(bot.session_id)["model"] == "renamed"
+    with service.engine.begin() as conn:
+        update_session(conn, bot.session_id, model="chat")
+    assert service.store.require(bot.agent.name).model == "independent"
+    restored = service.set_bot(bot.agent.name, display_name="Back")
+    assert restored.agent.model == _session(bot.session_id)["model"] == "chat"
+
+
 def test_bot_sessions_are_reserved_but_members_can_chat(service):
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import (
@@ -564,9 +646,11 @@ def test_bot_sessions_are_reserved_but_members_can_chat(service):
     member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
     with create_sqlite_engine().begin() as conn:
         assert update_session(conn, bot.session_id, model="other-model")["model"] == "other-model"
-        for fields in ({"title": "x"}, {"agent_name": "vibey"}, {"visibility": "background"}, {"scope_id": None}):
+        for fields in ({"title": "x"}, {"title": "x", "speed": "fast"}, {"title": "x", "reasoning_effort": None},
+                       {"agent_name": "vibey"}, {"visibility": "background"}, {"scope_id": None}):
             with pytest.raises(ReservedSessionError):
                 update_session(conn, bot.session_id, **fields)
+        assert update_session(conn, bot.session_id, pinned=True, speed="fast")["speed"] == "fast"
         with pytest.raises(ReservedSessionError):
             archive_session(conn, bot.session_id)
         listed = {row["id"] for row in list_sessions(conn, status="all")["sessions"]}

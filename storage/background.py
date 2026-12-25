@@ -80,6 +80,7 @@ from storage.pagination import PageRequest, PageResult, page_result_from_limit_p
 from core.read_attribution import count_logical, track_read_op
 from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
+    BOT_PAUSE,
     DEFINITION_AGENT_BINDING_REVISION_KEY,
     SESSION_SETTINGS_SNAPSHOT_KEY,
 )
@@ -194,6 +195,7 @@ CALLBACK_TERMINAL_TURN_ID_METADATA_KEY = "callback_terminal_turn_id"
 RUN_LAST_ACTIVITY_METADATA_KEY = "last_activity_at"
 TASK_PAUSED_AFTER_CONSUMPTION = "paused_after_consumption"
 TASK_RETIREMENT_SCHEDULE_CONSUMED = "schedule_consumed"
+BOT_CRON_RESUMED = "_avibe_bot_cron_resumed"
 TASK_RETIREMENT_SCHEDULE_MISSED = "schedule_missed"
 TASK_SCHEDULE_CONSUMED_METADATA_KEY = "task_schedule_consumed"
 _VISIBLE_MESSAGE_RECEIPT_TYPES = types_with("inboxPreview")
@@ -994,6 +996,16 @@ class DefinitionWriteExpectation:
     snapshot_captured_at: Optional[str] = None
     agent_binding_revision: Optional[str] = None
     paused_after_consumption: Optional[str] = None
+    bot_pause: Optional[str] = None
+    bot_cron_resumed: Optional[str] = None
+
+    def preserve_bot_state(self, metadata: dict) -> None:
+        """An edit may replace the payload, not grant or revoke a removal pause."""
+        for key, value in ((BOT_PAUSE, self.bot_pause), (BOT_CRON_RESUMED, self.bot_cron_resumed)):
+            if value is None:
+                metadata.pop(key, None)
+            else:
+                metadata[key] = value
 
     @classmethod
     def from_read(
@@ -1012,6 +1024,8 @@ class DefinitionWriteExpectation:
             deleted_at=str(deleted_at) if deleted_at else None,
             snapshot_captured_at=reclaim_snapshot_marker(metadata),
             agent_binding_revision=definition_agent_binding_revision(metadata),
+            bot_pause=metadata.get(BOT_PAUSE) if isinstance(metadata, dict) else None,
+            bot_cron_resumed=metadata.get(BOT_CRON_RESUMED) if isinstance(metadata, dict) else None,
             paused_after_consumption=(metadata.get(TASK_PAUSED_AFTER_CONSUMPTION) if isinstance(metadata, dict) else None),
         )
 
@@ -1087,6 +1101,16 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
             case((func.json_valid(run_definitions.c.metadata_json) == 1,
                   func.json_extract(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}"))),
             expect.paused_after_consumption,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_PAUSE}"))),
+            expect.bot_pause,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_CRON_RESUMED}"))),
+            expect.bot_cron_resumed,
         ),
         run_definitions.c.enabled == (1 if expect.enabled else 0),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),
@@ -2682,7 +2706,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
-    ) -> None:
+    ) -> int | None:
+        from storage.agent_messages import enqueue_message_run
+
         values = self._run_values(payload)
         with run_update_event_transaction(self.engine) as conn:
             if if_absent or expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
@@ -2707,7 +2733,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
-            enqueue_run_in_connection(conn, values)
+            return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(
         self,
@@ -2967,6 +2993,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 metadata = _json_loads(definition["metadata_json"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
+                if cron_due_at and definition["schedule_type"] == "cron":
+                    # A scheduler callback submitted while the Bot was away can arrive after its return.
+                    # A cutoff still ahead of us came from a wrong clock and must not silence the Task.
+                    resumed = _parse_iso_instant(metadata.get(BOT_CRON_RESUMED))
+                    if resumed and (due := _parse_iso_instant(cron_due_at)) and due <= resumed <= datetime.now(timezone.utc):
+                        return None
                 if (
                     drop_definition_resource_context
                     and values.get("run_type") == "scheduled"
@@ -7507,7 +7539,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     or exit_code is not None
                     or str(row.get("last_error") or "").strip()
                 )
-                retry_is_healthy = bool(row.get("enabled")) and exit_code in retry_codes
+                retry_is_healthy = (
+                    (
+                        bool(row.get("enabled"))
+                        or (
+                            row.get("retired_at") is None
+                            and not str(row.get("last_error") or "").strip()
+                        )
+                    )
+                    and exit_code in retry_codes
+                )
                 successful_exit_codes = {0, NO_EVENT_EXIT_CODE}
                 if row.get("mode") == "forever" and row.get("retired_at") and not row.get("enabled"):
                     successful_exit_codes.add(DONE_EXIT_CODE)

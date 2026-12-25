@@ -124,6 +124,7 @@ def _present(row, owner, problems):
                                 "next_run_at", "waiting_since")},
         "owner": owner,
         "name": name,
+        "is_command": bool(row.get("command") or row.get("shell_command")),
         "runtime": {"running": row.get("process_alive")},
         "problem": row["id"] in problems,
         "finished_at": (row["lifecycle_finished_at"] or row.get("retired_at"))

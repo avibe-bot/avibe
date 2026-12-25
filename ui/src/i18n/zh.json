@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "当前的 Avibe 和 Avibe Desktop 版本不一致，暂时不能操作整个桌面。把两边都更新到最新版后重新打开。",
           "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
           "computerUseOff": "电脑操作尚未开启。先开启电脑操作，才能允许操作整个桌面。",
-          "computerUseStateUnverified": "Avibe 无法验证这台 Mac 上的电脑操作状态。",
+          "computerUseStateUnverified": "Avibe 无法确认这台电脑上的电脑操作状态。",
           "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
           "screenRecording": "缺少屏幕与系统音频录制权限。请在系统设置中允许 Avibe，然后回到这里。",
           "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
@@ -2414,6 +2414,8 @@
         "title": "余额",
         "relay": "中转站",
         "thisKey": "这把密钥",
+        "keyOf": "{{name}} 的密钥",
+        "plan": "套餐",
         "relaySources": "用这个中转站的来源",
         "models_one": "{{model}}",
         "models_other": "{{model}} 等 {{count}} 个",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
           "amountUnderADay": "余额 {{amount}}，不够一天。",
           "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "amountOld": "余额 {{amount}}，{{ago}}的数字。",
+          "limit": "{{name}} {{left}}。",
+          "limitClock": "{{name}} {{left}}，{{clock}}。",
           "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
           "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
           "nothing": "中转站没有报余额。"
@@ -2452,6 +2457,8 @@
           "left": "{{pct}}% 剩余",
           "spent": "已用完",
           "unlimited": "不限，已用 {{used}}",
+          "spentInline": "已用完",
+          "unlimitedInline": "不限，已用 {{used}}",
           "back": "{{time}} 恢复",
           "resets": "{{time}} 重置",
           "tomorrow": "明天 {{time}}"
@@ -4512,7 +4519,7 @@
     },
     "balance": {
       "error": {
-        "refused": "供应商拒绝了这把密钥",
+        "refused": "这把密钥被拒绝了",
         "rate_limited": "查询次数有限，稍后会再查",
         "unsupported": "供应商没有说这把密钥还剩多少",
         "unavailable": "暂时查不到还剩多少",
@@ -5137,6 +5144,9 @@
     },
     "openControlPanel": "进入控制面板",
     "projectsLabel": "项目",
+    "unscopedSessions": {
+      "title": "不在项目里的会话"
+    },
     "addProject": "打开项目",
     "addSession": "在该项目新建会话",
     "projectActions": "项目操作",
@@ -5162,17 +5172,33 @@
     "sessionShownToast": "已显示到前台",
     "sessionArchive": "归档会话",
     "archiveSession": {
-      "title": "永久归档此会话？",
-      "body": "会话「{{name}}」将被永久归档，且无法恢复。",
+      "title": "归档「{{name}}」？",
+      "body": "之后可以找回，内容都在。",
+      "bodyWithDetail": "之后可以找回，内容都在。{{detail}}",
+      "endsTasks": "它的定时会删除。",
+      "endsWatches": "它的等待会删除。",
+      "endsShowPage": "它的 Show Page 会下线。",
+      "endsTasksWatches": "它的定时和等待会删除。",
+      "endsTasksShowPage": "它的定时会删除，Show Page 会下线。",
+      "endsWatchesShowPage": "它的等待会删除，Show Page 会下线。",
+      "endsTasksWatchesShowPage": "它的定时和等待会删除，Show Page 会下线。",
       "checking": "正在检查关联资源…",
-      "previewError": "无法确认关联资源——它们仍会被永久删除。",
-      "reclaimIntro": "以下关联资源会被一并永久删除：",
+      "previewError": "无法确认关联的定时、等待、Show Page 或进行中的工作——归档时仍会结束它们。",
+      "reclaimIntro": "同时会结束：",
       "reclaimTasks": "{{n}} 个定时任务",
       "reclaimWatches": "{{n}} 个 Watch",
       "reclaimRuns": "{{n}} 个进行中的任务",
       "reclaimQueued": "{{n}} 条排队中的消息",
-      "noReclaim": "此会话没有关联的定时任务或 Watch。",
-      "confirm": "永久归档"
+      "noReclaim": "没有进行中的任务或排队中的消息。",
+      "confirm": "归档",
+      "permanent": {
+        "title": "永久归档此会话？",
+        "body": "会话「{{name}}」将被永久归档，且无法恢复。",
+        "previewError": "无法确认关联资源——它们仍会被永久删除。",
+        "reclaimIntro": "以下关联资源会被一并永久删除：",
+        "noReclaim": "此会话没有关联的定时任务或 Watch。",
+        "confirm": "永久归档"
+      }
     },
     "projectsEmpty": "添加项目，开始工作",
     "projectsLoading": "加载项目中…",
@@ -5887,7 +5913,13 @@
     "headerSummaryPlatform": "{{platform}} · {{active}} 已启用 · {{discovered}} 已发现",
     "noChannelsForSearch": "没有群组匹配你的搜索。",
     "discordNeedsGuild": "请在 Discord 标签页选择一个服务器来查看其群组。",
-    "platformDisabled": "平台未启用 — 请在设置中启用后再查看群组。"
+    "platformDisabled": "平台未启用 — 请在设置中启用后再查看群组。",
+    "filteredByBot": "仅看 {{name}} 绑定的群",
+    "clearBotFilter": "清除筛选",
+    "moreDirectChats_one": "还有 {{count}} 个私聊",
+    "moreDirectChats_other": "还有 {{count}} 个私聊",
+    "unreadableRooms": "还有 {{count}} 个现在读不到",
+    "noChannelsForBot": "没有绑定{{name}}的群。"
   },
   "summary": {
     "eyebrow": "概览",
@@ -6166,7 +6198,13 @@
     "remarkHintCustom": "已自定义",
     "remarkReset": "清除备注",
     "remarkClear": "清空备注名",
-    "remarkSaveFailed": "保存备注名失败"
+    "remarkSaveFailed": "保存备注名失败",
+    "filteredByBot": "仅看 {{name}} 绑定的私聊",
+    "clearBotFilter": "清除筛选",
+    "moreGroups_one": "还有 {{count}} 个群",
+    "moreGroups_other": "还有 {{count}} 个群",
+    "unreadableRooms": "还有 {{count}} 个现在读不到",
+    "noUsersForBot": "没有绑定{{name}}的私聊。"
   },
   "bindCode": {
     "title": "绑定码",
@@ -6465,7 +6503,24 @@
     "removeFailed": "未能移出这个伙伴",
     "removeConfirm": {
       "title": "把{{name}}移出伙伴？",
-      "body": "对话和记忆都会保留，它回到 Agents 列表里；之后重新设为伙伴，就能接着聊。"
+      "body": "对话和记忆都会保留，它回到 Agents 列表里；之后重新设为伙伴，就能接着聊。",
+      "stops": {
+        "waits_one": "它约的 {{count}} 件定时和等待会停下",
+        "waits_other": "它约的 {{count}} 件定时和等待会停下",
+        "waitsOnly": "{{waits}}。",
+        "waitsAndRooms": "{{waits}}，{{where}}里不再有人回答。",
+        "roomsOnly": "{{where}}里不再有人回答。",
+        "groups_one": "{{count}} 个群",
+        "groups_other": "{{count}} 个群",
+        "direct_one": "{{count}} 个私聊",
+        "direct_other": "{{count}} 个私聊",
+        "topics_one": "{{count}} 个话题",
+        "topics_other": "{{count}} 个话题",
+        "comma": "{{first}}、{{second}}",
+        "and": "{{first}}和 {{second}}",
+        "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
+        "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
+      }
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6486,16 +6541,18 @@
       "avatar": "选择头像",
       "role": "它负责什么",
       "rolePlaceholder": "例如：负责依赖与权限的安全审计，每周一汇报一次",
-      "roleHint": "会写进它的设定，之后可以在 Agents 页修改。",
+      "roleHint": "会写进它的设定，之后可以在编辑资料里修改。",
       "handleGenerating": "正在生成代号…",
       "handleHint": "自动生成，用于 @ 和命令行",
       "handleLocked": "沿用 Agent 名，设为伙伴期间锁定",
       "handleFrozen": "创建后固定不变",
       "handleEdit": "修改代号",
       "handleInvalid": "请使用 2 到 24 个小写字母、数字或连字符，以字母开头，且不以连字符结尾。",
-      "advancedFollows": "高级：模型跟随{{name}}（{{model}}）",
+      "advancedFollows": "高级：模型和{{name}}现在用的一样（{{model}}）",
+      "advancedInherited": "高级：模型用{{model}}",
+      "advancedPlain": "高级",
       "advancedModel": "高级：模型 {{model}}",
-      "followMain": "改回跟随{{name}}的模型",
+      "followMain": "改回和{{name}}一样",
       "chatHint": "也可以直接跟{{name}}说「帮我加一个负责安全的伙伴」。",
       "fromAgentHint": "只列出 vibey 后端、还不是伙伴的 Agent。",
       "noEligibleAgents": "没有可以设为伙伴的 Vibey Agent，可以先在 Agents 页新建一个。",
@@ -6586,6 +6643,13 @@
       "setAsBot": "设为伙伴",
       "openConversation": "进入对话",
       "editProfile": "编辑资料"
+    },
+    "settings": {
+      "memoryFolder": "记忆文件夹",
+      "chatApps": "聊天应用",
+      "noBoundRooms": "没有",
+      "noChatAppsConnected": "还没有接入聊天应用",
+      "readFailed": "暂时读不到"
     }
   },
   "editor": {
@@ -6743,11 +6807,12 @@
       "paused": "已暂停",
       "finished": "已结束"
     },
+    "commandSucceeded": "已成功",
     "runStatus": {
       "all": "全部",
       "queued": "排队中",
       "running": "运行中",
-      "succeeded": "已成功",
+      "succeeded": "跑完了",
       "failed": "已失败",
       "canceled": "已取消"
     },
@@ -6952,6 +7017,72 @@
       "weekdaySeparator": "、"
     }
   },
+  "waits": {
+    "title": "定时和等待",
+    "subtitle": "伙伴和会话约好的事：到点叫醒，或等一件事发生。",
+    "emptyAll": "还没有约过什么。要约，直接告诉一位伙伴。",
+    "kind": {
+      "task": "定时",
+      "watch": "等一件事"
+    },
+    "group": {
+      "problem": "出了问题"
+    },
+    "row": {
+      "lastRunFailed": "上次运行失败",
+      "repeatedFailures": "连续失败"
+    },
+    "duration": {
+      "seconds": "{{value}} 秒",
+      "minutes": "{{value}} 分钟",
+      "hours": "{{value}} 小时",
+      "days": "{{value}} 天"
+    },
+    "when": {
+      "dateTime": "{{month}} 月 {{day}} 日 {{time}}",
+      "yearDateTime": "{{year}} 年 {{month}} 月 {{day}} 日 {{time}}"
+    },
+    "runsRow": "运行记录",
+    "ownerFilter": {
+      "chip": "仅看：{{name}}",
+      "clear": "清除筛选"
+    },
+    "createDialog": {
+      "kindLabel": "创建哪一种"
+    },
+    "backToContacts": "通讯录",
+    "loadErrorInitial": "暂时读不到列表。",
+    "loadError": "暂时读不到列表，先显示上次读到的内容。",
+    "open": {
+      "loadError": "暂时读不到这一件的详情。",
+      "notFound": "找不到这一件，可能已经删除。",
+      "when": "什么时候",
+      "scheduleWithZone": "{{schedule}}（{{timezone}}）",
+      "owner": "是谁的",
+      "lastRuns": "最近几次",
+      "noRuns": "还没有跑过",
+      "runsLoadError": "暂时读不到最近几次运行记录。",
+      "runOk": "成了",
+      "runFailed": "没成",
+      "why": "为什么停了，或者失败",
+      "consecutiveFailures": "连续失败 {{count}} 次。",
+      "lastExitCodeSentence": "最近退出码 {{code}}。",
+      "more": "更多",
+      "id": "编号",
+      "expand": "展开全部",
+      "collapse": "收起"
+    },
+    "action": {
+      "pause": "暂停",
+      "resume": "继续",
+      "runNow": "现在跑一次",
+      "runningNow": "正在启动…",
+      "runStarted": "已经开始跑了。",
+      "runQueued": "它的主人正在忙，这一次排在后面。",
+      "runFailed": "这次没能启动，请再试一次。",
+      "retry": "重试"
+    }
+  },
   "chat": {
     "browserHandover": {
       "online": "浏览器交出 · 在线",
@@ -6963,8 +7094,17 @@
     "back": "返回",
     "untitled": "未命名会话",
     "archived": {
+      "label": "已归档",
+      "restore": "找回",
+      "archiveUnfinished": "它还在收尾，过一会儿再点。",
+      "cannotRestore": "这个会话不能找回。",
+      "notFound": "这个会话已经不在了。",
+      "projectArchived": "它原来的项目「{{name}}」也归档了。先重新打开那个项目，再找回它。",
+      "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
+      "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，无法再修改。"
+      "editBlocked": "该会话已归档，无法再修改。",
+      "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
       "quote": "引用",
@@ -7015,8 +7155,8 @@
         "public": "完全公开"
       },
       "sharingHelp": {
-        "private": "仅你可以访问此页面",
-        "limited": "仅允许列表中的用户访问",
+        "private": "只有能进这台 Avibe 的人可以打开",
+        "limited": "列表中的用户，以及能进这台 Avibe 的人，可以打开",
         "public": "任何人无需登录即可访问"
       },
       "shareAudience": "允许访问的对象",
@@ -7218,6 +7358,13 @@
       "cancel": "不用继续",
       "cancelFailed": "没能取消，可以再点一次。"
     },
+    "quotaNotice": {
+      "plain": "{{source}} 额度已用完。",
+      "writeAgain": "{{line}}你的消息还没有得到回答，恢复后再发一次。",
+      "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
+      "waiting": "{{source}} 额度已用完，恢复后自动继续。",
+      "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"
+    },
     "collapse": "收起",
     "harnessGroup": {
       "count": "{{count}} 条 Harness 消息",
@@ -7252,8 +7399,11 @@
       "vaultDeleteExpired": "删除申请已过期",
       "turnCarry": {
         "stopped": "用户停止了上一轮。下面的消息是在那一轮进行时收到的。除非其中有消息这样要求，否则不要继续已停止的工作。",
-        "failed": "上一轮在处理下面的消息之前失败了。",
-        "failed_user": "上一轮还没回答用户的上一条消息，也没处理下面的消息，就失败了。"
+        "stopped_unattributed": "上一轮被停止了。下面的消息是在那一轮进行时收到的。除非其中有消息这样要求，否则不要继续已停止的工作。",
+        "failed": "更早的一轮出错中断了，下面的消息可能已经处理过。",
+        "failed_user": "更早的一轮出错中断了，用户的上一条消息和下面的消息可能都已经处理过。",
+        "refreshed": "更早的一轮因为重启被打断了，下面的消息可能已经处理过。",
+        "goesOn": "前面有一轮出错中断了，接着做没做完的。"
       },
       "agentFallback": "智能体"
     },
@@ -7689,6 +7839,8 @@
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
+        "unsent": "没有发出",
+        "unsentReason": "没有发出：{{reason}}",
         "sendAgain": "再发一次",
         "remove": "删除"
       },
@@ -8849,6 +9001,11 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
+      "memberDoes": "可发起对话、触发工具并管理这个 Avibe。",
+      "reads": {
+        "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。",
+        "member": "对方能读到你和每位伙伴的主对话、所有 Show Page、所有项目，以及不在项目里的对话，包括以前的内容。"
+      },
       "narrowTitle": "确认减少访问权限",
       "narrowBody": "更改主体或降低其角色会移除现有访问权限。请确认此策略更改后再保存。",
       "emailPlaceholder": "name@example.com",
@@ -8864,24 +9021,26 @@
       "emptyBody": "当前 Avibe 尚未发布任何项目。",
       "dialogTitle": "项目访问 · {{name}}",
       "dialogBody": "选择谁可以打开和使用此项目。",
+      "reads": "能打开这个项目的人，能读到里面的所有对话，包括以前的。",
       "accessRule": "访问规则",
       "bindings": "访问绑定",
+      "bindingsHelp": "添加群组、邮箱或邮箱域名。所有者和管理者始终可以查看。",
       "bindingRequired": "受限访问至少需要一个绑定。",
       "bindingCount": "{{count}} 个绑定",
       "bindingCount_other": "{{count}} 个绑定",
       "modes": {
         "inherit": "继承 Avibe 权限",
         "restricted": "受限",
-        "owner_only": "仅所有者"
+        "owner_only": "所有者和管理者"
       },
       "modeHelp": {
         "inherit": "所有能使用此 Avibe 的用户都能使用该项目。",
-        "restricted": "只有选中的用户、域名和群组可以使用该项目。",
-        "owner_only": "只有 Avibe 所有者可以使用该项目。"
+        "restricted": "只有选中的用户、域名和群组，以及所有者和管理者，可以使用该项目。它的 Show Page 不受此限制。",
+        "owner_only": "只有所有者和管理者可以使用该项目。"
       },
       "audience": {
         "inherit": "使用 Avibe 角色",
-        "owner_only": "仅所有者"
+        "owner_only": "所有者和管理者"
       },
       "narrowTitle": "收紧项目访问权限？",
       "narrowBody": "策略应用后，部分用户可能立即失去访问权限。"
@@ -9627,6 +9786,7 @@
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
       "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
+      "rolledBack": "Avibe {{version}} 没能启动，已自动换回现在这个版本，没有删除任何数据。",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
       "updatedNamed": "{{name}} 已更新",
@@ -10455,8 +10615,8 @@
     }
   },
   "topics": {
+    "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
-    "all": "全部 {{count}} 个",
     "unreadCount": "{{count}} 条未读",
     "menu": {
       "move": "移到…",
@@ -10477,6 +10637,114 @@
       "inProject": "在 {{name}} 里新开",
       "temporary": "临时 Agent",
       "partnerGone": "这位伙伴已经不在了。返回，重新选一位。"
+    }
+  },
+  "intelligence": {
+    "title": "智能",
+    "add": "添加",
+    "sections": {
+      "partners": "伙伴",
+      "quota": "额度",
+      "balance": "余额"
+    },
+    "subtitle": {
+      "viewerEmpty": "还没有可以对话的伙伴。",
+      "viewerUnread": "暂时读不到伙伴列表。",
+      "viewerCount_one": "{{count}} 位伙伴。",
+      "viewerCount_other": "{{count}} 位伙伴。",
+      "noSourcesSingle": "还没有模型来源，{{name}}现在不能回答。",
+      "noSourcesAll": "还没有模型来源，伙伴现在不能回答。",
+      "unknown": "暂时读不到模型状态。",
+      "stopped_one": "{{name}}现在没有模型可用。",
+      "stopped_other": "{{names}}现在没有模型可用。",
+      "stoppedUntil_one": "{{name}}现在没有模型可用，{{time}} 恢复。",
+      "stoppedUntil_other": "{{names}}现在没有模型可用，{{time}} 恢复。",
+      "stoppedUntilDay_one": "{{name}}现在没有模型可用，{{time}} 恢复。",
+      "stoppedUntilDay_other": "{{names}}现在没有模型可用，{{time}} 恢复。",
+      "stoppedCause_one": "{{name}}现在没有模型可用：{{cause}}。",
+      "stoppedCause_other": "{{names}}现在没有模型可用：{{cause}}。",
+      "noModel_one": "{{name}}还没有选模型。",
+      "noModel_other": "{{names}}还没有选模型。",
+      "okSingle": "{{name}}有模型可用。",
+      "okAll_one": "{{count}} 位伙伴都有模型可用。",
+      "okAll_other": "{{count}} 位伙伴都有模型可用。",
+      "quotaEmptyOne": "{{name}} 订阅已用完。",
+      "quotaEmptyOneUntil": "{{name}} 订阅已用完，{{time}} 恢复。",
+      "quotaEmptyOneUntilDay": "{{name}} 订阅已用完，{{time}} 恢复。",
+      "quotaEmptyMany": "{{count}} 个订阅已用完。",
+      "quotaEmptyManyUntil": "{{count}} 个订阅已用完，最早 {{time}} 恢复。",
+      "quotaEmptyManyUntilDay": "{{count}} 个订阅已用完，最早 {{time}} 恢复。",
+      "quotaNamedAccount": "{{name}}（{{account}}）",
+      "balanceLowRelay_one": "中转站余额约够 {{count}} 天。",
+      "balanceLowRelay_other": "中转站余额约够 {{count}} 天。",
+      "balanceLowDirect_one": "{{name}} 余额约够 {{count}} 天。",
+      "balanceLowDirect_other": "{{name}} 余额约够 {{count}} 天。",
+      "balanceTodayRelay": "中转站余额今天就会用完。",
+      "balanceTodayDirect": "{{name}} 余额今天就会用完。"
+    },
+    "partner": {
+      "noModel": "还没有模型",
+      "modelEffort": "{{model}} · {{effort}}",
+      "nowVia": "现在走 {{source}}",
+      "withVia": "{{base}} · 现在走 {{source}}",
+      "stopped": "现在没有模型可用",
+      "stoppedUntil": "现在没有模型可用 · {{time}} 恢复",
+      "stoppedUntilDay": "现在没有模型可用 · {{time}} 恢复",
+      "stoppedCause": "现在没有模型可用 · {{cause}}",
+      "cause": {
+        "credentialExpiredNamed": "{{source}} 要重新登录",
+        "credentialExpired": "需要重新登录",
+        "balanceExhaustedNamed": "{{source}} 余额用完了",
+        "balanceExhaustedRelay": "中转站余额用完了",
+        "balanceExhausted": "余额用完了",
+        "noModel": "还没有模型",
+        "noSource": "还没有模型来源",
+        "hubDisabled": "模型网关未开启"
+      }
+    },
+    "quota": {
+      "usedUp": "已用完",
+      "leftPct": "{{pct}}% 剩余",
+      "resets": "{{time}} 重置",
+      "backAt": "{{time}} 恢复",
+      "tomorrow": "明天 {{time}}",
+      "accountFallback": "账号 {{index}}",
+      "reauthAged": "登录已过期 · {{age}}的数据",
+      "staleAged": "暂时读不到 · {{age}}的数据",
+      "sectionUnread": "暂时读不到额度。",
+      "resetCards": "重置卡 ×{{count}}",
+      "window": {
+        "session": "5 小时",
+        "weekly": "每周",
+        "monthly": "每月",
+        "modelSession": "{{model}} 5 小时",
+        "modelWeekly": "{{model}} 每周",
+        "primary": "主要",
+        "secondary": "次要"
+      }
+    },
+    "balance": {
+      "relay": "中转站",
+      "daysLeft_one": "约够 {{count}} 天",
+      "daysLeft_other": "约够 {{count}} 天",
+      "runsOutToday": "今天就会用完",
+      "staleFigure": "{{age}}的数字",
+      "sectionUnread": "暂时读不到余额。"
+    },
+    "doors": {
+      "gateway": "模型网关",
+      "modelCount_one": "{{count}} 个模型",
+      "modelCount_other": "{{count}} 个模型",
+      "sourceCount_one": "{{count}} 个来源",
+      "sourceCount_other": "{{count}} 个来源",
+      "gatewayOk": "{{models}} · {{sources}}，都正常",
+      "gatewayFailing_one": "{{count}} 个来源出错",
+      "gatewayFailing_other": "{{count}} 个来源出错",
+      "gatewayEmpty": "还没有来源",
+      "gatewayUnread": "暂时读不到",
+      "running": "运行中",
+      "templates": "Agent 模板",
+      "unread": "读不到"
     }
   },
   "letters": {
@@ -10589,6 +10857,209 @@
         "cancel": "不关",
         "failed": "没有关上，再试一次。"
       }
+    }
+  },
+  "archived": {
+    "title": "已归档",
+    "entry": "已归档 · {{count}}",
+    "empty": "没有已归档的会话。",
+    "partnerInProject": "{{partner}} · {{project}}"
+  },
+  "contacts": {
+    "title": "通讯录",
+    "friends": "好友",
+    "none": "没有",
+    "list": {
+      "loadFailed": "暂时读不到名单，稍后会再试。"
+    },
+    "header": {
+      "nothingNew": "没有新的事。",
+      "problemWaits_one": "{{count}} 个定时出了问题。",
+      "problemWaits_other": "{{count}} 个定时出了问题。",
+      "waitingRequests_one": "{{count}} 份好友申请在等你。",
+      "waitingRequests_other": "{{count}} 份好友申请在等你。",
+      "bothParts": "{{first}}{{second}}"
+    },
+    "partner": {
+      "lastTurnFailed": "上一轮出错了"
+    },
+    "waitsRow": {
+      "label": "定时和等待",
+      "problem": "{{count}} 个出了问题"
+    },
+    "card": {
+      "openConversation": "打开对话",
+      "settings": "它的设置",
+      "doing": "现在在做",
+      "writtenByItself": "它自己写的",
+      "writtenByItselfWithTime": "它自己写的 · {{time}}",
+      "interrupt": "什么事可以打断它",
+      "interruptEmpty": "它还没有写。想让它写一句，直接告诉它。",
+      "interruptHint": "别的伙伴给它发消息时，会看到这句话。你的话总是马上到。想改，直接告诉它。",
+      "waits": "在等什么",
+      "allWaits": "全部 {{count}} 件",
+      "runningSessions": "正在跑的会话",
+      "loadFailed": "暂时读不到名片，稍后再试。",
+      "notFound": "通讯录里没有这位伙伴。",
+      "dealings": "在和谁来往",
+      "dealingLineWithTime_one": "{{address}} · {{count}} 封信 · {{time}}",
+      "dealingLineWithTime_other": "{{address}} · {{count}} 封信 · {{time}}",
+      "dealingLine_one": "{{address}} · {{count}} 封信",
+      "dealingLine_other": "{{address}} · {{count}} 封信"
+    },
+    "mailFriends": {
+      "addButton": "添加",
+      "requestsRow": "好友申请",
+      "blockedSection": "已拉黑",
+      "inviteHint": "把一位伙伴的地址告诉朋友或同事：他发来好友申请，你同意，就是好友。也可以点「添加」，填对方的地址。",
+      "myOtherAvibe": "我的另一台",
+      "row": {
+        "stopped": "它换了钥匙，信停了",
+        "paused": "已暂停",
+        "dealingWithTime": "和{{partner}}来往 · {{time}}",
+        "dealing": "和{{partner}}来往",
+        "noDealings": "还没有来往",
+        "sentWaiting": "等对方同意",
+        "sentNoAnswer": "30 天没有回应",
+        "sentHeldBack": "现在核对不了钥匙，申请先不发",
+        "justBecameFriends": "成为好友 · {{time}}"
+      },
+      "card": {
+        "kindOther": "别人的伙伴 · 住在 {{avibe}}",
+        "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
+        "kindUnknown": "住在 {{avibe}}",
+        "dealingsTitle": "谁在和它来往",
+        "noDealings": "还没有来往",
+        "addressLabel": "地址",
+        "keyLabel": "邮件钥匙",
+        "keySince": "从 {{date}}起没有变过",
+        "keyStoppedShort": "它换了钥匙，信停了。",
+        "sinceLabel": "好友",
+        "addedByOwner": "{{date}}，你加的",
+        "addedByBot": "{{date}}，{{bot}}加的",
+        "addedByThem": "{{date}}，对方来加、你同意的",
+        "addedByOwnerNoDate": "你加的",
+        "addedByBotNoDate": "{{bot}}加的",
+        "addedByThemNoDate": "对方来加、你同意的",
+        "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
+        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「不再是好友」，再加一次。",
+        "edit": "改名字和备注",
+        "remove": "不再是好友",
+        "removing": "正在移除…",
+        "notFound": "通讯录里没有这位好友。",
+        "dealingLettersWithTime_one": "{{count}} 封信 · {{time}}",
+        "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
+        "dealingLetters_one": "{{count}} 封信",
+        "dealingLetters_other": "{{count}} 封信",
+        "loadFailed": "暂时读不到这位的信息，稍后再试。"
+      },
+      "edit": {
+        "title": "改名字和备注",
+        "nameLabel": "名字",
+        "remarkLabel": "备注（可以不写）",
+        "save": "存",
+        "footnote": "只在你这台 Avibe 上，对方不知道。",
+        "saveFailed": "没有存上，再试一次。"
+      },
+      "sent": {
+        "requestLabel": "申请",
+        "byOwner": "你发的",
+        "byBot": "{{bot}}想加、你同意的",
+        "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
+        "summaryPlain": "{{when}}，{{by}}",
+        "waitingNote": "对方同意以后，两边才能写信。",
+        "heldBackNote": "能核对之后会自动发出去。",
+        "withdraw": "撤回申请",
+        "withdrawing": "正在撤回…",
+        "sendAgain": "再发一次",
+        "sendingAgain": "正在发送…",
+        "notFound": "这条申请已经不在了。"
+      },
+      "requests": {
+        "title": "好友申请",
+        "empty": "没有好友申请。",
+        "subtitleBoth": "{{total}} 份在等你：{{incoming}} 位想给你的伙伴写信，{{proposals}} 位是你的伙伴想加的。",
+        "claimedName": "自称「{{name}}」",
+        "wantsPartner": "想加{{partner}}",
+        "sameOwnerClaim": "avibe.bot 说这是你的另一台。你刚才在那台上加的吗？不是就别点。",
+        "warningOtherAvibe": "这不是你的好友 {{avibe}}，是另一台现在用这个名字的 Avibe。",
+        "keyChangedOn": "它的钥匙和你以前认识的不一样了。先用别的办法问问它的主人。",
+        "agree": "同意",
+        "decline": "不加",
+        "block": "拉黑",
+        "blockConfirmPrompt": "拉黑 {{address}}？它以后的好友申请不会再出现，对方不会知道。",
+        "blockConfirmAction": "拉黑",
+        "cannotCheck": "现在核对不了钥匙",
+        "ignoreHint": "不理它：30 天后自己消失，对方不会知道。",
+        "proposalTitle": "{{partner}}想加 {{address}}",
+        "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
+        "loadFailed": "暂时读不到好友申请，稍后再试。",
+        "metaJoin": "{{first}} · {{second}}",
+        "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
+        "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
+        "staleChanged": "这条申请已经不在了。"
+      },
+      "blocked": {
+        "rowLine": "已拉黑",
+        "subtitle": "已拉黑 · {{date}}，你拉黑的",
+        "subtitlePlain": "已拉黑 · 你拉黑的",
+        "unblock": "取消拉黑",
+        "unblocking": "正在取消…",
+        "notFound": "已拉黑里没有这位。"
+      },
+      "add": {
+        "title": "加为好友",
+        "addressLabel": "对方给你的地址",
+        "addressPlaceholder": "例如 qa@harbor",
+        "nameLabel": "你怎么称呼它",
+        "namePlaceholder": "可以不写",
+        "noteLabel": "说一句话（可以不写）",
+        "notePlaceholder": "比如：你是谁，为什么想来往",
+        "submit": "加为好友",
+        "submitting": "正在发送…",
+        "openExisting": "打开它",
+        "findChecking": "正在查…",
+        "findFound": "{{avibe}} 查到了。{{local}} 在不在，要等对方回应才知道。",
+        "findOwn": "这是你的另一台 Avibe。也要加一次好友：到那台上点一次同意。",
+        "findSelf": "这是这台 Avibe 自己。",
+        "findNotFound": "没有 {{avibe}} 这台 Avibe。",
+        "findNeedBothHalves": "地址要两半：名字@那台 Avibe。",
+        "findKnownFriend": "它已经在通讯录里：{{name}}。",
+        "findKnownSent": "你已经发过申请，等对方同意。",
+        "findKnownRequest": "它已经发来好友申请，在等你同意。",
+        "findKnownBlocked": "你拉黑了它。",
+        "findLater": "现在查不了，过一会儿再试。",
+        "footer": "想让对方来加你？把一位伙伴的地址告诉他：他发申请，你同意。",
+        "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
+        "confirmSubmit": "仍然发送",
+        "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
+        "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",
+        "retryFind": "再试一次"
+      },
+      "refusal": {
+        "invalidAddress": "地址要两半：名字@那台 Avibe。",
+        "unknownAvibe": "没有这台 Avibe。",
+        "self": "这是这台 Avibe 自己。",
+        "alreadyFriend": "它已经在通讯录里。",
+        "alreadyAsked": "你已经发过申请，等对方同意。",
+        "noOwnMailbox": "先给一位伙伴开通邮箱。",
+        "limit": "发出的申请太多了，请稍后再试。",
+        "limitWithWait": "发出的申请太多了，请约 {{minutes}} 分钟后再试。",
+        "changed": "这条记录刚刚变了。",
+        "findLimit": "查得太频繁了，请稍后再试。",
+        "findLimitWithWait": "查得太频繁了，请约 {{minutes}} 分钟后再试。",
+        "timedOut": "没有收到回应，不知道有没有生效。",
+        "failedAdd": "没有发出，再试一次。",
+        "failedEdit": "没有存上，再试一次。",
+        "failedRemove": "没有移除，再试一次。",
+        "failedWithdraw": "没有撤回，再试一次。",
+        "failedBlock": "没有拉黑，再试一次。",
+        "failedUnblock": "没有取消拉黑，再试一次。",
+        "failedGeneric": "没有完成，再试一次。"
+      },
+      "listLoadFailed": "暂时读不到好友名单，稍后再试。"
     }
   }
 }

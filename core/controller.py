@@ -1754,6 +1754,74 @@ class Controller:
         except Exception as e:
             logger.error("Failed to start MCP Hub discovery: %s", e, exc_info=True)
 
+    async def _settle_archived_orphans(self) -> None:
+        """Before admission, settle only archived Turns left without an owner.
+
+        Run after normal recovery. A persisted poll (written before the
+        OpenCode prompt) or a live adapter still owns its own settlement.
+        """
+        from sqlalchemy import or_, select
+        from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
+        from storage import message_deliveries, project_access_service
+        from storage.models import agent_sessions, runtime_records, session_turns
+
+        manager = self.session_turns
+        settle = getattr(manager, "fail_restored_backend_turn_async", None)
+        if not callable(settle):
+            return
+
+        def orphans():
+            with manager._sqlite_engine().connect() as conn:
+                return conn.execute(
+                    select(session_turns.c.id, session_turns.c.session_id, session_turns.c.backend)
+                    .join(agent_sessions, agent_sessions.c.id == session_turns.c.session_id)
+                    .where(
+                        message_deliveries.live_turn_predicate(),
+                        # Durable recovery may deliberately keep a Turn open for a running command.
+                        session_turns.c.backend.not_in(_NON_RESTORABLE_RUNTIME_BACKENDS),
+                        agent_sessions.c.status == "archived", agent_sessions.c.visibility == "foreground",
+                        or_(agent_sessions.c.scope_id.is_(None),
+                            agent_sessions.c.scope_id.startswith(project_access_service.PROJECT_SCOPE_PREFIX)),
+                        ~select(runtime_records.c.id).where(
+                            runtime_records.c.record_type == "active_poll",
+                            runtime_records.c.record_key == agent_sessions.c.native_session_id,
+                        ).exists(),
+                    )
+                ).all()
+
+        for turn_id, sid, backend in await asyncio.to_thread(orphans):
+            try:
+                if sid not in manager.in_flight and manager._active_identity(backend, sid, turn_id) is None:
+                    await settle(turn_id, backend=backend, reason="archive_without_owner", resume_successors=False)
+            except Exception:
+                logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
+
+        def retire_leftovers():
+            # A Turn settled during recovery can return a joined report to the
+            # queue. Only active Sessions will drain their queues on startup.
+            from storage.agent_session_rows import reserve_write_lock
+            from storage.models import message_deliveries as queue
+            from storage.session_reclaim import retire_session_delivery_owners
+
+            engine = manager._sqlite_engine()
+            archived = select(agent_sessions.c.id).where(
+                agent_sessions.c.status == "archived",
+                select(queue.c.id).where(queue.c.session_id == agent_sessions.c.id, queue.c.state == "queued").exists(),
+            )
+            with engine.connect() as conn:
+                candidates = list(conn.scalars(archived))
+            for sid in candidates:
+                try:
+                    with engine.begin() as conn:
+                        reserve_write_lock(conn)
+                        # A restore or drain can invalidate the scan. Never retire new input.
+                        if conn.scalar(archived.where(agent_sessions.c.id == sid)) is not None:
+                            retire_session_delivery_owners(conn, sid)
+                except Exception:
+                    logger.exception("Could not retire archived queue for %s; retry on next startup", sid)
+
+        await asyncio.to_thread(retire_leftovers)
+
     async def _recover_runtime_owners(self) -> None:
         """Restore durable execution owners before any producer can admit work."""
 
@@ -1821,6 +1889,11 @@ class Controller:
                 raise
             finally:
                 self._log_startup_phase("recover_durable_delivery", deliveries_started_at)
+
+        try:
+            await self._settle_archived_orphans()
+        except Exception:
+            logger.exception("Could not inspect archived Turns; retry on next startup")
 
         recover_queue = getattr(
             self.session_turns,
@@ -2391,7 +2464,8 @@ class Controller:
             if callable(mark_non_admitting):
                 mark_non_admitting(raw_session_id)
             await retire_session_resources()
-            return existing
+            # Only the winning archive owns a Stop; an absent key means legacy.
+            return dict(existing, archive_turn_id=None)
 
         def archive_session() -> dict[str, Any]:
             with _sqlite_engine_scope() as engine:
@@ -3041,18 +3115,12 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        from storage import device_activity, device_health_registry, session_envelopes, session_digest, source_filter_log
+        from storage import device_activity, device_health_registry, session_digest, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
             try:
                 session_digest.maintain_runs(engine)
             except Exception:
                 logger.warning("Session digest measurement maintenance deferred", exc_info=True)
-            try:
-                self._envelope_cursor = session_envelopes.maintain(
-                    engine, cursor=getattr(self, "_envelope_cursor", None),
-                )
-            except Exception:
-                logger.warning("Session envelope maintenance deferred", exc_info=True)
             source_filter_log.maintain()
             try:
                 from storage import restore_points
@@ -3223,6 +3291,17 @@ class Controller:
                 self._sqlite_backup_start_checked = True
                 self._next_sqlite_backup_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
+        if not (cancel_event and cancel_event.is_set()) and now >= getattr(self, '_next_mailbox_expiry', 0):
+            from config.json_time import utc_now
+            from storage.agent_mailbox import expire_messages
+
+            self._next_mailbox_expiry = now + 60
+            try:
+                with get_cached_sqlite_engine().begin() as conn:
+                    if expire_messages(conn, utc_now()) == 100:
+                        self._next_mailbox_expiry = now
+            except Exception:
+                logger.warning('Mailbox expiry deferred')
         self._message_search_pending = False
         try:
             search_status = run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event)
@@ -3336,12 +3415,14 @@ class Controller:
 
     async def _recover_platform_credentials(self) -> None:
         health = getattr(self.config, "system_credentials", None)
-        if health and health.approval:
+        if health and (health.approval or getattr(health, 'remote_access', 'ok') == 'needs_mac_approval'):
             from vibe.avault_authorization import authorization_required
+            from vibe.system_secrets import invalidate_remote_access_cache
 
             # The authorization action may run in the CLI or Web process. The
             # shared record is only a wake signal, not proof that a token opened.
             if not await asyncio.to_thread(authorization_required):
+                invalidate_remote_access_cache()
                 await self.reconcile_platforms()
 
     async def _maybe_cleanup_vault_wal(self) -> None:
