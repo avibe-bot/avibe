@@ -347,12 +347,11 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
         // parallel with the filtered graph; a running-agents failure must not
         // fail the graph fetch.
         const [result, running] = await Promise.all([
-          api.getAgentsGraph({
-            window: windowSel,
-            project: projectSel,
-            includeEnded: normalizedFromHandle ? false : mode === 'history',
-            includeBackground: normalizedFromHandle ? true : showBackground,
-          }),
+          // What a partner started hangs on the partner itself, which may be at rest: it comes along only
+          // where ended ones do, whatever the window, and in no Project but its own.
+          api.getAgentsGraph(normalizedFromHandle
+            ? { window: '1h', project: 'all', includeEnded: true, includeBackground: true }
+            : { window: windowSel, project: projectSel, includeEnded: mode === 'history', includeBackground: showBackground }),
           api.getRunningAgents().catch(() => null),
         ]);
         // Ignore a stale response: a slower earlier request must not clobber a
@@ -738,7 +737,7 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
       {/* Header strip: subtitle + live pill */}
       <div className="flex flex-wrap items-center gap-3">
         <p className="min-w-0 flex-1 text-[12.5px] text-muted">{t('agents.graph.subtitle')}</p>
-        {counts && (
+        {counts && !normalizedFromHandle && (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-mint/40 bg-mint-soft px-3 py-1 text-[12px] font-semibold text-mint-ink">
             <span className="size-1.5 rounded-full bg-mint" />
             {t('agents.graph.livePill', { active: counts.active, queued: counts.queued })}
@@ -748,7 +747,7 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2.5">
-        {/* What one partner started is what works now, all of it: these would change nothing there. */}
+        {/* One partner's are all of its Sessions at work now: there is nothing to filter. */}
         {!normalizedFromHandle && (
           <>
             <GraphSearchController
@@ -765,22 +764,22 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
               ariaLabel={t('agents.graph.filters.modeLabel')}
               options={modeOptions}
             />
+            <FilterDropdown
+              icon={CLOCK_ICON}
+              label={t(`agents.graph.window.${windowSel}`)}
+              options={windowOptions}
+              selectedValue={windowSel}
+              onSelect={handleSelectWindow}
+            />
+            <FilterDropdown
+              icon={FOLDER_ICON}
+              label={`${t('agents.graph.filters.project')}: ${projectLabel}`}
+              options={projectOptions}
+              selectedValue={projectSel}
+              onSelect={handleSelectProject}
+            />
           </>
         )}
-        <FilterDropdown
-          icon={CLOCK_ICON}
-          label={t(`agents.graph.window.${windowSel}`)}
-          options={windowOptions}
-          selectedValue={windowSel}
-          onSelect={handleSelectWindow}
-        />
-        <FilterDropdown
-          icon={FOLDER_ICON}
-          label={`${t('agents.graph.filters.project')}: ${projectLabel}`}
-          options={projectOptions}
-          selectedValue={projectSel}
-          onSelect={handleSelectProject}
-        />
         {normalizedFromHandle && fromLabel ? (
           <span
             data-from-filter={normalizedFromHandle}
@@ -810,7 +809,7 @@ export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null,
             otherwise a transient search-reveal can never be turned off on mobile. Its
             checked state tracks the effective value, so a transient reveal shows as on
             and can be toggled back off. */}
-        {!isDesktop && (
+        {!isDesktop && !normalizedFromHandle && (
           <label className="inline-flex items-center gap-2 text-[12px] text-muted">
             {t('agents.graph.legend.showDisabled')}
             <Switch checked={effectiveShowDisabled} onCheckedChange={setShowDisabledChoice} label={t('agents.graph.legend.showDisabled')} />
