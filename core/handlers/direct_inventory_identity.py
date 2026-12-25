@@ -118,14 +118,20 @@ def _claude_scope(settings):
     return None  # An email or org name cannot prove a stable organization ID.
 
 
+def claude_subscription(account: dict) -> tuple[str, str] | None:
+    """The email and organization of the CLI's own subscription sign-in, or None when a key, token or provider answers."""
+    email, org, plan = (account.get(k) for k in ("email", "organization", "subscriptionType"))
+    if (account.get("apiProvider") == "firstParty" and all(isinstance(v, str) and v.strip() for v in (email, org, plan))
+            and plan.strip() != "Claude API" and "tokenSource" not in account and "apiKeySource" not in account):
+        return email, org
+    return None
+
+
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
-    if account.get("apiProvider") != "firstParty":
-        return False
     if scope.mode == SOURCE_SIGN_IN:
-        # Not a key's or an injected token's answer: the CLI reports either beside or instead of its sign-in.
-        return bool(account.get("subscriptionType")) and not (account.get("tokenSource") or account.get("apiKeySource"))
-    if scope.mode != "api":
+        return claude_subscription(account) is not None
+    if account.get("apiProvider") != "firstParty" or scope.mode != "api":
         # The SDK does not attest an OAuth organization's stable identity.
         return False
     return (

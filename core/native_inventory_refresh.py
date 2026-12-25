@@ -72,8 +72,7 @@ async def ask_source_cli(controller, backend, source_id) -> list[str]:
                     raise
                 await asyncio.sleep(0.5)
         try:
-            # ``new_source``: a sign-in asks before its Source is saved.
-            await asyncio.to_thread(lease.assert_auth_custody, backend, source_id=source_id, new_source=True)
+            await asyncio.to_thread(lease.assert_auth_custody, backend, source_id=source_id)
             config = await asyncio.to_thread(V2Config.load, persist_migrations=False)
             binary = await asyncio.to_thread(_binary, config, backend)
             if binary is None:
@@ -84,6 +83,8 @@ async def ask_source_cli(controller, backend, source_id) -> list[str]:
             lease.release()
 
     rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
+    if backend != "claude":
+        return [row.id for row in rows]
     # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
     return list(dict.fromkeys((row.resolved_model or row.id).removesuffix("[1m]") for row in rows
                               if row.resolved_model or row.id != "default"))

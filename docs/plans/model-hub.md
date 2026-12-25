@@ -288,6 +288,8 @@ The Source workflow is complete at both entry points:
   `needs_action`, `error`, and live recovery stay, because a listing is not inference
   evidence, and no recovery event is recorded. An unchanged listing writes neither
   config nor the engine projection; it advances only the process-local schedule. A
+  native listing is saved with its date, and puts the names it lists on that CLI's own
+  menu, except those a person removed; a stored row alone never does. A
   failure changes nothing persisted and records no event: it logs one redacted warning
   and retries after 15 minutes, doubling up to 6 hours, until any later successful
   listing, background or manual, resets the backoff. Discovery runs outside the mutation

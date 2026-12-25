@@ -629,6 +629,12 @@ class _ModelHubUsageAndProbeMixin:
         )
         if observed is None or not self._background_discovery_eligible(observed):
             return
+        if observed.supply_channel == "native_cli":
+            try:
+                await self._refresh_native_source(observed)
+            except Exception as exc:
+                self._record_background_discovery_failure(observed, exc)
+            return
         basis = (source_identity(observed), observed.last_discovered_at)
         marked: frozenset[str] | None = None
         try:

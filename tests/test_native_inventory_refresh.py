@@ -231,12 +231,14 @@ async def test_claude_preserves_aliases_even_when_they_resolve_to_one_id(monkeyp
 @pytest.mark.asyncio
 async def test_a_source_is_listed_once_its_sign_in_lets_go_of_the_credential(tmp_path, monkeypatch):
     from core import native_inventory_refresh as refresh
-    from core.backend_restart import NativeCredentialLease
+    from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
     from core.handlers.direct_model_menu import PickerModel
+    from tests.test_model_hub_resolution import _source
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
     config = V2Config.default()
-    config.model_hub.agents["claude"].mode = "hub"  # The Source of a first sign-in is not saved yet.
+    config.model_hub.agents["claude"].mode = "hub"
+    config.model_hub.sources = [_source("src_native0001", kind="subscription", channel="native_cli", credential_ref=None)]
     config.save()
     monkeypatch.setattr(refresh, "_binary", lambda *_: "/fixture/claude")
     monkeypatch.setattr(refresh, "discover", AsyncMock(return_value=[
@@ -245,9 +247,26 @@ async def test_a_source_is_listed_once_its_sign_in_lets_go_of_the_credential(tmp
     ]))
     controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
     with NativeCredentialLease(("claude",)):
-        asking = asyncio.create_task(refresh.ask_source_cli(controller, "claude", "src_firstlogin"))
+        asking = asyncio.create_task(refresh.ask_source_cli(controller, "claude", "src_native0001"))
         await asyncio.sleep(0.1)
         refresh.discover.assert_not_awaited()
     assert await asking == ["claude-new", "future"]
     with NativeCredentialLease(("claude",)):  # The question gave the credential back.
         pass
+    with pytest.raises(NativeMigrationBlockedError):  # A Source that is gone asks nobody.
+        await refresh.ask_source_cli(controller, "claude", "src_deleted001")
+    refresh.discover.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_codex_names_are_taken_as_listed(tmp_path, monkeypatch):
+    from core import native_inventory_refresh as refresh
+    from core.handlers.direct_model_menu import PickerModel
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    V2Config.default().save()
+    monkeypatch.setattr(refresh, "_binary", lambda *_: "/fixture/codex")
+    monkeypatch.setattr(refresh, "discover", AsyncMock(return_value=[PickerModel("default"), PickerModel("new[1m]")]))
+    monkeypatch.setattr(refresh.NativeCredentialLease, "assert_auth_custody", lambda *_, **__: None)
+    controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
+    assert await refresh.ask_source_cli(controller, "codex", "src_native0001") == ["default", "new[1m]"]

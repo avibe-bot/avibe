@@ -10,12 +10,19 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from config.v2_config import MODEL_HUB_BACKENDS, ModelHubAgentSupplyConfig, V2Config, model_hub_fixed_menu_ids
+from config.v2_config import (
+    MODEL_HUB_BACKENDS,
+    ModelHubAgentSupplyConfig,
+    ModelHubModelConfig,
+    V2Config,
+    model_hub_fixed_menu_ids,
+)
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
 from core.handlers.model_hub.service import ModelHubError
@@ -23,6 +30,7 @@ from core.native_inventory_refresh import ask_source_cli
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.opencode.utils import normalize_claude_reasoning_effort
 from tests.cli_control_support import lent
+from tests.test_model_hub_api import FakeAdapter as OAuthAdapter
 from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _source
 from tests.test_session_model_cli import _row, _run, _seed, _setup
 from vibe import api, cli
@@ -45,7 +53,8 @@ class _NativeCli:
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("CODEX_HOME", str(home))
         self.answer, self.binary = tmp_path / "answer.json", tmp_path / "native-cli"
-        self.account = {"apiProvider": "firstParty", "subscriptionType": "Claude Max"}
+        self.account = {"apiProvider": "firstParty", "subscriptionType": "Claude Max",
+                        "email": "fixture@example.invalid", "organization": "Fixture"}
         self.binary.write_text(
             f"#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ['debug', 'models']\n"
             f"print(open({str(self.answer)!r}).read())\n"
@@ -136,7 +145,6 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
 
     native.cli.lists(name)
     asyncio.run(service.refresh_source(SOURCE))
-    asyncio.run(service.backfill_subscription_models())
 
     # The CLI lists what it recommends: a model it leaves out is still the person's.
     assert _rows(service).keys() == {*before, name}
@@ -152,37 +160,75 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
         assert normalize_claude_reasoning_effort(name, "high", list(launch.reasoning_efforts)) == "high"
 
 
+def _sign_in_again(native):
+    """The whole journey: the old sign-in is given up, a new one succeeds, and its Source is saved."""
+
+    service, login = native.service, OAuthAdapter()
+    service.native_oauth_adapter = login
+
+    async def journey():
+        flow_id = (await service.reauth_source(SOURCE, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
+        with pytest.raises(ModelHubError):  # Signed out, nothing runs, whatever names are kept.
+            await native.router.resolve(native.backend, NEW[native.backend][0])
+        login.flows[flow_id] = replace(login.flows[flow_id], state="success")
+        return await service.oauth_status(flow_id)
+
+    return asyncio.run(journey())
+
+
 @pytest.mark.parametrize("native", VENDORS, indirect=True)
-def test_until_the_cli_answers_a_source_only_guesses_and_signing_in_again_keeps_what_was_chosen(native):
+def test_signing_in_again_keeps_what_was_chosen_and_dates_only_what_the_cli_lists(native):
     service, backend = native.service, native.backend
     chosen = NEW[backend][0]
     native.cli.lists(chosen)
     asyncio.run(service.refresh_source(SOURCE))
 
-    def sign_in_again():
-        source = service._source(service._clone_config(service.store.load()), SOURCE)
-        asyncio.run(service._list_signed_in_native(source))
-        return source, {model.id: model.discovered_at for model in source.models}
-
-    native.cli.answer.write_text("{")
-    source, dates = sign_in_again()
-    assert source.last_discovered_at is None and set(dates.values()) == {None}
-    assert {chosen, *model_hub_fixed_menu_ids(backend)} <= dates.keys()
-    assert service._background_discovery_due(source, service.now()) <= service.now()
+    after = _sign_in_again(native)
+    # Nobody answered for this sign-in: every row is a guess, the chosen model among them, and it runs.
+    assert after["source"]["last_discovered_at"] is None
+    assert {row.discovered_at for row in _rows(service).values()} == {None}
+    assert {chosen, *model_hub_fixed_menu_ids(backend)} <= _rows(service).keys()
+    assert asyncio.run(native.router.resolve(backend, chosen)).runtime_model == chosen
+    assert service._background_discovery_due(service.store.load().sources[0], service.now()) <= service.now()
 
     native.cli.lists("newer-still")
-    source, dates = sign_in_again()
-    assert source.last_discovered_at is not None
-    assert [name for name, at in dates.items() if at] == ["newer-still"]
-    assert chosen in dates
+    asyncio.run(service._refresh_due_sources())
+    assert [row.id for row in _rows(service).values() if row.discovered_at] == ["newer-still"]
+    # A name left from the sign-in before is kept, but only what this one listed is put on the menu.
+    assert _menu(service, backend).count(chosen) == 1 and "newer-still" in _menu(service, backend)
+
+
+@pytest.mark.parametrize("native", VENDORS, indirect=True)
+def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native):
+    service, backend = native.service, native.backend
+    config = service._clone_config(service.store.load())
+    [source], agent = config.sources, config.agents[backend]
+    dated = source.last_discovered_at
+    for name, provenance in (("an-earlier-releases-guess", "discovered"), ("typed-by-hand", "manual"),
+                             ("taken-off-the-menu", "discovered"), ("taken-off-the-source", "discovered")):
+        source.models.append(ModelHubModelConfig(
+            id=name, provenance=provenance, discovered_at=dated if provenance == "discovered" else None,
+            retired=True if name == "taken-off-the-source" else None))
+    agent.removed_model_ids.append("taken-off-the-menu")
+    asyncio.run(service._save_config(config))
+    before = _menu(service, backend)
+
+    native.cli.lists("typed-by-hand", "taken-off-the-menu", "taken-off-the-source")
+    asyncio.run(service.refresh_source(SOURCE))
+    asyncio.run(service.backfill_subscription_models())
+
+    assert [name for name in _menu(service, backend) if name not in before] == ["typed-by-hand"]
+    # Asking a CLI is no reason to touch the engine.
+    assert service.adapter.synced == []
 
 
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 @pytest.mark.parametrize("account", [
-    {}, {"apiProvider": "bedrock"}, {"apiProvider": "firstParty", "subscriptionType": "Claude Max", "apiKeySource": "x"},
+    {}, {"apiProvider": "bedrock"}, {"apiKeySource": "x"}, {"tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"},
+    {"subscriptionType": "Claude API"},
 ])
 def test_an_answer_from_another_credential_is_not_this_sources(native, account):
-    native.cli.account = account
+    native.cli.account = {**native.cli.account, **account} if account else {}
     native.cli.lists("claude-opus-9-9")
     before = native.service.store.load().to_payload()
     with pytest.raises(ModelHubError):
@@ -204,6 +250,34 @@ def test_an_answer_that_arrives_after_another_sign_in_is_dropped(native):
     with pytest.raises(ModelHubError):
         asyncio.run(service.refresh_source(SOURCE))
     assert "gpt-9" not in _rows(service)
+
+
+@pytest.mark.parametrize("native", ["claude"], indirect=True)
+def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native):
+    service, asked, withdrawn = native.service, [], []
+
+    async def silence(*_):
+        asked.append(True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            withdrawn.append(True)
+
+    service.ask_source_cli = silence
+
+    async def meanwhile():
+        asking = asyncio.create_task(service.refresh_source(SOURCE))
+        while not asked:
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(service._mutation_lock.acquire(), timeout=1)
+        service._mutation_lock.release()
+        service.native_oauth_adapter = OAuthAdapter()
+        await asyncio.wait_for(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}), timeout=5)
+        with pytest.raises(ModelHubError):
+            await asking
+
+    asyncio.run(meanwhile())
+    assert withdrawn == [True]
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
