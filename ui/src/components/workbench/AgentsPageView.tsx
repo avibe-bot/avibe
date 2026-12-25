@@ -150,7 +150,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
       <CapabilityTabs />
       <WorkbenchPageHeader
         icon={<BotIcon className="size-5" />}
-        title={t('agents.title')}
+        title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
         subtitle={
           bots !== null
             ? t('agents.subtitleWithBots', { bots: botCount, agents: agentCount })

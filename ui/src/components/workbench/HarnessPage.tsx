@@ -746,7 +746,7 @@ export const HarnessPage: React.FC = () => {
           <Activity className="size-5" />
         </div>
         <div className="flex flex-1 flex-col">
-          <h1 className="text-2xl font-bold text-foreground">{t('harness.title')}</h1>
+          <h1 className="text-2xl font-bold text-foreground">{t('waits.runsRow')}</h1>
           <p className="text-[13px] text-muted">{t('harness.subtitle')}</p>
         </div>
         {(tab === 'tasks' || tab === 'watches') && (

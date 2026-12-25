@@ -1012,7 +1012,6 @@
     "mcpHub"
   ],
   "harness": [
-    "harness.title",
     "harness.subtitle",
     "harness.create",
     "harness.searchPlaceholder",

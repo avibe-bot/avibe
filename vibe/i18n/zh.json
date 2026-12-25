@@ -698,7 +698,7 @@
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
     "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
-    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到「智能」的「Agent 模板」里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",

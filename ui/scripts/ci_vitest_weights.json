@@ -513,7 +513,6 @@
     "src/lib/adminNavigation.test.ts": 4,
     "src/lib/agentActivity.test.ts": 67,
     "src/lib/agentGraph.test.ts": 12,
-    "src/lib/agentsViewMemory.test.ts": 6,
     "src/lib/annotationView.test.ts": 8,
     "src/lib/apiFetch.test.ts": 481,
     "src/lib/appLockContract.test.ts": 7,
