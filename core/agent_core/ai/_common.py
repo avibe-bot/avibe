@@ -2488,9 +2488,10 @@ async def load_images(
             if isinstance(block, ImageBlock) and block.media_token not in tokens:
                 tokens.append(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    jpeg_deadline = time.monotonic() + 4.0 if tokens else None
     for token in tokens:
         raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type), cancel)
+        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
     return loaded
 
 
