@@ -404,9 +404,56 @@ describe('a topic with a partner', () => {
         expect(JSON.parse(String(posts[0][1].body))).toMatchObject({
           text: 'Can you hear me?', keep_draft: true, metadata: { client_message_id: 'resend:u1' },
         });
-        expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1');
+        expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true });
         expect(unsent()).toBeNull();
         expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
+      it('keeps to the new one when the answer to the send was lost, and tidies the old one away', async () => {
+        mocks.apiFetch.mockRejectedValue(new Error('offline'));
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        expect(unsent()).toBeTruthy();
+        // It was taken all the same: the row says so.
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+        await waitFor(() => expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true }));
+      });
+
+      it('sends a spoken message again as a spoken one', async () => {
+        mocks.apiFetch.mockResolvedValue(accepted());
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true, metadata: { input: 'voice' } })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        const post = mocks.apiFetch.mock.calls.find(([, init]) => init?.method === 'POST')!;
+        expect(JSON.parse(String(post[1].body)).metadata).toMatchObject({ input: 'voice', client_message_id: 'resend:u1' });
+      });
+
+      it('says so too when that was known before the row stood here', async () => {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        expect(unsent()).toBeTruthy();
+      });
+
+      it('goes out as a new message when he types the same words again', async () => {
+        mocks.apiFetch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(accepted());
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        const sent = () => mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+          .map(([, init]) => JSON.parse(String(init.body)).metadata.client_message_id as string);
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        const [first] = sent();
+        // It had reached the instance, and he stopped before the partner had it.
+        act(() => mocks.events!.onMessageNew(mine({ unsent: true, metadata: { client_message_id: first } })));
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        expect(sent()).toHaveLength(2);
+        expect(sent()[1]).not.toBe(first);
       });
 
       it('stands there again when it is refused once more', async () => {
@@ -426,6 +473,17 @@ describe('a topic with a partner', () => {
         await act(async () => { remove().click(); });
         expect(unsent()).toBeTruthy();
         await act(async () => { remove().click(); });
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
+
+      it('does not come back when another page took it away while this one tried', async () => {
+        let refuse!: (error: Error) => void;
+        mocks.api.removeQueuedMessage.mockReturnValue(new Promise((_, reject) => { refuse = reject; }));
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { remove().click(); });
+        act(() => mocks.events!.onMessageUpdated(mine({ removed: true })));
+        await act(async () => { refuse(new Error('404')); });
         expect(screen.queryByText('Can you hear me?')).toBeNull();
       });
 

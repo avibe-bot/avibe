@@ -447,13 +447,18 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`;
       return options?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    removeQueuedMessage: (
+    // `quiet`: tidying up after something that is done already, so a failure is the caller's alone.
+    removeQueuedMessage: async (
       sessionId: string,
       messageId: string,
-    ): Promise<{ removed: boolean }> =>
-      deleteJson(
-        `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`,
-      ),
+      options?: { quiet?: boolean },
+    ): Promise<{ removed: boolean }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`;
+      if (!options?.quiet) return deleteJson(path);
+      const { res, payloadJson } = await requestJson<{ removed: boolean }>(path, { method: 'DELETE' }, path, { handleError: false });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return payloadJson;
+    },
     sendQueuedNow: async (
       sessionId: string,
       messageId: string,
