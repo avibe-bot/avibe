@@ -627,7 +627,7 @@ def test_stateless_poll_503_and_rate_limit_emit_poll_wait_preserve_cache_and_rec
 
     # 4. Recovery: server comes back with a new comment -> delivers once, using preserved ETag cache.
     server.rest_200 = server.rest_304 = 0
-    server.add_issue_comment(5001, "reviewer", "Back online with feedback")
+    server.bump_comment(5001, "Back online with feedback")
     code, out, err = _run_wait_pr(module, server, common_args, managed_env)
     assert code == 0, err
     assert "issue_comment #5001" in out

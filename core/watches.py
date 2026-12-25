@@ -130,10 +130,11 @@ WATCH_FOLLOW_UP_POLL_SECONDS = 2.0
 #: while healthy and unchanged, refreshing ``last_started_at`` at most once per
 #: heartbeat so ``vibe watch show`` stays within 15 minutes without burning WAL.
 WATCH_POLL_WAIT_HEARTBEAT_SECONDS = 900.0
-#: Short grace window before persisting a steady-state stateless waiter's PID to
-#: SQLite runtime state; fast ~1s polls finish and exit cleanly without touching
-#: SQLite, while any settling/stalled waiter (>5s) is persisted for crash reaping.
-WATCH_POLL_WAIT_PID_PERSIST_DELAY_SECONDS = 5.0
+#: Grace window before persisting a steady-state stateless waiter's PID to
+#: SQLite runtime state; normal multi-request GitHub looks (~7-9s) finish and
+#: exit cleanly without touching SQLite, while any hung waiter (>30s) is
+#: persisted for crash reaping.
+WATCH_POLL_WAIT_PID_PERSIST_DELAY_SECONDS = 30.0
 WATCH_EVENT_BURST_WINDOW_SECONDS = 60.0
 WATCH_EVENT_BURST_LIMIT = 5
 WATCH_CIRCUIT_OUTPUT_LIMIT = 2000
