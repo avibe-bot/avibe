@@ -149,11 +149,11 @@ _OAUTH_ENDPOINTS = {
 
 # CLI grants stay in the engine. Pin its serving surface instead of probing the vendor's public API:
 # Gemini uses the native /v1beta translator (internal/translator/antigravity/gemini/init.go), including
-# non-Gemini models on the same grant. Kimi's executor speaks Chat. xAI accepts Chat and sends Responses.
+# non-Gemini models on the same grant. xAI's executor posts to /responses; a Chat hop loses encrypted
+# reasoning between tools. Kimi keeps its existing surface.
 _HUB_SUBSCRIPTION_PROTOCOLS = {
-    "gemini": "google",
+    **model_hub_config.HUB_SUBSCRIPTION_CHAT_UPGRADES,
     "kimi": "openai_chat",
-    "xai": "openai_chat",
 }
 _SEARCH_BODY_MAX_BYTES = 8 * 1024 * 1024
 _BALANCE_BODY_MAX_BYTES = 256 * 1024
