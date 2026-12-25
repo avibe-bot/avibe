@@ -215,6 +215,19 @@ describe('TopicRowMenu', () => {
     expect(screen.queryByText(/reference/i)).toBeNull();
   });
 
+  it('keeps Fork in reach where there is nothing to fork yet, and says why when it is pressed', () => {
+    renderMenu({ mode: 'sheet', topic: makeTopic({ native_session_id: null }) });
+    const fork = document.querySelector<HTMLButtonElement>('[data-topic-action="fork"]')!;
+    const reason = document.getElementById(fork.getAttribute('aria-describedby')!)!;
+    expect(reason.className).toBe('sr-only');
+    fireEvent.click(fork);
+    expect(mocks.forkSession).not.toHaveBeenCalled();
+    expect(reason.className).not.toContain('sr-only');
+    document.querySelector<HTMLElement>('[data-topic-action="archive"]')!.focus();
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(fork);
+  });
+
   it('forks from the row and opens the copy, as the row menu always did', async () => {
     mocks.forkSession.mockResolvedValue({ id: 'ses_copy' });
     const { onOpenSession, onClose } = renderMenu({ mode: 'sheet' });

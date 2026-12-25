@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Fragment, isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
@@ -480,6 +480,8 @@ const TopicActionRows: React.FC<{
 }> = ({ entries, variant, label, onSelect, onEnterMove }) => {
   const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
   const isSheet = variant === 'sheet';
+  const reasonId = useId();
+  const [reasonShown, setReasonShown] = useState(false);
 
   const moveFocus = (from: number, delta: number) => {
     if (entries.length === 0) return;
@@ -492,6 +494,7 @@ const TopicActionRows: React.FC<{
       {entries.map((entry, index) => {
         const Icon = entry.icon;
         const isMove = entry.id === 'move';
+        const reason = entry.disabled ? entry.title : undefined;
         const below = index > 0 && entry.group === 'continue' && entries[index - 1].group !== 'continue';
         return (
           <Fragment key={entry.id}>
@@ -501,10 +504,11 @@ const TopicActionRows: React.FC<{
               buttonsRef.current[index] = node;
             }}
             type="button"
-            disabled={entry.disabled}
-            title={entry.disabled ? entry.title : undefined}
+            // Greyed, it can still be reached and says why when it is pressed.
+            aria-disabled={entry.disabled || undefined}
+            aria-describedby={reason ? reasonId : undefined}
             data-topic-action={entry.id}
-            onClick={() => onSelect(entry)}
+            onClick={() => (entry.disabled ? setReasonShown(Boolean(reason)) : onSelect(entry))}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
                 event.preventDefault();
@@ -555,6 +559,11 @@ const TopicActionRows: React.FC<{
               <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
             ) : null}
           </button>
+          {reason && (
+            <span id={reasonId} role="note" className={reasonShown ? clsx('text-muted', isSheet ? 'px-3 pb-2 text-[12px]' : 'px-2 pb-1.5 text-[11px]') : 'sr-only'}>
+              {reason}
+            </span>
+          )}
           </Fragment>
         );
       })}

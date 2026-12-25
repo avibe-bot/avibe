@@ -1926,8 +1926,12 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     },
     [acceptProjectsMutation, api, commitProjectFields],
   );
+  const forkingRef = useRef(new Set<string>());
   const forkSession = useCallback(
     async (projectId: string | null, sessionId: string): Promise<WorkbenchSession | null> => {
+      // One copy at a time: the menu that asked may be gone, so it cannot say that one is on its way.
+      if (forkingRef.current.has(sessionId)) return null;
+      forkingRef.current.add(sessionId);
       // A standalone session (no project-bound scope, so `project_id: null`) has no
       // bucket in this tree. The fork itself is session-keyed, so it still runs —
       // only the cache placement below is skipped, otherwise "fork" would silently
@@ -1953,6 +1957,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       } catch (err) {
         console.error('[workbench] fork session failed', err);
         return null;
+      } finally {
+        forkingRef.current.delete(sessionId);
       }
     },
     [acceptSessionMutation, api, fetchSessions, prependSession, topics],

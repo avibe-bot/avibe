@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { useEffect, useState, type ReactNode } from 'react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
@@ -188,8 +188,19 @@ describe.each([
   });
 });
 
-it('keeps the chat he has open in the sidebar, also behind the first eight', () => {
-  mount(<SidebarTopics onOpenSearch={() => {}} />, { [CEDAR.id]: loaded(CEDAR.id, 12, 45) }, `/chat/${CEDAR.id}_9`);
-  expect(shown(CEDAR.id)).toHaveLength(10);
-  expect(screen.getByRole('button', { name: 'workbench.sessionsLoadMore' })).toBeTruthy();
+it('goes down to the chat he has open in the sidebar, counts on from there, and stays that long', () => {
+  let open!: (id: string) => void;
+  const Opener = () => {
+    const navigate = useNavigate();
+    useEffect(() => { open = (id) => navigate(`/chat/${id}`); });
+    return null;
+  };
+  mount(<><SidebarTopics onOpenSearch={() => {}} /><Opener /></>, { [CEDAR.id]: loaded(CEDAR.id, 38, 45) }, `/chat/${CEDAR.id}_30`);
+  expect(shown(CEDAR.id)).toHaveLength(31);
+  fireEvent.click(screen.getByRole('button', { name: 'workbench.sessionsLoadMore' }));
+  expect(loadMore).toHaveBeenCalledTimes(1);
+  answer(CEDAR.id, 45);
+  expect(shown(CEDAR.id)).toHaveLength(39);
+  act(() => open(`${CEDAR.id}_2`));
+  expect(shown(CEDAR.id)).toHaveLength(39);
 });
