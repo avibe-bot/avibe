@@ -65,12 +65,12 @@ def _shape(monkeypatch, case):
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
-# #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE.
+# #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
 @pytest.mark.parametrize("case,snapshot,pending", [
     ("web", "1f99bdc4f725a57f853d3cee84ceca6d38a96b52ff6d7143a8f89ab20034992c",
      "f9fd570d4087e99c1496e813c6ef3b096dc6378566540eb93608be2bff6a39ad"),
-    ("main", "a8493d88fe690976eeadb8edf34abfb80aa99b8b3d74537ecffb9787abb4c290",
-     "cf7ed827b0725bdaa640dce15a0acb28a971538b978d5788124fb9d6cea74039"),
+    ("main", "a0873e4b9b6ea230fe7d05956a690f8412eff2123d1489aafe6ba94bd1f651e3",
+     "f19a6c7b6489c2194c7c57aaebdf20ad48c472decffdb1c6e300847c8c209f40"),
     ("gpt", "6080249fadba30fe3b766320688045ee1f77ad29db1f08f7eb4f68259f69cbb1",
      "feea4a1c2f320eaf9cfe833b49cc6adebfb8e01fcc4ef89db0bdc0f9daa57278"),
     ("truncated", "4c6b4d7e9db753345da06e800b4c6b15bfc3cd7b7fb4ec76fa2d7c77df77bf75",
@@ -138,11 +138,11 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
-# #5962, #5981, #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE.
+# #5962, #5981, #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
 @pytest.mark.parametrize("case,digest", [
     ("web", "ae1e3c286e7b182da6ff16990d46b05fee9d73cb2b4117ba2e884d7895a14930"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "61a1de03cbfd7c67abc4830d9c83401e6089c0d451d75b14bab6e7920f16442b"),
+    ("main", "33c1d14c7d8517eff57651613ff7de43252894fdbf617176328f6a2397adb6f0"),
     ("truncated", "52471d638117f579f2dd285fad88b9bda808d6464acf8d786fe1677bb42b76c7"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
