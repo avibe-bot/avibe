@@ -50,6 +50,7 @@ const viewport = {
 };
 
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { FileViewerContext } from '../ui/file-viewer-context';
 import { ImageViewerContext } from '../ui/image-viewer-context';
@@ -60,7 +61,15 @@ const i18n = createInstance();
 void i18n.use(initReactI18next).init({
   lng: 'en',
   fallbackLng: 'en',
-  resources: { en: { translation: en } },
+  resources: { en: { translation: en }, zh: { translation: zh } },
+  interpolation: { escapeValue: false },
+});
+
+const zhI18n = createInstance();
+void zhI18n.use(initReactI18next).init({
+  lng: 'zh',
+  fallbackLng: 'zh',
+  resources: { zh: { translation: zh } },
   interpolation: { escapeValue: false },
 });
 
@@ -257,6 +266,147 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     );
     expect(screen.getByText(/Automatic startup retries stopped/)).toBeTruthy();
     expect(screen.queryByText(/The Agent can't run/)).toBeNull();
+  });
+
+  it.each([
+    {
+      lang: 'zh',
+      inst: zhI18n,
+      title: '已停止，还没发出 · 2',
+      hint: '点「立即发送」就会发出，也可以撤回到输入框。',
+      sendNow: '立即发送',
+      rowTag: '已停止',
+    },
+    {
+      lang: 'en',
+      inst: i18n,
+      title: 'Stopped before sending · 2',
+      hint: 'Press "Send now" to send it, or move it back to the input.',
+      sendNow: 'Send now',
+      rowTag: 'Stopped',
+    },
+  ])('shows stopped-before-start title and hint once with no per-row tag when only stopped messages stand in the box ($lang)', ({
+    inst, title, hint, sendNow, rowTag,
+  }) => {
+    const onSendNow = vi.fn();
+    render(
+      <I18nextProvider i18n={inst}>
+        <QueueStrip
+          queue={[
+            queued({ id: 'stop-1', source: 'user', author: 'user', text: '把周报补完', content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start' }),
+            queued({ id: 'stop-2', source: 'user', author: 'user', text: '顺手把数据表也核一下', content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start' }),
+          ]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={onSendNow}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(screen.getByText(hint)).toBeTruthy();
+    expect(screen.queryByText(rowTag)).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
+    expect(screen.getAllByRole('button', { name: sendNow })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: sendNow }));
+    expect(onSendNow).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { lang: 'zh', inst: zhI18n, title: '排队中 · 2', rowTag: '已停止', stoppedTitle: /已停止，还没发出/, retryHint: /启动失败/ },
+    { lang: 'en', inst: i18n, title: 'Queued · 2', rowTag: 'Stopped', stoppedTitle: /Stopped before sending/, retryHint: /Automatic startup retries stopped/ },
+  ])('keeps ordinary title and marks only the stopped-before-start row when other messages wait too ($lang)', ({
+    inst, title, rowTag, stoppedTitle, retryHint,
+  }) => {
+    render(
+      <I18nextProvider i18n={inst}>
+        <QueueStrip
+          queue={[
+            queued({ id: 'stop-1', source: 'user', author: 'user', text: '刚才停掉的那句', content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start' }),
+            queued({ id: 'wait-2', source: 'user', author: 'user', text: '后面接着问一句', content: {} }),
+          ]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(screen.queryByText(stoppedTitle)).toBeNull();
+    expect(screen.queryByText(retryHint)).toBeNull();
+    const rows = Array.from(document.querySelectorAll('[data-queue-row="true"]'));
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0] as HTMLElement).getByText(rowTag)).toBeTruthy();
+    expect(within(rows[1] as HTMLElement).queryByText(rowTag)).toBeNull();
+  });
+
+  it('uses stopped-before-start copy instead of the partner busy sentence in a partner chat, and marks rows when mixed', () => {
+    const stopped = queued({
+      id: 'bot-stop-1', source: 'user', author: 'user', text: '先停一下，别急着改',
+      content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start',
+    });
+    const waiting = queued({
+      id: 'bot-wait-2', source: 'user', author: 'user', text: '改完帮我看下日志', content: {},
+    });
+    const view = render(
+      <I18nextProvider i18n={zhI18n}>
+        <QueueStrip
+          queue={[stopped]}
+          botName="奶酪包"
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('已停止，还没发出 · 1')).toBeTruthy();
+    expect(screen.getByText('点「立即发送」就会发出，也可以撤回到输入框。')).toBeTruthy();
+    expect(screen.queryByText(/忙完就会看到你发的消息/)).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
+
+    view.rerender(
+      <I18nextProvider i18n={zhI18n}>
+        <QueueStrip
+          queue={[stopped, waiting]}
+          botName="奶酪包"
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('还没送达 · 2')).toBeTruthy();
+    expect(screen.getByText(/忙完就会看到你发的消息/)).toBeTruthy();
+    const rows = Array.from(document.querySelectorAll('[data-queue-row="true"]'));
+    expect(within(rows[0] as HTMLElement).getByText('已停止')).toBeTruthy();
+    expect(within(rows[1] as HTMLElement).queryByText('已停止')).toBeNull();
+  });
+
+  it('keeps another hold title when a stopped-before-start row shares the strip with a model hold', () => {
+    render(
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider value={{
+          remote: false, instanceKind: 'personal', instanceRole: 'owner',
+          capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_manage_instance: true },
+        }}>
+          <I18nextProvider i18n={i18n}>
+            <QueueStrip
+              queue={[
+                queued({ id: 'stop-1', source: 'user', author: 'user', text: 'Stopped draft', content: {}, requires_explicit_retry: true, retry_reason: 'stopped_before_start' }),
+                queued({ id: 'model-2', source: 'user', author: 'user', text: 'Needs model', content: {}, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' }),
+              ]}
+              onRemove={vi.fn()}
+              onRecall={vi.fn()}
+              onSendNow={vi.fn()}
+            />
+          </I18nextProvider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Waiting for a model · 2')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.retryHintNoModel)).toBeTruthy();
+    const rows = Array.from(document.querySelectorAll('[data-queue-row="true"]'));
+    expect(within(rows[0] as HTMLElement).getByText('Stopped')).toBeTruthy();
+    expect(within(rows[1] as HTMLElement).queryByText('Stopped')).toBeNull();
   });
 
   it('gives immediate feedback and blocks duplicate sends while flushing', () => {

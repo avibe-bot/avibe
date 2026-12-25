@@ -411,3 +411,34 @@ describe('a Retry input in the queue strip', () => {
     expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
   });
 });
+
+describe('a stopped-before-start message in a Bot conversation', () => {
+  const stoppedMine = {
+    ...mine,
+    requires_explicit_retry: true,
+    retry_reason: 'stopped_before_start',
+  } as WorkbenchMessage;
+
+  beforeEach(() => {
+    mocks.bot = bot(false);
+  });
+
+  it('replaces the busy-partner hint when only stopped-before-start messages wait', async () => {
+    mount([stoppedMine]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText(/chat\.queue\.stoppedBeforeStart/)).toBeTruthy();
+    expect(screen.getByText('chat.queue.stoppedBeforeStartHint')).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(0);
+  });
+
+  it('suppresses the busy-partner hint when only a stopped-before-start user row and a Harness row share the box', async () => {
+    mount([stoppedMine, watchResult]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText(/bots\.conversation\.notDelivered/)).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(document.querySelectorAll('[data-queue-stopped-tag="true"]')).toHaveLength(1);
+  });
+});
