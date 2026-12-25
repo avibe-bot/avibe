@@ -61,6 +61,102 @@ async def send(adapter, request):
     )
 
 
+def search_request(session):
+    from core.agent_core.ai.hosted import anthropic_hosted_block
+    from core.agent_core.messages import HostedSummary
+    from tests.agent_core.ai import test_hosted_pause_turn as pause
+
+    request = pause._request()
+    search = anthropic_hosted_block(pause.USE, pause.RESULT, source_id=pause.SOURCE)
+    reply = AssistantMessage((search, TextBlock("found")), Origin("anthropic", "anthropic", pause.MODEL), "stop",
+                             hosted_summary=HostedSummary())
+    route = replace(request.endpoint.hosted_tools["web_search"], replay=True)
+    return replace(request, endpoint=replace(request.endpoint, hosted_tools={"web_search": route}),
+                   messages=(user("history " * 12000), reply, user("what was found?")),
+                   thread_observation=ThreadObservation(session))
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+async def test_finished_search_uploads_once_and_replays_a_refused_create_in_full(refuse):
+    from core.agent_core.ai.provider import TextDelta
+    from tests.agent_core.ai import test_hosted_pause_turn as pause
+    from tests.agent_core.ai._wire import build_wire_request
+
+    request = search_request(f"search-{refuse}")
+    full = (await build_wire_request(request, gateway=True)).body
+    assert full["messages"][1]["content"][:2] == [pause.USE, pause.RESULT]
+    sent = []
+
+    def gateway(wire):
+        sent.append(wire.content)
+        if refuse and len(sent) == 1:
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error",
+                                                     "details": {"error_code": "thread_unsupported_request"}}})
+        return httpx.Response(200, headers=pause._served(), text=served(22000).text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        adapter = AnthropicAdapter(client, gateway=True)
+        events = [e async for e in adapter.stream(request, CancelToken())]
+        assert json.loads(sent[0]) == {**full, "thread": {"type": "create"}}
+        assert [e.delta for e in events if isinstance(e, TextDelta)] == ["ok"]
+        assert [type(e) for e in events if isinstance(e, Done)] == [Done]
+        if refuse:
+            assert len(sent) == 2 and json.loads(sent[1]) == full
+            return
+        follow = replace(request, messages=(*request.messages, events[-1].message, user("next")),
+                         thread_observation=ThreadObservation(request.thread_observation.session_id))
+        await send(adapter, follow)
+        assert len(sent) == 2 and len(sent[1]) < 1024 < len(sent[0])
+        assert json.loads(sent[1])["thread"] == {"type": "continue", "previous_message_id": "msg_p"}
+        assert json.loads(sent[1])["messages"] == [{"role": "user", "content": "next"}]
+        assert follow.thread_observation.attempts[0]["body_bytes"] == len(sent[1])
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_search_in_delta_or_still_open_uses_ordinary_full(pending):
+    from tests.agent_core.ai import test_hosted_pause_turn as pause
+    from tests.agent_core.ai.test_anthropic_deferred import _paused
+
+    request = search_request(f"open-{pending}")
+    if pending:
+        paused, _ = await _paused()
+        request = replace(paused, thread_observation=request.thread_observation)
+    else:
+        first = replace(request, messages=request.messages[:1])
+        sent, events = await pause._stream(lambda _: httpx.Response(200, headers=pause._served(), text=served(22000).text), first)
+        assert json.loads(sent[0].content)["thread"] == {"type": "create"}
+        request = replace(request, messages=(*first.messages, events[-1].message, user("search"), *request.messages[1:]),
+                          thread_observation=ThreadObservation(request.thread_observation.session_id))
+    sent, _ = await pause._stream(lambda _: httpx.Response(200, headers=pause._served(), text=SUCCESS), request)
+    body = json.loads(sent[0].content)
+    assert len(sent) == 1 and "thread" not in body and "server_tool_use" in json.dumps(body["messages"])
+    assert request.thread_observation.attempts[0]["reason"] == "native_history"
+
+
+async def test_image_full_is_the_witness_for_the_next_long_history_create():
+    from core.agent_core.messages import ImageBlock
+
+    class Media:
+        async def load(self, media_token):
+            return b"image", "image/png"
+
+    modes = []
+
+    def handle(wire):
+        modes.append(json.loads(wire.content).get("thread", {}).get("type", "full"))
+        return served(22000)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(client, media_loader=Media())
+        first = replace(_request(messages=long_history()), supports_images=True, thread_observation=ThreadObservation("picture"))
+        follow = await send(adapter, await send(adapter, first))
+        image = replace(follow, messages=(*follow.messages[:-1], UserMessage((ImageBlock("image/png", "shot"),))))
+        next_text = await send(adapter, image)
+        await send(adapter, await send(adapter, next_text))
+    assert image.thread_observation.attempts[0]["reason"] == "image_delta"
+    assert modes == ["full", "create", "full", "create", "continue"]
+
+
 async def test_seven_independent_warm_routes_can_create_without_writing_state():
     from config.paths import get_state_dir
 

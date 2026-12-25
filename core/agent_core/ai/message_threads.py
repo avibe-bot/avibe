@@ -216,18 +216,34 @@ def _cache_plan(full: dict) -> tuple[str | None, int | None]:
     if isinstance(system, list):
         static += sum("cache_control" in b for b in system)
     marks = []
+    # A deferred search can finish in a later assistant message, after client tool results.
+    pending: set[str] = set()
     offset = 0
     for i, msg in enumerate(full["messages"]):
         blocks = msg["content"]
         if isinstance(blocks, list):
             for block in blocks:
-                if block.get("type") in ("server_tool_use", "web_search_tool_result"):
-                    return "native_history", None
+                kind = block.get("type")
+                if kind == "server_tool_use":
+                    key = block.get("id")
+                    if (
+                        block.get("name") != "web_search" or not isinstance(key, str) or not key
+                        or key in pending or msg["role"] != "assistant"
+                    ):
+                        return "native_history", None
+                    pending.add(key)
+                elif kind == "web_search_tool_result":
+                    key = block.get("tool_use_id")
+                    if not isinstance(key, str) or key not in pending or msg["role"] != "assistant":
+                        return "native_history", None
+                    pending.remove(key)
                 if "cache_control" in block:
                     marks.append((offset, i))
                 offset += 1
         else:
             offset += 1
+    if pending:
+        return "native_history", None
     if static + len(marks) <= 3:
         return None, None
     if (len(marks) != 2 or static != 2 or marks[0][1] == marks[1][1]
@@ -415,10 +431,17 @@ def prepare(
         else:
             matched_append = True
             suffix = msgs[n + 1 :]
+            # Paired searches are safe in the verified prefix, never in a delta.
+            if any(
+                block.get("type") in ("server_tool_use", "web_search_tool_result")
+                for msg in suffix if isinstance(msg["content"], list) for block in msg["content"]
+            ):
+                mode, reason = "full", "native_history"
             # Encoded bytes bound text, not the tokens billed for decoded pixels. Never rely on the
             # usage heuristic for a suffix containing images, including a tool's returned images.
-            if _contains_image(suffix):
+            elif _contains_image(suffix):
                 mode, reason = "full", "image_delta"
+                capture_witness = omitted_mark is not None
             elif parent.message_id is None:
                 pass  # A full-history create neither restores parent tokens nor needs a small suffix.
             elif parent.tokens is None or parent.tokens < MIN_PARENT_TOKENS:
