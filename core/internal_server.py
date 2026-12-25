@@ -1759,7 +1759,7 @@ def create_app(
             dict[str, Any] | None,
             list[dict[str, Any]],
         ]:
-            from core.workbench_media import resolve_attachment_specs
+            from core.workbench_media import resolve_delivery_attachments
             from storage.agent_session_rows import reserve_write_lock
 
             def _extract_payload(
@@ -1774,13 +1774,8 @@ def create_app(
                 )
                 loaded_attachments: list[dict[str, Any]] = []
                 if not is_archived and loaded_payload is not None:
-                    loaded_attachments = resolve_attachment_specs(
-                        conn,
-                        session_id=session_id,
-                        attachments=(loaded_payload.get("content") or {}).get(
-                            "attachments"
-                        )
-                        or [],
+                    loaded_attachments = resolve_delivery_attachments(
+                        conn, loaded_delivery, (loaded_payload.get("content") or {}).get("attachments")
                     )
                 return loaded_delivery, is_archived, loaded_payload, loaded_attachments
 
@@ -2513,12 +2508,23 @@ def create_app(
         return {"ok": True, "status": "canceled"}
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False) -> Any:
+    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False,
+                      archive_turn_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
         result ``code`` to a status — ``not_in_flight`` -> 404, ``stop_failed`` ->
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
-        result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
+        if archive_turn_id is not None:
+            # Recheck the exact target inside Stop, after joining outstanding
+            # writes. Archive already retired the quota queue. Unlike a Bot
+            # reset, this Stop must never grant replay of the stopped Turn.
+            try:
+                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
+            finally:
+                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
+                    manager._reset_stopped_turns.pop(session_id, None)
+        else:
+            result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
         return result if status_code == 200 else JSONResponse(status_code=status_code, content=result)
 

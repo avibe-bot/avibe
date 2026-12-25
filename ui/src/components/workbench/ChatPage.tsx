@@ -2939,21 +2939,21 @@ export const ChatPage: React.FC = () => {
           cb.goBack();
           return;
         }
-        // A rename (from the sidebar or elsewhere) broadcasts the new title;
-        // keep this chat's header in sync without a reload. Match the CURRENT
-        // route via sessionIdRef like the handlers above.
+        // A rename or route/speed change broadcasts session.activity "updated";
+        // keep this chat's header and picker in sync without a reload. Match the
+        // CURRENT route via sessionIdRef like the handlers above.
         if (data.session_id !== sessionIdRef.current || data.event !== 'updated') return;
-        if (!Object.prototype.hasOwnProperty.call(data, 'title')) return;
-        const nextTitle = data.title ?? null;
         sessionRowRefreshGateRef.current.invalidate();
-        cb.installServerSession((prev) => {
-          if (!prev || prev.id !== data.session_id || prev.title === nextTitle) return prev;
-          return { ...prev, title: nextTitle };
-        });
-        // The activity event carries only a partial Session projection. Its
-        // title is newer than an in-flight full-row read, but it cannot replace
-        // that read's native bind or materialized route, so retry after the
-        // invalidation and converge on the complete committed row.
+        if (Object.prototype.hasOwnProperty.call(data, 'title')) {
+          const nextTitle = data.title ?? null;
+          cb.installServerSession((prev) => {
+            if (!prev || prev.id !== data.session_id || prev.title === nextTitle) return prev;
+            return { ...prev, title: nextTitle };
+          });
+        }
+        // The activity event carries only a partial Session projection. Re-read
+        // the complete committed row after invalidation so model, effort, speed,
+        // native bind, and title all converge.
         void cb.refreshSessionRow();
       },
       // A socket that was down missed whatever happened while it was. This
@@ -4718,7 +4718,7 @@ export const ChatPage: React.FC = () => {
           },
     [heardByName, heardByAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView?.partial && !session?.agent_name);
+  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
   const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>
@@ -4942,8 +4942,9 @@ export const ChatPage: React.FC = () => {
           there). */}
       <div
         ref={chatSurfaceRef}
-        style={windowChrome ? { paddingTop: 'var(--desktop-chat-toolbar-h)' } : undefined}
-        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:flex-row md:bg-transparent"
+        // Below a notice the page begins under the toolbar already.
+        style={windowChrome ? { paddingTop: 'max(0px, calc(var(--desktop-chat-toolbar-h) - var(--macos-stale-login-session-notice-h, 0px)))' } : undefined}
+        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[calc(var(--app-vvh)-var(--macos-stale-login-session-notice-h,0px))] md:flex-row md:bg-transparent"
         onKeyDown={annotation.handleShortcutKeyDown}
         onPointerDownCapture={focusCanvas}
         {...fileDropHandlers}

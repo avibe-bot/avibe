@@ -190,6 +190,43 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
 
 
+def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
+    """Same visibility with either navigation setting. Only load work for this page."""
+    size = 0 if limit == "0" else _limit(limit)
+    boundary = _cursor("archive", cursor or None)
+    c = agent_sessions.c
+    # Archive has no timestamp of its own. updated_at is the archive write's
+    # stamp unless a later write has touched the archived row. Break ties by id.
+    filters = [c.status == "archived", c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID,
+               sessions._not_bot_session(conn)]
+    if context.can_manage_instance:
+        filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
+    else:
+        project_ids = list(conn.scalars(
+            select(scopes.c.native_id).outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id)
+            .where(scopes.c.platform == "avibe", scopes.c.scope_type == "project", func.coalesce(scope_settings.c.enabled, 1) == 1)
+        ))
+        roles = access.active_project_roles(conn, context, project_ids)
+        filters.append(_places(context, [pid for pid, role in roles.items() if access.role_allows(role, "viewer")]))
+    if not size:
+        total = conn.scalar(select(func.count()).select_from(agent_sessions).where(*filters))
+        return {"total": total, "rows": [], "next": None}
+    keys = [(0, at, sid) for sid, at in conn.execute(select(c.id, c.updated_at).where(*filters))]
+    page = _page(keys, {}, "archive", size, boundary)
+    rows = {}
+    for row in conn.execute(
+        select(c.id, c.title, c.updated_at, scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled,
+               sessions.archive_unfinished().label("unfinished"))
+        .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
+                     .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+        .where(c.id.in_(page["rows"]))
+    ):
+        code = sessions.restore_blocker(conn, context, row.id, project_archived=row.enabled == 0, unfinished=row.unfinished)
+        rows[row.id] = dict(id=row.id, title=row.title, archived_at=row.updated_at, project_id=row.native_id,
+                            project_name=row.display_name or row.native_id, restorable=code is None, code=code)
+    return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
+
+
 def _live_placement(context=None, *, include_archived=False):
     c = agent_sessions.c
     query = select(c.id, c.scope_id, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at).label("sorted_at"),

@@ -3524,7 +3524,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -6706,7 +6706,8 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
+                                                     ring=app.mail_ring)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:
@@ -12529,6 +12530,28 @@ async def topic_list_read(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/archived-chats", include_in_schema=False)
+async def archived_chats_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+
+        def read(conn):
+            conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
+            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13788,6 +13811,13 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
+        if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+            return jsonify(session)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13850,6 +13880,12 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+        return jsonify({"ok": True})
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13859,11 +13895,37 @@ async def sessions_cli_activity(session_id: str):
     return jsonify({"ok": True})
 
 
+@app.route("/api/sessions/<session_id>/restore", methods=["POST"])
+async def sessions_restore(session_id: str):
+    from storage import workbench_sessions_service as sessions
+    from vibe.sse_broker import broker
+
+    engine = await asyncio.to_thread(_projects_engine)
+    try:
+        session = await _session_db(
+            engine.begin, sessions.restore_session, session_id,
+            authorization_context=getattr(g, "authorization_context", None),
+        )
+    except sessions.RestoreError as err:
+        return jsonify({"code": err.code}), err.status
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    except PermissionError:
+        return jsonify({"code": "forbidden"}), 403
+    if session.pop("restored", False):
+        broker.publish("session.activity", {
+            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
+            "scope_id": session["scope_id"], "project_id": session["project_id"],
+        })
+    return jsonify({"session": session})
+
+
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
-    """Counts of resources archiving this session will permanently reclaim
-    (bound tasks/watches + active runs) — powers the irreversible-confirm dialog."""
+    """Resources archiving reclaims and whether it takes a live Show Page offline."""
     from core.services import sessions as workbench_sessions_service
+    from sqlalchemy import select
+    from storage.models import show_pages
 
     engine = _projects_engine()
     try:
@@ -13874,9 +13936,12 @@ def sessions_archive_preview(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
             )
             counts = workbench_sessions_service.count_bound_resources(conn, session_id)
+            online = conn.scalar(select(show_pages.c.session_id).where(
+                show_pages.c.session_id == session_id, show_pages.c.offline_at.is_(None),
+            )) is not None
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
-    return jsonify(counts)
+    return jsonify({**counts, "show_page_online": online})
 
 
 def _publish_session_archived(session_id: str) -> None:
@@ -13886,14 +13951,17 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str | None = None) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id)
+        if archive_turn_id is None:
+            await internal_client.cancel_dispatch(session_id)
+        else:
+            await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14133,7 +14201,10 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    loop.create_task(_archive_cancel_turn(session_id))
+    if "archive_turn_id" not in session:  # older controller: preserve its best-effort Stop
+        loop.create_task(_archive_cancel_turn(session_id))
+    elif archive_turn_id := session.pop("archive_turn_id"):
+        loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)
 
@@ -14817,21 +14888,10 @@ async def _workbench_attachment_error(code: str, status: int):
 
 
 def _workbench_attachment_response(result: Any):
-    return (
-        jsonify(
-            {
-                "token": result.token,
-                "name": result.name,
-                "mime": result.mime,
-                "size": result.size,
-                "kind": result.kind,
-                "url": f"/api/media/{result.token}",
-                "width": result.width,
-                "height": result.height,
-            }
-        ),
-        201 if result.created else 200,
-    )
+    from core.workbench_media import upload_card
+
+    card = upload_card(result.token, result.name, result.mime, result.size, result.kind, result.width, result.height)
+    return jsonify(card), 201 if result.created else 200
 
 
 @app.post("/api/sessions/{session_id}/attachments", include_in_schema=False)

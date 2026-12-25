@@ -232,8 +232,13 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")
     previous = func.json_extract(meta, path)
-    topic_message = partner_change = None
+    topic_message = partner_change = prepared = None
     from storage.agent_session_rows import is_partner_topic
+    if room_text and receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::'):
+        if is_partner_topic(parse_room(receipt['room']).scope_id):
+            from core.workbench_media import prepare_reply_media
+
+            prepared = prepare_reply_media(room_text)
     with engine.begin() as conn:
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
@@ -264,7 +269,7 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
         if conn.execute(write).rowcount == 1:
             if is_partner_topic(topic_id):
                 from core import partner_topics
-                partner_change = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to)
+                partner_change = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to, prepared=prepared)
             elif topic_id and receipt.get('message_id'):
                 from core.topics import record_bot_reply
 

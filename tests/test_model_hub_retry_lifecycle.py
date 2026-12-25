@@ -761,16 +761,21 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("code,detail,expected,expected_zh", [
+@pytest.mark.parametrize("code,detail,wire_expected,expected,expected_zh", [
     ("rate_limit_error", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h46m40s.",
-     "Team quota used up. Expected back Dec 18, 00:05.", "Team 额度已用完，预计 12 月 18 日 00:05 恢复。"),
-    ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.", "Team quota used up.", "Team 额度已用完。"),
-    ("usage_limit_reached", "private provider text", "Team quota used up. Expected back Dec 15, 13:18.",
-     "Team 额度已用完，预计 12 月 15 日 13:18 恢复。"),
-    ("insufficient_quota", "private provider text", "Team quota used up.", "Team 额度已用完。"),
-    ("rate_limit_error", "Too many requests. Resets in 59h46m40s.", RECOVERY_EXHAUSTED_MESSAGE, None),
+     "Team quota used up.", "Team quota used up. Back in about 3 days.", "Team 额度已用完，约 3 天后恢复。"),
+    ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.",
+     "Team quota used up.", "Team quota used up.", "Team 额度已用完。"),
+    ("usage_limit_reached", "private provider text",
+     "Team quota used up.", "Team quota used up. Back in about an hour.", "Team 额度已用完，约 1 小时后恢复。"),
+    ("insufficient_quota", "private provider text",
+     "Team quota used up.", "Team quota used up.", "Team 额度已用完。"),
+    ("rate_limit_error", "Too many requests. Resets in 59h46m40s.",
+     RECOVERY_EXHAUSTED_MESSAGE, RECOVERY_EXHAUSTED_MESSAGE, None),
 ])
-async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, monkeypatch, code, detail, expected, expected_zh):
+async def test_quota_ending_and_cooldown_share_only_verified_reset(
+    tmp_path, monkeypatch, code, detail, wire_expected, expected, expected_zh,
+):
     """MH-RETRY-COPY-001: the wire and the shared notice must not substitute backoff for a reset."""
     monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
     service, clock, models = configured_service(tmp_path, sources=[_source("src_quota0001", "Team")])
@@ -783,6 +788,7 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
             return clock.now()
 
     monkeypatch.setattr(engine_client_module, "datetime", ReceiptClock)
+    monkeypatch.setattr("core.handlers.model_hub.provenance.datetime", ReceiptClock)
     calls = []
 
     async def respond(request):
@@ -798,7 +804,7 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     ending = (await response.json())["error"]
                     assert response.status == 400 and ending["code"] == RECOVERY_EXHAUSTED_CODE
-                    assert ending["message"] == expected
+                    assert ending["message"] == wire_expected
                 if expected_zh:
                     projection = gateway.correlation.terminal_projection("turn_lifecycle", backend="codex")
                     assert render_turn_outcome_copy(projection, "zh") == expected_zh

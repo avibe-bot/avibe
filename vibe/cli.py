@@ -17095,7 +17095,10 @@ def build_parser(*, account_browser: bool = False):
 
     bot_remove_parser = bot_subparsers.add_parser(
         "remove",
-        help="Remove the Bot role, keeping the Agent, Session, and directory",
+        help=(
+            "Remove the Bot role, keeping the Agent, Session, and directory. "
+            "Its Tasks and Watches pause and go on after `vibe bot set`."
+        ),
         error_help_command="vibe bot remove --help",
     )
     bot_remove_parser.add_argument("handle", help="Bot handle")
