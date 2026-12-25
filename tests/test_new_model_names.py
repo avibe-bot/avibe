@@ -331,7 +331,7 @@ def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native
         other.cancel()
         await asyncio.wait({other})
 
-    asyncio.run(meanwhile())
+    asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
     assert sorted(asked) == ["claude", "codex"] and withdrawn == ["claude", "codex"]
 
 
