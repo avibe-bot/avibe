@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Link, useLocation } from 'react-router-dom';
 
 import { useArchivedChatsCount } from '../../lib/useArchivedChatsCount';
+import { useArchiveRestoreUiEnabled } from './sessionArchived';
 
 export interface ArchivedChatsRowProps {
   variant: 'phone' | 'sidebar';
@@ -67,9 +68,11 @@ function LiveArchivedChatsRow({
  * and the desktop sidebar, whether the one-list switch is on or off.
  */
 export function ArchivedChatsRow({ variant, count, onOpen }: ArchivedChatsRowProps) {
+  const restoreUiEnabled = useArchiveRestoreUiEnabled();
   if (count !== undefined) {
     if (count === null || count <= 0) return null;
     return <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} />;
   }
+  if (!restoreUiEnabled) return null;
   return <LiveArchivedChatsRow variant={variant} onOpen={onOpen} />;
 }

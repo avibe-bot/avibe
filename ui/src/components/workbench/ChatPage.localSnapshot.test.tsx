@@ -227,6 +227,7 @@ vi.mock('./Composer', async () => {
   };
 });
 
+import { setArchiveRestoreUiEnabledForTests } from './sessionArchived';
 import { ChatPage } from './ChatPage';
 import { useRegisterComposerTarget } from '../../context/ComposerBridgeContext';
 import type { ComposeTarget } from '../../context/ComposerBridgeContext';
@@ -662,8 +663,8 @@ describe('ChatPage conversation snapshot', () => {
       [message('m1', 'Pick one', { content: { quick_replies: ['Yes', 'No'] } })],
       { session: { status: 'archived', archived_at: '2026-11-04T00:00:00Z' } },
     )));
-    await waitFor(() => expect(composerState()).toBe('absent'));
-    expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull();
+    await waitFor(() => expect(composerState()).toBe('true'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
     expect((screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId('route-picker')).toBeNull();
   });
@@ -1727,6 +1728,14 @@ describe('Show Page entry stages the build request', () => {
 describe('ChatPage live archive and restore transitions', () => {
   const RESTORABLE_SESSION = 'seschat0001';
 
+  beforeEach(() => {
+    setArchiveRestoreUiEnabledForTests(true);
+  });
+
+  afterEach(() => {
+    setArchiveRestoreUiEnabledForTests(null);
+  });
+
   it('stays on the chat when SSE archived arrives, shows Bring back, and restores silently without reload', async () => {
     mocks.api.getSessionBootstrap.mockResolvedValue(
       bootstrap([message('m1', 'original message', { session_id: RESTORABLE_SESSION })], {
@@ -1805,6 +1814,84 @@ describe('ChatPage live archive and restore transitions', () => {
     await waitFor(() => expect(composerState()).toBe('false'));
     expect(screen.getByTestId('composer').getAttribute('data-draft')).toBe('long unsent message');
     expect(screen.queryByText('chat.archived.sendBlocked')).toBeNull();
+  });
+
+  it('Findings C & I: does not overwrite follow-up draft B (keeps A then B), skips keepDraft resend, and skips voice takes on 409', async () => {
+    const cachedDrafts = new Map<string, string>();
+    mocks.api.cacheSessionDraft.mockImplementation((sid: string, text: string) => {
+      cachedDrafts.set(sid, text);
+    });
+    mocks.api.getCachedSessionDraft.mockImplementation((sid: string) => cachedDrafts.get(sid) ?? null);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'earlier', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+    );
+    mocks.apiFetch.mockImplementation(async () =>
+      new Response(JSON.stringify({ code: 'session_archived' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('earlier');
+    await waitFor(() => expect(composerState()).toBe('false'));
+
+    // C2: User sends A, types follow-up B while A is in flight, then A answers 409 -> keeps A then B.
+    cachedDrafts.set(RESTORABLE_SESSION, 'follow-up B');
+    await act(async () => {
+      await mocks.composer?.onSend('first A');
+    });
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('first A\nfollow-up B');
+
+    // I: Voice send (metadata.input === 'voice', 4th arg of handleComposerSend) answers 409 -> leaves existing draft untouched (voice take stays in voiceTakeStore).
+    cachedDrafts.set(RESTORABLE_SESSION, 'typed draft');
+    await act(async () => {
+      await (mocks.composer?.onSend as unknown as (t: string, a?: unknown, r?: unknown, m?: unknown) => Promise<unknown>)(
+        'spoken words',
+        undefined,
+        undefined,
+        { input: 'voice' },
+      );
+    });
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('typed draft');
+  });
+
+  it('Finding C (keepDraft): a keepDraft resend answering 409 archived does not overwrite the draft being typed', async () => {
+    const cachedDrafts = new Map<string, string>([[RESTORABLE_SESSION, 'draft being typed']]);
+    mocks.api.cacheSessionDraft.mockImplementation((sid: string, text: string) => {
+      cachedDrafts.set(sid, text);
+    });
+    mocks.api.getCachedSessionDraft.mockImplementation((sid: string) => cachedDrafts.get(sid) ?? null);
+    const unconfirmedRow = message('u1', 'older steer message', {
+      session_id: RESTORABLE_SESSION,
+      state: 'retired',
+      unconfirmed: true,
+    } as Partial<WorkbenchMessage>);
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrap([message('m1', 'earlier', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+      queued: [unconfirmedRow],
+    });
+    mocks.apiFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'session_archived' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('older steer message');
+    cachedDrafts.set(RESTORABLE_SESSION, 'draft being typed');
+
+    const sendAgain = await screen.findByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ });
+    await act(async () => {
+      fireEvent.click(sendAgain);
+    });
+    await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('draft being typed');
   });
 
   it('Finding 6: never calls getSessionDraft on SSE restored for a viewer without can_chat', async () => {

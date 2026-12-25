@@ -12,7 +12,9 @@ import {
   holdArchivedForChatReturn,
   markArchivedRestored,
   readAppShellScrollTop,
+  readArchivedLoadedCount,
   readArchivedScroll,
+  rememberArchivedLoadedCount,
   rememberArchivedScroll,
   writeAppShellScrollTop,
 } from '@/lib/mobileProjectsListMemory';
@@ -68,22 +70,25 @@ function mergeArchivedRows(existing: ArchivedChatRow[], incoming: ArchivedChatRo
 export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
   const api = useApi();
-  const { botForHandle, displayName } = useBots();
+  const { botForHandle, displayName, listed: botsListed } = useBots();
   const navigate = useNavigate();
 
   const [rows, setRows] = useState<ArchivedChatRow[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloading, setReloading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
 
   const generationRef = useRef(0);
+  const loadMoreGenRef = useRef(0);
+  const reloadingRef = useRef(false);
   const loadingMoreRef = useRef(false);
   const autoPagingPausedRef = useRef(false);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   // Track how many rows the reader already loaded so live reloads (archive /
-  // reconnect) preserve their window instead of collapsing back to 30 rows.
+  // reconnect) and Back from chat preserve their window instead of collapsing back to 30 rows.
   const loadedCountRef = useRef(0);
   // Monotonic read sequence + per-session restore sequence: a page read begun
   // BEFORE a `restored` event never brings that restored row back when it lands.
@@ -97,13 +102,21 @@ export function ArchivedChatsPage() {
   );
 
   // Read one page on initial load (``minRows <= 0``), or enough pages to cover
-  // ``minRows`` on live refreshes so reloads never truncate a multi-page list.
+  // ``minRows`` on live refreshes and chat returns so reloads never truncate a
+  // multi-page list. Voids any in-flight ``loadMore`` and blocks new ones until
+  // the re-read lands.
   const requestPages = useCallback(
-    (minRows: number) => {
+    (minRows: number, options?: { markReloading?: boolean }) => {
       const generation = ++generationRef.current;
+      loadMoreGenRef.current += 1;
       const startedAtSeq = ++readSeqRef.current;
+      reloadingRef.current = true;
       loadingMoreRef.current = false;
       autoPagingPausedRef.current = false;
+      if (options?.markReloading) {
+        setReloading(true);
+        setLoadingMore(false);
+      }
 
       const run = async () => {
         let collected: ArchivedChatRow[] = [];
@@ -125,10 +138,14 @@ export function ArchivedChatsPage() {
           if (minRows <= 0 || !cursor || collected.length >= minRows || page.rows.length === 0) break;
         }
         if (generation !== generationRef.current) return;
+        loadMoreGenRef.current += 1;
+        reloadingRef.current = false;
         loadedCountRef.current = collected.length;
+        rememberArchivedLoadedCount(collected.length);
         setRows(collected);
         setNextCursor(cursor);
         setLoading(false);
+        setReloading(false);
         setLoadingMore(false);
         setError(false);
         setLoadMoreError(false);
@@ -136,8 +153,10 @@ export function ArchivedChatsPage() {
 
       void run().catch(() => {
         if (generation !== generationRef.current) return;
+        reloadingRef.current = false;
         setError(true);
         setLoading(false);
+        setReloading(false);
         setLoadingMore(false);
       });
     },
@@ -149,14 +168,15 @@ export function ArchivedChatsPage() {
     setLoadingMore(false);
     setError(false);
     setLoadMoreError(false);
-    requestPages(loadedCountRef.current);
+    requestPages(loadedCountRef.current, { markReloading: true });
   }, [requestPages]);
 
   const loadMore = useCallback(
     (source: 'auto' | 'manual') => {
-      if (!nextCursor || loadingMoreRef.current) return;
+      if (!nextCursor || loadingMoreRef.current || reloadingRef.current) return;
       if (source === 'auto' && autoPagingPausedRef.current) return;
       const generation = generationRef.current;
+      const loadMoreGen = ++loadMoreGenRef.current;
       const startedAtSeq = ++readSeqRef.current;
       loadingMoreRef.current = true;
       autoPagingPausedRef.current = false;
@@ -166,7 +186,13 @@ export function ArchivedChatsPage() {
       void api
         .listArchivedChats({ limit: PAGE_SIZE, cursor: nextCursor, cache: false, handleError: false })
         .then((page) => {
-          if (generation !== generationRef.current) return;
+          if (
+            generation !== generationRef.current ||
+            loadMoreGen !== loadMoreGenRef.current ||
+            reloadingRef.current
+          ) {
+            return;
+          }
           if (!page || !Array.isArray(page.rows)) {
             setLoadMoreError(true);
             autoPagingPausedRef.current = true;
@@ -176,6 +202,7 @@ export function ArchivedChatsPage() {
           setRows((prev) => {
             const merged = mergeArchivedRows(prev ?? [], incoming);
             loadedCountRef.current = merged.length;
+            rememberArchivedLoadedCount(merged.length);
             return merged;
           });
           const next = typeof page.next === 'string' && page.next ? page.next : null;
@@ -185,12 +212,18 @@ export function ArchivedChatsPage() {
           }
         })
         .catch(() => {
-          if (generation !== generationRef.current) return;
+          if (
+            generation !== generationRef.current ||
+            loadMoreGen !== loadMoreGenRef.current ||
+            reloadingRef.current
+          ) {
+            return;
+          }
           setLoadMoreError(true);
           autoPagingPausedRef.current = true;
         })
         .finally(() => {
-          if (generation === generationRef.current) {
+          if (generation === generationRef.current && loadMoreGen === loadMoreGenRef.current) {
             loadingMoreRef.current = false;
             setLoadingMore(false);
           }
@@ -199,21 +232,24 @@ export function ArchivedChatsPage() {
     [api, nextCursor, filterRestoredBeforeRead],
   );
 
-  // Initial load + live updates via SSE.
+  // Initial load (honouring the remembered row count when returning from a chat)
+  // + live updates via SSE.
   useEffect(() => {
-    requestPages(0);
+    requestPages(readArchivedLoadedCount());
     if (typeof api.connectWorkbenchEvents !== 'function') return;
     const disconnect = api.connectWorkbenchEvents({
       onAuthorizationChanged: () => {
         generationRef.current += 1;
+        loadMoreGenRef.current += 1;
         loadedCountRef.current = 0;
+        rememberArchivedLoadedCount(0);
         restoredAtSeqRef.current.clear();
         setRows(null);
         setNextCursor(null);
         retryFirstPage();
       },
       onProjectsChanged: () => {
-        requestPages(loadedCountRef.current);
+        requestPages(loadedCountRef.current, { markReloading: true });
       },
       onSessionActivity: (data) => {
         if (data.event === 'restored') {
@@ -222,19 +258,22 @@ export function ArchivedChatsPage() {
             if (!prev) return prev;
             const next = prev.filter((row) => row.id !== data.session_id);
             loadedCountRef.current = next.length;
+            rememberArchivedLoadedCount(next.length);
             return next;
           });
         } else if (data.event === 'archived') {
           restoredAtSeqRef.current.delete(data.session_id);
-          requestPages(loadedCountRef.current);
+          requestPages(loadedCountRef.current, { markReloading: true });
         }
       },
       onConnected: () => {
-        requestPages(loadedCountRef.current);
+        requestPages(loadedCountRef.current, { markReloading: true });
       },
     });
     return () => {
       generationRef.current += 1;
+      loadMoreGenRef.current += 1;
+      reloadingRef.current = false;
       disconnect();
     };
   }, [api, requestPages, retryFirstPage]);
@@ -260,10 +299,11 @@ export function ArchivedChatsPage() {
     };
   }, [hasLoadedRows]);
 
-  // Auto-page on scrolling near the bottom, paused on failed/empty read until manual retry.
+  // Auto-page on scrolling near the bottom, paused while a re-read is in flight
+  // or after a failed/empty read until manual retry.
   useEffect(() => {
     const sentinel = sentinelRef.current;
-    if (!sentinel || !nextCursor || loadingMore || loadMoreError) return;
+    if (!sentinel || !nextCursor || loadingMore || reloading || loadMoreError) return;
     if (typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(
       (entries) => {
@@ -275,7 +315,7 @@ export function ArchivedChatsPage() {
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [nextCursor, loadingMore, loadMoreError, loadMore]);
+  }, [nextCursor, loadingMore, reloading, loadMoreError, loadMore]);
 
   const handleBack = () => {
     const idx = (window.history.state as { idx?: number } | null)?.idx;
@@ -287,7 +327,7 @@ export function ArchivedChatsPage() {
   };
 
   const captureForChatReturn = useCallback(() => {
-    holdArchivedForChatReturn(readAppShellScrollTop(appShellScrollElement()));
+    holdArchivedForChatReturn(readAppShellScrollTop(appShellScrollElement()), loadedCountRef.current);
   }, []);
 
   const listRows = rows ?? [];
@@ -341,12 +381,13 @@ export function ArchivedChatsPage() {
             const partnerBot = partnerHandle ? botForHandle(partnerHandle) : undefined;
             const partnerName = partnerBot ? displayName(partnerBot) : null;
             // For a partner's topic whose partner is still in the roster, show
-            // its face + partner name (with Project behind it). If the partner
-            // was removed meanwhile, invent nothing: no face and no handle, only
-            // the title alone.
+            // its face + partner name (with Project behind it). If the roster
+            // is not known yet (`!botsListed`), keep the Project as the small
+            // word rather than treating unknown as removed; once `botsListed`
+            // confirms the partner is gone, render title alone with nothing invented.
             const secondary = partnerName
               ? (projectName ? t('archived.partnerInProject', { partner: partnerName, project: projectName }) : partnerName)
-              : partnerHandle
+              : partnerHandle && botsListed
                 ? null
                 : projectName;
             const relativeTime = formatRelativeTime(row.archived_at, t);
@@ -400,8 +441,9 @@ export function ArchivedChatsPage() {
               )}
               <button
                 type="button"
+                disabled={reloading}
                 onClick={() => loadMore('manual')}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06]"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] disabled:pointer-events-none disabled:opacity-50"
               >
                 <ChevronDown className="pointer-events-none size-3.5" />
                 <span className="pointer-events-none">{t('projects.loadMore')}</span>

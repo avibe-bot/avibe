@@ -308,4 +308,45 @@ describe('ApiProvider session draft reconnect', () => {
     });
     expect(capturedApi!.getCachedSessionDraft('session-a')).toBe('kept across archive');
   });
+
+  it('Finding A: keeps unsent local draft dirty when PUT /draft on an archived chat answers 200 with blank draft through retryAll', async () => {
+    const cache = new SessionDraftLocalCache(window.localStorage);
+    cache.writeDirty('session-arch', 'unsent words across archive', null);
+
+    // First sync (while archived): server answers 200 { ok: true, draft: { text: '', updated_at: null } }.
+    // Second sync (after Bring back): server accepts and returns the saved text.
+    apiFetch
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: '', updated_at: null } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, draft: { text: 'unsent words across archive', updated_at: 'rev-restored' } }),
+      );
+
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+
+    // Initial mount runs retryAll -> receives archived blank 200 -> MUST keep dirty local text!
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(cache.read('session-arch')).toMatchObject({
+      text: 'unsent words across archive',
+      dirty: true,
+    });
+    expect(capturedApi!.getCachedSessionDraft('session-arch')).toBe('unsent words across archive');
+
+    // After Bring back, next online retryAll syncs the kept words cleanly.
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(cache.read('session-arch')).toMatchObject({
+        text: 'unsent words across archive',
+        dirty: false,
+        serverUpdatedAt: 'rev-restored',
+      }),
+    );
+  });
 });

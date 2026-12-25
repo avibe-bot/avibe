@@ -91,16 +91,17 @@ export function useArchivedSessionRestore({
       cooldownTimerRef.current = window.setTimeout(() => {
         cooldownTimerRef.current = null;
         setState((prev) => {
-          if (prev && prev.sessionId !== targetSessionId) return prev;
+          if (prev && prev.sessionId !== targetSessionId && prev.busy) return prev;
+          const same = prev?.sessionId === targetSessionId ? prev : null;
           return {
             sessionId: targetSessionId,
             busy: false,
             archiveUnfinished: false,
             unfinishedCleared: true,
-            projectArchived: prev?.projectArchived ?? null,
-            refused: prev?.refused ?? false,
-            notFound: prev?.notFound ?? false,
-            error: prev?.error ?? null,
+            projectArchived: same?.projectArchived ?? null,
+            refused: same?.refused ?? false,
+            notFound: same?.notFound ?? false,
+            error: same?.error ?? null,
           };
         });
       }, ARCHIVE_UNFINISHED_COOLDOWN_MS);
@@ -137,22 +138,24 @@ export function useArchivedSessionRestore({
 
   // Settle an in-progress archive when turn.end arrives — works both when the
   // grey state came from a 409 answer and when it came from the row hint (where
-  // ``state`` is still null).
+  // ``state`` is still null), replacing another chat's non-busy state so a
+  // visit to chat B never leaves chat A stuck grey on Back.
   const markUnfinishedSettled = useCallback(
     (targetSessionId: string) => {
       clearCooldown();
       setState((prev) => {
-        if (prev && prev.sessionId !== targetSessionId) return prev;
-        if (prev && !prev.archiveUnfinished && prev.unfinishedCleared) return prev;
+        if (prev && prev.sessionId !== targetSessionId && prev.busy) return prev;
+        const same = prev?.sessionId === targetSessionId ? prev : null;
+        if (same && !same.archiveUnfinished && same.unfinishedCleared) return prev;
         return {
           sessionId: targetSessionId,
-          busy: prev?.busy ?? false,
+          busy: same?.busy ?? false,
           archiveUnfinished: false,
           unfinishedCleared: true,
-          projectArchived: prev?.projectArchived ?? null,
-          refused: prev?.refused ?? false,
-          notFound: prev?.notFound ?? false,
-          error: prev?.error ?? null,
+          projectArchived: same?.projectArchived ?? null,
+          refused: same?.refused ?? false,
+          notFound: same?.notFound ?? false,
+          error: same?.error ?? null,
         };
       });
     },

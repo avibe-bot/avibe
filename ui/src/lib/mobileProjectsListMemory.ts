@@ -19,6 +19,7 @@ let heldForChatReturn = false;
 const placeScrollTops = new Map<string, number>();
 let heldPlaceForChatReturn = false;
 let archivedScrollTop = 0;
+let archivedLoadedCount = 0;
 let heldArchivedForChatReturn = false;
 
 // The scroll position also outlives the document, in this tab only
@@ -190,13 +191,25 @@ export function readArchivedScroll(): number {
   return archivedScrollTop;
 }
 
+export function readArchivedLoadedCount(): number {
+  return archivedLoadedCount;
+}
+
 export function rememberArchivedScroll(scrollTop: number): void {
   if (heldArchivedForChatReturn) return;
   archivedScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
 }
 
-export function holdArchivedForChatReturn(scrollTop: number): void {
+export function rememberArchivedLoadedCount(count: number): void {
+  if (heldArchivedForChatReturn) return;
+  archivedLoadedCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+}
+
+export function holdArchivedForChatReturn(scrollTop: number, loadedCount?: number): void {
   archivedScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
+  if (loadedCount !== undefined && Number.isFinite(loadedCount)) {
+    archivedLoadedCount = Math.max(0, Math.floor(loadedCount));
+  }
   heldArchivedForChatReturn = true;
 }
 
@@ -215,6 +228,7 @@ export function forgetMobileProjectsListUnlessPreserved(pathname: string): void 
   }
   if (!isArchivedRoutePath(pathname) && !isChatRoutePath(pathname)) {
     archivedScrollTop = 0;
+    archivedLoadedCount = 0;
     heldArchivedForChatReturn = false;
   }
   if (
@@ -240,6 +254,7 @@ export function clearMobileProjectsListSnapshot(): void {
   placeScrollTops.clear();
   heldPlaceForChatReturn = false;
   archivedScrollTop = 0;
+  archivedLoadedCount = 0;
   heldArchivedForChatReturn = false;
   forgetStoredScrollTop();
 }

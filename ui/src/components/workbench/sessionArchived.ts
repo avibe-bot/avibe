@@ -20,6 +20,7 @@
 // These live beside ChatPage rather than inside it (the harnessRuns.ts pattern)
 // so the decisions are unit-tested without mounting a 3000-line component — the
 // page just reads the answers.
+import { useSyncExternalStore } from 'react';
 import type { WorkbenchSession } from '../../context/ApiContext';
 import { isBotSessionId } from '../../lib/bots';
 
@@ -79,6 +80,43 @@ export const isSessionArchivedConflict = (status: number, body: unknown): boolea
 export const isSessionArchivedError = (err: unknown): boolean =>
   (err as { code?: unknown } | null | undefined)?.code === 'session_archived';
 
+/** Feature gate holding back the reversible-archive / Bring back UI until the
+ *  owner has reviewed the 归档和找回 scene. Flipping this ONE constant opens:
+ *  - the quiet "Archived · N" footer row at the end of phone & sidebar lists,
+ *  - the archived-chat Bring back bar/button, and
+ *  - the reversible archive confirmation wording (while false, ArchiveSessionDialog
+ *    keeps the shipped permanent wording). */
+export const ARCHIVE_RESTORE_UI_ENABLED = false;
+
+let archiveRestoreUiOverride: boolean | null = null;
+const archiveRestoreUiListeners = new Set<() => void>();
+
+/** Whether the reversible-archive / Bring back UI is open to users. */
+export const isArchiveRestoreUiEnabled = (): boolean =>
+  archiveRestoreUiOverride ?? ARCHIVE_RESTORE_UI_ENABLED;
+
+const subscribeArchiveRestoreUi = (listener: () => void): (() => void) => {
+  archiveRestoreUiListeners.add(listener);
+  return () => {
+    archiveRestoreUiListeners.delete(listener);
+  };
+};
+
+/** Reactive hook reading the single ``ARCHIVE_RESTORE_UI_ENABLED`` constant. */
+export const useArchiveRestoreUiEnabled = (): boolean =>
+  useSyncExternalStore(
+    subscribeArchiveRestoreUi,
+    isArchiveRestoreUiEnabled,
+    isArchiveRestoreUiEnabled,
+  );
+
+/** Test / design-canvas override; never called by product code. */
+export const setArchiveRestoreUiEnabledForTests = (enabled: boolean | null): void => {
+  if (archiveRestoreUiOverride === enabled) return;
+  archiveRestoreUiOverride = enabled;
+  for (const listener of Array.from(archiveRestoreUiListeners)) listener();
+};
+
 /** The scope_id prefix for Avibe project-bound sessions (mirrors
  *  ``storage/project_access_service.py`` ``PROJECT_SCOPE_PREFIX``). */
 export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
@@ -88,12 +126,14 @@ export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
  *
  *  One predicate owns BOTH the archive-confirmation question (reversible vs
  *  permanent wording) and the archived-chat Bring back button:
- *  - ordinary foreground chats and partner topics (``visibility === 'topic'``)
+ *  - while ``ARCHIVE_RESTORE_UI_ENABLED`` is false, nothing promises or offers restore;
+ *  - once enabled, ordinary foreground chats and partner topics (``visibility === 'topic'``)
  *    in a Project or in no Project (``scope_id === null``) CAN come back;
  *  - background sessions, runtime-owned ``system`` sessions, Bot main chats,
  *    chat-app sessions (non-project ``scope_id``), and rows marked
  *    ``restorable: false`` CANNOT come back. */
 export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null): boolean => {
+  if (!isArchiveRestoreUiEnabled()) return false;
   if (!session) return false;
   if (session.restorable === false) return false;
   if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;

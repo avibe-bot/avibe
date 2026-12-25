@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 
 import { useApi, type ArchivePreview } from '../../context/ApiContext';
+import { useArchiveRestoreUiEnabled } from './sessionArchived';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -221,11 +222,13 @@ function ArchiveSessionDialogContent({
 export function ArchiveSessionDialog({
   sessionId,
   sessionTitle,
-  restorable = true,
+  restorable,
   open,
   onOpenChange,
   onConfirm,
 }: ArchiveSessionDialogProps) {
+  const defaultRestorable = useArchiveRestoreUiEnabled();
+  const effectiveRestorable = restorable ?? defaultRestorable;
   const [busy, setBusy] = useState(false);
 
   const confirm = async () => {
@@ -245,10 +248,10 @@ export function ArchiveSessionDialog({
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
       {open && sessionId ? (
         <ArchiveSessionDialogContent
-          key={`${sessionId}:${restorable ? 'r' : 'p'}`}
+          key={`${sessionId}:${effectiveRestorable ? 'r' : 'p'}`}
           sessionId={sessionId}
           sessionTitle={sessionTitle}
-          restorable={restorable}
+          restorable={effectiveRestorable}
           busy={busy}
           onCancel={() => onOpenChange(false)}
           onConfirm={confirm}

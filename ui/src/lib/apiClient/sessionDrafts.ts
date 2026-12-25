@@ -107,6 +107,13 @@ export function createSessionDraftsController(transport: ApiTransport) {
       if (res.status === 409 && payloadJson?.code === 'draft_conflict') {
         return { ok: false, conflict: true, server };
       }
+      // On an archived chat the server answers PUT /draft with 200 and the
+      // blank draft it holds (`sessions_draft_set`, `status == "archived"`).
+      // Treat a 200 returning blank text for a non-blank write as not saved so
+      // the local copy stays dirty and syncs up once the chat is brought back.
+      if (res.ok && hasServerDraft && draft.text.trim().length > 0 && server.text.length === 0) {
+        return { ok: false };
+      }
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }
         : { ok: false };

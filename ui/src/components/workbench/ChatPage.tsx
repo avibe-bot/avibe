@@ -85,7 +85,7 @@ import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
-import { isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason } from './sessionArchived';
+import { isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
@@ -396,6 +396,7 @@ export const ChatPage: React.FC = () => {
   // session archived.
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
+  const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
   const writable = canChat && !readOnly;
   // A topic with a partner: the partner answers here and works in its own main chat, so
   // this chat has nothing running to stop, retry, fork or route, and no page of its own.
@@ -2952,7 +2953,9 @@ export const ChatPage: React.FC = () => {
           // Turn start can materialize an inherited route even on an already-
           // bound legacy session. Reload the authoritative row on every settle
           // so the header picks up both that route and a first native bind.
-          cb.markRestoreUnfinishedSettled(data.session_id);
+          if (sessionStatusRef.current === 'archived') {
+            cb.markRestoreUnfinishedSettled(data.session_id);
+          }
           void cb.refreshSessionRow();
           void cb.syncTurnState();
           void cb.reconcile({ force: true });
@@ -2971,7 +2974,8 @@ export const ChatPage: React.FC = () => {
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
           // Stay on the chat when it is archived so the reader can keep reading
           // or bring it back; preserve any unsent draft locally in this browser
-          // (without firing a doomed PUT /draft to the archived server).
+          // and stop the debounced PUT /draft (on an archived chat the server
+          // answers 200 with a blank draft, which would otherwise drop or stall).
           if (draftPendingRef.current?.sessionId === data.session_id && draftPendingRef.current.text) {
             api.cacheSessionDraft(data.session_id, draftPendingRef.current.text);
           }
@@ -3311,12 +3315,16 @@ export const ChatPage: React.FC = () => {
         const body = await response.json().catch(() => null);
         if (isSessionArchivedConflict(response.status, body)) {
           // Archive is reversible: keep the user's unsent text in this browser's
-          // local draft cache so it stands in the input after Bring back (cancel
-          // any pending PUT /draft to the archived server, and return false so
-          // Composer does not discard the submission).
+          // local draft cache so it stands in the input after Bring back, without
+          // overwriting a follow-up draft typed while the send was out (keep A
+          // then B) or touching the draft on keepDraft / quick replies / voice
+          // takes (voice takes stay in voiceTakeStore and are offered again).
           cancelPendingDraftSave(sessionId);
-          if (!metadata?.quick_reply_for && text) {
-            api.cacheSessionDraft(sessionId, text);
+          if (!keepDraft && !metadata?.quick_reply_for && metadata?.input !== 'voice' && text) {
+            const typedSince = (api.getCachedSessionDraft(sessionId) ?? '').trim();
+            const combined =
+              typedSince && typedSince !== text.trim() ? `${text}\n${typedSince}` : text;
+            api.cacheSessionDraft(sessionId, combined);
           }
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
@@ -5215,7 +5223,7 @@ export const ChatPage: React.FC = () => {
             composer when the bootstrap lands, and the bootstrap's draft reaches it
             only while the reader has not touched it (see Composer ``initialDraft``). */}
         <AttachmentDownloadAnchor>
-        {readOnlyReason === 'archived' ? (
+        {readOnlyReason === 'archived' && archiveRestoreUiEnabled ? (
           <ArchivedChatBar
             canRestore={archivedRestore.canRestore}
             restoring={archivedRestore.restoring}

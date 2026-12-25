@@ -80,14 +80,20 @@ const archivedRows: ArchivedChatRow[] = [
   },
 ];
 
-const archivedPageFixtures = workbenchFixtures({
-  '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
-  '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: 'cur_page_2' },
-});
+const archivedPageFixtures = workbenchFixtures(
+  {
+    '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
+    '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: 'cur_page_2' },
+  },
+  { archiveRestoreUi: true },
+);
 
-const listWithArchivedFixtures = workbenchFixtures({
-  '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
-});
+const listWithArchivedFixtures = workbenchFixtures(
+  {
+    '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
+  },
+  { archiveRestoreUi: true },
+);
 
 export default frames([
   {
@@ -96,15 +102,18 @@ export default frames([
     status: 'shipped',
     width: 460,
     height: 360,
-    fixtures: workbenchFixtures({
-      [`/api/sessions/${CHAT_ID}/archive-preview`]: {
-        tasks: 2,
-        watches: 1,
-        runs: 1,
-        queued: 2,
-        show_page_online: true,
+    fixtures: workbenchFixtures(
+      {
+        [`/api/sessions/${CHAT_ID}/archive-preview`]: {
+          tasks: 2,
+          watches: 1,
+          runs: 1,
+          queued: 2,
+          show_page_online: true,
+        },
       },
-    }),
+      { archiveRestoreUi: true },
+    ),
     render: () => (
       <div className="relative h-full w-full bg-background">
         <ArchiveSessionDialog
@@ -123,15 +132,18 @@ export default frames([
     status: 'shipped',
     width: 460,
     height: 260,
-    fixtures: workbenchFixtures({
-      [`/api/sessions/${CHAT_ID}/archive-preview`]: {
-        tasks: 0,
-        watches: 0,
-        runs: 0,
-        queued: 0,
-        show_page_online: false,
+    fixtures: workbenchFixtures(
+      {
+        [`/api/sessions/${CHAT_ID}/archive-preview`]: {
+          tasks: 0,
+          watches: 0,
+          runs: 0,
+          queued: 0,
+          show_page_online: false,
+        },
       },
-    }),
+      { archiveRestoreUi: true },
+    ),
     render: () => (
       <div className="relative h-full w-full bg-background">
         <ArchiveSessionDialog
@@ -201,6 +213,7 @@ export default frames([
         userSays('把导航栏的圆角收窄一点。', 90),
         agentSays('已经调到 12px，并同步到移动端和侧边栏。', 88),
       ],
+      extra: { archiveRestoreUi: true },
     }),
     render: chatPhone,
   },
