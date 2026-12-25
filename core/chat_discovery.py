@@ -1096,19 +1096,24 @@ def delete_scope(
             if row is None:
                 return {"removed": False, "dismissed": False}
             descendants = _descendant_scope_rows(conn, scope_id)
-            if user_context is None or not context.can_manage_access_members:
-                removed_ids = [scope_id, *(item["id"] for item in descendants)]
-                settings = conn.execute(
-                    select(scope_settings.c.settings_json).where(scope_settings.c.scope_id.in_(removed_ids))
-                ).scalars()
+            removed_ids = [scope_id, *(item["id"] for item in descendants)]
+            settings = conn.execute(
+                select(scope_settings.c.settings_json).where(scope_settings.c.scope_id.in_(removed_ids))
+            ).scalars().all()
+            affected_bots: set[str] = set()
+            for value in settings:
                 # Removing a parent also removes thread overrides. All would
                 # return to the open default if rediscovered.
-                for value in settings:
+                if user_context is None or not context.can_manage_access_members:
                     payload = json.loads(value or "{}")
                     if (payload.get("routing") or {}).get("bot_handle") or (
                         not context.can_manage_access_members and payload.get("require_bind")
                     ):
                         raise InstanceAuthorizationError("owner")
+                else:
+                    routing = _json_loads(value, {}).get("routing")
+                    if isinstance(routing, dict) and isinstance(routing.get("bot_handle"), str):
+                        affected_bots.add(routing["bot_handle"])
             runtime_settings_changed = False
             for descendant in reversed(descendants):
                 _, descendant_changed = _remove_scope_row_preserving_history(conn, descendant)
@@ -1118,7 +1123,12 @@ def delete_scope(
             if runtime_settings_changed:
                 mark_runtime_settings_changed(conn)
             _clear_scope_debounce_entries(db_path, [dict(row), *descendants])
-            return outcome
+    if affected_bots:
+        from core.inbox_events import publish_bots_changed
+
+        for handle in sorted(affected_bots):
+            publish_bots_changed(handle)
+    return outcome
 
 
 def _scope_row(conn: Connection, platform: str, scope_type: str, native_id: str):

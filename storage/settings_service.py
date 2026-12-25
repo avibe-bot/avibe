@@ -227,14 +227,15 @@ def available_main_bot_handle(conn: Connection) -> str | None:
 def _check_bot_bindings(
     conn: Connection, current: SettingsState, candidate: SettingsState, *, explicit_owner: bool, snapshot: bool,
     default_room: ChannelSettings | None = None,
-) -> None:
-    """Only explicit Owner edits under the write lock may change Bot destinations.
+) -> dict[str, None]:
+    """Check Owner edits under the write lock and collect affected Bots in order.
 
     A topic override also pins or masks its parent's destination. Protect both
     creating that override and deleting it to expose the parent's Bot again.
     """
     from vibe.authorization import InstanceAuthorizationError
 
+    affected: dict[str, None] = {}
     for kind, before, after in (
         ("channel", current.channels, candidate.channels),
         ("thread", current.threads, candidate.threads),
@@ -254,6 +255,11 @@ def _check_bot_bindings(
             previous = old.routing.bot_handle if old else None
             handle = new.routing.bot_handle if new else None
             changed = previous != handle
+            # Room counts include only enabled, explicitly bound rows, not inherited routes.
+            if changed or (old and new and old.enabled != new.enabled):
+                for target in (previous, handle):
+                    if isinstance(target, str) and target:
+                        affected[target] = None
             if kind == "thread" and (old is None or new is None):
                 platform, native_id = _split_scoped_key(key)
                 channel_id, _ = split_thread_native_id(native_id)
@@ -274,6 +280,7 @@ def _check_bot_bindings(
             if changed and handle is not None and handle != default_handle:
                 if handle not in available_scope_bots(conn):
                     raise ScopeBotUnavailableError(handle)
+    return affected
 
 
 class ScopeBotUnavailableError(ValueError):
@@ -384,7 +391,7 @@ class SQLiteSettingsService:
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.
             explicit_owner = user_context is not None and context.can_manage_access_members
-            _check_bot_bindings(
+            affected_bots = _check_bot_bindings(
                 conn, current, state, explicit_owner=explicit_owner, snapshot=mutate is None, default_room=default_room,
             )
             if not context.can_manage_access_members:
@@ -405,6 +412,7 @@ class SQLiteSettingsService:
                 inserts = {key for key in inserts if _split_scoped_key(key)[0] in eligible}
                 handle = available_main_bot_handle(conn) if inserts else None
                 if handle:
+                    affected_bots[handle] = None
                     for key in inserts:
                         state.users[key] = replace(
                             state.users[key], custom_cwd=None, routing=RoutingSettings(bot_handle=handle),
@@ -590,6 +598,11 @@ class SQLiteSettingsService:
         # Publish the committed snapshot only after the transaction succeeds.
         for field in fields(SettingsState):
             setattr(draft, field.name, getattr(state, field.name))
+        if affected_bots:
+            from core.inbox_events import publish_bots_changed
+
+            for handle in affected_bots:
+                publish_bots_changed(handle)
         return revision
 
     @staticmethod
