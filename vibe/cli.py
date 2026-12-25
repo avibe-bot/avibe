@@ -6414,6 +6414,12 @@ def _vault_cli_session_id(args, *, caller_env=None) -> str | None:
     return _default_session_id_from_caller(context)
 
 
+def _add_show_page_owner_arg(parser) -> None:
+    owner = parser.add_mutually_exclusive_group()
+    owner.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    owner.add_argument("--topic", dest="session_id", metavar="TOPIC", help="The Show Page of this topic of yours (top...) instead of your main chat's")
+
+
 def _add_vault_topic_arg(parser) -> None:
     parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...) instead of your main chat")
 
@@ -18500,7 +18506,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show path --help",
         error_hint="Pass --session-id, or run from an Avibe Agent shell where AVIBE_SESSION_ID is injected.",
     )
-    show_path_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_path_parser)
     _add_json_noop(show_path_parser)
 
     show_status_parser = show_subparsers.add_parser(
@@ -18512,7 +18518,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show status --help",
         error_hint="Pass --session-id, or run from an Avibe Agent shell where AVIBE_SESSION_ID is injected.",
     )
-    show_status_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_status_parser)
     _add_brief_arg(show_status_parser, list_command="vibe show list")
     _add_json_noop(show_status_parser)
 
@@ -18528,7 +18534,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show update --help",
         error_hint="Pass --visibility private|public|offline, --share-id SLUG, or --rotate-share.",
     )
-    show_update_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_update_parser)
     show_update_action = show_update_parser.add_mutually_exclusive_group(required=True)
     show_update_action.add_argument(
         "--visibility",
@@ -18560,7 +18566,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show mark --help",
         error_hint="Pass target and --message or --message-file. Pass --session-id outside an Avibe Agent shell.",
     )
-    show_mark_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_mark_parser)
     show_mark_parser.add_argument("--scope", default="default", help='Mark scope. Defaults to "default".')
     show_mark_parser.add_argument("target", help="Target mark id or selector.")
     mark_body_group = show_mark_parser.add_mutually_exclusive_group(required=True)
@@ -18578,7 +18584,7 @@ def build_parser(*, account_browser: bool = False):
         error_hint="Pass the dispatched annotation event id and --message or --message-file.",
     )
     show_reply_parser.add_argument("show_event_id", help="Human annotation event id from the dispatched message.")
-    show_reply_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_reply_parser)
     reply_message_group = show_reply_parser.add_mutually_exclusive_group(required=True)
     _add_message_args(reply_message_group, "Reply body text")
     _add_json_noop(show_reply_parser)
@@ -18590,7 +18596,7 @@ def build_parser(*, account_browser: bool = False):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe show marks --help",
     )
-    show_marks_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_marks_parser)
     _add_pagination_args(show_marks_parser, help_command="vibe show marks --help")
     _add_json_noop(show_marks_parser)
 
@@ -18602,7 +18608,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show unmark --help",
     )
     show_unmark_parser.add_argument("identifiers", nargs="+", metavar="ID_OR_TARGET")
-    show_unmark_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_unmark_parser)
     _add_json_noop(show_unmark_parser)
 
     show_event_parser = show_subparsers.add_parser(
@@ -18614,7 +18620,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show event --help",
         error_hint="Pass either --event-json/--event-json-file or --type with JSON fields. Pass --session-id outside an Avibe Agent shell.",
     )
-    show_event_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_event_parser)
     show_event_parser.add_argument("--type", help="Show event type, for example human.annotation.created.")
     event_json_group = show_event_parser.add_mutually_exclusive_group(required=True)
     event_json_group.add_argument("--event-json", help="Inline JSON object, or @path to read JSON from a file.")
@@ -18635,7 +18641,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show annotate --help",
         error_hint="Pass --on, --off, or --mode smart|screenshot.",
     )
-    show_annotate_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_annotate_parser)
     annotate_toggle = show_annotate_parser.add_mutually_exclusive_group()
     annotate_toggle.add_argument("--on", dest="annotation_on", action="store_true", help="Enable annotation.")
     annotate_toggle.add_argument("--off", dest="annotation_off", action="store_true", help="Disable annotation.")

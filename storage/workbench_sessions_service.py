@@ -836,6 +836,11 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     return sid
 
 
+def _take_show_page_offline(conn: Connection, session_id: str) -> None:
+    now = _utc_now_iso()
+    conn.execute(update(show_pages).where(show_pages.c.session_id == session_id).values(offline_at=now, updated_at=now))
+
+
 def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context) -> dict:
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
@@ -852,6 +857,7 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
         from storage import message_deliveries
         from storage.rooms import person_of
 
+        _take_show_page_offline(conn, sid)
         if person := person_of(conn, sid):
             message_deliveries.retire_for_archive(conn, person, room_id=sid)
     session = get_session(conn, sid, authorization_context=authorization_context)
@@ -2861,11 +2867,7 @@ def archive_session(
 
     # 4) Take the Show Page offline so a shared link can't keep serving the
     #    archived session (no-op when the session never had one).
-    conn.execute(
-        update(show_pages)
-        .where(show_pages.c.session_id == session_id)
-        .values(offline_at=now, updated_at=now)
-    )
+    _take_show_page_offline(conn, session_id)
 
     payload = get_session(conn, session_id, authorization_context=context)
     # A delayed Stop must not hit a successor after the conversation returns.

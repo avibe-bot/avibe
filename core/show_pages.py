@@ -1165,9 +1165,14 @@ class ShowPageStore:
                 clauses.append(show_pages.c.offline_at.is_not(None))
             statement = statement.where(or_(*clauses))
         statement = statement.order_by(show_pages.c.updated_at.desc(), show_pages.c.session_id.asc())
+        from storage import project_access_service
+        from storage.agent_session_rows import is_partner_topic
+
         with self.engine.connect() as conn:
             rows = conn.execute(statement).mappings().all()
-        return page_sequence([_page_from_row(row) for row in rows], page_request)
+            # The page of a partner's topic is seen by who sees the topic.
+            topics = project_access_service.can_read_partner_topic(conn, _resolve_resource_access_context(user_context))
+        return page_sequence([_page_from_row(row) for row in rows if topics or not is_partner_topic(row["session_id"])], page_request)
 
     def read_session_display_meta(self, session_ids: list[str]) -> dict[str, dict[str, str | None]]:
         """Read Show Page session display metadata on this store's pooled SQLite engine."""
@@ -1437,10 +1442,6 @@ class ShowPageStore:
         is returned untouched (archive already took it offline).
         """
         session_id = validate_session_id(session_id)
-        from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
-
-        if is_partner_topic(session_id):
-            raise ShowPageError(TOPIC_NOT_RUNNABLE, code=TOPIC_NOT_RUNNABLE)
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
         now = _utc_now_iso()

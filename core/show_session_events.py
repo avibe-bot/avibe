@@ -19,7 +19,7 @@ from config.json_time import (
 from config.v2_config import V2Config
 from core.services import sessions as workbench_sessions_service
 from storage import messages_service
-from storage import message_deliveries
+from storage import message_deliveries, project_access_service, rooms
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
@@ -146,7 +146,7 @@ def show_event_request_requests_dispatch(request_payload: dict[str, Any]) -> boo
     )
 
 
-def _require_show_dispatch_authority(conn: Any, session_id: str, context: Any) -> None:
+def _require_show_dispatch_authority(conn: Any, place: rooms.Place, context: Any) -> None:
     """Refuse a dispatching Show event the author could not start a turn with.
 
     A dispatching event is a turn queued under the authority recorded with it,
@@ -165,8 +165,11 @@ def _require_show_dispatch_authority(conn: Any, session_id: str, context: Any) -
     from vibe.authorization import InstanceAuthorizationError
 
     try:
+        # In a topic: who may write there, to the partner who answers there.
+        if place.person is None or (place.topic and not project_access_service.can_chat_session(conn, context, place.topic)):
+            raise LookupError(place.room)
         workbench_sessions_service.require_session_turn_authority(
-            conn, session_id, authorization_context=context
+            conn, place.person, authorization_context=context
         )
     except LookupError as exc:
         # Chat access answers "not found" on purpose: someone who cannot reach
@@ -262,8 +265,9 @@ class ShowSessionEventStore:
                     )
                     return existing
 
+                place = rooms.place(conn, session_id)
                 if show_event_request_requests_dispatch(payload):
-                    _require_show_dispatch_authority(conn, session_id, access_context)
+                    _require_show_dispatch_authority(conn, place, access_context)
 
                 stored_payload = payload
                 if event_type == "assistant.mark.resolved":
@@ -385,11 +389,12 @@ class ShowSessionEventStore:
                             admit_input,
                         )
 
-                        delivery_id = message_deliveries.new_delivery_id()
+                        delivery_id = rooms.heard_id(session_id, message_deliveries.new_delivery_id())
                         admitted = admit_input(
                             conn,
                             InputEnvelope(
-                                session_id=session_id,
+                                session_id=place.person,
+                                room_id=place.topic,
                                 scope_id=session["scope_id"],
                                 sender=InputSender(
                                     messages_service.HARNESS_TYPE,
@@ -460,7 +465,7 @@ class ShowSessionEventStore:
             "transcript_text": transcript_text,
             "message_id": message_id,
             "message": _public_event_message(message),
-            "delivery_id": delivery_id,
+            "delivery_id": delivery_id and rooms.shown_id(delivery_id),
             "delivery": delivery,
             "created_at": created_at,
         }
@@ -1252,7 +1257,7 @@ def _row_to_payload(row: dict[str, Any]) -> dict[str, Any]:
         "payload": payload,
         "transcript_text": row.get("transcript_text"),
         "message_id": row.get("message_id"),
-        "delivery_id": row.get("delivery_id"),
+        "delivery_id": row.get("delivery_id") and rooms.shown_id(row["delivery_id"]),
         "created_at": row.get("created_at"),
     }
 
@@ -1298,7 +1303,7 @@ def _existing_event_payload(
         message_deliveries.public_delivery_payload(delivery)
         if isinstance(delivery_id, str)
         and delivery_id
-        and (delivery := message_deliveries.get_delivery(conn, delivery_id)) is not None
+        and (delivery := message_deliveries.get_delivery(conn, rooms.heard_id(session_id, delivery_id))) is not None
         else None
     )
     return event

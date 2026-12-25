@@ -3557,8 +3557,6 @@ def enforce_project_role_capabilities():
             }):
                 return None
             return jsonify({'code': 'not_found'}), 404
-        if resource[0] == "show_page":
-            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
         # The owner has in a topic what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
@@ -5007,7 +5005,8 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
             await _close_websocket_for_authorization(websocket, "unavailable", subprotocol="vite-hmr")
             return
         authorization_context = context_from_session_payload(fence.resolution.payload)
-        if not _show_page_mutation_allowed(authorization_context):
+        if not (_show_page_mutation_allowed(authorization_context)
+                and _show_page_resource_access_allowed(authorization_context, session_id)):
             await websocket.close(code=1008)
             return
 
@@ -5398,8 +5397,12 @@ async def _wait_for_project_session_access_loss(
 
 
 def _show_page_resource_access_allowed(context: Any, session_id: str) -> bool:
-    """§3.2 ``/show`` admission: the Instance Viewer role alone."""
+    """§3.2 ``/show`` admission: the Instance Viewer role alone. A partner's topic is its Owner's."""
 
+    if is_partner_topic(session_id):
+        from storage.project_access_service import partner_topic_owner
+
+        return partner_topic_owner(context)
     return context is not None and context.has_role("viewer")
 
 
@@ -18811,10 +18814,10 @@ async def _run_show_event_dispatch(
         return _ShowEventDispatchOutcome.FAILED
 
     dispatch_payload = {
-        "session_id": session_id,
+        "session_id": await _person_of(session_id),
         "text": dispatch_text,
         "scope_id": scope_id,
-        "user_message_id": delivery["id"],
+        "user_message_id": heard_id(session_id, delivery["id"]),
         "display_text": delivery.get("text") or "",
         "content": delivery.get("content") or {},
         "metadata": delivery.get("metadata") or {},
@@ -18889,8 +18892,8 @@ def _retire_show_event_reservation(
     with _projects_engine().begin() as conn:
         retired = message_deliveries.retire_reserved(
             conn,
-            session_id,
-            delivery_id,
+            place(conn, session_id).person or session_id,
+            heard_id(session_id, delivery_id),
             reason=reason,
         )
     if retired:

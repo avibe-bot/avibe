@@ -4,7 +4,7 @@ import json
 import pytest
 
 from storage import topic_list_setting, vault_service
-from tests.test_partner_topic_talk import create, talk  # noqa: F401
+from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from vibe import cli
 
@@ -98,3 +98,46 @@ def test_a_handover_gets_its_topic_without_touching_older_ones(tmp_path):
         for table in tables:
             assert dict(db.execute(f'SELECT id, topic_id FROM {table}')) == {
                 'before': None, 'after': 'topk7m2x9qf4c', 'older-version': None}
+
+
+@pytest.mark.asyncio
+async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, management_http, monkeypatch):  # noqa: F811
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_rooms import page, shown, waiting
+    from tests.two_rooms import begin, heard_id
+    from vibe import ui_server
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).get_json()['session_id'] == here
+    assert owner('GET', f'/api/show-pages/{here}').status_code == 200
+    assert owner('GET', '/api/sessions/' + here + '/bootstrap').status_code == 200
+    # Nobody else learns of it.
+    member = management_http('member')
+    assert member('GET', f'/api/show-pages/{here}').status_code == 404 and member('GET', f'/show/{here}/').status_code == 404
+    assert here not in member('GET', '/api/show-pages').text and here in owner('GET', '/api/show-pages').text
+
+    # The same event in a partner's main chat and in its topic.
+    for room in (PERSON, here):
+        store = ShowSessionEventStore()
+        try:
+            event = store.append(room, {'type': 'human.annotation.created', 'annotation': {
+                'intent': 'question', 'comment': 'Why this part?', 'dispatch': True,
+                'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}, reserve_dispatch=True)
+            shown_as = event['delivery']['id']
+            assert not shown_as.startswith('topic:') and event['delivery_id'] == shown_as
+            await ui_server._run_show_event_dispatch(event)
+            wake = wakes.pop()
+            assert (wake['session_id'], wake['room_id'], wake['id']) == (
+                PERSON, None if room == PERSON else room, heard_id(room, shown_as))
+            assert waiting(owner, room) == []
+            tid = await begin(engine, wake, f'turn_{room}')
+            [mark] = page(owner, room)['messages']
+            assert (mark['id'], mark['type'], mark['text']) == (shown_as, 'annotation', 'Why this part?')
+            settled = store.get_event(room, event['id'])
+            assert settled['message_id'] == shown_as and settled['message']['id'] == shown_as
+            assert end(engine, tid)
+        finally:
+            store.close()
+    assert len(shown(owner, PERSON)) == 1
