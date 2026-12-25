@@ -305,11 +305,9 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   the Bot's own directory, so the Bot can see and replace it and Git keeps
   every version; the UI serves that file. No prompt text describes the avatar.
 - **Bot conversation page.** The header is back, avatar, display name, and `…`;
-  there is no archive, rename, or fork. Where topics are on, the selection offers
-  "Ask in a new topic", which begins one with the same Bot and quotes the passage
-  (owner decision, 2026-12-25); it never copies the Bot. The `…` menu holds "Edit
-  profile", the "Hide details" switch (owner decision, 2026-11-02), and "Reset
-  conversation"; a topic with the Bot has all three in its own `…`. The composer's route
+  there is no archive, rename, or fork (the selection's "Ask in a new session"
+  forks too, so it is not offered). The `…` menu holds "Edit profile" and the
+  "Hide details" switch (owner decision, 2026-11-02). The composer's route
   button shows only the model and reasoning effort (and speed where the route
   has it), never the Bot's name; its menu offers only the model and effort, with
   no Agent level. Bot Sessions do not get the session-title prompt section;

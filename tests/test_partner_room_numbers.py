@@ -11,25 +11,25 @@ from storage.db import create_sqlite_engine
 from tests.test_agent_messages import _send
 from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
-from tests.two_rooms import begin, step
 
 
-@pytest.mark.asyncio
-async def test_room_inputs_and_results_share_one_counter_without_numbering_the_mirror(talk):
+def test_room_inputs_and_results_share_one_counter_without_numbering_the_mirror(talk):
     engine, owner, wakes = talk
     sid = create(owner, 'main')
-    send(owner, sid, 'numbered question')
-    tid = await begin(engine, wakes[0])
+    question = send(owner, sid, 'numbered question')
+    assert send(owner, sid, 'numbered question')['number'] == question['number']
     letter = _send(engine, 'letter')
-    await step(engine, tid, 'answer', address=sid, words='numbered answer')
-    assert end(engine, tid)
+    tid = start(engine, wakes[:1])
+    with engine.begin() as conn:
+        accept(conn, tid)
+    assert end(engine, tid, text='numbered answer')
     direct = main_delivery(engine)
     tid = start(engine, [direct], tid='direct')
     with engine.begin() as conn:
         accept(conn, tid)
         main = messages.get_message(conn, direct['id'])
         first, answer = messages.list_session_messages(conn, session_id=sid, tail=True)['messages']
-        assert first['number'] < letter < answer['number'] < main['number']
+        assert first['number'] == question['number'] < letter < answer['number'] < main['number']
         assert room_numbers.number_for(conn, sid, first['id']) == first['number']
         assert room_numbers.number_for(conn, 'ses_main', first['id']) is None
         assert room_numbers.number_for(conn, 'ses_main', wakes[0]['id']) is None

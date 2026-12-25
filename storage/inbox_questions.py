@@ -8,7 +8,6 @@ from sqlalchemy.engine import Connection
 from storage import project_access_service
 from storage.agent_session_rows import INBOX_SESSION_VISIBILITIES, session_openable_in_chat
 from storage.messages_service import TRANSCRIPT_TYPES
-from storage.rooms import TOPIC_INPUT
 from vibe.authorization import AuthorizationContext
 
 _PROBE = 64
@@ -45,7 +44,7 @@ def _humans(conn, mask, sid, since=''):
                    CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.quick_reply_for') END
             FROM messages INDEXED BY ix_who_messages_legacy
             WHERE author='user' AND session_id=? AND type IN ({_placeholders(TRANSCRIPT_TYPES)})
-            AND {predicate} AND id NOT LIKE '{TOPIC_INPUT}%' LIMIT ?
+            AND {predicate} LIMIT ?
         ''', (sid, *TRANSCRIPT_TYPES, since, _PROBE + 1)).all()
         for index, (mid, seq, stamp, source, link) in enumerate(rows):
             if index == _PROBE:

@@ -205,7 +205,6 @@ export function ContactsValueRow({
   href,
   onClick,
   onNavigate,
-  dataDoor,
 }: {
   label: string;
   value?: string;
@@ -215,7 +214,6 @@ export function ContactsValueRow({
   href?: string;
   onClick?: () => void;
   onNavigate?: (href: string) => void;
-  dataDoor?: string;
 }) {
   const rowClassName = clsx(
     'flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors',
@@ -240,7 +238,6 @@ export function ContactsValueRow({
     return (
       <button
         type="button"
-        data-contacts-door={dataDoor}
         aria-current={selected ? 'true' : undefined}
         onClick={onClick}
         className={rowClassName}
@@ -251,11 +248,7 @@ export function ContactsValueRow({
   }
 
   return (
-    <ContactsActionLink
-      href={href}
-      onNavigate={onNavigate}
-      className={rowClassName}
-    >
+    <ContactsActionLink href={href} onNavigate={onNavigate} className={rowClassName}>
       {inner}
     </ContactsActionLink>
   );

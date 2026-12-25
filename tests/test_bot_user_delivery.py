@@ -27,7 +27,6 @@ from storage.db import create_sqlite_engine
 from tests.test_internal_server import _build_controller_double, _reserve_submission
 from tests.test_ui_session_stream import _make_session, isolated_state  # noqa: F401
 from core.bots import BotService
-from tests.two_rooms import heard_id, room  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 
 ORIGIN = "http://127.0.0.1:15131"
@@ -145,7 +144,7 @@ def _transcript(engine, session_id: str) -> list[str]:
     return [row["text"] for row in rows]
 
 
-def test_an_idle_bot_starts_on_the_users_message_at_once(isolated_state, bot_events, room):  # noqa: F811
+def test_an_idle_bot_starts_on_the_users_message_at_once(isolated_state, bot_events):
     """MESSAGE-DELIVERY-339: an idle Bot starts a Turn on the user's message at once."""
 
     session_id = _make_bot()
@@ -153,19 +152,17 @@ def test_an_idle_bot_starts_on_the_users_message_at_once(isolated_state, bot_eve
         service.create_bot(display_name="Product", handle="pm")
     assert _bot_order() == ["main", "cso", "pm"]
     engine = create_sqlite_engine()
-    here = room(session_id)
     bot_events.clear()
 
-    response, steers, started = _send(here, "帮我看看这周的依赖告警")
+    response, steers, started = _send(session_id, "帮我看看这周的依赖告警")
 
     assert response.status_code in (201, 202), response.get_json()
     assert steers == []
     assert started and "帮我看看这周的依赖告警" in started[0]
     body = response.get_json()
-    delivery = _delivery(engine, heard_id(here, body.get("delivery_id") or body["id"]))
-    assert (delivery["priority"], delivery["session_id"], body["session_id"]) == ("p1", session_id, here)
-    assert _transcript(engine, here) == ["帮我看看这周的依赖告警"]
-    assert here == session_id or not _transcript(engine, session_id)
+    delivery = _delivery(engine, body.get("delivery_id") or body["id"])
+    assert delivery["priority"] == "p1"
+    assert "帮我看看这周的依赖告警" in _transcript(engine, session_id)
     # bots.md D13: the Bot the user just wrote to moves up, and every open list is told to read the order again.
     assert _bot_order() == ["main", "cso", "pm"]
     assert bot_events == [{"handle": "cso"}]
@@ -181,18 +178,15 @@ def test_an_idle_bot_starts_on_the_users_message_at_once(isolated_state, bot_eve
     [(SteerOutcome.ACCEPTED, "accepted", True), (SteerOutcome.REFUSED, "queued", False)],
     ids=["steered", "refused"],
 )
-def test_a_working_bot_takes_the_users_message_into_its_turn(  # noqa: F811
-    isolated_state, bot_events, outcome, state, delivered, room,
-):
+def test_a_working_bot_takes_the_users_message_into_its_turn(isolated_state, bot_events, outcome, state, delivered):
     """MESSAGE-DELIVERY-339: a working Bot has it steered in; a definitive refusal leaves it undelivered."""
 
     session_id = _make_bot()
     engine = create_sqlite_engine()
-    here = room(session_id)
     turn_id = _start_active_turn(engine, session_id, backend="vibey")
     bot_events.clear()
 
-    response, steers, started = _send(here, "先停一下，换成看 avault", steer_outcome=outcome)
+    response, steers, started = _send(session_id, "先停一下，换成看 avault", steer_outcome=outcome)
 
     # One steer into the exact Turn the Bot is on; no second Turn, no Stop.
     assert [(request.expected_logical_turn_id, request.expected_native_turn_id, request.text) for request in steers] == [
@@ -200,20 +194,20 @@ def test_a_working_bot_takes_the_users_message_into_its_turn(  # noqa: F811
     ]
     assert started == []
     body = response.get_json()
-    delivery = _delivery(engine, heard_id(here, body["id"]))
+    delivery = _delivery(engine, body["id"])
     assert delivery["state"] == state
     if delivered:
         assert response.status_code == 201
-        assert "先停一下，换成看 avault" in _transcript(engine, here)
+        assert "先停一下，换成看 avault" in _transcript(engine, session_id)
         assert bot_events == [{"handle": "cso"}]
     else:
         # Refused: it waits for the Turn to end, and nothing claims it arrived, the Bot's place included (D13).
         assert bot_events == []
         assert (response.status_code, body["queued"]) == (202, True)
         assert delivery["priority"] == "p1"
-        assert "先停一下，换成看 avault" not in _transcript(engine, here)
+        assert "先停一下，换成看 avault" not in _transcript(engine, session_id)
         with engine.connect() as conn:
-            assert [row["id"] for row in message_deliveries.list_queued(conn, session_id)] == [delivery["id"]]
+            assert [row["id"] for row in message_deliveries.list_queued(conn, session_id)] == [body["id"]]
 
 
 def test_an_ordinary_session_keeps_the_composers_queue(isolated_state, tmp_path):

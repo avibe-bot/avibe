@@ -46,8 +46,6 @@ export type RestorePointPreviewReturn = {
   present_is_point: boolean;
   busy_reason: string | null;
   messages_removed: number;
-  /** In how many of the partner's topics something was said after the point; null for who has none. */
-  topics_forgotten: number | null;
   tokens: number;
   cost_usd: number | null;
 };
@@ -215,7 +213,6 @@ export const restorePointsApi = {
       present_is_point: payload.present_is_point === true,
       busy_reason: typeof payload.busy_reason === 'string' ? payload.busy_reason : null,
       messages_removed: typeof payload.messages_removed === 'number' ? payload.messages_removed : 0,
-      topics_forgotten: typeof payload.topics_forgotten === 'number' ? payload.topics_forgotten : null,
       tokens: typeof payload.tokens === 'number' ? payload.tokens : 0,
       cost_usd: typeof payload.cost_usd === 'number' && Number.isFinite(payload.cost_usd) ? payload.cost_usd : null,
     };

@@ -101,12 +101,6 @@ ALLOWED: dict[str, str] = {
     "vibe/i18n/zh.json:error.claudeInterruptFailed": (
         "refers to Claude continuing earlier user work after interrupt failed, not unfinished product state"
     ),
-    "ui/src/i18n/zh.json:devices.unbind.lostLetters": (
-        "refers to in-transit letters when unbinding, not unfinished product state (Product 2026-12-25)"
-    ),
-    "ui/src/i18n/zh.json:devices.unbind.lostLettersNamed": (
-        "refers to in-transit letters when unbinding, not unfinished product state (Product 2026-12-25)"
-    ),
 }
 
 

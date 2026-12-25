@@ -530,9 +530,10 @@ established on one of the three rungs and some other information, such as model 
 uncertainty belongs to Source health, not protocol identity. Every saved Source therefore
 has a protocol with a named owner, and any path without that owner produces no Source.
 
-`openai_chat` is the only Chat Completions transport; there is no `openai_compatible`
-alias. Choose the upstream protocol by model and endpoint as specified in
-[Agent Core §3, item 3](avibe-agent-core.md#3-hard-constraints).
+`openai_chat` is the one Chat Completions-compatible transport; there is no separate
+`openai_compatible` value because both names drove the same engine section and endpoint.
+Chat Completions remains supported: OpenAI has not retired the platform API, and many
+third-party and open-source upstreams expose it as their only compatible surface.
 
 A source carries **no position, rank, or priority field of its own**. The Sources
 module is an asset inventory sorted for reading convenience. Gateway configuration

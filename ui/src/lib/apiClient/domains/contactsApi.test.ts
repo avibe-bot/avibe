@@ -125,28 +125,6 @@ describe('getBotCard', () => {
     expect(minimal.line).toBeUndefined();
     expect(minimal.last_turn_failed).toBeUndefined();
     expect(minimal.last_turn_error).toBeUndefined();
-    expect(minimal.addresses).toBeUndefined();
-
-    // Open addresses for managers/viewers parse writer-first and drop malformed entries
-    answers(200, {
-      ok: true,
-      card: {
-        handle: 'release',
-        session_id: 'ses_release',
-        when: null,
-        addresses: [
-          { address: 'release@studio', writes_from: true },
-          { address: 'qa@studio', writes_from: false },
-          { address: '', writes_from: false },
-          { address: 'bad@studio', writes_from: 'yes' },
-        ],
-      },
-    });
-    const withAddresses = await botsApi.getBotCard('release', { cache: false });
-    expect(withAddresses.addresses).toEqual([
-      { address: 'release@studio', writes_from: true },
-      { address: 'qa@studio', writes_from: false },
-    ]);
   });
 
   it('rejects cleanly without a global toast on 404/error responses', async () => {

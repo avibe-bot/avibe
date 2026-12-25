@@ -55,15 +55,20 @@ def _assert_inert(conn, sid):
         assert not conn.scalar(select(table.c.id).where(table.c.session_id == sid))
 
 
-def test_no_copy_of_a_partner_and_nothing_to_retry_in_a_topic(topic, management_http):
-    """What became of a Turn, and its Retry, stand in the main chat alone."""
+def test_page_cannot_start_retry_continue_steer_or_fork(topic, management_http, monkeypatch):
+    from vibe import internal_client
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("contacted controller for a partner topic")
+
+    monkeypatch.setattr(internal_client, "send_now", unexpected)
     sid, _ = topic
     owner = management_http("owner")
-    refused = owner("POST", f"/api/sessions/{sid}/fork", payload={})
-    assert (refused.status_code, refused.get_json()["code"]) == (409, "topic_not_runnable")
-    refused = owner("POST", f"/api/sessions/{sid}/messages", payload={"retry_for": "notice"})
-    assert (refused.status_code, refused.get_json()["code"]) == (409, "retry_not_available")
-    assert owner("POST", f"/api/sessions/{sid}/messages", payload={"retry_for": "notice", "continue_on_backend": "vibey"}).status_code == 403
+    for action, payload in [("messages", {"retry_for": "notice"}),
+                            ("messages", {"retry_for": "notice", "continue_on_backend": "vibey"}),
+                            ("queue/delivery/send-now", {}), ("fork", {})]:
+        response = owner("POST", f"/api/sessions/{sid}/{action}", payload=payload)
+        assert (response.status_code, response.get_json().get("code")) == (409, "topic_not_runnable")
     with get_cached_sqlite_engine().connect() as conn:
         _assert_inert(conn, sid)
 
@@ -279,9 +284,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
         message_deliveries.set_draft(conn, sid, "keep me")
     frame = owner("GET", f"{url}?open={pid}:8").get_json()
     row, = frame["open"][pid]["rows"]
-    main = owner("GET", "/api/sessions/ses_research").get_json()
-    assert row["partner"] == "research" and row["person_id"] == main["id"]
-    assert all(row[key] == main[key] for key in ("agent_name", "agent_display_name", "agent_backend", "model", "speed"))
+    assert row["partner"] == "research" and row["agent_name"] is row["agent_display_name"] is None
     assert row["sentence"]["text"] == "Independent answer" and row["sentence"]["message_id"] == answer
     assert row["sorted_at"] == row["last_active_at"]
     assert row["capabilities"] == {"can_chat": True, "can_edit": True, "can_move": True}
@@ -320,10 +323,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert owner("PUT", switch, payload={"enabled": True}).status_code == 200
     assert owner("GET", url).get_json()["root"]["rows"] == [moved]
     partner[1].remove_bot(partner[0].handle)
-    # Its place, name and words stay. What was the partner's own (model, status) went with it.
-    left = owner("GET", f"{url}/row/{sid}").get_json()["row"]
-    assert left["person_id"] is None and left["partner"] == "research"
-    assert all(left[key] == moved[key] for key in ("title", "pinned", "project_id", "sentence", "sorted_at", "capabilities"))
+    assert owner("GET", f"{url}/row/{sid}").get_json()["row"] == moved
     assert answer in owner("GET", session + "/messages").text
     assert owner("POST", session + "/messages", payload={"text": "no"}).status_code == 409
 

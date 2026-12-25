@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, tuple_
 
-from core import mail, mail_key_notices
+from core import mail
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -73,13 +73,10 @@ def read(conn, book, names, uid=None):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        older = conn.execute(_current(book.scope, c.id, func.count().over()).where(
-            c.peer_instance_id == row.peer_instance_id, tuple_(c.date, c.id) < (row.date, row.id),
-        ).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
+        more = conn.scalar(_current(book.scope, func.count()).where(c.peer_instance_id == row.peer_instance_id)) - 1
         return dict(id=uid, **_sender(row), to=_bot(names, row.to_bot), at=row.date, verified=True,
-                    first=not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
-                    older=older[0] if older else None, more=older[1] if older else 0,
-                    gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())
+                    first=not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body, more=more,
+                    gone_on=datetime.fromisoformat(row.due_at).date().isoformat())
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
@@ -136,9 +133,6 @@ def change(conn, book, action, uid):
         raise mail.MailError("changed")
     if action == "unblock":
         _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id)).all(), now)
-    else:
-        # Silence asked for before the notice of a changed key went out.
-        mail_key_notices.settle(conn, book.scope, row.instance_id)
     conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
         blocked_at=now.isoformat() if action == "block" else None))
     conn.execution_options(mail_friends_changed=True)

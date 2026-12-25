@@ -122,10 +122,6 @@ class InputEnvelope:
     subagent: str | None = None
     #: The Session is a Bot's permanent conversation (``docs/plans/bots.md`` D4).
     to_bot: bool = False
-    #: The topic the words were said in; None is the Session's own chat (``storage.rooms``).
-    room_id: str | None = None
-    #: The Turn at work cannot answer this input, so it waits for the next one.
-    next_turn: bool = False
     #: The instance setting that gives a person's Web message to an ordinary
     #: Session the same delivery as to a Bot (``ui.steer_session_messages``).
     steer_user_input: bool = False
@@ -152,7 +148,6 @@ class InputEnvelope:
             native_message_id=self.provenance.native_message_id,
             parent_native_message_id=self.provenance.parent_native_message_id,
             message_kind=self.message_kind,
-            room_id=self.room_id,
         )
 
 
@@ -201,8 +196,6 @@ class DefaultAdmissionPolicy:
                 "source:show_annotation",
             )
         if source == "web_composer" and envelope.sender.kind == "user":
-            if envelope.next_turn:
-                return self._decision("queue", f"source:{source}")
             if envelope.to_bot:
                 # The user talks to a Bot as to a person: their message reaches it at
                 # once, steering the Turn it is working on (docs/plans/bots.md D4).

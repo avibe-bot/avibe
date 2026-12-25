@@ -51,7 +51,8 @@ def receipt_result(receipt: dict) -> ToolResult:
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included), `reply_to` its `message=` id; "
+        "Send into a room bound to you, plain text; an Avibe partner topic also takes `file://` links (files, images) "
+        "and quick replies. `room` is an IM line's `room=` verbatim (thread included), `reply_to` its `message=` id; "
         "never invent either. Not for acknowledging. After `uncertain`, or `failed` with `parts_sent`, some text may "
         "have arrived: do not resend. After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do "
         "not guess another address.",
@@ -102,7 +103,9 @@ class ReplyTool:
         if not body or strip_silent_blocks(body) != body:
             raise Refused("unsupported")
         parsed = process_reply("\n" + body)
-        if parsed.files or parsed.buttons or parsed.secret_requests:
+        from storage.agent_session_rows import is_partner_topic
+        partner_topic = room.platform == 'avibe' and is_partner_topic(room.scope_id)
+        if ((parsed.files or parsed.buttons) and not partner_topic) or parsed.secret_requests:
             raise Refused("unsupported")
         body = parsed.visible_text.strip()
         if not body:

@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 from config.v2_config import V2Config
 from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
 from core.mail import MailError, MailStore
-from core.mail_friends import Friends, another
+from core.mail_friends import Friends
 from core.mail_peer import PeerMailStore
 from core.mail_pins import Binding
 from core.mail_relay import Failure, Relay, RelayError
@@ -170,10 +170,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("self")
             if action == "find":
                 with admitted(expected=scope) as (conn, book, _, _):
-                    if known := settings.find(conn, book, target.label, peer.instance_id):
-                        return known
-                    former = dict(former=True) if another(conn, book.scope, peer.label, peer.instance_id) else {}
-                    return dict(result="found", avibe=peer.label, same_owner=same_owner, **former)
+                    return settings.find(conn, book, target.label, peer.instance_id) or dict(
+                        result="found", avibe=peer.label, same_owner=same_owner)
 
         def apply():
             with admitted(write=True, expected=scope) as (conn, book, _, _):

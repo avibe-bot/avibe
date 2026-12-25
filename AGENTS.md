@@ -143,14 +143,6 @@ Agent routing model:
   `scope_settings.agent_backend` are not route selectors; new routing must follow
   the selected Vibe Agent and its backend
 
-Partners and rooms:
-
-- a partner is one Session with many rooms (`storage/rooms.py`): its main chat and
-  its topics are the same chat by the same code. Resolve the room once, at the door:
-  the person owns Turns, queue, model and memory; the room owns the shown words,
-  title, draft and readers. A chat feature works in both, and its tests run in both
-  (`in_every_room` in `tests/two_rooms.py`)
-
 Persisted-shape rule:
 
 - on-disk artifacts written by any released version are a shipped surface, even

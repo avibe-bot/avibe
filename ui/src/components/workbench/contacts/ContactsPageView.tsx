@@ -53,13 +53,6 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
-  /** Bottom "不提醒的信" row (owner with `letters` on and open mailbox or quiet letters). */
-  quietRow?: {
-    value?: string;
-    loading?: boolean;
-    selected?: boolean;
-    onOpen: () => void;
-  } | null;
   /** Partner handle highlighted on desktop (the partner open in the right column). */
   selectedHandle: string | null;
   /** Outside friend, sent request, or blocked key (`friend:<id>`, `sent:<id>`, `blocked:<id>`) highlighted on desktop. */
@@ -89,7 +82,6 @@ export function ContactsPageView({
   partnersLoading = false,
   listError = null,
   waitsRow,
-  quietRow = null,
   selectedHandle,
   selectedOutsideKey = null,
   detailOpen,
@@ -152,20 +144,17 @@ export function ContactsPageView({
             detailOpen && 'max-md:hidden',
           )}
         >
-          <div data-contacts-title="" tabIndex={-1} className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">
-            <WorkbenchPageHeader
-              icon={<BookUser className="size-5" />}
-              title={t('contacts.title')}
-              subtitle={headerState}
-              accent="mint"
-              actions={headerActions}
-            />
-          </div>
+          <WorkbenchPageHeader
+            icon={<BookUser className="size-5" />}
+            title={t('contacts.title')}
+            subtitle={headerState}
+            accent="mint"
+            actions={headerActions}
+          />
 
           {requestsRow && requestsRow.count > 0 ? (
             <ContactsGroup>
               <ContactsValueRow
-                dataDoor="requests"
                 label={t('contacts.mailFriends.requestsRow')}
                 value={String(requestsRow.count)}
                 selected={requestsRow.selected}
@@ -285,7 +274,6 @@ export function ContactsPageView({
                         </span>
                       }
                       title={row.title}
-                      aside={row.aside}
                       mono={row.mono}
                       dim
                       line={row.line}
@@ -298,28 +286,16 @@ export function ContactsPageView({
             </section>
           ) : null}
 
-          {waitsRow || quietRow ? (
+          {waitsRow ? (
             <ContactsGroup>
-              {waitsRow ? (
-                <ContactsValueRow
-                  label={t('contacts.waitsRow.label')}
-                  alert={waitsRow.alert}
-                  value={waitsRow.value}
-                  loading={waitsRow.loading}
-                  href={waitsRow.href}
-                  onNavigate={onNavigate}
-                />
-              ) : null}
-              {quietRow ? (
-                <ContactsValueRow
-                  dataDoor="quiet"
-                  label={t('contacts.mailFriends.quiet.rowLabel')}
-                  value={quietRow.value}
-                  loading={quietRow.loading}
-                  selected={quietRow.selected}
-                  onClick={quietRow.onOpen}
-                />
-              ) : null}
+              <ContactsValueRow
+                label={t('contacts.waitsRow.label')}
+                alert={waitsRow.alert}
+                value={waitsRow.value}
+                loading={waitsRow.loading}
+                href={waitsRow.href}
+                onNavigate={onNavigate}
+              />
             </ContactsGroup>
           ) : null}
         </div>
@@ -327,7 +303,7 @@ export function ContactsPageView({
         {detail ? (
           <aside
             className={clsx(
-              'min-w-0 flex-1 md:self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
+              'min-w-0 flex-1 self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
               !detailOpen && 'max-md:hidden',
             )}
           >

@@ -414,9 +414,9 @@ def test_hosted_image_line_changes_only_when_marked():
     assert "in your reply" not in on_text
 
 
-def test_the_reply_tool_is_offered_for_chat_apps_and_the_older_topics_only(tmp_path, monkeypatch):
+def test_has_bound_room_excludes_topics_when_requested(tmp_path, monkeypatch):
     from core.bots import BotService
-    from storage import rooms_setting, topic_list_setting
+    from storage import topic_list_setting
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     now = "2026-12-25T00:00:00Z"
@@ -427,11 +427,6 @@ def test_the_reply_tool_is_offered_for_chat_apps_and_the_older_topics_only(tmp_p
                 "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
                 (topic_list_setting.KEY, json.dumps({"enabled": True}), now),
             )
-        # A topic in the list is spoken into with `vibe send`, never with `reply`.
-        assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=True) is False
-        with bots.engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {"enabled": False})
-            rooms_setting.set_topics_enabled(conn, True)
         assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=True) is True
         assert im_reply.has_bound_room(bots.engine, bot.session_id, include_topics=False) is False
 

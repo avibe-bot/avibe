@@ -216,9 +216,9 @@ export const transcriptSelectionActions = (
   readOnly: boolean,
 ): { quote: boolean; askInNew: boolean } => ({
   quote: !readOnly,
-  // "Ask in a new session" forks an ordinary chat. With a partner it begins a new topic
-  // instead, never a copy of it (owner, 2026-12-25); ChatPage offers that where topics are on.
-  askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.visibility === 'topic'),
+  // "Ask in a new session" forks, and a Bot's conversation is not forked from the
+  // Web (docs/plans/bots.md D5, owner decision 2026-11-02).
+  askInNew: !readOnly && Boolean(session.native_session_id) && !isBotSessionId(session.id),
 });
 
 /** Whether the chat surface is replaced by the session's framed Show Page.

@@ -1086,6 +1086,10 @@ fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     }
 }
 
+fn claim_runtime_stop(activity: &AtomicU8) -> bool {
+    claim_lifecycle_stop(activity, false)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum QuitChoice {
     Stop,
@@ -4081,12 +4085,12 @@ mod tests {
             let expected = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR);
             assert_eq!(stop_is_available(true, activity), expected);
             let state = AtomicU8::new(activity);
-            assert_eq!(claim_lifecycle_stop(&state, false), expected);
+            assert_eq!(claim_runtime_stop(&state), expected);
             assert_eq!(
                 state.load(Ordering::SeqCst),
                 if expected { ACTIVITY_STOP } else { activity }
             );
-            assert!(!claim_lifecycle_stop(&state, false));
+            assert!(!claim_runtime_stop(&state));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
     }

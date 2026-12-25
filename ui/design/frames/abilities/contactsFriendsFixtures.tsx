@@ -13,12 +13,7 @@ import {
   ContactsPageView,
   FriendCardView,
   FriendRequestsView,
-  PartnerAddressesReadOnly,
-  PartnerCardView,
-  QuietBoxView,
-  QuietLetterView,
   resolveContactsHeaderStateWithFriends,
-  resolvePartnerCardModel,
   resolveWaitsRowSummary,
   SentRequestCardView,
 } from '@/components/workbench/contacts';
@@ -29,7 +24,6 @@ import type {
   LetterIncomingRequest,
   LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
-import type { QuietLetter, QuietSender } from '@/components/workbench/letters/quietMailApi';
 import type { Bot } from '@/lib/bots';
 
 import { bot } from '../../shell/fixtures';
@@ -182,64 +176,15 @@ function buildRequests(en: boolean): { requests: LetterIncomingRequest[]; propos
   };
 }
 
-function buildBlockedEntries(en: boolean): LetterBlockedEntry[] {
-  return [
-    {
-      id: 'blk_bulk',
-      avibe: 'bulk',
-      address: 'deals@bulk',
-      name: null,
-      at: '2026-12-20T10:00:00Z',
-      was: 'request',
-      quiet: 0,
-    },
-    {
-      id: 'fr_blocked_cedar',
-      avibe: 'cedar',
-      address: 'ops@cedar',
-      name: en ? 'Cedar Ops' : 'Cedar 运维',
-      at: '2026-12-22T10:00:00Z',
-      was: 'friend',
-      quiet: 2,
-    },
-  ];
-}
-
-function buildQuietSenders(en: boolean): QuietSender[] {
-  return [
-    {
-      id: 'fr_blocked_cedar',
-      avibe: 'cedar',
-      address: 'ops@cedar',
-      name: en ? 'Cedar Ops' : 'Cedar 运维',
-      to: [{ bot: 'release', name: en ? 'Release lead' : '发布负责人' }],
-      letters: 2,
-      last: '2026-12-24T14:40:00Z',
-      reason: 'blocked',
-      newest: 'ql_1',
-    },
-  ];
-}
-
-function buildQuietLetter(en: boolean, withSubject = true): QuietLetter {
-  return {
-    id: withSubject ? 'ql_1' : 'ql_2',
-    address: 'ops@cedar',
-    name: en ? 'Cedar Ops' : 'Cedar 运维',
-    to: { bot: 'release', name: en ? 'Release lead' : '发布负责人' },
-    at: '2026-12-24T14:40:00Z',
-    verified: true,
-    first: false,
-    subject: withSubject ? (en ? 'Build verification notes for Friday' : '周五发版核对记录') : '',
-    text: en
-      ? 'Here is the plain-text note from Cedar Ops. Links such as https://example.com stay plain text and are not clickable.'
-      : '这里是 Cedar 运维发来的纯文本说明。像 https://example.com 这样的网址不会变成可点的链接。',
-    more: withSubject ? 1 : 0,
-    older: withSubject ? 'ql_0' : null,
-    gone_at: '2027-01-23T14:40:00Z',
-    gone_on: '2027-01-23',
-  };
-}
+const BLOCKED_ENTRIES: LetterBlockedEntry[] = [
+  {
+    id: 'blk_bulk',
+    avibe: 'bulk',
+    address: 'deals@bulk',
+    name: null,
+    at: '2026-12-20T10:00:00Z',
+  },
+];
 
 export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
   const { t, i18n } = useTranslation();
@@ -252,7 +197,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
 
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
   const outsideFriends = buildFriendAndSentRows(friends, sent, t, NOW, resolveBotName);
-  const blocked = buildBlockedRows(buildBlockedEntries(en), t);
+  const blocked = buildBlockedRows(BLOCKED_ENTRIES, t);
   const headerState = resolveContactsHeaderStateWithFriends({
     waitsCounts: { waiting: 8, problem: 2 },
     canReadWaits: true,
@@ -270,7 +215,6 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
       botForHandle={botForHandle}
       onEditFriend={noopAsync}
       onRemoveFriend={noopAsync}
-      onBlockFriend={noopAsync}
     />
   ) : undefined;
 
@@ -290,7 +234,6 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
         outsideFriends={outsideFriends}
         blocked={blocked}
         waitsRow={waitsRow}
-        quietRow={{ value: '2', onOpen: () => {} }}
         selectedHandle={null}
         selectedOutsideKey={desktop ? 'friend:fr_harbor' : null}
         detailOpen={false}
@@ -342,7 +285,6 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
         botForHandle={(h) => bots.find((b) => b.handle === h)}
         onEditFriend={noopAsync}
         onRemoveFriend={noopAsync}
-        onBlockFriend={noopAsync}
         onBack={() => {}}
       />
     </div>
@@ -368,96 +310,14 @@ export function SentRequestCardScene() {
   );
 }
 
-export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 'request' }) {
-  const { i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const entries = buildBlockedEntries(en);
-  const entry = variant === 'friend' ? entries[1] : entries[0];
+export function BlockedCardScene() {
   return (
     <div className="px-4 py-3">
       <BlockedCardView
-        entry={entry}
+        entry={BLOCKED_ENTRIES[0]}
         now={NOW}
-        onOpenQuietBox={variant === 'friend' ? () => {} : undefined}
         onUnblock={noopAsync}
         onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-export function QuietBoxScene() {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const senders = buildQuietSenders(en);
-  return (
-    <div className="px-4 py-3">
-      <QuietBoxView
-        senders={senders}
-        loaded
-        now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h)}
-        onSelectLetter={() => {}}
-        onUnblockSender={noopAsync}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean }) {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const letter = buildQuietLetter(en, withSubject);
-  return (
-    <div className="px-4 py-3">
-      <QuietLetterView
-        letterId={letter.id}
-        initialLetter={letter}
-        now={NOW}
-        botsListed
-        isPartnerActive={(h) => bots.some((b) => b.handle === h)}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h)}
-        onHandOver={noopAsync}
-        onOpenSender={() => {}}
-        onOpenQuietBox={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-export function PartnerReadOnlyAddressesScene() {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const releaseBot = bots[1];
-  const model = resolvePartnerCardModel({
-    partner: releaseBot,
-    cardEntry: null,
-    rosterReadOrder: 1,
-    canEditSettings: false,
-    canReadRole: false,
-    canReadWaits: false,
-    canReadRunning: false,
-    t,
-    now: NOW,
-  });
-  return (
-    <div className="px-4 py-3">
-      <PartnerCardView
-        model={model}
-        onBack={() => {}}
-        emailSlot={
-          <PartnerAddressesReadOnly
-            addresses={[
-              { address: 'release@studio', writes_from: true },
-              { address: 'qa@studio', writes_from: false },
-            ]}
-          />
-        }
       />
     </div>
   );

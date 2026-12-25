@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, GitFork, MessageSquarePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Check, Copy, GitFork, TextQuote, TextSelect } from 'lucide-react';
 
 import { Button } from '../ui/button';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
@@ -70,9 +70,7 @@ export const SelectionQuoteToolbar: React.FC<{
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
-  /** With a partner it begins a new topic; an ordinary chat is forked into a new session. */
-  newTopic?: boolean;
-}> = ({ containerRef, onQuote, onAskInNew, newTopic = false }) => {
+}> = ({ containerRef, onQuote, onAskInNew }) => {
   const { t } = useTranslation();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
@@ -433,8 +431,8 @@ export const SelectionQuoteToolbar: React.FC<{
             onKeyDown={(e) => handleKeyDown(e, runAsk)}
             onClick={(e) => handleClick(e, runAsk)}
           >
-            {newTopic ? <MessageSquarePlus className="size-3.5 text-muted" /> : <GitFork className="size-3.5 text-muted" />}
-            {t(newTopic ? 'chat.selection.askInNewTopic' : 'chat.selection.askInNew')}
+            <GitFork className="size-3.5 text-muted" />
+            {t('chat.selection.askInNew')}
           </Button>
         </>
       )}

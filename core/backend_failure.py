@@ -62,7 +62,7 @@ def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
     if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
         return False
     with get_cached_sqlite_engine().connect() as conn:
-        return any(row.get('room_id') for row in store.deliveries_for_turn(conn, tid))
+        return store.topic_input(store.deliveries_for_turn(conn, tid)) is not None
 
 
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:

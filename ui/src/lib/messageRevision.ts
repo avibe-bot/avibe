@@ -128,8 +128,6 @@ export function applyMessageUpdateById(
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
   if (index < 0) return current;
-  // A line about the partner that is no longer true.
-  if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
   if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
   next[index] = incoming;
@@ -161,11 +159,14 @@ function mergeReconcileMetadata(
   return changed ? { ...existing, metadata } : existing;
 }
 
-/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields. */
+/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields,
+ *  but for one: a message to a partner waits no longer once it was received, or stopped before that. */
 export function patchReadProvenance(
-  existing: WorkbenchMessage,
+  held: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
+  const received = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
+  const existing = incoming.unsent && !received.unsent ? { ...received, unsent: true } : received;
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||

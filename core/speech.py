@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import logging
 from typing import Literal
 
 from sqlalchemy.engine import Connection
@@ -14,12 +13,9 @@ from core.bots import bot_handle_for_session_id
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
-from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
+from storage import context_visibility, message_deliveries as deliveries, messages_service, topic_list_setting
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
-
-#: Words said inside a write transaction, published once it committed.
-SPOKEN = 'spoken_words'
 
 
 @dataclass(frozen=True)
@@ -49,17 +45,19 @@ class RoomRefused(Refused):
         self.fields = fields
 
 
-def _reference(conn, sid, target):
+def _reference(conn, sid, target, *, native):
     if target is None:
         return None, None
     requested = target
     if type(target) is int and 0 < target < 2**63:
+        native = False
         target = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND held_state='room' ''', (target, sid)).scalar()
     error = RoomRefused('room_wrong_answer', address=bot_handle_for_session_id(sid) or sid, number=requested)
     if not isinstance(target, str) or not target:
         raise error
-    row = conn.exec_driver_sql('''SELECT id, type, context_seq FROM messages WHERE id=? AND session_id=?
+    field = 'native_message_id' if native else 'id'
+    row = conn.exec_driver_sql(f'''SELECT id, type, context_seq FROM messages WHERE {field}=? AND session_id=?
         AND platform='avibe' AND scope_id IS NULL AND coalesce(json_extract(metadata_json,'$.delivery_suppressed'),0)=0''',
         (target, sid)).first()
     if not row or row.type not in WORD_TYPES or row.id.startswith(deliveries.TOPIC_INPUT):
@@ -91,15 +89,30 @@ def _live(conn, turn_id, call):
     raise RoomRefused('room_no_live_turn', handle=bot_handle_for_session_id(call.session_id))
 
 
-def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
-    """The partner's word, as a row of the room it is said in."""
+def _topic(conn, call, sid, text, native, prepared, parent=None, *, legacy_turn=None):
+    from core import partner_topics
+
+    inputs = set()
+    if legacy_turn:
+        rows = deliveries.deliveries_for_turn(conn, legacy_turn)
+        seq = call.response_seq
+        inputs = {did for did in partner_topics.addressed(rows).get(sid, ())
+                  if (partner_topics._heard(conn, did) or seq) < seq}
+    change = partner_topics._answer(conn, sid, call.session_id, inputs, text, native=native,
+                                    prepared=prepared, answer_to=parent)
+    if not change:
+        raise Refused('not_bound')
+    return change
+
+
+def _main(conn, sid, agent, parsed, native, prepared, parent, turn):
     from core.message_mirror import _session_row
     from core.workbench_media import rewrite_agent_media
     from storage import assistant_history, message_revisions
     from storage.revision_display import Projection
 
     body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=parsed.text, prepared=prepared) if parsed.files else parsed.text
-    session = _session_row(conn, person)
+    session = _session_row(conn, sid)
     metadata = {'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn}
     author_id, name = assistant_history.mirror_author(conn, agent, session['agent_name'], session['agent_backend'])
     content = {'kind': 'result'}
@@ -118,22 +131,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
         row.update(Projection(conn).take(display, sid, row['type']))
     conn.exec_driver_sql('UPDATE agent_sessions SET last_active_at=?, updated_at=? WHERE id=?',
                          (row['created_at'], row['created_at'], sid))
-    return row
-
-
-def publish(engine, row) -> None:
-    """After commit: the word itself, the chat's place in the list, unread and push."""
-    from core import message_mirror
-
-    sid = row['session_id']
-    message_mirror._publish_session_message(row)
-    message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
-    try:
-        with engine.connect() as conn:
-            inbox = messages_service.get_inbox_session(conn, sid)
-        message_mirror.publish_inbox_answer(row, inbox)
-    except Exception:
-        logging.getLogger(__name__).exception('Could not announce a committed word')
+    return sid, None, row
 
 
 def _fingerprint(caller, address, number, text):
@@ -153,18 +151,35 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
-          key: str, *, prepared=None, quick_replies=True) -> Spoken:
-    """Say something in one of the partner's rooms. Use run_update_event_transaction."""
+          key: str, *, native: str | None = None, prepared=None, quick_replies=True) -> Spoken | None:
+    """Use run_update_event_transaction. A legacy reply already owns its receipt."""
+    from core import partner_topics
+
     reserve_write_lock(conn)
     source = caller.session_id
-    if (saved := prior(conn, caller, address, number, text, key)):
+    if native is None and (saved := prior(conn, caller, address, number, text, key)):
         return saved
     turn = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.turn_id') FROM messages
         WHERE id=? AND session_id=? AND context_seq=? AND author='agent' ''',
         (caller.response_id, source, caller.response_seq)).scalar()
+    if native is not None:
+        # No new live-Turn, transcript or numbering prerequisite for old replies.
+        marked = turn and conn.exec_driver_sql('''SELECT json_extract(terminal_evidence_json,'$.speaks_by_send')
+            FROM session_turns WHERE id=?''', (turn,)).scalar()
+        if not marked:
+            if number and not conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND native_message_id=?',
+                                                   (address, number)).first():
+                raise Refused('unknown_reply_to')
+            change = _topic(conn, caller, address, text, native, prepared, legacy_turn=turn)
+            partner_topics._defer(conn, change)
+            row = change[2]
+            if row and row.get('number'):
+                return _word(address, row['id'], row['number'], None)
+            return None
+
     handle = bot_handle_for_session_id(source)
     agent = visible_bot_session_agent_id(conn, source)
-    main = address == handle
+    main = address == handle and native is None
     sid = source if main else address
     if not agent or not (main or is_partner_topic(sid)):
         raise RoomRefused('room_not_found', address=address)
@@ -173,21 +188,21 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             FROM agent_sessions WHERE id=? AND visibility='topic' ''', (sid,)).first()
         if not binding or binding.partner != agent:
             raise RoomRefused('room_not_found', address=address)
-    if not key or SPOKEN not in conn.info:
+    if not key or partner_topics.PENDING not in conn.info:
         raise RoomRefused('room_unavailable')
     fingerprint = _fingerprint(caller, address, number, text)
     _live(conn, turn, caller)
-    if not main:
+    if not main and native is None:
         if binding.status != 'active':
             raise RoomRefused('room_archived', address=address)
-        if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
+        if not topic_list_setting.enabled(conn):
             raise RoomRefused('room_not_found', address=address)
-    parent, answers = _reference(conn, sid, number)
+    parent, answers = _reference(conn, sid, number, native=native is not None)
     if len(text) > DEFAULT_RESULT_MAX_CHARS:
         raise RoomRefused('room_too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)
     if strip_silent_blocks(text) != text:
         raise RoomRefused('room_silent')
-    parsed = process_reply(text, keep_file_links=True, include_quick_replies=quick_replies)
+    parsed = process_reply(text, keep_file_links=True, include_quick_replies=quick_replies if main else True)
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     if not parsed.text.strip():
@@ -196,8 +211,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')
     seq = caller.response_seq
-    row = _say(conn, sid, source, agent, parsed, room_message_id(seq), prepared, parent, turn)
-    if not (assigned := row.get('number')):
+    mid = native or room_message_id(seq)
+    change = (_main(conn, sid, agent, parsed, mid, prepared, parent, turn) if main else
+              _topic(conn, caller, sid, text, mid, prepared, parent))
+    row = change[2]
+    if not row or row['type'] != 'result' or not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
     if parsed.files:
         for link in process_reply(row['text'], keep_file_links=True).files:
@@ -208,5 +226,5 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         (turn, seq, key, fingerprint, answers, assigned, sid, row['id'], source))
     if stamped.rowcount != 1:
         raise RoomRefused('room_unavailable')
-    conn.info[SPOKEN].append(row)
+    partner_topics._defer(conn, change)
     return _word(sid, row['id'], assigned, answers)

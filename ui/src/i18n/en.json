@@ -6622,10 +6622,8 @@
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
       "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
-      "resetConfirmBodyTopics": "Resetting clears what {{name}} currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.",
       "resetConfirmAction": "Reset",
       "resetDivider": "Conversation reset",
-      "returnedDivider": "{{name}} went back to the restore point from {{time}} and no longer remembers what was said here after it.",
       "resetError": {
         "unauthorized": "Sign in to reset this conversation.",
         "forbidden": "You don't have permission to reset this conversation.",
@@ -7111,7 +7109,6 @@
     "selection": {
       "quote": "Quote",
       "askInNew": "Ask in a new session",
-      "askInNewTopic": "Ask in a new topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."
@@ -7295,15 +7292,11 @@
       "confirmTitle": "Return to \"{{name}}\"?",
       "confirmBodyLost_one": "1 message after this point will disappear from the conversation, and the model will continue from here.",
       "confirmBodyLost_other": "{{count}} messages after this point will disappear from the conversation, and the model will continue from here.",
-      "confirmBodyLostMain_one": "1 message after this point will disappear from the main chat, and the model will continue from here.",
-      "confirmBodyLostMain_other": "{{count}} messages after this point will disappear from the main chat, and the model will continue from here.",
-      "confirmTopics": "Messages in topics stay, but {{name}} will no longer remember what was said there after this point.",
       "confirmBodyNoLost": "The model will continue from this restore point.",
       "confirmScopeNote": "Scheduled tasks, Watches, model, and working directory stay unchanged; files and anything commands did will not be undone.",
       "confirmPresentSaved": "The current state is already saved and won't be lost.",
       "confirmAutoSaveLabel": "Save the current conversation as a restore point first",
       "confirmAutoSaveConsequence": "If unchecked, everything after this point is deleted for good and can't be recovered.",
-      "confirmAutoSaveConsequenceTopics": "If unchecked, everything after this point in the main chat is deleted for good, and so is {{name}}'s memory of what was said in topics after it.",
       "confirmAction": "Return here",
       "returning": "Returning…",
       "loadingPreview": "Checking restore point…",
@@ -10518,7 +10511,7 @@
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLetters": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on this computer stay.",
+      "lostLetters": "All mailboxes close, and friends have to be added again. The letters stay on this computer.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10526,7 +10519,7 @@
       "kept": "The workspaces and conversations on this computer stay.",
       "wayBack": "To use it again, press Turn on remote access.",
       "lostHealthNamed": "Health data synced to {{computer}} is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLettersNamed": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on {{computer}} stay.",
+      "lostLettersNamed": "All mailboxes close, and friends have to be added again. The letters stay on {{computer}}.",
       "nameKeptNamed": "{{host}} stays with your account until {{date}}; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on {{computer}} or another computer.",
@@ -10958,10 +10951,7 @@
         "remove": "No longer friends",
         "removing": "Removing…",
         "notFound": "This friend is not in your contacts.",
-        "loadFailed": "Could not read this entry right now; try again in a moment.",
-        "block": "Block",
-        "blocking": "Blocking…",
-        "blockConfirmPrompt": "Block {{target}}? Letters from it will not notify anyone, and it will not be told."
+        "loadFailed": "Could not read this entry right now; try again in a moment."
       },
       "edit": {
         "title": "Edit name and note",
@@ -10992,7 +10982,6 @@
         "claimedName": "Calls itself “{{name}}”",
         "wantsPartner": "For {{partner}}",
         "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
-        "warningFormerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name.",
         "warningOtherAvibe": "This is not your friend {{avibe}}; it is another Avibe now using that name.",
         "keyChangedOn": "Its key is not the one you knew before. Ask its owner some other way first.",
         "agree": "Agree",
@@ -11018,9 +11007,7 @@
         "subtitlePlain": "Blocked · Blocked by you",
         "unblock": "Unblock",
         "unblocking": "Unblocking…",
-        "notFound": "This entry is no longer blocked.",
-        "quietRow": "Its letters in Quiet mail",
-        "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
+        "notFound": "This entry is no longer blocked."
       },
       "add": {
         "title": "Add friend",
@@ -11072,48 +11059,7 @@
         "failedUnblock": "Could not unblock. Try again.",
         "failedGeneric": "Could not complete this. Try again."
       },
-      "listLoadFailed": "Cannot read friends right now; try again in a moment.",
-      "quiet": {
-        "rowLabel": "Quiet mail",
-        "title": "Quiet mail",
-        "subtitle": "These letters did not notify anyone. Kept for 30 days, then deleted automatically.",
-        "empty": "No quiet letters.",
-        "filteredEmpty": "No kept letters from this sender.",
-        "showAll": "Show all",
-        "loadMore": "Load more",
-        "loadFailed": "Could not read quiet mail right now; try again in a moment.",
-        "retry": "Try again",
-        "reasonBlocked": "Blocked by you",
-        "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
-        "senderLineWithTime_other": "To {{partners}} · {{count}} letters · {{time}}",
-        "senderLine_one": "To {{partners}} · {{count}} letter",
-        "senderLine_other": "To {{partners}} · {{count}} letters",
-        "partnerJoin": "{{first}}, {{second}}",
-        "letter": {
-          "backToQuiet": "Quiet mail",
-          "writtenTo": "To {{partner}}",
-          "authorFrameLabel": "Written by {{address}}",
-          "factsBlockedVerified": "A friend you blocked · Address verified.",
-          "factsBlockedFirstVerified": "A friend you blocked · First letter · Address verified.",
-          "factsBlockedUnverified": "A friend you blocked · Address not verified.",
-          "factsBlockedFirstUnverified": "A friend you blocked · First letter · Address not verified.",
-          "more_one": "{{count}} more from this address.",
-          "more_other": "{{count}} more from this address.",
-          "handOver": "Hand over to {{partner}}",
-          "handingOver": "Handing over…",
-          "handedOver": "Handed over to {{partner}}; it will be notified as usual.",
-          "noPartner": "{{partner}} is no longer a Bot and cannot receive this letter.",
-          "handOverFailed": "Could not hand over to {{partner}}. Try again.",
-          "handOverUncertain": "No answer came back. It is not known whether this was handed over to {{partner}}.",
-          "notFound": "This letter is no longer here.",
-          "loadFailed": "This letter cannot be opened.",
-          "autoDeleteDays_one": "Do nothing: deleted automatically in {{count}} day.",
-          "autoDeleteDays_other": "Do nothing: deleted automatically in {{count}} days.",
-          "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
-          "notHandedOverYet": "Not handed over to {{partner}} yet.",
-          "goneFromQuiet": "This letter is no longer in Quiet mail."
-        }
-      }
+      "listLoadFailed": "Cannot read friends right now; try again in a moment."
     }
   }
 }

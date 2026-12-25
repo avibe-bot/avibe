@@ -743,7 +743,6 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
           open={Boolean(returnTarget)}
           variant={variant}
           sessionId={sessionId}
-          name={sessionTitle}
           point={returnTarget}
           onOpenChange={(open) => {
             if (!open) setReturnTarget(null);

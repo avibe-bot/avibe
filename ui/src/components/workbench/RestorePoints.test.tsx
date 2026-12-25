@@ -316,7 +316,6 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
   it('shows dormant return confirmation with preview-return cost, ticked/unticked/present modes when return_available is true', async () => {
     const returnPayloads: Array<{ point_id: string; save_present: boolean }> = [];
     let previewPresent = false;
-    let topicsForgotten: number | undefined;
     apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       if (method === 'GET' && path === '/api/sessions/ses_1/restore-points') {
@@ -334,7 +333,6 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
           present_is_point: previewPresent,
           busy_reason: null,
           messages_removed: 14,
-          topics_forgotten: topicsForgotten,
           tokens: 41_000,
           cost_usd: 0.12,
         });
@@ -399,18 +397,6 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     await waitFor(() => expect(returnPayloads).toHaveLength(1));
     expect(returnPayloads[0]).toEqual({ point_id: 'pt_manual', save_present: false });
     expect(onReturned).toHaveBeenCalledTimes(1);
-
-    // A partner with topics: what leaves the main chat, and what is forgotten of the topics.
-    topicsForgotten = 0;
-    fireEvent.click(screen.getByTestId('restore-point-return-pt_before_return'));
-    await screen.findByText(/这之后的 14 条消息会从主对话里消失/);
-    expect(screen.queryByText(/话题里的消息都会留着/)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    topicsForgotten = 2;
-    fireEvent.click(screen.getByTestId('restore-point-return-pt_manual'));
-    await screen.findByText('话题里的消息都会留着，但这之后在话题里聊的，竞品调研就不记得了。');
-    expect(screen.getByText(/^不勾：主对话里.*竞品调研对话题里/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
 
     // Re-open with present_is_point = true: checkbox is NOT shown; already-saved banner is shown.
     previewPresent = true;

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import logging
 
 from sqlalchemy import select
@@ -12,9 +11,8 @@ from core.agent_session_context import session_model_settings
 from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view
 from core.agent_core.tools.paths import run_to_end
-from storage import restore_points as store, rooms, topic_list_setting
+from storage import restore_points as store
 from storage.agent_session_rows import session_route_settings, session_speed
-from storage.context_return import topics_said_in
 from storage.context_versions import PointError, capture, decode, display_ids
 from storage.models import agents
 
@@ -88,16 +86,13 @@ def _read(conn, sid, point_id, busy):
     body = conn.exec_driver_sql("SELECT body FROM context_versions WHERE id=?", (version_id,)).scalar_one()
     document, entries = decode(version_id, body)
     tokens = messages_tokens(context_view(entries).messages)
-    # What was said in a topic stays there. The page says beside the count that the partner forgets it.
-    disappearing = {mid for mid in display_ids(conn, sid) if not mid.startswith(rooms.TOPIC_INPUT)}.difference(document["display"])
-    topics = topic_list_setting.enabled(conn) and rooms.topics_of(conn, sid)
+    disappearing = set(display_ids(conn, sid)).difference(document["display"])
     try:
         estimate = _estimate(conn, sid, tokens)
     except Exception:
         logger.warning("Restore point price unavailable")
         estimate = None
-    return {**result, "messages_removed": len(disappearing),
-            "topics_forgotten": len(topics_said_in(conn, sid, target["created_at"])) if topics else None, "tokens": tokens, "cost_usd": estimate}
+    return {**result, "messages_removed": len(disappearing), "tokens": tokens, "cost_usd": estimate}
 
 
 def _operate(engine, sid, action, point_id, label, busy):
@@ -141,7 +136,7 @@ async def _dispatch(manager, sid, action, payload, language):
     if action == "return":
         if type(payload.get("save_present")) is not bool:
             raise PointError("invalid_payload")
-        return await _return_to_point(manager, sid, pid, save_present=payload["save_present"], language=language)
+        return await _return_to_point(manager, sid, pid, save_present=payload["save_present"])
     label = payload.get("label")
     if action == "create" and (label is None or label == ""):
         label = None  # structured default: kind + created_at, in the reader's locale
@@ -157,29 +152,15 @@ async def _dispatch(manager, sid, action, payload, language):
     return await _fenced(manager, adapter, sid, lambda: _operate(engine, sid, action, pid, label, False))
 
 
-async def _return_to_point(manager, sid, point_id, *, save_present, language="en"):
+async def _return_to_point(manager, sid, point_id, *, save_present):
     """Called only after the release gate and owner and target checks."""
-    from core.inbox_events import bus
     from storage.context_return import switch
 
     engine = manager._sqlite_engine()
     service = getattr(manager.controller, "agent_service", None)
     adapter = service.agents.get("vibey") if service else None
-
-    def notice(conn, point_at):  # The page draws it again, in the reader's language and clock.
-        from core.agent_input import format_harness_time
-        from core.bots import bot_display_name, list_bots_in
-        from vibe.i18n import t
-
-        name = next((bot_display_name(bot.agent, language) or bot.handle for bot in list_bots_in(conn) if bot.session_id == sid), "")
-        at = format_harness_time(datetime.fromisoformat(point_at.replace("Z", "+00:00")).astimezone(), compact=True)
-        return t("contextReturned.topic", language, name=name, time=at)
-
-    result = await _fenced(
-        manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present, notice=notice), returning=True)
-    for event in result.pop("topic_events"):
-        bus.publish(*event)
-    return result
+    return await _fenced(manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present),
+                         returning=True)
 
 
 async def _fenced(manager, adapter, sid, operation, *, returning=False):

@@ -433,7 +433,6 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
     {
       lng: 'zh',
       body: '重置只清空奶酪包这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
-      withTopics: '重置会清空奶酪包手上的上下文，所有话题里聊过的都算在内。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。',
       cancel: '取消',
       confirm: '重置',
       close: '关闭',
@@ -441,27 +440,24 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
     {
       lng: 'en',
       body: "A reset only clears 奶酪包's current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
-      withTopics: 'Resetting clears what 奶酪包 currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.',
       cancel: 'Cancel',
       confirm: 'Reset',
       close: 'Close',
     },
-  ])('renders exact confirmation copy and buttons ($lng), cancel does nothing, confirm triggers callback', async ({ lng, body, withTopics, cancel, confirm, close }) => {
+  ])('renders exact confirmation copy and buttons ($lng), cancel does nothing, confirm triggers callback', async ({ lng, body, cancel, confirm, close }) => {
     await i18n.changeLanguage(lng);
     const onOpenChange = vi.fn();
     const onConfirm = vi.fn();
-    const dialog = (topics?: boolean) => wrap(
-      <ResetConversationDialog
-        open
-        onOpenChange={onOpenChange}
-        botName="奶酪包"
-        topics={topics}
-        onConfirm={onConfirm}
-      />,
+    render(
+      wrap(
+        <ResetConversationDialog
+          open
+          onOpenChange={onOpenChange}
+          botName="奶酪包"
+          onConfirm={onConfirm}
+        />,
+      ),
     );
-    const { rerender } = render(dialog(true));
-    expect(screen.getByText(withTopics)).toBeTruthy();
-    rerender(dialog());
     expect(screen.getByText(body)).toBeTruthy();
     expect(screen.getByRole('button', { name: close })).toBeTruthy();
 

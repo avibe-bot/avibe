@@ -209,10 +209,9 @@ describe('partnerMailboxApi parsing and validation', () => {
     expect(validateMailboxName('tail-', snapshot, 'scout', now)).toEqual({ error: 'name_invalid', rule: 'hyphen' });
     expect(validateMailboxName('a', snapshot, 'scout', now)).toEqual({ error: 'name_invalid', rule: 'length' });
     expect(validateMailboxName('a'.repeat(33), snapshot, 'scout', now)).toEqual({ error: 'name_invalid', rule: 'length' });
-    for (const reserved of ['postmaster', 'mailer-daemon', 'no-reply', 'do-not-reply', 'root', 'avibe-support', 'av-ibe']) {
+    for (const reserved of ['postmaster', 'abuse', 'mailer-daemon', 'noreply']) {
       expect(validateMailboxName(reserved, snapshot, 'scout', now)).toEqual({ error: 'name_reserved' });
     }
-    expect(validateMailboxName('support', snapshot, 'scout', now)).toBeNull();
     expect(validateMailboxName('helper', snapshot, 'scout', now)).toEqual({ error: 'name_taken', bot: 'main' });
     expect(validateMailboxName('held-name', snapshot, 'scout', now)).toEqual({
       error: 'name_kept',

@@ -14,7 +14,7 @@ from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import ENV, send_room
-from storage import message_deliveries as store, messages_service as messages, topic_list_setting
+from storage import message_deliveries as store, messages_service as messages
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
 from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
@@ -46,9 +46,6 @@ def speaking(talk, capsys):
     from tests.test_cli_mutation_control_requests import _request as control, _spoken_setting
 
     controller = SimpleNamespace()
-    # Its own switch decides only where topics are off.
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
 
     async def submit(*value, handle='main', caller=None):
         request = control('bot.speaking', ['bot', 'speaking', handle, *value],
@@ -153,9 +150,6 @@ async def test_speaking_command_freezes_live_turn_and_rearms_only_after_off(talk
         if tid == 'two':
             assert await speaking('on') == dict(ok=True, enabled=True, changed=True, running=False)
     assert (await speaking())['enabled'] and not (await speaking(handle='research'))['enabled']
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
-    assert await speaking('off', handle='research') == dict(ok=True, enabled=True, changed=False, running=False)
 
 
 @pytest.mark.asyncio
@@ -203,8 +197,32 @@ async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_lost_topic_binding_is_a_definitive_refusal(talk, monkeypatch):
+    from core import speech
+    from core.im_reply import Refused
+
+    tid, topic, _, call = await _call(talk)
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+
+    def unbound(*args, **kwargs):
+        raise Refused('not_bound')
+
+    monkeypatch.setattr(speech, '_topic', unbound)
+
+    async def execute(_, ctx):
+        request = _request(topic, speech_call=ctx.env[ENV], operation_key=uuid4().hex)
+        result = await handle_control_request(SimpleNamespace(), request.to_payload())
+        assert result['execution'] == 'completed'
+        assert result['payload'] == dict(ok=False, code='room_not_found', address=topic)
+        return ToolResult(())
+
+    with _running(tid, call):
+        await _tool(tid, call, execute)
+
+
+@pytest.mark.asyncio
 async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk, monkeypatch):
-    tid, _, _, call = await _call(talk, marked=False, main=True)
+    tid, _, _, call = await _call(talk, marked=False)
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     assert send_room(None, _request('main')) is None
     seen = []
@@ -282,10 +300,12 @@ def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
             state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform='avibe',
                 author='harness', source='harness', message_type='harness', text=needle,
                 native_message_id='watch:def1:run1'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     with engine.begin() as conn:
         assert accept(conn, tid)
+        if marked:
+            conn.exec_driver_sql('UPDATE session_turns SET terminal_evidence_json=? WHERE id=?',
+                                 ('{"speaks_by_send":true}', tid))
     assert end(engine, tid, text='')
     with engine.connect() as conn:
         handoff = {'id': 'h1', 'from_backend': 'vibey', 'at': '2026-12-25T10:00:00Z'}
@@ -307,12 +327,14 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
             priority='p3', state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid,
             platform='avibe', author='harness', source='harness', message_type='harness', text=needle,
             native_message_id='watch:private-definition:run'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
     visible = not marked or source == 'owner'
     with engine.begin() as conn:
         accept(conn, tid)
+        if marked:
+            conn.exec_driver_sql('UPDATE session_turns SET terminal_evidence_json=? WHERE id=?',
+                                 ('{"speaks_by_send":true}', tid))
         raw = messages.get_message(conn, row['id'])
         assert raw['text'] == needle
         page = messages.list_session_messages(conn, session_id=sid, tail=True, authorization_context=context)

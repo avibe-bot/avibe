@@ -290,7 +290,7 @@ def test_block_precedes_the_cap_is_private_and_explicit_add_reverses_it(homes):
     assert _only(two).state == "ended" and not _rows(two, "blocked") and not _rows(two, "incoming")
 
 
-@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim", "service"])
+@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim"])
 def test_stranger_cannot_override_the_directory_or_local_destination(homes, fault):
     one, two = _two(homes)
     server = homes.relay
@@ -301,14 +301,11 @@ def test_stranger_cannot_override_the_directory_or_local_destination(homes, faul
         server.keys["One"] = replace(server.keys["One"], label="changed")
     elif fault == "pair":
         server.keys["One"] = replace(server.keys["Two"], instance_id="One", label="one")
-    elif fault in ("control", "service"):
+    elif fault == "control":
         from vibe.mail_custody import encode_field
         row, = server.rows.values()
         opened = homes.pipes.letters[row.row["sealed"]][2]
-        content = _content(homes, row)
-        assert content.count(b"alice") == 1
-        # Only a changed client writes from a name that no Avibe lets a partner claim.
-        opened["content"] = encode_field(content.replace(b"alice", b"avibe") if fault == "service" else content[:-6] + b"x\nbody")
+        opened["content"] = encode_field(_content(homes, row)[:-6] + b"x\nbody")
     elif fault == "closed":
         with two.store.engine.begin() as conn:
             mail_names.edit(conn, "close", {"bot": "bob"})
@@ -616,9 +613,7 @@ def test_only_explicit_add_can_take_over_a_removed_friends_address(client):
     assert moved.envelope.to_addr == f"bob@{OTHER.label}.avibe.email"
     with pytest.raises(MailError, match="not_a_friend"):
         client.preflight("ses_alice", Address("bob", BOB.label), "", "third")
-    with pytest.raises(MailError, match="confirm"):
-        book.add(replace(BOB, instance_id="New"), "bob")
-    book.add(replace(BOB, instance_id="New"), "bob", confirmed=True)
+    book.add(replace(BOB, instance_id="New"), "bob")
     with client.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=BOB.label)) == "New"
 

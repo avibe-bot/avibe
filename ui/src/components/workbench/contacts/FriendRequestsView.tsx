@@ -62,7 +62,7 @@ export function FriendRequestsView({
 }: FriendRequestsViewProps) {
   const { t } = useTranslation();
   const [itemError, setItemError] = useState<Record<string, string | null>>({});
-  const [confirmProposal, setConfirmProposal] = useState<Record<string, string | null>>({});
+  const [confirmProposal, setConfirmProposal] = useState<Record<string, boolean>>({});
   const [confirmBlockId, setConfirmBlockId] = useState<string | null>(null);
   // Tracks which acted-on request/proposal returned `changed`: if the follow-up re-read removed
   // it we say it is gone; if re-read failed and it still stands on screen, we say it changed.
@@ -139,16 +139,16 @@ export function FriendRequestsView({
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     const res = await onAnswerProposal({ id, answer, ...(confirmed ? { confirmed: true } : {}) });
     if (res.ok) {
-      setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
+      setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
       return;
     }
     const refusal: FriendsRefusal = res.refusal;
     if (refusal.error === 'confirm' && answer === 'agree') {
-      setConfirmProposal((prev) => ({ ...prev, [id]: formatFriendsRefusal(refusal, t, { context: 'agree' }) }));
+      setConfirmProposal((prev) => ({ ...prev, [id]: true }));
       return;
     }
     if (refusal.error === 'changed') {
-      setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
+      setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
       setStaleChangedId(id);
       return;
     }
@@ -264,12 +264,9 @@ export function FriendRequestsView({
 
             {request.warning ? (
               <p className="rounded-lg border border-gold/40 bg-field px-3 py-2 text-xs leading-relaxed text-gold-ink">
-                {t(
-                  request.warning.former
-                    ? 'contacts.mailFriends.requests.warningFormerAvibe'
-                    : 'contacts.mailFriends.requests.warningOtherAvibe',
-                  { avibe: extractAvibeFromAddress(request.warning.friend) },
-                )}
+                {t('contacts.mailFriends.requests.warningOtherAvibe', {
+                  avibe: extractAvibeFromAddress(request.warning.friend),
+                })}
               </p>
             ) : null}
 
@@ -360,7 +357,7 @@ export function FriendRequestsView({
       {proposals.map((proposal) => {
         const busy = isPending(proposal.id);
         const partnerName = resolvePartnerDisplayName(proposal.bot, proposal.bot_name, resolveBotName);
-        const askingConfirm = confirmProposal[proposal.id];
+        const askingConfirm = Boolean(confirmProposal[proposal.id]);
         const rowError = itemError[proposal.id];
 
         return (
@@ -384,8 +381,8 @@ export function FriendRequestsView({
 
             {askingConfirm ? (
               <div className="flex flex-col gap-2.5 rounded-lg border border-gold/40 bg-field px-3 py-2.5">
-                <p className="whitespace-pre-line text-xs leading-relaxed text-gold-ink">
-                  {askingConfirm}
+                <p className="text-xs leading-relaxed text-gold-ink">
+                  {t('contacts.mailFriends.requests.confirmKeyChanged')}
                 </p>
                 <div className="flex items-center gap-2">
                   <Button
@@ -402,7 +399,7 @@ export function FriendRequestsView({
                     variant="secondary"
                     size="xs"
                     disabled={busy}
-                    onClick={() => setConfirmProposal((prev) => ({ ...prev, [proposal.id]: null }))}
+                    onClick={() => setConfirmProposal((prev) => ({ ...prev, [proposal.id]: false }))}
                   >
                     {t('common.cancel')}
                   </Button>
