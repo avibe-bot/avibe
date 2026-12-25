@@ -178,14 +178,20 @@ try {
     }
     $report.worker_exit = $worker.ExitCode
     $result = Get-Content -LiteralPath (Join-Path $work 'journey.json') -Raw | ConvertFrom-Json
-    $report.verdict = $result.verdict
+    $workerVerdict = [string]$result.verdict
+    $workerPhase = [string]$result.phase
+    if ($workerVerdict -cnotin 'PASS', 'FAIL', 'NOT RUN') { throw 'worker_verdict_invalid' }
+    if ($workerVerdict -ceq 'NOT RUN' -and $workerPhase -cnotin 'ordinary_user', 'gui_preflight', 'live_offer_and_click') {
+        $workerVerdict = 'FAIL'
+    }
+    $report.verdict = $workerVerdict
     $report.reason = $result.reason
     if ($result.PSObject.Properties['observations'] -and $result.observations -and $result.observations.PSObject.Properties['offer_path']) {
         $report.offer_path = $result.observations.offer_path
     }
     if (($worker.ExitCode -eq 0) -ne ($report.verdict -eq 'PASS')) { throw 'worker_verdict_exit_mismatch' }
 } catch {
-    if ($report.verdict -eq 'PASS') { $report.verdict = 'FAIL' }
+    if ($report.verdict -eq 'PASS' -or $report.phase -eq 'journey') { $report.verdict = 'FAIL' }
     $message = $_.Exception.Message
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber

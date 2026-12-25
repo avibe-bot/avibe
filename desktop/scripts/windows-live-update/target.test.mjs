@@ -671,7 +671,7 @@ test('parseLiveScenario admits only update and rollback, defaults empty to updat
   );
 });
 
-test('CDP panel expression recognizes rolled-back status for post-rollback verification', async () => {
+test('CDP panel expression recognizes rolled-back status without treating it as an install terminal status', async () => {
   const dom = createFakeDom({
     currentText: '3.2.15rc23',
     status: 'rolled-back',
@@ -682,4 +682,6 @@ test('CDP panel expression recognizes rolled-back status for post-rollback verif
   assert.equal(panel.current, '3.2.15rc23');
   assert.equal(panel.status, 'rolled-back');
   assert.equal(panel.bridge_error, false);
+  // Rolled-back is observed cleanly by verify, but never treated as a completed install check receipt.
+  assert.equal(panel.offered, null);
 });

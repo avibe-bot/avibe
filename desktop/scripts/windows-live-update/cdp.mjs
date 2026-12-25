@@ -9,9 +9,9 @@ export const stableVersionPattern = new RegExp(`^${stableVersionSource}$`);
 export const rcVersionPattern = new RegExp(`^${rcVersionSource}$`);
 export const runtimeVersionPattern = new RegExp(`^(?:${stableVersionSource}|${rcVersionSource})$`);
 export const STABLE_CHECK_CONTROL = 'Trusted Desktop panel > Check for updates';
-export const terminalStatuses = ['current', 'available', 'check-failed', 'update-failed', 'disabled', 'cutover-hold', 'rolled-back'];
+export const terminalStatuses = ['current', 'available', 'check-failed', 'update-failed', 'disabled', 'cutover-hold'];
 
-const knownStatuses = [...terminalStatuses, 'checking', 'not-checked', 'downloading', 'installing'];
+const knownStatuses = [...terminalStatuses, 'checking', 'not-checked', 'downloading', 'installing', 'rolled-back'];
 const rfc3339Pattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SECOND_SEPARATION_MS = 1100;
 
