@@ -1080,6 +1080,7 @@ def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
          f"harbor is an Avibe, not an address; those look like <name>@<avibe>. {nothing}"),
         ("reply_name_closed", {"name": "jobs@alex.avibe.email"},
          f"The letter came to jobs@alex, and that is no longer a name of yours. An answer never goes out under another name. {nothing}"),
+        ("no_text", {}, f"There is no text in the letter. {nothing}"),
         ("reply_address", {"to": "bob@harbor.avibe.email"},
          "That letter came from another address than bob@harbor. "
          f"`vibe mail reply ID` answers it where it came from. {nothing}"),

@@ -1,9 +1,10 @@
-// 通讯录 (Contacts) page view (props only): partner list on the left, selected partner's card
-// on the right on desktop; on a phone the card replaces the list one level down.
+// 通讯录 (Contacts) page view (props only): partner list (plus friends & pending requests
+// when `letters` is on) on the left, selected card/requests on the right on desktop; on a
+// phone the detail replaces the list one level down.
 // ui/design: abilities/contacts/book
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BookUser } from 'lucide-react';
+import { Ban, BookUser } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -17,27 +18,52 @@ import {
   ContactsRow,
   ContactsValueRow,
 } from './contactsPrimitives';
+import {
+  monogramInitial,
+  type BlockedListRowModel,
+  type FriendListRowModel,
+} from './friendsModel';
 
 export interface ContactsPageViewProps {
   /** Mobile sub-tab strip rendered above the page header when viewing the list. */
   topStrip?: ReactNode;
-  /** Subtitle line under the title ("N 个定时出了问题。" or "没有新的事。"), or undefined for no line. */
+  /** Subtitle line under the title, or undefined for no line. */
   headerState?: string;
+  /** Optional right-aligned header action (「添加」 when `letters` is enabled). */
+  headerActions?: ReactNode;
+  /** Top 「好友申请 · N」 row when waiting friend requests or proposals exist. */
+  requestsRow?: {
+    count: number;
+    selected?: boolean;
+    onOpen: () => void;
+  } | null;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
+  /** Outside friends and pending outgoing requests shown below local partners when `letters` is on. */
+  outsideFriends?: readonly FriendListRowModel[];
+  /** Blocked request entries shown in a separate grey section 「已拉黑」 when non-empty. */
+  blocked?: readonly BlockedListRowModel[];
+  /** Hint below the friends list when `letters` is on and no outside friends or sent requests exist yet. */
+  inviteHint?: string | null;
+  /** Quiet status line when outside friends could not be read (`letters` on). */
+  friendsLoadError?: string | null;
   /** True while the first partner list read is still in flight. */
   partnersLoading?: boolean;
   /** Shown in place of the partners list when the roster cannot be read yet. */
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
-  /** Handle highlighted on desktop (the partner open in the right column). */
+  /** Partner handle highlighted on desktop (the partner open in the right column). */
   selectedHandle: string | null;
-  /** On a phone, the card replaces the list; on desktop, list and card sit side by side. */
+  /** Outside friend, sent request, or blocked key (`friend:<id>`, `sent:<id>`, `blocked:<id>`) highlighted on desktop. */
+  selectedOutsideKey?: string | null;
+  /** On a phone, the detail replaces the list; on desktop, list and detail sit side by side. */
   detailOpen: boolean;
-  /** Selected partner's card (`<PartnerCardView />`). */
+  /** Selected partner/friend/sent/blocked card or requests panel. */
   detail?: ReactNode;
   onSelectPartner?: (handle: string) => void;
+  onSelectOutsideFriend?: (row: FriendListRowModel) => void;
+  onSelectBlocked?: (id: string) => void;
   onNavigate?: (href: string) => void;
   /** Reports whether a pointer or touch is currently on the partners list so its order holds still. */
   onPartnersPointerHoldChange?: (held: boolean) => void;
@@ -46,14 +72,23 @@ export interface ContactsPageViewProps {
 export function ContactsPageView({
   topStrip,
   headerState,
+  headerActions,
+  requestsRow = null,
   partners,
+  outsideFriends = [],
+  blocked = [],
+  inviteHint = null,
+  friendsLoadError = null,
   partnersLoading = false,
   listError = null,
   waitsRow,
   selectedHandle,
+  selectedOutsideKey = null,
   detailOpen,
   detail,
   onSelectPartner,
+  onSelectOutsideFriend,
+  onSelectBlocked,
   onNavigate,
   onPartnersPointerHoldChange,
 }: ContactsPageViewProps) {
@@ -96,6 +131,8 @@ export function ContactsPageView({
     };
   }, []);
 
+  const hasFriendsRows = partners.length > 0 || outsideFriends.length > 0;
+
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2">
       {topStrip && !detailOpen ? topStrip : null}
@@ -112,20 +149,32 @@ export function ContactsPageView({
             title={t('contacts.title')}
             subtitle={headerState}
             accent="mint"
+            actions={headerActions}
           />
+
+          {requestsRow && requestsRow.count > 0 ? (
+            <ContactsGroup>
+              <ContactsValueRow
+                label={t('contacts.mailFriends.requestsRow')}
+                value={String(requestsRow.count)}
+                selected={requestsRow.selected}
+                onClick={requestsRow.onOpen}
+              />
+            </ContactsGroup>
+          ) : null}
 
           <section className="flex flex-col gap-1.5">
             <PageSectionTitle title={t('contacts.friends')} />
-            {partnersLoading && partners.length === 0 ? (
+            {partnersLoading && !hasFriendsRows ? (
               <ContactsListSkeleton label={t('common.loading')} />
-            ) : listError && partners.length === 0 ? (
+            ) : listError && !hasFriendsRows ? (
               <div
                 role="status"
                 className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
               >
                 {listError}
               </div>
-            ) : partners.length > 0 ? (
+            ) : hasFriendsRows ? (
               <div
                 onPointerEnter={(event) => {
                   if (event.pointerType === 'mouse') {
@@ -168,10 +217,74 @@ export function ContactsPageView({
                       onNavigate={onNavigate}
                     />
                   ))}
+                  {outsideFriends.map((row) => {
+                    const key = `${row.kind}:${row.id}`;
+                    return (
+                      <ContactsRow
+                        key={key}
+                        dataHandle={key}
+                        lead={
+                          <span
+                            aria-hidden="true"
+                            className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
+                          >
+                            {monogramInitial(row.title)}
+                          </span>
+                        }
+                        title={row.title}
+                        aside={row.aside}
+                        mono={row.mono}
+                        line={row.line}
+                        tone={row.tone}
+                        selected={selectedOutsideKey === key}
+                        onSelect={
+                          onSelectOutsideFriend ? () => onSelectOutsideFriend(row) : undefined
+                        }
+                      />
+                    );
+                  })}
                 </ContactsGroup>
               </div>
             ) : null}
+            {friendsLoadError ? (
+              <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
+                {friendsLoadError}
+              </p>
+            ) : inviteHint ? (
+              <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
+            ) : null}
           </section>
+
+          {blocked.length > 0 ? (
+            <section className="flex flex-col gap-1.5">
+              <PageSectionTitle title={t('contacts.mailFriends.blockedSection')} />
+              <ContactsGroup>
+                {blocked.map((row) => {
+                  const key = `blocked:${row.id}`;
+                  return (
+                    <ContactsRow
+                      key={key}
+                      dataHandle={key}
+                      lead={
+                        <span
+                          aria-hidden="true"
+                          className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-muted/60"
+                        >
+                          <Ban className="size-4" />
+                        </span>
+                      }
+                      title={row.title}
+                      mono={row.mono}
+                      dim
+                      line={row.line}
+                      selected={selectedOutsideKey === key}
+                      onSelect={onSelectBlocked ? () => onSelectBlocked(row.id) : undefined}
+                    />
+                  );
+                })}
+              </ContactsGroup>
+            </section>
+          ) : null}
 
           {waitsRow ? (
             <ContactsGroup>

@@ -318,6 +318,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getMacOSLoginSessionStatus',
   'getMainSession',
   'getMcpServer',
+  'getModelBots',
   'getNotificationPreferences',
   'getOAuthWebStatus',
   'getOpencodeProviders',

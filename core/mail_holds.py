@@ -48,10 +48,10 @@ def expire(conn: Connection, binding: Binding, now: datetime, sender_id: str | N
     return conn.execute(query.where(held.c.expires_at <= now.isoformat())).rowcount
 
 
-def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime) -> None:
+def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime, *, claim: bool = False) -> None:
     """The authorized pair settles its own pin, never a pending letter from an old friendship."""
     scope = asdict(binding)
-    _install(conn, snapshot(conn, binding, peer), local_label=local_label)
+    _install(conn, snapshot(conn, binding, peer), local_label=local_label, claim=claim)
     remember_local(conn, binding, local_label)
     mark_ready(conn, binding, peer, now)
     resolved = conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id, state="pending"))
@@ -175,7 +175,7 @@ class MailOwner:
             # claim on somebody else's address needs its own visible question.
             unseen_move = change.moved and directory.label != shown_label
             if shown_key_id == key_id == directory.key_id and not unseen_move:
-                _install(conn, change)  # Also checks both halves against retired keys.
+                _install(conn, change, claim=True)  # Also checks both halves against retired keys.
                 conn.execute(changes.delete().filter_by(**scope))
                 return self._release(conn, directory)
             # Commit the replacement question before telling the caller to

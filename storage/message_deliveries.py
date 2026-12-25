@@ -1697,7 +1697,7 @@ def bind_native_start(
     native_turn_id: str | None,
     execution: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Accept a Turn's native start; ``execution`` records the request a Vibey Turn runs with.
+    """Accept a native start. Record its route, plus the full restart request for Vibey.
 
     A Turn rerun after a restart keeps its restart streak and recorded execution across
     its rebind (``vibey-restart-auto-resume.md``).
@@ -1714,6 +1714,12 @@ def bind_native_start(
         candidate = str(observed or "").strip()
         if persisted and candidate and persisted != candidate:
             return None
+    receipt = _carried_receipt(turn)
+    if execution:
+        if turn["backend"] == "vibey":
+            receipt["vibey_execution"] = dict(execution)
+        else:
+            receipt.setdefault("run_route", dict(execution))
     bound = cas_turn(
         conn,
         turn_id,
@@ -1725,13 +1731,7 @@ def bind_native_start(
             "runtime_turn_id": runtime_turn_id or turn.get("runtime_turn_id"),
             "native_turn_id": native_turn_id or turn.get("native_turn_id"),
             "start_receipt_outcome": "accepted",
-            "start_receipt_json": _canonical_json(
-                {
-                    "kind": "native_start",
-                    **_carried_receipt(turn),
-                    **({"vibey_execution": dict(execution)} if execution else {}),
-                }
-            ),
+            "start_receipt_json": _canonical_json({"kind": "native_start", **receipt}),
             "started_at": turn.get("started_at") or turn_now_iso(),
         },
     )
@@ -1770,7 +1770,7 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution") if key in receipt}
+    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route") if key in receipt}
 
 
 def rotate_restart_generation(
@@ -1913,12 +1913,29 @@ def _verified_snapshot(delivery: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
+def _record_run_route(conn, turn, members):
+    # A steer joins the original Turn even if the Session's selection has changed.
+    # Every member of a merged batch has its own Delivery, unlike its shared Message.
+    receipt = _start_receipt(turn)
+    route = receipt.get("run_route") or receipt.get("vibey_execution")
+    if not isinstance(route, dict) or not route.get("model"):
+        return
+    try:
+        with optional_step(conn):
+            conn.execute(update(agent_runs).where(
+                agent_runs.c.delivery_id.in_([row["id"] for row in members]),
+            ).values(model=route["model"], reasoning_effort=route.get("reasoning_effort")))
+    except StepFailed:
+        logging.getLogger(__name__).warning("Run attribution unavailable for Turn=%s", turn["id"])
+
+
 def _insert_message(
     conn: Connection,
     *,
     message_id: str,
     snapshot: dict[str, Any],
     members: list[dict[str, Any]],
+    turn: dict[str, Any],
     accepted_at: str,
 ) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
@@ -1985,6 +2002,8 @@ def _insert_message(
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)
+        if snapshot.get("source") == "harness":
+            _record_run_route(conn, turn, members)
         from storage.session_delegations import record_accepted_exchange
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
@@ -2155,6 +2174,7 @@ def materialize_start_acceptance(
         message_id=message_id,
         snapshot=snapshot,
         members=rows,
+        turn=turn,
         accepted_at=accepted_at,
     )
     accepted: list[dict[str, Any]] = []
@@ -2275,7 +2295,7 @@ def materialize_acceptance(
     if accepted is None:
         return None
 
-    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, members=[delivery], accepted_at=now)
+    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, members=[delivery], turn=target_turn, accepted_at=now)
     conn.execute(
         update(show_session_events)
         .where(show_session_events.c.delivery_id == delivery_id)
@@ -2330,7 +2350,7 @@ def materialize_steer_acceptance(
             )
         ).scalar_one()
     ) + 1
-    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
+    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, turn=target_turn, accepted_at=now)
     accepted: list[dict[str, Any]] = []
     for offset, row in enumerate(rows):
         saved = cas_delivery(
@@ -2647,6 +2667,13 @@ def terminalize_turn(
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+            try:
+                with optional_step(conn):
+                    from storage.person_stop import mark
+
+                    mark(conn, settled, accepted_inputs)
+            except StepFailed:
+                logging.getLogger(__name__).warning("Stop mark failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         from storage.browser_handover_receipts import has_grant_storage

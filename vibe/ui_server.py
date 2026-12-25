@@ -6682,6 +6682,16 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/friends", include_in_schema=False)
+@app.get("/api/mail/friends/count", include_in_schema=False)
+@app.post("/api/mail/friends/add", include_in_schema=False)
+@app.post("/api/mail/friends/answer", include_in_schema=False)
+@app.post("/api/mail/friends/withdraw", include_in_schema=False)
+@app.post("/api/mail/friends/again", include_in_schema=False)
+@app.post("/api/mail/friends/remove", include_in_schema=False)
+@app.post("/api/mail/friends/find", include_in_schema=False)
+@app.post("/api/mail/friends/edit", include_in_schema=False)
+@app.post("/api/mail/friends/unblock", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)
@@ -6696,7 +6706,8 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
         context = _request_authorization_context()
         try:
             await asyncio.to_thread(_mail_owner, context)
-            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            path = starlette_request.url.path
+            action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if action == "suggest":
                 if len(query.multi_items()) != 1 or "bot" not in query:
@@ -6707,14 +6718,18 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action != "suggest":
+                if action not in ("suggest", "count"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
-                                                     ring=app.mail_ring)
+            if path.startswith("/api/mail/friends"):
+                from vibe.mail_friends import request_friends
+                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+            else:
+                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
+                                                         ring=app.mail_ring)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:
@@ -15705,6 +15720,11 @@ async def sessions_messages_create(session_id: str):
 
         with engine.connect() as conn:
             current = message_deliveries.get_delivery(conn, str(message["id"]))
+            materialized_payload = (
+                message_deliveries.execution_delivery_payload(conn, current)
+                if current is not None and current.get("snapshot_json") is None and current.get("message_id")
+                else None
+            )
             # A workspace-addressed notice retries in the Session its failure names
             # (``core.backend_failure_retry``); its row stays in the workspace Session.
             retry_notice = (
@@ -15717,7 +15737,7 @@ async def sessions_messages_create(session_id: str):
                 retry_notice = None
         if current is None:
             return dict(message)
-        payload = _delivery_response_payload(current)
+        payload = _delivery_response_payload(materialized_payload or current)
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -15809,7 +15829,7 @@ async def sessions_messages_create(session_id: str):
         current = await asyncio.to_thread(_current_delivery_response)
         if retry_for and current.get("state") == "retired":
             return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
-        if delivery_state == "accepted":
+        if delivery_state == "accepted" or current.get("state") == "accepted":
             accepted_message_id = str(
                 body.get("message_id")
                 or current.get("message_id")
@@ -15828,10 +15848,13 @@ async def sessions_messages_create(session_id: str):
                 {
                     **accepted,
                     **body,
+                    "delivery_state": "accepted",
+                    "message_id": accepted_message_id,
+                    "queued": False,
                     **({"answer": answer_receipt} if answer_receipt else {}),
                     "draft": message["draft"],
                     "draft_advanced": message["draft_advanced"],
-                    **({"retry_notice": current["retry_notice"]} if retry_for else {}),
+                    **({"retry_notice": current["retry_notice"]} if retry_for and "retry_notice" in current else {}),
                 }
             ), 201
         return jsonify({**current, **body, **({"answer": answer_receipt} if answer_receipt else {})}), 202

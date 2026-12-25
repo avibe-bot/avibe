@@ -206,6 +206,16 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/mailboxes/add"),
     ("POST", "/api/mail/mailboxes/change"),
     ("POST", "/api/mail/mailboxes/close"),
+    ("GET", "/api/mail/friends"),
+    ("GET", "/api/mail/friends/count"),
+    ("POST", "/api/mail/friends/add"),
+    ("POST", "/api/mail/friends/answer"),
+    ("POST", "/api/mail/friends/withdraw"),
+    ("POST", "/api/mail/friends/again"),
+    ("POST", "/api/mail/friends/remove"),
+    ("POST", "/api/mail/friends/find"),
+    ("POST", "/api/mail/friends/edit"),
+    ("POST", "/api/mail/friends/unblock"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -519,7 +529,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Member read of model supply for visible Bots.
     # + 1 Owner-only Bot removal preview.
     # + 1 Viewer archived chat list.
-    assert len(endpoints) == 514
+    # + 10 direct Owner friendship methods.
+    assert len(endpoints) == 524
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints

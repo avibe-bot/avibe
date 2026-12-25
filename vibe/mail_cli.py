@@ -119,6 +119,7 @@ _ERRORS = {
         "An address on another Avibe looks like <name>@<avibe>."
     ),
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
+    "no_text": "There is no text in the letter.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",
     "not_found": "No matching letter was found in this Bot's mailbox.",

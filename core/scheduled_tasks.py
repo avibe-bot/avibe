@@ -127,7 +127,7 @@ from storage.background import (
     resolve_run_at,
     task_schedule_generation,
 )
-from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
+from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, TOPIC_INPUT, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
 from storage.session_delegations import has_dispatch_pair
@@ -3348,17 +3348,6 @@ class ScheduledTaskService:
             return dict(row) if row else None
 
     async def _emit_independent_failure_notice(self, run, notice, evidence, source: str) -> bool:
-        metadata = run.get('metadata') or {}
-        if metadata.get('wake_topic_id'):
-            from core.partner_topics import failure_receipt
-
-            fingerprint = str(notice.get('independent_failure_fingerprint')
-                              or metadata.get('failure_code') or run.get('error') or 'unknown')
-            body = await self._store_step(self._failure_notice_body, run, notice)
-            evidence.persisted_row = await self._store_step(
-                failure_receipt, run, source, body, hashlib.sha256(fingerprint.encode()).hexdigest())
-            if evidence.persisted_row:
-                return True
         # Retain a local failure record without asking the failed Session's model
         # to process a new message. The ordinary live notification already does
         # this for some Turns; the shared failure identity deduplicates that row.
@@ -3436,6 +3425,11 @@ class ScheduledTaskService:
         if origin_id and origin_id != run_id:
             origin = await self._run_runtime_sync(store.get_run, origin_id)
         origin_run = origin or run
+        # Never replay an already-private input as a shared report or notice.
+        if any(str(item.get('delivery_id') or '').startswith(TOPIC_INPUT) for item in (run, origin_run)):
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="private_delivery")
+            return
         origin_kind = origin_run.get("run_type") or origin_run.get("request_type")
         independent_source = (
             await self._run_runtime_sync(self._independent_failure_source, origin_run, notice)
@@ -3904,8 +3898,7 @@ class ScheduledTaskService:
                         session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
                         agent_name=target.agent_name, agent_id=target.agent_id,
                         source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
-                        metadata={**({RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {}),
-                                  **({'wake_topic_id': metadata['wake_topic_id']} if metadata.get('wake_topic_id') else {})},
+                        metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
                         source_actor="delivery_action" if action else None,
                         delivery_intent=AGENT_RUN_DELIVERY_STEER if action else AGENT_RUN_DELIVERY_QUEUE,
                         message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
@@ -3919,12 +3912,6 @@ class ScheduledTaskService:
             "harness.notice.watchFailedFallback" if kind.startswith("watch") else "harness.notice.taskFailedFallback",
             name=" ".join(str(name or definition_id or run["id"]).split()),
         )
-        if owner and metadata.get('wake_topic_id'):
-            from core.partner_topics import failure_receipt
-
-            evidence.persisted_row = await self._store_step(failure_receipt, run, owner, body)
-            if evidence.persisted_row:
-                return True
         target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID)
         return await self._emit_notice_to_targets(
             run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)],

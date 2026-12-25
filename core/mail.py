@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -294,9 +294,9 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 
 @contextmanager
-def transaction(engine: Engine, *, durable: bool = False) -> Iterator[Connection]:
-    """Coalesce failure hints per transaction and never publish one on rollback."""
-    with engine.connect() as conn:
+def transaction(engine: Engine, *, durable: bool = False, outer=None) -> Iterator[Connection]:
+    """Coalesce change hints per transaction and never publish one on rollback."""
+    with outer or nullcontext(), engine.connect() as conn:
         # The exchange already uses synchronous=FULL. On macOS ask SQLite for
         # the stronger device flush only across this commit, never for the pool.
         restore = False
@@ -306,7 +306,8 @@ def transaction(engine: Engine, *, durable: bool = False) -> Iterator[Connection
                     restore = True
                     conn.exec_driver_sql("PRAGMA fullfsync=ON")
                 yield conn
-                wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+                options = conn.get_execution_options()
+                wake = options.get("mail_notice_wake") and mailbox_enabled(conn)
         finally:
             if restore and not conn.invalidated:
                 try:
@@ -314,6 +315,12 @@ def transaction(engine: Engine, *, durable: bool = False) -> Iterator[Connection
                 except BaseException:
                     conn.invalidate()
                     raise
+    if options.get("mail_friends_changed"):
+        from core.inbox_events import publish_mail_friends_updated
+        publish_mail_friends_updated()
+    if options.get("mailboxes_changed"):
+        from core.inbox_events import publish_mailboxes_updated
+        publish_mailboxes_updated()
     if wake:
         from core.mail_notice import wake_lane
         wake_lane()
@@ -396,10 +403,12 @@ class MailStore:
             now = _now()
             parent = None
             if reply_to is not None:
-                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops).where(
-                    letters.c.id == reply_to, letters.c.to_bot == sender, letters.c.route == "local",
+                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops, letters.c.route).where(
+                    letters.c.id == reply_to, letters.c.to_bot == sender,
                 )).first()
-                if parent is None:
+                if parent and parent.route == "incoming":
+                    raise MailError("reply_address", to=to)
+                if parent is None or parent.route != "local":
                     raise LookupError(reply_to)
             # Replying to an older thread must not reset a recent read's hop floor.
             hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))

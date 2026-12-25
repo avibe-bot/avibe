@@ -3360,8 +3360,9 @@ class ConsolidatedMessageDispatcher:
                     },
                 )
         if topic_private:
-            # Terminal evidence above belongs to the Turn, not the chat.
+            # Terminal evidence above belongs to the Turn, not the chat or the Run.
             enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
+            turn_reply = terminal_error = None
         # How an output with content is shown is decided once, by the presentation
         # policy (``core.presentation``); every branch below executes that decision,
         # and a decision outside what they can execute is refused rather than half-run.

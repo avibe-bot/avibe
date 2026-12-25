@@ -89,11 +89,15 @@ class ExchangeWork:
         self._sample: tuple[float, float] | None = None
         self._links: frozenset | None = None
 
-    def wake(self) -> None:
+    def hint(self) -> None:
         # Loop-owned publication. A worker consumes exactly its snapshot, so
         # notification during a scan or a pull cannot clear a subsequent wake.
         if not self.stopped:
             self._hint = object()
+
+    def wake(self) -> None:
+        if not self.stopped:
+            self.hint()
             self.supervisor.notify(RuntimeWorkLane.MAIL_EXCHANGE)
 
     def _resumed(self, elapsed: float) -> bool:
