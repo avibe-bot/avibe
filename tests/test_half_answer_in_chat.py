@@ -28,10 +28,12 @@ def _cut(half=None, *, again=True):
 
 def _shown(harness):
     """The chat's own rows of the Turn, in order, and what Activity shows after a reload."""
+    from vibe.authorization import instance_owner_context
+
     with harness.engine.connect() as conn:
         groups = agent_activity_service.list_turn_groups(conn, session_id=harness.session_id)["groups"]
         activity = [row["text"] for group in groups for row in agent_activity_service.get_turn_group(
-            conn, session_id=harness.session_id, group_id=group["id"])["rows"]]
+            conn, session_id=harness.session_id, group_id=group["id"], authorization_context=instance_owner_context())["rows"]]
     rows = [row for kind in ("interim", "result", "notify", "error") for row in harness.rows(kind)]
     chat = [row["type"] if row["type"] == "notify" else row["content_text"]
             for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]

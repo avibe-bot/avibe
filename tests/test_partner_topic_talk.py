@@ -380,6 +380,13 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
     h.controller.vibe_agent_store = bots.store
     context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
     context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    from core.backend_failure import backend_failure_notification_output
+
+    context.platform_specific['speaks_by_send'] = True
+    await h.controller.emit_agent_message(context, 'notify', 'unaccepted start diagnostic',
+        output=backend_failure_notification_output(context, 'vibey', failure_id='preaccept'))
+    assert not h.rows('notify')
+    context.platform_specific.pop('speaks_by_send')
     body = delivery['dispatch_text']
     request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
                            base_session_id=bot.session_id, composite_session_id=bot.session_id,
