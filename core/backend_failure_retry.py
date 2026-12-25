@@ -232,7 +232,7 @@ def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: 
     c = message_deliveries.c
     live = [state for state in DELIVERY_STATES if policy_for(state).ordering != "terminal"]
     pending = conn.execute(
-        select(c.id, c.state, c.delivery_history_json, c.priority, c.submitted_at, c.session_id, c.dedupe_key)
+        select(c.id, c.state, c.delivery_history_json, c.priority, c.submitted_at)
         .where(c.session_id == session_id, c.state.in_(live))
     ).mappings().all()
 
@@ -243,9 +243,10 @@ def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: 
 
     last = None
     if turn["terminal_outcome"] == "not_written":
-        retained = [row for row in pending if row["id"] in exclude_ids and row["state"] == "queued"]
-        if (not retained or len(retained) != len(exclude_ids) or deliveries.active_turn(conn, session_id)
-                or any(deliveries.is_quota_row(row) for row in pending)):
+        # A sibling removed from the queue meanwhile is terminal, not another owner.
+        retained = [row for row in pending if row["id"] in exclude_ids]
+        if (not retained or any(row["state"] != "queued" for row in retained)
+                or deliveries.active_turn(conn, session_id)):
             raise RetryUnavailable("retry_pending_input")
         last = max(map(position, retained))
     for row in pending:

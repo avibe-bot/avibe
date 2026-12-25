@@ -2,6 +2,7 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import update
@@ -13,7 +14,7 @@ from storage import message_deliveries as store, quota_continuations
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import message_deliveries
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
-from tests.test_quota_continuation import _evidence
+from tests.test_quota_continuation import _claim, _evidence, _observe
 from tests.test_quota_retry_completion import _accept
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, managers  # noqa: F401
 from tests.test_turn_input_handoff import _complete_started, _notice
@@ -135,14 +136,98 @@ async def test_send_now_claim_wins_over_a_late_press(managers):
     assert len(starts) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('removed', [0, 1])
+async def test_removing_one_retained_input_before_drain_preserves_the_other(managers, removed):
+    manager, _, engine, _, starts = managers
+    with engine.begin() as conn:
+        notice, _, inputs = seed_failed_notice(conn, session_id=SID, not_written=True, texts=['one', 'two'])
+    manager.begin_backend_drain('codex')
+    retry = _press(engine, notice)
+    result = await manager.deliver(manager._request_from_delivery(retry), context=_context())
+    assert result.state == 'queued' and not starts
+    with engine.begin() as conn:
+        assert store.retire_queued(conn, SID, inputs[removed]['id'])
+    await manager.end_backend_drain('codex')
+    kept = inputs[1 - removed]
+    assert [text for _, text in starts] == [kept['dispatch_text']]
+    with engine.begin() as conn:
+        tid = starts[0][0]
+        _accept(conn, tid)
+        _complete_started(conn, tid)
+        assert store.get_delivery(conn, kept['id'])['state'] == 'accepted'
+        assert store.get_delivery(conn, inputs[removed]['id'])['state'] == 'retired'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['completed', 'not_written', 'quota_cut'])
+async def test_held_retry_leaves_the_parked_quota_wait_to_its_owner(managers, outcome):
+    manager, _, engine, _, starts = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota_continuations.pending(conn, SID)
+        assert wait and store.waiting_for_external_input(wait)
+    notice, ids = await _hold(managers, [])
+    retry = _press(engine, notice)
+    await manager.deliver(manager._request_from_delivery(retry), context=_context())
+    assert [text for _, text in starts] == ['first']
+    tid = starts[0][0]
+    with engine.connect() as conn:
+        assert quota_continuations.pending(conn, SID) == wait
+    if outcome == 'completed':
+        with engine.begin() as conn:
+            _accept(conn, tid)
+            _complete_started(conn, tid)
+            assert store.get_delivery(conn, ids[0])['state'] == 'accepted'
+        # A later completed Turn supersedes the old wait only at trial selection.
+        assert _claim(manager, _observe(manager)) is None
+        with engine.connect() as conn:
+            retired = store.get_delivery(conn, wait['id'])
+            assert retired['state'] == 'retired' and 'quota_ending_superseded' in retired['delivery_history_json']
+        assert len(starts) == 1
+        return
+
+    if outcome == 'not_written':
+        manager._settle_durable_prewrite_failure(
+            tid, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={'reason': 'codex_resume_unavailable', 'requires_explicit_retry': True},
+        )
+    else:
+        with engine.begin() as conn:
+            _accept(conn, tid)
+            store.terminalize_turn(conn, tid, outcome='failed', settled_by='result',
+                                   evidence_kind='terminal_result', evidence=_evidence())
+            assert quota_continuations.cuts(quota_continuations.pending(conn, SID))[-1]['cut_turn_id'] == tid
+
+    # A second no-write or another quota cut leaves the original wait in charge.
+    trial = _claim(manager, _observe(manager))
+    assert trial and trial != tid
+    manager._outage_binding_matches = AsyncMock(return_value=True)
+    manager.controller.model_hub_service = Mock(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    capture = manager._run
+
+    async def accept_trial(*args, **kwargs):
+        await capture(*args, **kwargs)
+        # A guarded start needs its receipt before the adapter returns.
+        with engine.begin() as conn:
+            _accept(conn, kwargs['logical_turn_id'])
+
+    manager._run = accept_trial
+    await manager._start_persisted_turn(trial, read_owner_off_loop=True)
+    assert [turn for turn, _ in starts] == [tid, trial]
+    with engine.begin() as conn:
+        _complete_started(conn, trial)
+        assert store.get_delivery(conn, wait['id'])['turn_id'] == trial
+        assert quota_continuations.pending(conn, SID) is None
+    assert not await manager.drain_delivery_queue(SID)
+    assert len(starts) == 2
+
+
 @pytest.mark.parametrize('other', ['earlier', 'higher_priority', 'reserved', 'pending_steer', 'steering',
-                                   'reconciling_steer', 'claimed', 'live', 'accepted_failure', 'quota'])
+                                   'reconciling_steer', 'claimed', 'live', 'accepted_failure'])
 def test_retry_does_not_bypass_other_owners(managers, other):
     _, _, engine, _, _ = managers
     with engine.begin() as conn:
-        if other == 'quota':
-            seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-            assert quota_continuations.pending(conn, SID)
         if other == 'earlier':
             store.enqueue_queued(conn, scope_id=None, session_id=SID, text='before')
         notice, turn, _ = seed_failed_notice(conn, session_id=SID, not_written=other != 'accepted_failure')
