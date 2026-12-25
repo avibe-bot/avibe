@@ -1,5 +1,15 @@
 # Numbered letters in message operations
 
+## Numbered letters only
+
+The old Bot operations can create same-instance letters that trigger a notice but cannot appear in the numbered inbox. Remove those operations at both the client and service boundaries. Keep same-instance messages, owner log and confirmed purge, existing rows and release gates unchanged. No backfill.
+
+- Share the numbered, Bot-scoped direction check between ordinary lists, reads and notice work. Compare mixed incoming, quiet, local and pre-number history with actual reads, including read cancellation, fresh arrival and hand-over. Earlier notice tests used the retired path for both setup and observation, so a phantom count could pass.
+- Require an actual numbered failed letter before counting or arming an outgoing notice. Exercise historical unseen markers alone, beside a current failure and across settlement. A stale delivered marker must not swallow a first visible failure. Check the indexed seeks: small lists alone cannot distinguish a lookup from walking sent history.
+- Check that stale control operations are rejected before store work and that numbered sends still enforce the owner boundary and their own deadline. Move executor saturation, lock and shutdown checks to the real numbered operation: a successful synchronous send cannot prove isolation. Keep rate, transaction and replay coverage on the remaining remote path and verify old data through the owner log and purge.
+
+## Shared message operations
+
 The two stores have distinct delivery rules. Share only the local number allocator, caller transaction and read budget. Keep transport identity and subjects out of ordinary messages. When release is off, check one metadata key and do not consult mail history, even for an address filter.
 
 - Count only explicit answers as hops. Existing tests treated unrelated reads as parents. Exercise a chain at the ceiling, a fresh send to the same and a different address, and an answer to an older parent, both locally and across instances. Rate limits stay independent.

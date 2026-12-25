@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 import json
 
-from sqlalchemy import case, func, literal_column, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from core import mail, mail_failures, mail_names
@@ -97,15 +97,7 @@ def parse(text: str, *, pattern=False):
 def _source(bot, incoming, address=None, number=None, *, live=False):
     c = letters.c
     endpoint = c.from_addr if incoming else c.to_addr
-    query = select(numbers.c.number, endpoint.label("address"), c.id, c.date).join_from(
-        letters, numbers, c.id == numbers.c.row_id)
-    if incoming:
-        query = query.where(c.route == "incoming", c.to_bot == bot)
-    else:
-        # The unary + makes SQLite use the bounded set of candidate ids rather
-        # than walking ix_mail_letters_sent for this Bot's entire history.
-        sender = literal_column("+mail_letters.from_bot") if live else c.from_bot
-        query = query.where(c.route == "outgoing", sender == bot).join(outbox, outbox.c.row_id == c.id)
+    query = mail.numbered(bot, incoming, live=live).add_columns(numbers.c.number, endpoint.label("address"), c.date)
     if number:
         query = query.where(numbers.c.number == number)
     if address:
@@ -198,7 +190,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
     unseen = set()
     if not incoming:
-        pending, _ = mail_failures.pending(conn, bot, mail_failures.count(conn, bot))
+        pending = mail_failures.pending(conn, bot)
         unseen = set(pending)
         if not history:
             # Drive the lookup by the live states, recent endings and remaining notice debt.
@@ -324,7 +316,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             changed.append(row.id)
     if changed:
         conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
-        unread = select(c.id).where(mail._inbox(bot), mail._unread()).exists()
+        unread = mail.numbered(bot, True).where(mail._unread()).exists()
         conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
     return _ordered(result)
 

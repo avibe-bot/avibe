@@ -23,7 +23,7 @@ from storage import migrations, models
 from storage.db import create_sqlite_engine
 from storage.migration_policy import classify_migration_source, startup_migration_problem
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
-from tests.test_mail import NOW, _at, _seed
+from tests.test_mail import NOW, _at, _history, _read_letters, _seed, _unread
 
 HOME = Peer("home", "here", "x0", "a0", "k0")
 BOB = Peer("one", "there", "x1", "a1", "k1")
@@ -139,7 +139,7 @@ def test_restored_pre_attempt_sender_retries_same_identity_after_an_answer(clien
     data = first.prepare(sent.letter_id, BOB)
     # The sender has only the pre-attempt snapshot. The recipient already read the letter.
     received = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=data)
-    second.store.read("bob", [received.row_id], "ses_bob")
+    _read_letters(second.store, "bob", received.row_id)
     reply = second.queue("ses_bob", HOME, "alice", "", "answer", reply_to=received.row_id)
     assert _receive(first, opened=_opened(BOB, reply.letter_id), content=second.prepare(reply.letter_id, HOME)).row_id
     assert first.pending() == [(sent.letter_id, BOB)]
@@ -147,7 +147,7 @@ def test_restored_pre_attempt_sender_retries_same_identity_after_an_answer(clien
     assert again == data
     replay = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=again)
     assert not replay.arrival and replay.receipt == received.receipt
-    assert [r.id for r in second.store.list_for("bob")] == [received.row_id]
+    assert [r.id for r in _history(second.store, "bob")] == [received.row_id]
 
 
 def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(clients):
@@ -161,7 +161,7 @@ def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(c
     first.finish(sent.letter_id)
     assert not first.pending() and first.prepare(sent.letter_id, BOB) is None
     received = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=data)
-    letter, = second.store.read("bob", [received.row_id], "ses_bob")
+    letter, = _read_letters(second.store, "bob", received.row_id)
     assert letter.body == "🙂" * 8192 and letter.size_bytes == 32768 and letter.subject == "界" * 200
     assert letter.thread_id == letter.message_id != sent.envelope.message_id
     assert letter.from_addr == "alice@here.avibe.email" and letter.to_addr == "bob@there.avibe.email"
@@ -173,14 +173,15 @@ def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(c
     assert header["hops"] == 1 and header["message_id"] == reply.envelope.message_id
     second.finish(reply.letter_id)
     answer = _receive(first, opened=_opened(BOB, reply.letter_id), content=data)
-    row, = first.store.list_for("alice", letter_id=answer.row_id)
+    row, = _history(first.store, "alice")
+    assert row.id == answer.row_id
     assert row.thread_id == row.in_reply_to == sent.envelope.message_id
     assert row.message_id not in (sent.envelope.message_id, reply.envelope.message_id)
-    first.store.read("alice", [row.id], "ses_alice")
+    _read_letters(first.store, "alice", row.id)
     followup = first.queue("ses_alice", BOB, "bob", "Re", "ok", reply_to=row.id)
     data = first.prepare(followup.letter_id, BOB)
     _receive(second, HOME, opened=_opened(HOME, followup.letter_id, BOB), content=data)
-    last = next(r for r in second.store.list_for("bob") if r.id != letter.id)
+    last = next(r for r in _history(second.store, "bob") if r.id != letter.id)
     assert last.in_reply_to == reply.envelope.message_id and last.thread_id == letter.message_id
 
 
@@ -188,40 +189,37 @@ def test_local_and_remote_namesakes_are_disjoint_for_both_ends_and_notices(clien
     store = client.store
     incoming = _receive(client)
     outgoing = client.queue("ses_alice", BOB, "bob", "remote", "private").envelope
-    local = store.create("ses_carol", "bob", "local", "ok")
-    assert store.list_for("bob") == [local] and not store.list_for("bob", sent=True)
-    assert store.log(bot="bob") == [local] and store.unread_count("bob") == 1
-    assert store.list_for("alice", sent=True) == [outgoing]
+    assert not store.log(bot="bob") and not _unread(store, "bob")
+    assert [r.id for r in _history(store, "alice", "outgoing")] == [outgoing.id]
     assert {r.id for r in store.log(bot="alice")} == {incoming.row_id, outgoing.id}
     with store.engine.connect() as conn:
-        assert mail_notice._latest_unread_letter(conn, "bob")["id"] == local.id
+        assert mail_notice._latest_unread_letter(conn, "bob") is None
         assert mail_notice._latest_unread_letter(conn, "alice")["id"] == incoming.row_id
     with pytest.raises(LookupError):
-        store.read("bob", [outgoing.id], "ses_bob")
+        _read_letters(store, "bob", incoming.row_id)
     with pytest.raises(LookupError):
-        store.create("ses_bob", "alice", "", "", reply_to=outgoing.id)
-    with pytest.raises(MailError, match="reply_address") as exc:
-        store.create("ses_alice", "bob", "", "answer", reply_to=incoming.row_id)
-    assert exc.value.details == {"to": "bob"}
-    with pytest.raises(MailError, match="not_this_instance"):
-        store.create("ses_alice", "bob@there.avibe.email", "", "")
-    assert [r.id for r in store.read_unread("bob", 5, "ses_bob")] == [local.id]
-    assert not store.unread_count("bob")
+        client.queue("ses_bob", BOB, "alice", "", "answer", reply_to=outgoing.id)
     same = _receive(client, to_bot="bob")
     sent = client.queue("ses_bob", BOB, "bob", "", "letter")
-    assert [r.id for r in store.list_for("bob", unread=True)] == [same.row_id]
-    assert store.list_for("bob", sent=True) == [sent.envelope]
-    assert sorted(r.id for r in store.log(bot="bob")) == sorted([same.row_id, sent.envelope.id, local.id])
+    assert [r.id for r in _read_letters(store, "bob")] == [same.row_id]
+    assert [r.id for r in _history(store, "bob", "outgoing")] == [sent.envelope.id]
+    assert sorted(r.id for r in store.log(bot="bob")) == sorted([same.row_id, sent.envelope.id])
 
 
 def test_foreign_references_claimed_time_and_hops_cannot_escape_correspondence(client, monkeypatch):
     store = client.store
-    local = store.create("ses_bob", "alice", "", "")
+    # A historical local row has no peer reference or local number.
+    with store.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO mail_letters(id,message_id,thread_id,from_addr,to_addr,from_bot,to_bot,subject,date,hops,"
+                             "size_bytes,content_type,body,headers_json,route,verified,created_at) VALUES "
+                             "('old','old@local','old@local','bob','alice','bob','alice','',?,0,3,'text/plain','old','{}','local','local',?)",
+                             (NOW.isoformat(), NOW.isoformat()))
+    local, = store.log()
     _at(monkeypatch, seconds=1)
     prior = _receive(client, OTHER, message_id="other", date="1999-01-01T00:00:00+00:00")
     _at(monkeypatch, seconds=2)
     stranger = _receive(client, message_id=local.message_id, in_reply_to=local.message_id, thread_id="other", hops=6)
-    top, middle, last = store.list_for("alice")
+    top, middle, last = store.log(bot="alice")
     assert [top.id, middle.id, last.id] == [stranger.row_id, prior.row_id, local.id]
     assert top.in_reply_to is None and top.thread_id == top.message_id != local.message_id
     assert len({top.thread_id, middle.thread_id, last.thread_id}) == 3
@@ -237,16 +235,15 @@ def test_foreign_references_claimed_time_and_hops_cannot_escape_correspondence(c
     for parent in (local.id, prior.row_id):
         with pytest.raises(LookupError):
             client.queue("ses_alice", BOB, "bob", "", "letter", reply_to=parent)
-    store.read("alice", [top.id], "ses_alice")
-    assert store.create("ses_alice", "bob", "", "").hops == 0
+    _read_letters(store, "alice", top.id)
     assert client.queue("ses_alice", OTHER, "bob", "", "letter").envelope.hops == 0
     assert client.queue("ses_alice", BOB, "bob", "", "letter").envelope.hops == 0
     with pytest.raises(MailError, match="hop_limit"):
         client.queue("ses_alice", BOB, "bob", "", "letter", reply_to=top.id)
     _at(monkeypatch, days=1, seconds=1)
-    assert store.purge(1) == 1 and store.list_for("alice") == [replace(top, read_at=top.date, read_by_session="ses_alice"), middle]
+    assert store.purge(1) == 1 and _history(store, "alice") == [replace(top, read_at=top.date, read_by_session="ses_alice"), middle]
     _at(monkeypatch, days=2)
-    assert store.purge(1) == 3
+    assert store.purge(1) == 2
     assert store.log()[0].outgoing.state == "waiting"
 
 
@@ -464,7 +461,7 @@ def test_forged_identity_neither_spends_nor_probes_the_real_senders_budget(clien
     assert forged() == Decision("refused", "unreadable")
 
 
-def test_peer_arrivals_use_time_not_reads_or_local_pair_budget(client, monkeypatch):
+def test_peer_arrivals_use_time_not_reads_or_outgoing_pair_budget(client, monkeypatch):
     monkeypatch.setattr(mail_peer, "PEER_HOURLY", 2)
     for _ in range(2):
         assert _receive(client).action == "stored"
@@ -475,10 +472,9 @@ def test_peer_arrivals_use_time_not_reads_or_local_pair_budget(client, monkeypat
     assert restarted.reserve_open("defer") == wait
     assert restarted.reserve_open("another") is None
     assert _receive(client, OTHER).action == "stored"
-    client.store.read_unread("alice", 5, "ses_alice")
+    _read_letters(client.store, "alice")
     assert _receive(client, opened=retry) == wait
     for _ in range(10):
-        client.store.create("ses_bob", "alice", "", "")
         client.queue("ses_bob", BOB, "alice", "", "letter")
     with pytest.raises(MailError, match="rate_limited"):
         client.queue("ses_bob", replace(BOB, label="renamed"), "alice", "", "letter")
@@ -497,20 +493,16 @@ def test_global_open_reservations_survive_restart_and_count_every_attempt(client
     assert restarted.reserve_open("different") is None
 
 
-def test_unread_ceiling_only_applies_to_local_mail(client, monkeypatch):
+def test_peer_day_limit_does_not_limit_unread_from_another_friend(client, monkeypatch):
     # Spread arrivals over hours as on a real mailbox; never read any of them.
     for hour in range(20):
         _at(monkeypatch, hours=hour)
         for _ in range(10):
             assert _receive(client).action == "stored"
-            client.store.create("ses_carol", "bob", "", "")
     _at(monkeypatch, hours=21)
-    client.store.create("ses_dave", "alice", "", "")
     assert _receive(client, to_bot="bob") == Wait(NOW + timedelta(days=1))
-    assert _receive(client, OTHER, to_bot="bob").action == "stored"
-    assert client.store.unread_count("alice") == client.store.unread_count("bob") == 201
-    with pytest.raises(MailError, match="mailbox_full"):
-        client.store.create("ses_dave", "bob", "", "")
+    assert _receive(client, OTHER).action == "stored"
+    assert _unread(client.store, "alice") == 201
 
 
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):
@@ -519,7 +511,7 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     reassigned = replace(OTHER, label=BOB.label)
     assert _legacy_hold(client, reassigned).action == "held"
     assert _legacy_hold(client, ROTATED).action == "held"
-    assert not client.pending() and len(client.store.list_for("alice")) == 2
+    assert not client.pending() and len(_history(client.store, "alice")) == 2
     with client.store._connection(write=True) as conn:
         holds = conn.execute(select(models.mail_held)).all()
         assert len(holds) == 2 and all(h.sealed == b"opaque" and "hello" not in h.change_json for h in holds)

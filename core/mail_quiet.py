@@ -90,7 +90,7 @@ def read(conn, book, names, uid=None):
 
 def _release(conn, rows, now, *, hand_over=False):
     # Only an explicit hand-over asks a partner to see a letter again.
-    bots = {row.to_bot for row in rows if hand_over or row.read_at is None}
+    bots = set()
     changes = dict(quiet=None)
     if hand_over:
         changes.update(read_at=None, read_by_session=None)
@@ -98,6 +98,11 @@ def _release(conn, rows, now, *, hand_over=False):
         ids = [row.id for row in rows[start:start + 500]]
         conn.execute(letters.update().where(letters.c.id.in_(ids)).values(**changes))
         forget(conn, ids)
+        # Do not re-arm for a different, already announced unread letter.
+        for bot in {row.to_bot for row in rows[start:start + 500]} - bots:
+            released = mail.numbered(bot, True).where(letters.c.id.in_(ids), mail._unread())
+            if conn.scalar(released.limit(1)):
+                bots.add(bot)
     for bot in bots:
         # A released letter may predate the latest delivered notice.
         if mail._recipient_enabled(conn, bot):
