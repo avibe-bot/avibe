@@ -456,7 +456,7 @@ def resolve_mentions_in_conn(
     config: V2Config | None = None,
 ) -> ResolvedMentions:
     """Batch-resolve openable Sessions, active Bots, and enabled Agents."""
-    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip() and not is_partner_topic(sid)))
+    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip()))
     unique_bots = list(dict.fromkeys(str(h).strip() for h in bot_handles if str(h or "").strip()))
     unique_agents = list(dict.fromkeys(str(a).strip() for a in agent_names if str(a or "").strip()))
     if not unique_sessions and not unique_bots and not unique_agents:
@@ -527,7 +527,11 @@ def resolve_mentions_in_conn(
                 ):
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
-                if bot_handle is not None and is_bot_session(conn, sid):
+                if is_partner_topic(sid):
+                    # Its title is the owner's. Without a known reader (a chat app, a log) it stays a marker.
+                    if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
+                        continue
+                elif bot_handle is not None and is_bot_session(conn, sid):
                     if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
                         continue
                 elif not can_manage and ctx is not None:
@@ -997,6 +1001,9 @@ def enrich_message_rows_in_conn(
                 if kind == "session" and ref.get("session_id"):
                     sid = str(ref["session_id"]).strip()
                     session = resolved.sessions.get(sid)
+                    changed = True
+                    if session is None and is_partner_topic(sid):
+                        continue  # Not even its id: the topic is private to its owner.
                     if session is not None:
                         updated = {**ref, "title": session.title, "openable": True}
                     else:

@@ -373,6 +373,33 @@ def test_a_topic_named_by_its_first_words_reads_names_not_marks(talk):  # noqa: 
     assert 'Private' not in owner('GET', f'/api/sessions/{sid}').get_json()['title']
 
 
+@pytest.mark.asyncio
+async def test_the_list_says_the_names_in_the_last_sentence_as_each_reader_may_know_them(talk, management_http, tmp_path):  # noqa: F811
+    from storage import projects_service, topic_list
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    shared = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
+    opened = create(owner, 'main')
+    assert owner('PATCH', f'/api/sessions/{opened}', payload={'title': 'Money matters'}).status_code == 200
+    send(owner, shared)
+    tid = await begin(engine, wakes[0])
+    await step(engine, tid, 'say', address=shared, words=f'New topic: #<{opened}> with @<bot:research>, open it.')
+    assert end(engine, tid)
+
+    def sentence(context):
+        with engine.connect() as conn:
+            row = topic_list.read_row(conn, context, shared)['row']['sentence']
+            assert topic_list.activity_fields(conn, context, shared, answer=True)['sentence'] == row  # Live as read.
+        return row['text']
+
+    viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v')
+    assert sentence(instance_owner_context()) == 'New topic: Money matters with @Research, open it.'
+    assert sentence(viewer) == 'New topic:  with @Research, open it.'
+
+
 def test_a_name_given_meanwhile_is_not_overwritten_by_the_first_words(talk, monkeypatch):  # noqa: F811
     from vibe import ui_server
 
