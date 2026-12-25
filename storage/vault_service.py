@@ -1867,12 +1867,14 @@ def _public_requester_payload(requester: Any) -> Any:
 
     if not isinstance(requester, dict):
         return requester
-    if RESOURCE_USER_CONTEXT_METADATA_KEY not in requester:
+    if RESOURCE_USER_CONTEXT_METADATA_KEY not in requester and "topic" not in requester:
         return requester
     # A copy: the row's own payload stays intact for the internal consumers that
     # read it after this projection has been handed out.
     public = dict(requester)
     public.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
+    # The card's place is told to who may read that topic, as ``session``.
+    public.pop("topic", None)
     return public
 
 
@@ -2136,11 +2138,24 @@ def _request_session_summary(conn: Connection, session_id: str | None) -> dict[s
     }
 
 
+def _request_room(conn: Connection, session_id: str | None, topic: Any, user_context: Any) -> str | None:
+    """Where a request's card stands: the topic its partner named, for who reads that topic, else its Session.
+
+    Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
+    """
+    from storage import project_access_service, rooms
+
+    if not topic or not project_access_service.can_read_partner_topic(conn, resolve_resource_access_context(user_context)):
+        return session_id
+    return rooms.card_topic(conn, session_id, topic) or session_id
+
+
 def _request_row_payload(
     row: dict[str, Any],
     *,
     conn: Connection | None = None,
     audience: str | None = REQUEST_AUDIENCE_UI,
+    room: str | None = None,
 ) -> dict[str, Any]:
     requester = _loads(row.get("requester"))
     delivery = _loads(row.get("delivery"))
@@ -2191,7 +2206,7 @@ def _request_row_payload(
     ):
         payload["solana_lifetime_hint"] = vault_solana.APPROVAL_LIFETIME_HINT
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
-        payload["session"] = _request_session_summary(conn, _request_session_id(row))
+        payload["session"] = _request_session_summary(conn, room or _request_session_id(row))
     if new_bitcoin:
         try:
             vault_bitcoin.preflight_ecdsa_operation(payload)
@@ -10708,7 +10723,12 @@ def get_request(
 ) -> dict[str, Any]:
     row_dict = _load_request_row(conn, request_id)
     _require_request_secret_access(conn, row_dict, user_context=user_context)
-    return _request_row_payload(row_dict, conn=conn, audience=audience)
+    room = None
+    if audience == REQUEST_AUDIENCE_UI:
+        requester, _ = _request_json_payloads(row_dict)
+        topic = requester.get("topic") if isinstance(requester, dict) else None
+        room = _request_room(conn, _request_session_id(row_dict), topic, user_context)
+    return _request_row_payload(row_dict, conn=conn, audience=audience, room=room)
 
 
 def set_request_operation_context(
@@ -11018,6 +11038,7 @@ def _request_collection_columns():
         case((and_(new_bitcoin, func.json_extract(_safe_request_json(vault_requests.c.delivery), "$.bitcoin_identity.protection") == "protected"),
               "protected"), else_=None).label("_summary_protection"),
     ])
+    columns.append(func.json_extract(_safe_request_json(vault_requests.c.requester), "$.topic").label("_topic"))
     for label, column, path in (
         ("requester", vault_requests.c.requester, "$.session_id"),
         ("delivery", vault_requests.c.delivery, "$.session_id"),
@@ -11136,9 +11157,10 @@ def _request_list(conn, query, context, session, limit, destination=None):
         for raw in batch:
             row = dict(raw)
             new_bitcoin = bool(row["_bitcoin_summary"])
+            session_id = _summary_request_session_id(row) if new_bitcoin else _request_session_id(row)
+            row["_room"] = _request_room(conn, session_id, row["_topic"], context)
             if session is not None:
-                session_id = _summary_request_session_id(row) if new_bitcoin else _request_session_id(row)
-                if session_id != session:
+                if row["_room"] != session:
                     if not destination or not session_id or len(session_id) > 128:
                         continue
                     if destination(session_id, row['_run_id']) != session:
@@ -11160,7 +11182,7 @@ def _request_list(conn, query, context, session, limit, destination=None):
         if row['_bitcoin_summary']:
             requests.append(_new_bitcoin_request_summary(row))
         else:
-            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI)
+            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"])
             if '_raised_by_session_id' in row:
                 payload['raised_by_session_id'] = row['_raised_by_session_id']
             requests.append(payload)

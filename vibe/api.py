@@ -6162,7 +6162,7 @@ def _vault_requester_payload(payload: dict) -> dict:
     if payload.get("skill"):
         out["skill"] = str(payload["skill"])
     if isinstance(requester, dict):
-        for key in ("backend", "native_session_id", "skill", "run_id"):
+        for key in ("backend", "native_session_id", "skill", "run_id", "topic"):
             if requester.get(key) and key not in out:
                 out[key] = str(requester[key])
         if requester.get("callback_disabled") is True:

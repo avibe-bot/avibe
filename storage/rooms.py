@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
-from storage.models import message_deliveries
+from storage.models import agent_sessions, message_deliveries
 
 TOPIC_INPUT = "topic:"
 
@@ -48,6 +48,18 @@ def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None
     if not row or not row[1]:
         return None
     return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+
+
+def card_topic(conn: Connection, person: str | None, topic: object) -> str | None:
+    """The topic a card of this partner stands in, when it named one: its own, open, with topics on.
+
+    For showing only. Whatever the card asks for, grants or wakes stays with the person's Session.
+    """
+    from storage import topic_list_setting
+
+    if not is_partner_topic(topic) or not topic_list_setting.enabled(conn) or person_of(conn, topic) != person:
+        return None
+    return conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == topic, agent_sessions.c.status == "active"))
 
 
 def queue_of(conn: Connection, room: str) -> str | None:

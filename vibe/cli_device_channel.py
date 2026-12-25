@@ -1063,7 +1063,10 @@ def add_device_parser(subparsers, *, account_browser: bool = False) -> None:
             ("cancel", "REQUEST_ID", "Cancel a tab request"),
             ("wait-for-user", "HOLD_ID", "Keep the handover while waiting for a chat reply"),
         ):
-            actions.add_parser(verb, help=help_text).add_argument("target", metavar=target)
+            action = actions.add_parser(verb, help=help_text)
+            action.add_argument("target", metavar=target)
+            if verb == "request":
+                action.add_argument("--topic", metavar="TOPIC", help="Show the hand-over in this topic of yours (top...) instead of your main chat")
         if account_browser:
             actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
                 "target", metavar="HOLD_ID",
@@ -1159,6 +1162,8 @@ def _execute_tab(args, write) -> int:
                "caller_env": {key: os.environ[key] for key in CALLER_CONTEXT_ENV_NAMES if key in os.environ}}
     if args.device_verb == "continue-with":
         payload["occurrence_id"] = args.occurrence_id
+    if getattr(args, "topic", None):
+        payload["topic"] = args.topic
     try:
         result = asyncio.run(browser_channel_request("agent", payload))
     except (InternalServerUnavailable, httpx.TransportError):

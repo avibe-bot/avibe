@@ -3550,6 +3550,48 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
         }
 
 
+def test_a_handover_is_shown_in_the_topic_its_partner_named(account_socket, monkeypatch):
+    from storage import browser_handover_grants as grants
+
+    state, topic = account_socket, "topbrowserroom"
+    open_topics = {topic}
+    for module in (browser_channel, grants):
+        monkeypatch.setattr(module, "card_topic", lambda db, person, named: named if named in open_topics else None)
+    caller = _account_caller(state)
+    with settings_writer() as db:
+        _create_session(db, caller.session_id)
+
+    def ask(named):
+        async def offer():
+            device_id, = state.service._by_device
+            return await state.service.create(caller, device_id, named)
+
+        return state.client.portal.call(offer)
+
+    def shown(room=None):
+        return [row["hold_id"] for row in state.client.portal.call(state.service.chat_handovers, caller, room)]
+
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        credential = _encoded(bytes(range(32)))
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        with pytest.raises(MobileError, match="room_not_found"):
+            ask("topsomebodyelse")
+        ask(topic)
+        result = _click_offer(client, client.receive())
+        assert result["code"] == "accepted"
+        hold_id = result["hold_id"]
+        assert shown(topic) == [hold_id] and shown() == []
+        assert shown("topanotherone") == []
+        # Put away, the topic leaves the card to the main chat. Whose tab it is never changed.
+        open_topics.clear()
+        assert shown() == [hold_id] and shown(topic) == []
+        state.client.portal.call(state.service.take_back_from_chat, caller, hold_id)
+        assert shown() == []
+
+
 def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_socket, monkeypatch):
     from vibe import browser_channel_setting as setting
     from vibe.authorization import AuthorizationContext

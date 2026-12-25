@@ -16125,6 +16125,7 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
 
     from core import browser_channel_runtime, device_channel_release
     from core.mobile_health_contract import MobileError
+    from storage import rooms
     from vibe import internal_client
 
     scope = request._request.scope
@@ -16132,7 +16133,9 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
     authority = _request_authorization_context()
     if authority is None or not authority.can_chat:
         return projection.reject("forbidden", 403)
-    payload = {"session_id": session_id}
+    # The browser is lent to the partner. A topic shows what the partner asked for there.
+    place = await _session_db(_projects_engine().connect, rooms.place, session_id)
+    payload = {"session_id": place.person or session_id, **({"room": place.topic} if place.topic and hold_id is None else {})}
     if authority.is_remote:
         if not authority.subject or not authority.instance_id:
             return projection.reject("forbidden", 403)
