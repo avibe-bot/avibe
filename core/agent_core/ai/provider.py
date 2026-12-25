@@ -281,7 +281,7 @@ class Refusal:
     request's hop. ``search_history`` is a narrower Anthropic compatibility recovery: only completed historical
     web searches become portable; in-flight content and native tool declarations stay intact. It is a run-local
     replay decision, not a claim that the Source cannot execute searches or that a relay account changed.
-    ``image`` names original picture digests to omit on a trial; only a successful replacement can persist them.
+    ``image`` names original digests for a trial; only provider-named parts are confirmed before success.
     """
 
     kind: Literal["pin_unavailable", "opaque_refused", "search_history", "image"]

@@ -53,13 +53,15 @@ def sent(body, raw):
     return base64.b64encode(raw).decode() in json.dumps(body)
 
 
-async def run(protocol, media, store, errors, *, blocks=(), identity="first", turn="next", status=400):
+async def run(protocol, media, store, errors, *, blocks=(), identity="first", turn="next", status=400, tools=()):
     bodies = []
 
     def respond(wire):
         bodies.append(json.loads(wire.content))
         if callable(errors):
             detail = errors(bodies[-1])
+            if isinstance(detail, httpx.Response):
+                return detail
             if detail:
                 return httpx.Response(status, json=model_hub_error(detail))
         elif len(bodies) <= len(errors):
@@ -76,7 +78,7 @@ async def run(protocol, media, store, errors, *, blocks=(), identity="first", tu
     selection = ModelSelection(ep, ModelCapabilities(supports_images=True))
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = create_adapter(protocol, client=client, media_loader=media)
-        agent = make_agent(adapter, store=store, session_id=SESSION, retry=RetryPolicy(max_retries=0))
+        agent = make_agent(adapter, store=store, session_id=SESSION, retry=RetryPolicy(max_retries=0), tools=tools)
         agent.models = FakeModelRouter(adapter, [selection])
         message = UserMessage((text("answer"), *blocks))
         ended = [event async for event in agent.run(AgentInput(turn, message), turn_id=turn) if isinstance(event, RunEnded)]
@@ -262,6 +264,67 @@ async def test_new_place_on_second_refusal_beats_guessing_recent(media):
     assert not any(sent(bodies[2], raw) for raw in bad)
 
 
+@pytest.mark.parametrize("wrong_type", [True, False])
+async def test_persistent_single_place_refusals_make_progress_even_after_budget_is_spent(media, wrong_type):
+    store = InMemoryTranscriptStore()
+    bad = [_png((11 + i, 12)) for i in range(3)]
+    for i, raw in enumerate(bad):
+        image = await picture(media, raw, f"bad{i}", "image/jpeg" if wrong_type else "image/png")
+        await store.consume_input(SESSION, str(i), UserMessage((text("test"), image)))
+    await store.append_response(SESSION, assistant(), final=True)
+
+    def refuse(body):
+        for i, raw in enumerate(bad):
+            if sent(body, raw):
+                return f"messages.{i}.content.1.image.source.base64: {ERROR}"
+
+    bodies, reason = await run("anthropic", media, store, refuse, blocks=(await picture(media, GOOD),))
+    assert all(sent(body, GOOD) for body in bodies)
+    if wrong_type:
+        assert reason == "completed" and len(bodies) == 2
+    else:
+        assert reason == "error" and len(bodies) == 3
+    fresh = MediaSnapshots(media._engine, media._root)
+    bodies, reason = await run("anthropic", fresh, store, refuse, turn="again")
+    assert reason == "completed" and len(bodies) == 1 and sent(bodies[0], GOOD)
+    assert not any(sent(bodies[0], raw) for raw in bad)
+    bodies, _ = await run("anthropic", fresh, store, [], turn="switch", identity="second")
+    assert all(sent(bodies[0], raw) for raw in bad)
+
+
+async def test_only_named_picture_survives_failure_of_a_mixed_trial(media):
+    blocks = (await picture(media, GOOD, "named"), await picture(media))
+    store = InMemoryTranscriptStore()
+    bodies, reason = await run("openai_responses", media, store,
+                               [f"input[0].content[1].image_url: {ERROR}", "invalid tool parameters"], blocks=blocks)
+    assert reason == "error" and not sent(bodies[1], GOOD) and not sent(bodies[1], BROKEN)
+    bodies, _ = await run("openai_responses", media, store, [], turn="next2")
+    assert not sent(bodies[0], GOOD) and sent(bodies[0], BROKEN)
+
+
+@pytest.mark.parametrize("identity", [None, "first"])
+async def test_tool_steps_keep_a_repair_even_without_persistent_records(media, monkeypatch, identity):
+    from tests.agent_core.ai.test_anthropic_deferred import CLIENT, _sse as tool_response
+    from tests.agent_core.fakes import FakeTool
+
+    def unavailable(*args):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(media, "refused_images", unavailable)
+    tool = FakeTool("read")
+
+    def respond(body):
+        if sent(body, BROKEN):
+            return ERROR
+        if len(tool.calls) < 4:
+            return stream(tool_response([{**CLIENT, "id": f"call{len(tool.calls)}"}]))
+
+    bodies, reason = await run("anthropic", media, InMemoryTranscriptStore(), respond, blocks=(await picture(media),),
+                               tools=(tool,), identity=identity)
+    assert reason == "completed" and len(tool.calls) == 4 and len(bodies) == 6
+    assert all(not sent(body, BROKEN) for body in bodies[1:])
+
+
 @pytest.mark.parametrize("by_place", [True, False])
 async def test_nested_tool_result_place_or_encoded_byte_limit(media, by_place):
     store = InMemoryTranscriptStore()
@@ -360,7 +423,8 @@ async def test_threshold_checkpoint_also_repairs_a_picture(media, also_refuse_ch
         body = json.loads(wire.content)
         bodies.append(body)
         if len(bodies) == 1:
-            return httpx.Response(400, json=model_hub_error(f"messages.0.content.1: {ERROR}"))
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": ERROR,
+                                                      "details": {"paths": ["messages.0.content.1"]}}})
         if also_refuse_chat and len(bodies) >= 3:
             return httpx.Response(400, json=model_hub_error(ERROR))
         reply = compaction.CHECKPOINT if len(bodies) == 2 else "ok"

@@ -275,6 +275,7 @@ class _Refusals:
     """
 
     image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
+    confirmed_images: dict[tuple, set[str]] = field(default_factory=dict)
     resolves: int = 0
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
@@ -1135,7 +1136,7 @@ class Agent:
             # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
             # context (invariant 4). A second refusal is the Turn's answer.
             refusal_retried = False
-            omitted: dict[str | None, set[str]] = {}
+            omitted: dict[tuple, set[str]] = {}
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1210,7 +1211,9 @@ class Agent:
                 trial = None
                 identity = request.endpoint.source_identity
                 if request.supports_images:
-                    trial = ImageTrial(omitted.setdefault(identity, set()))
+                    ep = request.endpoint
+                    source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
+                    trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
                     request = replace(request, endpoint=replace(request.endpoint, image_trial=trial))
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
@@ -1271,6 +1274,11 @@ class Agent:
                             or (terminal.refusal.kind == "opaque_refused" and terminal.refusal.tool == "web_search")
                         )
                     )
+                    # A provider naming a sent part proves that rejection even on the final attempt.
+                    if (trial and trial.named and isinstance(terminal, ProviderError) and terminal.refusal is not None
+                            and terminal.refusal.kind == "image" and not streamed
+                            and (terminal.partial is None or not terminal.partial.content)):
+                        await trial.confirm(identity, trial.named)
                     rerender = (
                         self._refusals.answer(terminal.refusal)
                         if isinstance(terminal, ProviderError)
@@ -1327,10 +1335,10 @@ class Agent:
                                 self._attempts[-1].request_facts = request_facts(request, measured_tokens=measured_tokens)
                                 if self._carry_projection:
                                     self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
-                        if (trial and trial.skipped and trial.records and isinstance(terminal, Done)
+                        if (trial and trial.skipped and isinstance(terminal, Done)
                                 and terminal.message.stop_reason in ("stop", "tool_use", "length")
                                 and (has_reply(terminal.message) or terminal.message.tool_calls)):
-                            await asyncio.to_thread(trial.remember, identity, trial.skipped)
+                            await trial.confirm(identity, trial.skipped)
                         yield terminal, tools
                         return
                 finally:

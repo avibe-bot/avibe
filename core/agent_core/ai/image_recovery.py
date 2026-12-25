@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -93,10 +94,18 @@ def stream_refusal(chunk: dict, event: str | None) -> dict | None:
 @dataclass
 class ImageTrial:
     omitted: set[str]
+    confirmed: set[str]
+    named: set[str] = field(default_factory=set)
     sent: dict[bytes, set[tuple[str, str]]] = field(default_factory=dict)
     recent: set[str] = field(default_factory=set)
     skipped: set[str] = field(default_factory=set)
     records: Callable | None = None
+
+    async def confirm(self, identity: str | None, images: set[str]) -> None:
+        # Keep confirmed omissions for later tool steps even if the optional record cannot be written.
+        self.confirmed.update(images)
+        if identity and self.records:
+            await asyncio.to_thread(self.remember, identity, images)
 
     def remember(self, identity: str, add: set[str] | None = None) -> set[str]:
         try:
@@ -107,9 +116,10 @@ class ImageTrial:
 
     def fit(self, block, raw, mime, deadline, known, recent):
         digest = hashlib.sha256(raw).hexdigest()
-        if digest in self.omitted or digest in known:
-            if digest in self.omitted:
-                self.skipped.add(digest)
+        if digest in self.confirmed or digest in known:
+            return unreadable(block)
+        if digest in self.omitted:
+            self.skipped.add(digest)
             return unreadable(block)
         image = fit_image(raw, mime, deadline)
         if image.data is not None:
@@ -133,19 +143,18 @@ class ImageTrial:
         places = {normalize(p) for p in paths if isinstance(p, str)} if isinstance(paths, list) else set()
         location = _PATH.search(normalize(f"{error.get('param')} {detail}"))
         content = json.loads(wire)
-        images, explicit, named = {}, set(), set()
+        images, explicit = {}, set()
         for path, data in _pictures(content):
             for digest, mime in self.sent.get(hashlib.sha256(data.encode()).digest(), ()):
                 images[digest] = data, mime
                 if path in places:
                     explicit.add(digest)
-                if location and (path + ".").startswith(location[0] + "."):
-                    named.add(digest)
+                if location and path == location[0]:
+                    self.named.add(digest)
         if explicit:
+            self.named = explicit  # structured paths are exhaustive and outrank both text and local checks
             return frozenset(explicit)
-        if len(named) == 1:
-            return frozenset(named)  # another refusal can identify a different bad picture
         limit = _LIMIT.search(detail)
         encoded_limit = protocol == "anthropic"
         bad = {key for key, (data, mime) in images.items() if _suspect(data, mime, limit, encoded_limit=encoded_limit)}
-        return frozenset(bad or self.recent.intersection(images) or images)
+        return frozenset((self.named | bad) or self.recent.intersection(images) or images)
