@@ -129,6 +129,124 @@ def test_agent_run_bot_refuses_flags_that_pick_or_shape_a_session(home, capsys, 
     assert (result, payload["code"]) == (1, "bot_run_conflict")
 
 
+@pytest.mark.parametrize("flag, target", [("--bot", "main"), ("--session-id", "ses_main")])
+def test_send_and_agent_run_share_numbered_admission(home, monkeypatch, flag, target):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from vibe.internal_client import control_request_sync
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name="Receiver", handle="receiver")
+
+    def submit(operation, **kwargs):
+        request = new_request(operation, dict(message="hello", queue=True, no_reply=True, **kwargs))
+        return control_request_sync(request.to_payload())["payload"]
+
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_main")
+    first = submit("message.send", address="receiver")["run"]
+    assert first["session_id"] == "ses_receiver"
+    assert submit("message.send", address=f"receiver/{first['number']}")["code"] == "wrong_answer"
+    assert submit("message.send", address="receiver", sender="ses_other")["code"] == "invalid_control_request"
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_receiver")
+    second = submit("agent.run", **{flag[2:].replace("-", "_"): f"{target}/{first['number']}"})["run"]
+    third = submit("message.send", address=f"main/{first['number']}")["run"]
+    assert first["number"] < second["number"] < third["number"]
+    store = scheduled_tasks.TaskExecutionStore()
+    with store.sqlite_backend.engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT number,run_id,sender_session_id,receiver_session_id,answers,wished,reply_wanted "
+            "FROM agent_messages ORDER BY number"
+        ).all()
+        assert rows == [
+            (first["number"], first["id"], "ses_main", "ses_receiver", None, "next", 0),
+            (second["number"], second["id"], "ses_receiver", "ses_main", first["number"], "next", 0),
+            (third["number"], third["id"], "ses_receiver", "ses_main", first["number"], "next", 0),
+        ]
+    for response in (second, third):
+        run = store.get_run(response["id"])
+        assert run["metadata"]["answers"] == first["number"]
+        assert run["metadata"]["message_sender"] == "receiver"
+        for brief in (True, False):
+            assert cli._run_payload(run, brief=brief)["number"] == response["number"]
+
+
+def test_send_lost_confirmation_never_refuses_an_admitted_run(home, monkeypatch):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from vibe.internal_client import control_request_sync
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    with patch.object(cli, '_scope_id_payload_from_session', side_effect=RuntimeError('projection failed')):
+        response = control_request_sync(new_request('message.send', dict(
+            address='main', message='once', queue=False, no_reply=False,
+        )).to_payload())
+    assert response['execution'] == 'execution_unknown'
+    store = scheduled_tasks.TaskExecutionStore()
+    with store.sqlite_backend.engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT status FROM agent_runs JOIN agent_messages ON id=run_id').all() == [('queued',)]
+
+
+def test_member_send_masks_unknown_private_and_view_only_destinations(home, monkeypatch):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from storage import project_access_service
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.models import agents
+    from vibe.authorization import AuthorizationContext
+    from vibe.internal_client import control_request_sync
+
+    ctx = AuthorizationContext(instance_role='member', email='viewer@example.org', is_remote=True)
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name='Disabled', handle='disabled')
+        with bots.engine.begin() as conn:
+            conn.execute(agents.update().where(agents.c.normalized_name == 'disabled').values(enabled=0))
+            for sid, status in [('sesaaaaaaaaaa', 'active'), ('sesbbbbbbbbbb', 'archived')]:
+                create_agent_session_row(conn, session_id=sid, session_anchor=sid, agent_backend='vibey',
+                                         scope_id=None, status=status, workdir=str(home))
+    monkeypatch.setattr(cli, '_cli_invocation_authority', lambda env: ctx)
+
+    def send(address):
+        return control_request_sync(new_request('message.send', dict(
+            address=address, message='hello', queue=False, no_reply=False,
+        )).to_payload())['payload']
+
+    for address in ('sescccccccccc', 'prodcut', 'disabled', 'ses_disabled'):
+        assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
+    for address in ('main', 'ses_main'):
+        assert 'owner' in send(address)['error'].lower()
+
+    # Members normally manage Projects. Exercise the chat refusal independently of that role grant.
+    monkeypatch.setattr(project_access_service, 'can_chat_session', lambda *_args, **_kwargs: False)
+    for address in ('sesaaaaaaaaaa', 'sesbbbbbbbbbb'):
+        assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
+
+
+@pytest.mark.parametrize('suffix', ['', '/17'])
+def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from storage import topic_list_setting, workbench_sessions_service
+    from vibe.internal_client import control_request_sync
+
+    store = scheduled_tasks.TaskExecutionStore()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bot = bots.create_bot(display_name='Research', handle='research')
+    with store.sqlite_backend.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        topic = workbench_sessions_service.create_partner_topic(
+            conn, agent_id=bot.agent.id, title='Research', project_id=None, opened_from=None,
+        )
+    request = new_request('message.send', dict(address=topic + suffix, message='hello', queue=False, no_reply=False))
+    assert control_request_sync(request.to_payload())['payload']['code'] == 'unknown_address'
+    with store.sqlite_backend.engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT number FROM agent_messages').all()
+        assert not conn.exec_driver_sql('SELECT id FROM agent_runs WHERE session_id=?', (topic,)).all()
+
+
 def test_help_examples_parse_against_the_real_cli():
     """The examples in ``vibe bot --help`` and ``vibe agent run --help`` are live callers."""
     examples = re.findall(r"^\s+(vibe (?:bot|agent run) .+)$", cli._bot_examples_text() + cli._agent_run_examples_text(), re.M)

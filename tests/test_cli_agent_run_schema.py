@@ -462,9 +462,10 @@ def test_agent_run_existing_session_defaults_to_p1_steer(
                 scope_id=scope_id,
                 agent_backend="codex",
                 agent_name="worker",
+                model="gpt-5.2", reasoning_effort="low",
             )["id"]
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
+        agent_store.create(name="worker", backend="codex", model="gpt-5.1", reasoning_effort="high")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
         args = _parse_agent_run(
             [
@@ -488,6 +489,7 @@ def test_agent_run_existing_session_defaults_to_p1_steer(
     stored = request_store.get_run(payload["run"]["id"])
     assert stored is not None
     assert stored["session_id"] == session_id
+    assert (stored["model"], stored["reasoning_effort"]) == (None, None)
     assert stored["metadata"]["delivery_intent"] == "steer"
 
 
@@ -999,6 +1001,10 @@ def test_agent_run_callback_session_records_sync_route_in_sqlite_store(tmp_path:
         assert result == 0
         payload = json.loads(capsys.readouterr().out)
         with create_sqlite_engine(db_path).connect() as conn:
+            assert payload["run"]["number"] == conn.exec_driver_sql(
+                "SELECT number FROM agent_messages WHERE run_id=? AND sender_session_id IS NULL",
+                (payload["run"]["id"],),
+            ).scalar_one()
             row = conn.execute(
                 select(agent_runs.c.callback_session_id, agent_runs.c.callback_status)
                 .where(agent_runs.c.id == payload["run"]["id"])

@@ -4953,6 +4953,7 @@ class CodexAgent(BaseAgent):
 
         turn_state = self._turn_registry.finalize_turn_start_response(turn_id, request)
         generation = self._generation_for_session(request.base_session_id)
+        self.record_run_route(getattr(request, "context", None), effective_model, effective_effort)
         self._mark_runtime_turn_started(
             getattr(request, "context", None),
             activation_identity=(

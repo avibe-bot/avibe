@@ -781,6 +781,8 @@ class ClaudeAgent(BaseAgent):
                         **receiver_kwargs,
                     )
                 )
+            self.record_run_route(context, getattr(client, "_vibe_current_model", None),
+                                  getattr(client, "_vibe_reasoning_effort", None))
             self.mark_runtime_turn_started(
                 context,
                 activation_identity=self._client_activation_identity(client),
