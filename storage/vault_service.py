@@ -1839,7 +1839,7 @@ def _require_request_session_authority(conn: Connection, session_id: Any, contex
     """
 
     identity = str(session_id or "").strip()
-    if rooms.is_partner_topic(identity):
+    if rooms.place(conn, identity).topic:
         raise InvalidRequestError("A topic is where a request is shown. It is made by its partner's Session.")
     if not identity or bool(getattr(context, "can_manage_instance", False)):
         return
@@ -2153,10 +2153,10 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
     """Where a request's card stands: the topic its partner named, for who reads that topic, else its Session.
 
     Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
+    One stored with a topic in the Session's field, before that was refused, stands with the partner: nobody asked
+    whether it may stand there.
     """
-    if rooms.is_partner_topic(session_id):  # Stored before that was refused. Nobody asked whether it may stand there.
-        session_id = rooms.person_of(conn, session_id, gone=True)
-    return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or session_id
+    return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or rooms.queue_of(conn, session_id)
 
 
 def _began_elsewhere(conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None) -> bool:
