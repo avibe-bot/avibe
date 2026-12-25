@@ -2642,6 +2642,13 @@ def terminalize_turn(
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+            try:
+                with optional_step(conn):
+                    from storage.person_stop import mark
+
+                    mark(conn, settled, accepted_inputs)
+            except StepFailed:
+                logging.getLogger(__name__).warning("Stop mark failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         from storage.browser_handover_receipts import has_grant_storage
