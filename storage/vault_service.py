@@ -53,7 +53,6 @@ from storage import (
     vault_standard_reveal,
     vault_standard_upgrade,
 )
-from storage.agent_session_rows import is_bot_session_id
 from storage.lock import LockHolderState, MigrationFileLock, probe_lock_holder, remove_unheld_lock
 from storage.models import (
     agent_sessions,
@@ -1796,8 +1795,7 @@ def _request_audience_from_requester(requester: Any) -> str:
 def _requester_with_authorization(conn: Connection, requester: Any, context: Any) -> Any:
     """Record the authority a request was actually made under, in the requester JSON.
 
-    Every request passes here before it is stored, so a card stands in a topic only for who may read that topic. One
-    that an Agent asked for without naming a topic stands where the person spoke to it last.
+    Every request passes here before it is stored, so a card stands in a topic only for who may read that topic.
 
     A request outlives the call that created it: it is decided later, and its
     auto-resume turn is dispatched later still. The rest of the requester object
@@ -1816,13 +1814,8 @@ def _requester_with_authorization(conn: Connection, requester: Any, context: Any
         if not bool(getattr(context, "is_remote", False)):
             return requester
         requester = {}
-    session_id = requester.get("session_id")
-    if "topic" in requester:
-        if rooms.card_topic(conn, context, session_id, requester["topic"]) is None:
-            raise InvalidRequestError("The request names no open topic of its Session.")
-    elif _request_audience_from_requester(requester) == REQUEST_AUDIENCE_AGENT:
-        if topic := rooms.card_topic(conn, context, session_id, rooms.where_he_spoke(conn, session_id)):
-            requester = {**requester, "topic": topic}
+    if "topic" in requester and rooms.card_topic(conn, context, requester.get("session_id"), requester["topic"]) is None:
+        raise InvalidRequestError("The request names no open topic of its Session.")
     return resource_access_service.metadata_with_resource_user_context(requester, context)
 
 
@@ -2160,7 +2153,7 @@ def request_stands_in(conn: Connection, request_id: str, *, user_context: Any = 
 
 
 def _request_room(conn: Connection, session_id: str | None, topic: Any, user_context: Any) -> str | None:
-    """Where a request's card stands: the topic it was put into, for who reads that topic, else its Session.
+    """Where a request's card stands: the topic its partner named, for who reads that topic, else its Session.
 
     Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
     """
@@ -2223,21 +2216,17 @@ def _request_row_payload(
     ):
         payload["solana_lifetime_hint"] = vault_solana.APPROVAL_LIFETIME_HINT
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
-        person = _request_session_id(row)
-        room = room or person
+        room = room or _request_session_id(row)
         payload["session"] = _request_session_summary(conn, room)
-        topic = requester.get("topic") if isinstance(requester, dict) else None
-        if topic or (isinstance(requester, dict) and is_bot_session_id(person) and row.get("status") == "pending"):
-            # It stands in a topic, or in the main chat, also when the topic is closed to this reader. A Turn that began
-            # in another room left no message here to hang the card on, and the page has to know.
+        if isinstance(requester, dict) and requester.get("topic"):
+            # It stands in the topic its partner named, or in the main chat when that is closed to this reader. A Turn
+            # that began in another room left no message here to hang the card on, and the page has to know.
             begun, turn_id = (payload["requester"].get(key) for key in ("message_id", "turn_id"))
-            if begun:
-                stood = conn.scalar(select(messages.c.session_id).where(messages.c.id == begun))
-                elsewhere = stood != room if stood or topic else False  # A chat app's own message id is none of ours.
-            else:
-                elsewhere = room not in (rooms.topics_of_turn(conn, turn_id or "") or [person])
-            if topic or elsewhere:
-                payload["from_elsewhere"] = elsewhere
+            topics = [] if begun else rooms.topics_of_turn(conn, turn_id or "")
+            payload["from_elsewhere"] = (
+                conn.scalar(select(messages.c.id).where(messages.c.id == begun, messages.c.session_id == room)) is None
+                if begun else room not in (topics or [_request_session_id(row)])
+            )
     if new_bitcoin:
         try:
             vault_bitcoin.preflight_ecdsa_operation(payload)

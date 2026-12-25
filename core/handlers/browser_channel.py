@@ -28,7 +28,7 @@ from storage import browser_handover_grants as grants, browser_handover_receipts
 from storage.models import browser_account_links, message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
 from storage.resource_access_service import resolve_resource_access_context
-from storage.rooms import card_stands_in, card_topic, where_he_spoke
+from storage.rooms import card_stands_in, card_topic, card_topic_unnamed
 from vibe.authorization import AuthorizationContext, instance_owner_context
 from vibe.remote_access import accepted_link_account_context
 
@@ -1357,7 +1357,7 @@ def _store_offer(admission, caller, values, *, decision, scope):
         # On whose behalf the partner asks: a topic he may not see is answered like one that is not there.
         reader = resolve_resource_access_context(caller.resource_user_context or {}) if caller.is_remote else instance_owner_context()
         if topic is None:
-            topic = card_topic(db, reader, caller.session_id, where_he_spoke(db, caller.session_id))
+            topic = card_topic_unnamed(db, reader, caller.session_id, caller.message_id)
         elif card_topic(db, reader, caller.session_id, topic) is None:
             raise MobileError("room_not_found", 404)
         name = admission.owner.instance_name or admission.owner.instance

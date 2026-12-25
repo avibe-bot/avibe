@@ -13,6 +13,7 @@ the only one a page ever sees.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -73,25 +74,35 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
     return open_topic(conn, person, topic) if topic and project_access_service.can_read_partner_topic(conn, reader) else None
 
 
-def where_he_spoke(conn: Connection, person: str | None) -> str | None:
-    """The topic a person spoke in last during this partner's running Turn, so where he waits for a card nobody placed.
+def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str | None = None) -> str | None:
+    """The topic for a card whose partner named none: where its Owner spoke last in this Turn, so where he waits.
 
-    None is the main chat, also when nobody spoke in this Turn, or none is running. A mark on a Show Page is speaking too.
+    ``begun`` is the message the Turn of the command began with: a command in the background may outlive that Turn, and
+    another one may be running. None is the main chat, also when the Owner did not speak in the Turn at all. A mark on a
+    Show Page is speaking too; what somebody else says in the main chat meanwhile does not move his card.
     """
     from core.show_session_events import SHOW_TRIGGER_KIND
+    from storage import project_access_service
     from storage.message_deliveries import active_turn
+    from storage.resource_access_service import resource_user_context_from_metadata
 
-    turn = active_turn(conn, person) if is_bot_session_id(person) else None
-    if not turn:
+    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
         return None
     d, m = message_deliveries.c, messages.c
-    row = conn.execute(
-        select(d.id, d.room_id, d.dedupe_key).join(messages, m.id == d.message_id)
-        .where(d.turn_id == turn["id"], d.state == "accepted",
+    turn = begun and conn.scalar(select(d.turn_id).where(d.message_id == begun, d.session_id == person).limit(1))
+    if not (turn := turn or (active_turn(conn, person) or {}).get("id")):
+        return None
+    said = conn.execute(
+        select(d.id, d.room_id, d.dedupe_key, m.metadata_json).join(messages, m.id == d.message_id)
+        .where(d.turn_id == turn, d.state == "accepted",
                (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
-        .order_by(d.turn_position.desc()).limit(1)
-    ).mappings().first()
-    return topic_of(row) if row else None
+        .order_by(d.turn_position.desc())
+    ).mappings()
+    for row in said:
+        who = resource_user_context_from_metadata(json.loads(row["metadata_json"] or "{}"))
+        if who is None or project_access_service.partner_topic_owner(who):
+            return open_topic(conn, person, topic_of(row))
+    return None
 
 
 def card_stands_in(conn: Connection, reader, person: str | None, topic: object) -> str | None:

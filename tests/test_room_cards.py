@@ -1,5 +1,7 @@
 """A card stands in the room its partner named, else where the user spoke last. What it asks for stays the partner's own."""
 import json
+import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,37 +103,94 @@ async def test_a_card_nobody_placed_stands_where_he_spoke_last_in_this_turn(talk
     def told(name, *options):
         capsys.readouterr()
         assert ask(name, *options) == 0
-        return json.loads(capsys.readouterr().out)['message'].rpartition(' The card stands in ')[2]
+        said = json.loads(capsys.readouterr().out)['message']
+        return re.match(r'The card stands in (\S+)\. Recorded a request', said)[1]
 
     async def says(room, text):
         send(owner, room, text, key=text)
         await hear(engine, tid, wakes[-1])
 
-    assert told('IDLE_KEY') == 'main.'
+    assert told('IDLE_KEY') == 'main'
     send(owner, here, 'Do this')
     tid = await begin(engine, wakes[0])
-    assert told('HERE_KEY') == f'{here}.' and told('NAMED_KEY', '--topic', other) == f'{other}.'
+    assert told('HERE_KEY') == here and told('NAMED_KEY', '--topic', other) == other
     await says(PERSON, 'And one more thing')
-    assert told('MAIN_KEY') == 'main.'
+    assert told('MAIN_KEY') == 'main'
     await says(other, 'Look here')
-    assert told('OTHER_KEY') == f'{other}.'
+    assert told('OTHER_KEY') == other
     assert set(cards(owner, here)) == {'HERE_KEY'} and set(cards(owner, other)) == {'NAMED_KEY', 'OTHER_KEY'}
-    # The Turn began in a topic, so no message of the main chat began this form there: it waits at the end of the chat.
-    assert {name: row.get('from_elsewhere') for name, row in cards(owner, PERSON).items()} == {'IDLE_KEY': None, 'MAIN_KEY': True}
-    # What a waiting command says when the card is put up.
-    cli._print_vault_approval_wait_notice(cards(owner)['OTHER_KEY']['id'], timeout=5, operation='vault run')
-    assert capsys.readouterr().err.endswith(f'... The card stands in {other}.\n')
+    assert set(cards(owner, PERSON)) == {'IDLE_KEY', 'MAIN_KEY'}
     # Put away, that topic takes no card.
     assert owner('DELETE', f'/api/sessions/{other}').get_json()['status'] == 'archived'
-    assert told('AWAY_KEY') == 'main.' and 'AWAY_KEY' in cards(owner, PERSON)
-    assert end(engine, tid) and told('AFTER_KEY') == 'main.'
+    assert told('AWAY_KEY') == 'main' and 'AWAY_KEY' in cards(owner, PERSON)
+    assert end(engine, tid) and told('AFTER_KEY') == 'main'
+
+
+@pytest.mark.asyncio
+async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, management_http, monkeypatch):  # noqa: F811
+    from tests.two_rooms import begin, hear
+
+    engine, owner, wakes = talk
+    here, other = create(owner, 'main'), create(owner, 'main')
+    send(owner, here, 'Do this')
+    tid = await begin(engine, wakes[0])
+    first = wakes[0]['id']
+    # A member says something in the main chat, and it joins the Turn that works for the Owner.
+    said = management_http('member')('POST', f'/api/sessions/{PERSON}/messages', payload={'text': 'Me too'})
+    assert said.status_code in (200, 202), said.text
+    await hear(engine, tid, wakes[-1])
+    assert ask('OWNERS_KEY') == 0 and set(cards(owner, here)) == {'OWNERS_KEY'}
+    # A command in the background outlives its Turn. The next one works in another topic; this card is still the first one's.
+    assert end(engine, tid)
+    send(owner, other, 'Next thing', key='next')
+    await begin(engine, wakes[-1], 'turn_next')
+    monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', first)
+    assert ask('LATE_KEY') == 0 and set(cards(owner, here)) == {'OWNERS_KEY', 'LATE_KEY'}
+    monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', wakes[-1]['id'])
+    assert ask('NEXT_KEY') == 0 and set(cards(owner, other)) == {'NEXT_KEY'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['owner', 'member'])
+async def test_a_waiting_fetch_says_where_the_card_stands_only_to_the_owners_turn(talk, monkeypatch, capsys, role):  # noqa: F811
+    """The waiting client runs outside its caller's authority and opens no database, so the service has to say it."""
+    from core.caller_context import CallerContext
+    from core.control_requests import new_request, validate_vault_result
+    from core.handlers.cli_requests import handle_control_request
+    from storage.vault_crypto import Sealed
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.two_rooms import begin
+    from tests.vault_record_helpers import create_fixture_secret
+
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    send(owner, here, 'Do this')
+    await begin(engine, wakes[0])
+    with engine.begin() as conn:
+        create_fixture_secret(conn, name='A_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected',
+                              policy={'allowed_hosts': ['api.example.com']})
+    _pair_instance()
+    snapshot = {**_snapshot(role), 'vibe_instance_access_source': 'owner' if role == 'owner' else 'email'}
+    caller = CallerContext(session_id=PERSON, is_remote=True, resource_user_context=snapshot, message_id=wakes[0]['id'])
+    for key, value in caller.to_env().items():
+        monkeypatch.setenv(key, value)
+    request = new_request('vault.fetch', {'auth': 'A_KEY', 'url': 'https://api.example.com', 'caller_pid': 1, 'approval_wait': 5})
+    answer = validate_vault_result(await handle_control_request(SimpleNamespace(), request.to_payload()), 'vault.fetch')
+    assert answer.get('approval', {}).get('stands_in') == (here if role == 'owner' else None), answer
+    monkeypatch.setattr(cli, '_vault_control_request', lambda *_a, **_k: {})
+    monkeypatch.setattr(cli, '_open_vault_engine', lambda **_: pytest.fail('the client opened the database'))
+    cli._wait_for_vault_fetch_approval(cli.argparse.Namespace(session_id=PERSON), answer['approval'])
+    line = capsys.readouterr().err
+    assert line.endswith(f'... The card stands in {here}.\n' if role == 'owner' else ')...\n')
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'topics off', 'an ordinary chat', 'his own form'])
 async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(talk, ask, capsys, monkeypatch, why):  # noqa: F811
     from storage import message_deliveries as store
+    from storage.vault_crypto import Sealed
     from tests.two_rooms import begin
+    from tests.vault_record_helpers import create_fixture_secret
     from vibe.authorization import AuthorizationContext, instance_owner_context, invocation_authority
 
     engine, owner, wakes = talk
@@ -154,9 +213,10 @@ async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(ta
             topic_list_setting.update_settings(conn, {'enabled': False})
     elif why == 'an ordinary chat':
         monkeypatch.setenv('AVIBE_SESSION_ID', 'ses01J8XK5M8T')
-    if why == 'his own form':  # From the page, not from an Agent: it stands where he opened it.
+    if why == 'his own form':  # From the page, not by a command: it stands where he opened it.
         with engine.begin() as conn:
-            vault_service.create_provision_request(conn, 'A_KEY', requester={'session_id': PERSON})
+            create_fixture_secret(conn, name='A_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
+        assert owner('POST', '/api/vault/requests/access', payload={'name': 'A_KEY', 'session_id': PERSON}).status_code == 200
         assert cards(owner)['A_KEY']['session']['id'] == PERSON
         return
     with invocation_authority(who):
