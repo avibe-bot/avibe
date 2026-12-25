@@ -10985,6 +10985,7 @@
         "claimedName": "Calls itself “{{name}}”",
         "wantsPartner": "For {{partner}}",
         "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
+        "warningFormerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name.",
         "warningOtherAvibe": "This is not your friend {{avibe}}; it is another Avibe now using that name.",
         "keyChangedOn": "Its key is not the one you knew before. Ask its owner some other way first.",
         "agree": "Agree",

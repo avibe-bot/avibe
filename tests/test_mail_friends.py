@@ -616,7 +616,9 @@ def test_only_explicit_add_can_take_over_a_removed_friends_address(client):
     assert moved.envelope.to_addr == f"bob@{OTHER.label}.avibe.email"
     with pytest.raises(MailError, match="not_a_friend"):
         client.preflight("ses_alice", Address("bob", BOB.label), "", "third")
-    book.add(replace(BOB, instance_id="New"), "bob")
+    with pytest.raises(MailError, match="confirm"):
+        book.add(replace(BOB, instance_id="New"), "bob")
+    book.add(replace(BOB, instance_id="New"), "bob", confirmed=True)
     with client.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=BOB.label)) == "New"
 
