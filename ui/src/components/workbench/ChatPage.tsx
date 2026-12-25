@@ -527,6 +527,9 @@ export const ChatPage: React.FC = () => {
     showPageRestoreAttemptRef.current = sid;
     selectChatView(sid, true);
     setShowPageUrl(null);
+    // That settles the view, also when the answer is here before the chat itself: until it is settled
+    // nothing in this chat counts as read.
+    setShowPageViewResolved(true);
   }, [selectChatView, sessionId, showPageAccessDenied]);
   const probeShowPageAccess = useCallback(async (targetSessionId: string) => {
     const generation = ++showPageAccessProbeGenerationRef.current;

@@ -756,7 +756,7 @@ async def test_room_stop_fence_is_local_checked_after_claim_and_expires(room, mo
     async def stall(_):
         pressed.set()
         await release.wait()
-        return "stale_released"
+        return None
 
     monkeypatch.setattr(room.gate, "_early_person_stop", stall)
     claimed, hand_over = asyncio.Event(), asyncio.Event()
