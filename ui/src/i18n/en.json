@@ -7110,6 +7110,7 @@
     "selection": {
       "quote": "Quote",
       "askInNew": "Ask in a new session",
+      "askInNewTopic": "Ask in a new topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."

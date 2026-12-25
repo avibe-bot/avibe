@@ -2110,6 +2110,7 @@ export const Transcript = memo(function Transcript({
           onQuote={selectionActions.quote ? onQuoteSelection : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).
           onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
+          newTopic={Boolean(conversationBot)}
         />
       )}
       <div

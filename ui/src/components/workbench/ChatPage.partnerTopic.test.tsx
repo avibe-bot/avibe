@@ -147,7 +147,10 @@ vi.mock('./useSessionActions', () => ({
 }));
 
 vi.mock('./SelectionQuoteToolbar', () => ({
-  SelectionQuoteToolbar: ({ onAskInNew }: { onAskInNew?: (text: string) => void }) => { mocks.askInNew = onAskInNew ?? null; return null; },
+  SelectionQuoteToolbar: ({ onAskInNew, newTopic }: { onAskInNew?: (text: string) => void; newTopic?: boolean }) => {
+    mocks.askInNew = onAskInNew ?? null;
+    return onAskInNew ? <span>{newTopic ? 'ask in a new topic' : 'ask in a new session'}</span> : null;
+  },
 }));
 vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => true }));
 
@@ -408,6 +411,7 @@ describe('a topic with a partner', () => {
   ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, address) => {
     mount(session, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
+    expect(screen.getByText('ask in a new topic')).toBeTruthy();
     await act(async () => { mocks.askInNew!('the old tokens'); });
     expect(screen.getByTestId('address').textContent).toBe(address);
     const who = 'project_id' in session ? 'cso@p1' : 'cso';

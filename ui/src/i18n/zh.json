@@ -7110,6 +7110,7 @@
     "selection": {
       "quote": "引用",
       "askInNew": "在新会话询问",
+      "askInNewTopic": "在新话题询问",
       "copy": "复制",
       "selectAll": "全选",
       "askFailed": "无法从选中内容新建会话，请重试。"
