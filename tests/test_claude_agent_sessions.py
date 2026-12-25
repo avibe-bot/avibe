@@ -205,6 +205,67 @@ class _StubController:
         )
 
 
+@pytest.mark.parametrize('case', ['aborted_streaming', 'aborted_tools', 'partial', 'retry', 'provider', 'quota', 'auth',
+                                  'later_turn', 'new_client', 'budget', 'diagnostic'])
+async def test_late_claude_result_after_an_unanswered_interrupt(case):
+    controller = _StubController()
+    controller._get_session_key = lambda _: 'session'
+    controller.emit_agent_message = AsyncMock()
+    controller.session_handler.active_sessions = {'key'}
+    agent = ClaudeAgent(controller)
+    ctx = SimpleNamespace(user_id='U', channel_id='C', platform_specific={'turn_token': 'first'})
+    pending = SimpleNamespace(context=ctx)
+    agent._pending_requests['key'] = [pending]
+    message = type('ResultMessage', (), dict(subtype='success', is_error=True, duration_ms=1,
+                                            result='The first words of an answer'))()
+    if case.startswith('aborted_'):
+        message.terminal_reason = case
+    elif case == 'provider':
+        message.api_error_status = 503
+    elif case == 'auth':
+        message.result = 'OAuth authentication failed.'
+    elif case == 'quota':
+        pending._claude_rejected_window = SimpleNamespace()
+    elif case == 'budget':
+        message.subtype = 'error_max_budget_usd'
+    elif case == 'diagnostic':
+        message.errors = ['Failed to connect to the server']
+
+    class Client:
+        async def interrupt(self):
+            raise TimeoutError('no acknowledgement')
+
+        async def disconnect(self):
+            pass
+
+        async def receive_messages(self):
+            yield message
+
+    client = controller.claude_sessions['key'] = Client()
+    request = SimpleNamespace(context=ctx, composite_session_id='key', stop_failure_reason=None)
+    controller.receiver_tasks['key'] = asyncio.current_task()
+    assert not await agent.handle_stop(request)
+    assert agent._ambiguous_interrupt_keys()['key'] == (client, 'first')
+    controller.emit_agent_message.reset_mock()
+    if case == 'later_turn':
+        ctx.platform_specific['turn_token'] = 'next'
+    if case == 'new_client':
+        client = controller.claude_sessions['key'] = Client()
+    if case == 'retry':
+        ctx.platform_specific['retry_interrupt_turn'] = 'first'
+        assert not await agent.handle_stop(request)
+        controller.emit_agent_message.reset_mock()
+    await agent._receive_messages(client, 'session', '/tmp/work', ctx, composite_key='key')
+    calls = controller.emit_agent_message.await_args_list
+    assert 'key' not in agent._pending_requests and 'key' not in agent._ambiguous_interrupt_keys()
+    if case in {'aborted_streaming', 'aborted_tools', 'partial', 'retry'}:
+        assert [c.args[1] for c in calls] == ['result']
+        assert calls[0].kwargs['output'].settled_by == 'stopped' and not calls[0].args[2]
+    else:
+        assert [c.args[1] for c in calls] == ['notify', 'result']
+        assert calls[-1].kwargs['is_error']
+
+
 class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
     def assert_backend_failure_emitted(self, emitter, context, display_text, diagnostic):
         self.assertEqual(emitter.await_count, 2)
