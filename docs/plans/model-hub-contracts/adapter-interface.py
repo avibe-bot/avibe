@@ -380,6 +380,8 @@ class DiscoveredModel:
 
     id: str
     supported_parameters: tuple[str, ...] | None = None
+    # The exact levels a native CLI states for the model; None when it says nothing.
+    reasoning_efforts: tuple[str, ...] | None = None
     family_id: str | None = None
     family_level: str | None = None
     family_default: bool = False

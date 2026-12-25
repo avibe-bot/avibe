@@ -15,7 +15,7 @@ import tempfile
 import threading
 from contextlib import suppress
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -824,6 +824,28 @@ async def test_control_auth_wraps_browser_channel_refusals(monkeypatch):
         assert reply.status_code == 503 and reply.json() == {"code": "authorization_unavailable"}
         assert reply.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] == "test"
         closed.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_refused_callers_are_counted_in_one_line_an_hour_without_their_token(caplog):
+    app = internal_server.create_app(_controller_double(), instance_id="test", bearer_token="synthetic")
+    loop, timers = asyncio.get_running_loop(), []
+    with patch.object(loop, "call_later", lambda delay, run: timers.append((delay, run)) or MagicMock()):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            for headers in ({"Authorization": "Bearer guessed-secret"}, {}, {}):
+                assert (await client.get("/internal/health", headers=headers)).status_code == 401
+            assert (await client.get("/internal/health", headers={"Authorization": "Bearer synthetic"})).status_code == 200
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+
+    first = "Internal API: refused 1 call(s), the last one GET '/internal/health' with a wrong token"
+    assert lines() == [first] and [delay for delay, _ in timers] == [3600]
+    with patch.object(loop, "call_later", lambda delay, run: timers.append((delay, run)) or MagicMock()):
+        timers[0][1]()
+        assert lines() == [first, "Internal API: refused 2 call(s), the last one GET '/internal/health' with no token"]
+        timers[1][1]()  # A quiet hour writes nothing and ends it.
+    assert len(lines()) == len(timers) == 2 and "guessed-secret" not in caplog.text
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket")

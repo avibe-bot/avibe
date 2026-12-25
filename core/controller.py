@@ -4309,6 +4309,13 @@ class Controller:
             repair_model_selections=repair_model_selections,
             rename_model_selections=rename_selections,
         )
+
+        async def ask_source_cli(backend: str, source_id: str) -> dict[str, tuple[str, ...] | None]:
+            from core.native_inventory_refresh import ask_source_cli as ask
+
+            return await ask(self, backend, source_id)
+
+        self.model_hub_service.ask_source_cli = ask_source_cli
         set_remote_catalog_refresh_completed(
             self._model_hub_snapshot_refresh_completed
         )

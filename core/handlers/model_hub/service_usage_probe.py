@@ -442,7 +442,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     def start_background_discovery(self) -> None:
-        """Keep Hub Source inventories current until `stop()` retires the schedule."""
+        """Keep Source inventories current until `stop()` retires the schedule."""
 
         task = self._background_discovery_task
         if task is not None and not task.done():
@@ -515,7 +515,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     async def _refresh_due_sources(self, *, max_age: timedelta | None = None) -> None:
-        """Refresh, one at a time, each Hub Source whose background listing is due.
+        """Refresh, one at a time, each Source whose background listing is due.
 
         ``max_age`` tightens the period for a viewer's pass; backoff still holds.
         """
@@ -549,10 +549,9 @@ class _ModelHubUsageAndProbeMixin:
 
     @staticmethod
     def _background_discovery_eligible(source: ModelHubSourceConfig) -> bool:
-        # A native CLI keeps its own catalog.
+        # A native Source holds no credential: its CLI answers for its own sign-in.
         return (
-            source.supply_channel == "hub"
-            and bool(source.credential_ref)
+            (source.supply_channel == "native_cli" or bool(source.credential_ref))
             and source.state.detail_key not in _service()._UNDISCOVERABLE_SOURCE_DETAILS
         )
 
@@ -629,6 +628,12 @@ class _ModelHubUsageAndProbeMixin:
             None,
         )
         if observed is None or not self._background_discovery_eligible(observed):
+            return
+        if observed.supply_channel == "native_cli":
+            try:
+                await self._refresh_native_source(observed)
+            except Exception as exc:
+                self._record_background_discovery_failure(observed, exc)
             return
         basis = (source_identity(observed), observed.last_discovered_at)
         marked: frozenset[str] | None = None

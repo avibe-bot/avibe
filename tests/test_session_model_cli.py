@@ -201,7 +201,7 @@ def test_model_change_clears_an_effort_the_new_model_does_not_offer(monkeypatch,
         ("vibey", ["--model", "not-on-menu"], "session_model_unavailable"),
         ("vibey", ["--reasoning-effort", "xhigh"], "session_effort_unavailable"),
         ("vibey", ["--model", "grok/grok-4.6", "--speed", "fast"], "fast_unavailable"),
-        ("claude", ["--model", "gpt-6.1-sol"], "model_family_unsupported"),
+        ("claude", ["--model", "gpt-6.1-sol"], "session_model_unavailable"),
     ],
 )
 def test_update_refuses_what_the_menu_does_not_offer(monkeypatch, tmp_path, capsys, backend, flags, code):
@@ -213,6 +213,24 @@ def test_update_refuses_what_the_menu_does_not_offer(monkeypatch, tmp_path, caps
     assert status == 1 and payload["code"] == code
     assert payload["hint"]
     assert _row(engine, "sesaaa") == ("claude-opus-5-5", "high", None)
+
+
+@pytest.mark.parametrize(("model", "code"), [("gpt-6.1-sol", "model_family_unsupported"), ("claude-opus-9-9", None),
+                                             ("zephyr-1", None)])
+def test_a_direct_catalog_that_may_lag_accepts_a_new_name_and_refuses_another_vendors(
+    monkeypatch, tmp_path, capsys, model, code,
+):
+    engine = _setup(monkeypatch, tmp_path)
+    _seed(engine, "sesaaa", backend="claude")
+    monkeypatch.setitem(HUB, "claude", {"mode": "direct", "catalog_models": []})
+
+    status, payload = _update(capsys, "sesaaa", "--model", model)
+
+    if code:
+        assert status == 1 and payload["code"] == code
+    else:
+        assert status == 0 and _row(engine, "sesaaa")[0] == model
+        assert any("newer than the catalog" in note for note in payload["notes"])
 
 
 @pytest.mark.parametrize(
@@ -279,7 +297,8 @@ def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_pat
     assert [(entry["value"], entry.get("fast")) for entry in payload["models"]] == [
         ("claude-opus-5-5", "offered"), ("claude-sonnet-5-5", None),
     ]
-    assert any("only Claude models" in note for note in payload["notes"])
+    # A Hub menu speaks for itself; which family a CLI runs by default is no limit on it.
+    assert not any("only Claude models" in note for note in payload["notes"])
     assert payload["pagination"]["returned"] == 2
 
 

@@ -115,7 +115,6 @@ def _spoken_setting(args, response, capsys):
                 f"Refused: {handle} runs on {payload.get('backend') or 'another backend'}, "
                 "not Vibey; this setting only works on Vibey."
             ),
-            "legacy_topics_enabled": f"Refused: turn off experimental.topics before enabling this for {handle}.",
             "not_ready": "Refused: this Avibe cannot do it yet.",
             "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
             "service_unavailable": "Refused: the Avibe service is not running.",

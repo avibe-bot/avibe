@@ -35,14 +35,18 @@ def require_enabled(conn: Connection) -> None:
 
 def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
     """An empty topic with a partner. The owner's first words name it."""
-    from core.topics import _bot
+    from core.bots import bot_session_id, is_valid_handle
 
     if not access.partner_topic_owner(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
     require_enabled(conn)
-    sid = sessions.create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, _bot(handle, conn)),
-                                        title="", project_id=project_id, opened_from=None)
+    partner = bot_session_id(handle) if is_valid_handle(handle) else None
+    agent = partner and visible_bot_session_agent_id(conn, partner)
+    if not agent:
+        known = partner and conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == partner))
+        raise ListError(409, "bot_unavailable" if known else "unknown_bot")
+    sid = sessions.create_partner_topic(conn, agent_id=agent, title="", project_id=project_id, opened_from=None)
     return sessions.get_session(conn, sid, authorization_context=context)
 
 
