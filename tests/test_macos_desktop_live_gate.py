@@ -514,6 +514,36 @@ def test_cleanup_rollback_row_reaps_translocated_app_and_hung_open_children(tmp_
     assert wait_port.call_count == 1
 
 
+def test_dismiss_restart_failed_notice_rejects_silent_exit_and_requires_ok_click(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row"
+    app_dest = sub_root / "Applications/Avibe.app"
+    home = sub_root / "h"
+
+    with (
+        mock.patch.object(gate.base, "pid_alive", return_value=False),
+        mock.patch.object(gate, "_rollback_timeout_diag", return_value={"windows": ""}),
+        pytest.raises(gate.GateError) as dead_err,
+    ):
+        gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home)
+    assert dead_err.value.code == "way_back_unapproved_reopen_notice_target_exited_before_notice_dismissed"
+
+    with (
+        mock.patch.object(gate.base, "pid_alive", return_value=True),
+        mock.patch.object(gate, "_osascript", return_value="gone"),
+        mock.patch.object(gate, "_rollback_timeout_diag", return_value={"windows": ""}),
+        pytest.raises(gate.GateError) as gone_err,
+    ):
+        gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home)
+    assert gone_err.value.code == "way_back_unapproved_reopen_notice_target_exited_before_notice_dismissed"
+
+    with (
+        mock.patch.object(gate.base, "pid_alive", return_value=True),
+        mock.patch.object(gate, "_osascript", side_effect=["not_found", "clicked_ok_window"]),
+        mock.patch.object(gate.time, "sleep"),
+    ):
+        assert gate._dismiss_restart_failed_notice(4242, "way_back_unapproved_reopen_notice", sub_root, app_dest, home) == "clicked_ok_window"
+
+
 def test_probe_manual_recovery_after_hang_records_normal_forced_quit_and_reopen(tmp_path: Path) -> None:
     sub_root = tmp_path / "row"
     app_dest = sub_root / "Applications/Avibe.app"

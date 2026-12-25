@@ -1317,6 +1317,7 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
         "fn stop_for_session_end",
         "computer_use::Controller",
         "MACOS_RESTART_SHUTDOWN_LIMIT",
+        "fn release_single_instance_for_restart",
         "remove_plugin(\"single-instance\")",
         "tauri_plugin_single_instance::destroy",
         "relaunch_macos_bundle",

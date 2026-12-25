@@ -646,12 +646,24 @@ _DISMISS_RESTART_FAILED_OSA = (
     '    if (count of ps) is 0 then return "gone"\n'
     "    set p to item 1 of ps\n"
     "    repeat with w in windows of p\n"
-    '      if exists button "OK" of w then\n'
+    "      set hit to false\n"
+    "      try\n"
+    "        repeat with txt in static texts of w\n"
+    '          if (value of txt as text) contains "open Avibe again" then set hit to true\n'
+    "        end repeat\n"
+    "      end try\n"
+    '      if hit and (exists button "OK" of w) then\n'
     '        click button "OK" of w\n'
     '        return "clicked_ok_window"\n'
     "      end if\n"
     "      repeat with s in sheets of w\n"
-    '        if exists button "OK" of s then\n'
+    "        set sHit to false\n"
+    "        try\n"
+    "          repeat with txt in static texts of s\n"
+    '            if (value of txt as text) contains "open Avibe again" then set sHit to true\n'
+    "          end repeat\n"
+    "        end try\n"
+    '        if sHit and (exists button "OK" of s) then\n'
     '          click button "OK" of s\n'
     '          return "clicked_ok_sheet"\n'
     "        end if\n"
@@ -1189,6 +1201,30 @@ def _run_rollback_way_back_row(
         _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
+def _dismiss_restart_failed_notice(
+    target_pid: int,
+    row_name: str,
+    sub_root: Path,
+    app_dest: Path,
+    home: Path,
+    *,
+    timeout: float = 25.0,
+) -> str:
+    """Require an observed reopen notice and successful OK click; disappearance
+    before dismissal fails so a silent exit or crash cannot masquerade as the notice flow."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not base.pid_alive(target_pid):
+            raise GateError(f"{row_name}_target_exited_before_notice_dismissed", "product_failure", _rollback_timeout_diag(sub_root, app_dest, home))
+        res = _osascript(_DISMISS_RESTART_FAILED_OSA, str(target_pid), step=f"{row_name}_dismiss_notice")
+        if res in {"clicked_ok_window", "clicked_ok_sheet"}:
+            return res
+        if res == "gone":
+            raise GateError(f"{row_name}_target_exited_before_notice_dismissed", "product_failure", _rollback_timeout_diag(sub_root, app_dest, home))
+        time.sleep(0.7)
+    raise GateError(f"{row_name}_notice_dialog_not_found", "product_failure", _rollback_timeout_diag(sub_root, app_dest, home))
+
+
 def _run_rollback_unapproved_reopen_notice_row(
     plan: dict[str, Any],
     ref: dict[str, Any],
@@ -1246,18 +1282,7 @@ def _run_rollback_unapproved_reopen_notice_row(
         if _select_restored_app_pid(_ps_case(sub_root), ps_before["app"], target_app_pids) is not None:
             raise GateError(f"{row_name}_bypassed_gatekeeper_prompt", "product_failure", {"process_details": _ps_diag(sub_root)})
         target_pid = sorted(target_app_pids)[-1]
-        dismiss_deadline, dismiss_method = time.monotonic() + 25.0, ""
-        while time.monotonic() < dismiss_deadline and not dismiss_method:
-            if not base.pid_alive(target_pid):
-                dismiss_method = "already_exited"
-            else:
-                res = _osascript(_DISMISS_RESTART_FAILED_OSA, str(target_pid), step=f"{row_name}_dismiss_notice")
-                if res in {"clicked_ok_window", "clicked_ok_sheet", "gone"}:
-                    dismiss_method = res
-                else:
-                    time.sleep(0.7)
-        if not dismiss_method:
-            raise GateError(f"{row_name}_notice_dialog_not_found", "product_failure", _rollback_timeout_diag(sub_root, app_dest, home))
+        dismiss_method = _dismiss_restart_failed_notice(target_pid, row_name, sub_root, app_dest, home)
         _wait_step(lambda: not base.pid_alive(target_pid), 20.0, f"{row_name}_target_exit_after_ok", sub_root)
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
         if base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != orig["binary_sha256"]:

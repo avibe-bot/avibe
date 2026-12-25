@@ -1234,6 +1234,17 @@ async fn run_macos_restart_steps<ShutdownFut, RelaunchFut>(
     }
 }
 
+/// Releases single-instance ownership before spawning a replacement app.
+///
+/// Unregistering `"single-instance"` BEFORE removing the socket guarantees
+/// that this process's later `RunEvent::Exit` cannot delete a successor's
+/// (or gap interloper's) live socket.
+#[cfg(target_os = "macos")]
+fn release_single_instance_for_restart<R: Runtime>(app: &AppHandle<R>) {
+    app.remove_plugin("single-instance");
+    tauri_plugin_single_instance::destroy(app);
+}
+
 #[cfg(target_os = "macos")]
 fn finish_macos_restart_exit(app: &AppHandle) {
     if let Some(shell) = app.try_state::<Shell>() {
@@ -1288,10 +1299,7 @@ pub(crate) fn restart_after_computer_use_shutdown_for_bundle(app: AppHandle, bun
                 }
             },
             || {
-                // Unregister the plugin BEFORE removing our socket so our own
-                // RunEvent::Exit never unlinks a successor instance's socket.
-                release_app.remove_plugin("single-instance");
-                tauri_plugin_single_instance::destroy(&release_app);
+                release_single_instance_for_restart(&release_app);
             },
             || async move {
                 let Some(bundle) = bundle else {
@@ -4470,95 +4478,106 @@ mod tests {
         assert!(exited.load(Ordering::SeqCst));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn single_instance_release_gap_leaves_one_app_and_service_untouched() {
         use std::io::{Read, Write};
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        struct SingleInstanceGuard {
-            path: std::path::PathBuf,
-            listener: Option<UnixListener>,
-            exit_hook_registered: bool,
-        }
-
-        impl SingleInstanceGuard {
-            fn claim(path: &std::path::Path, payload: &str) -> Option<Self> {
-                match UnixStream::connect(path) {
-                    Ok(mut stream) => {
-                        let _ = stream.write_all(payload.as_bytes());
-                        None
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                        ) =>
-                    {
-                        let _ = std::fs::remove_file(path);
-                        let listener = UnixListener::bind(path).expect("bind single-instance socket");
-                        Some(Self {
-                            path: path.to_path_buf(),
-                            listener: Some(listener),
-                            exit_hook_registered: true,
-                        })
-                    }
-                    Err(e) => panic!("unexpected connect error: {e}"),
-                }
-            }
-
-            fn release_for_restart(&mut self, unregister_exit_hook: bool) {
-                if unregister_exit_hook {
-                    self.exit_hook_registered = false;
-                }
-                let _ = self.listener.take();
-                let _ = std::fs::remove_file(&self.path);
-            }
-
-            fn on_run_event_exit(&self) {
-                if self.exit_hook_registered {
-                    let _ = std::fs::remove_file(&self.path);
-                }
+        struct SocketCleanup(std::path::PathBuf);
+        impl Drop for SocketCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("si.sock");
+        // Unique test identifier so this test binds its own isolated socket under
+        // /tmp/bot_avibe_test_si_<pid>_<hex>_si.sock and never touches the shipped app's socket.
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let identifier = format!("bot.avibe.test.si.{}.{suffix}", std::process::id());
+        let sock = std::path::PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")));
+        let _cleanup = SocketCleanup(sock.clone());
+        let _ = std::fs::remove_file(&sock);
 
-        // 1. Old app A holds the single-instance socket and an active runtime service
-        // (represented by an activity state + stop flag; restart must leave the service untouched).
-        let old_app_a = Arc::new(Mutex::new(
-            SingleInstanceGuard::claim(&sock, "a").expect("A binds socket"),
-        ));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(
+            AppHandle<tauri::test::MockRuntime>,
+            WebviewWindow<tauri::test::MockRuntime>,
+        )>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+        let id_thread = identifier.clone();
+        // Build and run the real MockRuntime + real tauri-plugin-single-instance on one thread
+        // so closing the window delivers real RunEvent::Exit to every registered plugin.
+        let app_thread = std::thread::spawn(move || {
+            let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+            ctx.config_mut().identifier = id_thread;
+            let app_a = tauri::test::mock_builder()
+                .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+                .build(ctx)
+                .expect("build mock app with real single-instance plugin");
+            let window_a = WebviewWindowBuilder::new(&app_a, "main", Default::default())
+                .build()
+                .expect("build dummy window for MockRuntime exit");
+            let handle_a = app_a.handle().clone();
+            let mut ready_pair = Some((ready_tx, handle_a, window_a));
+            let mut exit_tx = Some(exit_tx);
+            let _ = app_a.run_return(move |_, event| match event {
+                RunEvent::Ready => {
+                    if let Some((tx, h, w)) = ready_pair.take() {
+                        let _ = tx.send((h, w));
+                    }
+                }
+                RunEvent::Exit => {
+                    if let Some(tx) = exit_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            });
+        });
+
+        let (handle_a, window_a) = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("app_a should reach RunEvent::Ready")
+            .expect("ready channel");
+
+        // Wait until real tauri-plugin-single-instance's listener binds the Unix socket.
+        let bind_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(
+                std::time::Instant::now() < bind_deadline,
+                "real single-instance plugin did not bind {}",
+                sock.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
         let runtime_activity = Arc::new(AtomicU8::new(ACTIVITY_MONITOR));
         let interloper_handle: Arc<Mutex<Option<std::thread::JoinHandle<Vec<String>>>>> = Arc::new(Mutex::new(None));
-        let launched_c_forwarded = Arc::new(AtomicBool::new(false));
+        let c_forwarded = Arc::new(AtomicBool::new(false));
 
-        let old_a_release = old_app_a.clone();
-        let old_a_exit = old_app_a.clone();
+        let handle_release = handle_a.clone();
         let sock_release = sock.clone();
         let sock_relaunch = sock.clone();
         let interloper_slot = interloper_handle.clone();
-        let c_forwarded = launched_c_forwarded.clone();
-        let activity_check = runtime_activity.clone();
+        let c_forwarded_c = c_forwarded.clone();
+        let activity_exit = runtime_activity.clone();
 
-        // 2. Drive the actual restart coordinator: A releases its single-instance lock
-        // (unregistering its RunEvent::Exit hook first), interloper B (second click or
-        // Start at Login) claims the socket right in that gap, A launches C (which forwards
-        // to B and exits), and A finishes RunEvent::Exit without deleting B's live socket.
         run_macos_restart_steps(
             Duration::from_secs(1),
             || async {},
             || panic!("shutdown should not time out"),
             move || {
-                old_a_release.lock().unwrap().release_for_restart(true);
-                let mut interloper_b =
-                    SingleInstanceGuard::claim(&sock_release, "b").expect("B claims socket in the release gap");
-                let b_listener = interloper_b.listener.take().expect("B listener");
+                // Exercise the REAL production single-instance release boundary.
+                release_single_instance_for_restart(&handle_release);
+                assert!(!sock_release.exists(), "production release must unlink old A's socket");
+
+                // Right in the gap before A spawns C, interloper B (second click or Start at Login)
+                // binds the same single-instance socket path.
+                let listener_b = UnixListener::bind(&sock_release).expect("interloper B binds socket in release gap");
                 *interloper_slot.lock().unwrap() = Some(std::thread::spawn(move || {
                     let mut received = Vec::new();
                     for _ in 0..2 {
-                        let (mut stream, _) = b_listener.accept().expect("accept forwarded launch");
+                        let (mut stream, _) = listener_b.accept().expect("B accepts forwarded launch");
                         let mut msg = String::new();
                         stream.read_to_string(&mut msg).expect("read forwarded payload");
                         received.push(msg);
@@ -4567,26 +4586,41 @@ mod tests {
                 }));
             },
             move || async move {
-                // C starts from restart, sees B already holds the singleton lock, forwards, and exits.
-                let forwarded = SingleInstanceGuard::claim(&sock_relaunch, "c-from-restart").is_none();
-                c_forwarded.store(forwarded, Ordering::SeqCst);
+                // Restart-launched C connects to the socket held by B, forwards, and exits.
+                let mut stream = UnixStream::connect(&sock_relaunch).expect("C forwards to interloper B");
+                stream.write_all(b"c-from-restart").expect("write C launch payload");
+                drop(stream);
+                c_forwarded_c.store(true, Ordering::SeqCst);
                 Ok(())
             },
             |reason, _| panic!("restart unexpectedly failed: {reason}"),
             move || {
-                // A finishes RunEvent::Exit without stopping the Runtime or unlinking B's socket.
-                old_a_exit.lock().unwrap().on_run_event_exit();
-                assert_eq!(activity_check.load(Ordering::SeqCst), ACTIVITY_MONITOR);
+                // Trigger real RunEvent::Exit on A by closing its only window; the Runtime
+                // service stays untouched (never transitioned to ACTIVITY_STOP).
+                window_a.close().expect("close dummy window to trigger RunEvent::Exit");
+                assert_eq!(activity_exit.load(Ordering::SeqCst), ACTIVITY_MONITOR);
             },
         )
         .await;
 
-        assert!(launched_c_forwarded.load(Ordering::SeqCst));
-        assert!(sock.exists(), "A's exit must not delete B's live socket");
+        tokio::time::timeout(Duration::from_secs(5), exit_rx)
+            .await
+            .expect("app_a should deliver RunEvent::Exit promptly")
+            .expect("exit signal");
+        app_thread.join().expect("app_a thread exit");
 
-        // 3. A subsequent launch D still reaches B (proving B's singleton lock survived A's exit)
-        // and the Runtime service was never transitioned to ACTIVITY_STOP.
-        assert!(SingleInstanceGuard::claim(&sock, "d-later").is_none());
+        assert!(c_forwarded.load(Ordering::SeqCst));
+        // If production release_single_instance_for_restart omitted remove_plugin("single-instance"),
+        // app_a's real RunEvent::Exit above would invoke single-instance's on_event(Exit) -> destroy()
+        // and unlink interloper B's live socket here.
+        assert!(
+            sock.exists(),
+            "old A's real RunEvent::Exit must not unlink interloper B's live socket"
+        );
+        let mut later_d = UnixStream::connect(&sock).expect("subsequent launch D must still reach B");
+        later_d.write_all(b"d-later").expect("write D launch payload");
+        drop(later_d);
+
         let received = interloper_handle
             .lock()
             .unwrap()
@@ -4596,18 +4630,6 @@ mod tests {
             .expect("B accepted both forwarded launches");
         assert_eq!(received, vec!["c-from-restart", "d-later"]);
         assert_eq!(runtime_activity.load(Ordering::SeqCst), ACTIVITY_MONITOR);
-
-        // 4. Counter-check: without unregistering A's exit hook before release, A's exit
-        // unlinks B's socket (the exact race our remove_plugin("single-instance") prevents).
-        let sock_bug = dir.path().join("si-bug.sock");
-        let mut buggy_a = SingleInstanceGuard::claim(&sock_bug, "a").unwrap();
-        buggy_a.release_for_restart(false);
-        let _interloper_b2 = SingleInstanceGuard::claim(&sock_bug, "b2").unwrap();
-        buggy_a.on_run_event_exit();
-        assert!(
-            !sock_bug.exists(),
-            "without unregistering the exit hook, old A's exit unlinks B's socket"
-        );
     }
 
     #[test]
