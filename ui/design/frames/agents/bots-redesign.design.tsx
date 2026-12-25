@@ -239,7 +239,7 @@ const designFrames = frames([
     height: 900,
     status: 'shipped',
     route: '/agents',
-    fixtures: { ...team, api: { ...modelMenus, '/api/bots/cso/remove-preview': { ok: true, counts: { tasks: 11, watches: 3, stopped_commands: 1, groups: 2, direct: 1 } } } },
+    fixtures: { ...team, api: { ...modelMenus, '/api/bots/cso/remove-preview': { ok: true, counts: { tasks: 12, watches: 3, stopped_commands: 1, groups: 2, direct: 1, topics: 3 } } } },
     render: desktop(
       <>
         {page({ selectedName: 'cso', detail: panel(full('cso')) })}

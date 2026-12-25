@@ -35,7 +35,7 @@ vi.mock('react-i18next', () => ({
     t: (key: string, values?: Record<string, unknown>) => {
       if (key === 'bots.removeConfirm.stops.groups') return `${values?.count} 个群`;
       if (key === 'bots.removeConfirm.stops.direct') return `${values?.count} 个私聊`;
-      if (key === 'bots.removeConfirm.stops.groupsAndDirect') return `${values?.groups}和 ${values?.direct}`;
+      if (key === 'bots.removeConfirm.stops.and') return `${values?.first}和 ${values?.second}`;
       return values ? `${key}:${JSON.stringify(values)}` : key;
     },
   }),

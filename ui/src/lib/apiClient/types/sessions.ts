@@ -307,6 +307,10 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
+  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. */
+  unsent?: boolean;
+  /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
+  error?: { message?: string } | null;
   text: string;
   /** Present and true only when this message was modified by context rewrite. */
   edited?: boolean;

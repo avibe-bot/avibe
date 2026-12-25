@@ -723,11 +723,17 @@ def create_app(
                         },
                     ):
                         if agent_run_cancellation_won_in_connection(conn, execution_id):
+                            # The scheduler can still hold a stale copy after an unbound withdrawal.
+                            withdrawn = conn.exec_driver_sql(
+                                "SELECT 1 FROM agent_messages WHERE run_id=? AND held_state='withdrawn'",
+                                (execution_id,),
+                            ).first() is not None
                             message_deliveries.retire_not_written(
                                 conn,
                                 session_id,
                                 delivery_id,
                                 reason="agent_run_canceled",
+                                withdrawn=withdrawn,
                             )
                             return TurnSubmissionResult(
                                 route="enqueued",
@@ -1720,7 +1726,18 @@ def create_app(
     @app.post("/internal/dispatch_async")
     async def _dispatch_async(request: Request) -> Any:
         """Admit one already-persisted Delivery on the controller loop."""
+        from storage.db import _is_sqlite_busy
 
+        try:
+            return await _dispatch_persisted(request)
+        except Exception as exc:
+            if _is_sqlite_busy(exc):
+                # Recheck durable owners, not the original HTTP request: the
+                # reservation may already have advanced when the write failed.
+                manager._schedule_delivery_recovery_recheck()
+            raise
+
+    async def _dispatch_persisted(request: Request) -> Any:
         from storage import message_deliveries
         from storage import workbench_sessions_service
 

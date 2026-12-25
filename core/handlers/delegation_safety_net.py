@@ -22,12 +22,13 @@ from storage.session_delegations import (
     eligible_pair,
     turn_took_person_input,
 )
+from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
     from core.scheduled_tasks import ScheduledTaskService
 
 
-def notice_message(session_id: str, reply: str, *, took_user_input: bool = False) -> str:
+def notice_message(session_id: str, reply: str, *, took_user_input: bool = False, on_record: bool = True) -> str:
     """Render a receipt without quoting a Turn that also took a user's message.
 
     Otherwise keep the last reply's formatting up to the shared result cap, and
@@ -36,7 +37,8 @@ def notice_message(session_id: str, reply: str, *, took_user_input: bool = False
     from core.agent_input import _address
 
     if took_user_input:
-        return "Read. The Turn that took your message replied to the user; nothing was written back to you."
+        reason = "personInput" if on_record else "unknown"
+        return f"Read. {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
     address = _address(session_id)[1]
     body = str(reply or "")
     if not body:
@@ -132,6 +134,7 @@ class DelegationSafetyNet:
                     recipient,
                     "" if took_user_input else dispatched_turn_reply(conn, str(pair["run_id"])),
                     took_user_input=took_user_input,
+                    on_record=took_user_input and turn_took_person_input(conn, pair["turn_id"], own=True),
                 ),
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
             })

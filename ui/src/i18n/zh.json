@@ -6495,7 +6495,10 @@
         "groups_other": "{{count}} 个群",
         "direct_one": "{{count}} 个私聊",
         "direct_other": "{{count}} 个私聊",
-        "groupsAndDirect": "{{groups}}和 {{direct}}",
+        "topics_one": "{{count}} 个话题",
+        "topics_other": "{{count}} 个话题",
+        "comma": "{{first}}、{{second}}",
+        "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
       }
@@ -7368,8 +7371,11 @@
       "vaultDeleteExpired": "删除申请已过期",
       "turnCarry": {
         "stopped": "用户停止了上一轮。下面的消息是在那一轮进行时收到的。除非其中有消息这样要求，否则不要继续已停止的工作。",
-        "failed": "上一轮在处理下面的消息之前失败了。",
-        "failed_user": "上一轮还没回答用户的上一条消息，也没处理下面的消息，就失败了。"
+        "stopped_unattributed": "上一轮被停止了。下面的消息是在那一轮进行时收到的。除非其中有消息这样要求，否则不要继续已停止的工作。",
+        "failed": "更早的一轮出错中断了，下面的消息可能已经处理过。",
+        "failed_user": "更早的一轮出错中断了，用户的上一条消息和下面的消息可能都已经处理过。",
+        "refreshed": "更早的一轮因为重启被打断了，下面的消息可能已经处理过。",
+        "goesOn": "前面有一轮出错中断了，接着做没做完的。"
       },
       "agentFallback": "智能体"
     },
@@ -7805,6 +7811,8 @@
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
+        "unsent": "没有发出",
+        "unsentReason": "没有发出：{{reason}}",
         "sendAgain": "再发一次",
         "remove": "删除"
       },
@@ -8988,6 +8996,7 @@
       "reads": "能打开这个项目的人，能读到里面的所有对话，包括以前的。",
       "accessRule": "访问规则",
       "bindings": "访问绑定",
+      "bindingsHelp": "添加群组、邮箱或邮箱域名。所有者和管理者始终可以查看。",
       "bindingRequired": "受限访问至少需要一个绑定。",
       "bindingCount": "{{count}} 个绑定",
       "bindingCount_other": "{{count}} 个绑定",

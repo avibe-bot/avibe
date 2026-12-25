@@ -357,6 +357,7 @@ mail_friends = Table(
     Column("remark", String),
     Column("asked_us", Boolean),
     Column("proposal_bot", String),
+    Column("blocked_at", String),
     Column("request", String, nullable=False),
     Column("state", String, nullable=False),
     Column("name", String),
@@ -410,6 +411,7 @@ mail_letters = Table(
     Column("peer_instance_id", String),
     Column("peer_message_id", String),
     Column("claimed_date", String),
+    Column("quiet", String),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -761,6 +763,43 @@ command_failure_incidents = Table(
     Column("prior_fingerprint", String, nullable=True),
     Column("prior_reported", Integer, nullable=False),
     Column("recovery_fire_id", String, nullable=True),
+)
+
+agent_messages = Table(
+    "agent_messages", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("run_id", String, unique=True),
+    Column("sender_session_id", String),
+    Column("receiver_session_id", String, nullable=False),
+    Column("wished", String, nullable=False),
+    Column("given", String),
+    Column("held_state", String),
+    Column("settled_at", String),
+    Column("body_until", String),
+    Column("reply_wanted", Integer, nullable=False),
+    Column("answers", Integer),
+    Column("created_at", String, nullable=False),
+    Column("room_message_id", String),
+    Column("sender_turn_id", String),
+    Column("call_seq", Integer),
+    Column("operation_key", String),
+    Column("fingerprint", String),
+    Index("ix_agent_messages_room", "room_message_id", "receiver_session_id", unique=True, sqlite_where=text("room_message_id IS NOT NULL")),
+    Index("ix_agent_messages_turn", "sender_turn_id", "number", sqlite_where=text("sender_turn_id IS NOT NULL")),
+    Index("ix_agent_messages_operation", "operation_key", "sender_session_id", sqlite_where=text("operation_key IS NOT NULL")),
+    Index("ix_agent_messages_in", "receiver_session_id", "held_state", "created_at"),
+    Index("ix_agent_messages_out", "sender_session_id", "created_at"),
+    Index("ix_agent_messages_pair", "sender_session_id", "receiver_session_id", "created_at"),
+    Index("ix_agent_messages_answer", "answers", sqlite_where=text("answers IS NOT NULL")),
+    Index("ix_agent_messages_expire", "body_until", sqlite_where=text("body_until IS NOT NULL")),
+    sqlite_autoincrement=True,
+)
+agent_message_bodies = Table(
+    "agent_message_bodies", metadata, Column("number", Integer, primary_key=True), Column("body", Text, nullable=False),
+)
+session_message_when = Table(
+    "session_message_when", metadata, Column("session_id", String, primary_key=True),
+    Column("line", Text, nullable=False), Column("set_at", String, nullable=False),
 )
 
 agent_runs = Table(

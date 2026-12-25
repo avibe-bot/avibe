@@ -3226,6 +3226,11 @@ class SessionTurnManager:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
         from core.backend_failure_retry import admission_denial
 
+        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+            if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
+                deliveries[:] = continuation
+                dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
         stale_retries = [
             (delivery, reason)
             for delivery in deliveries
@@ -3985,7 +3990,9 @@ class SessionTurnManager:
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
-        harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
+        harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
+            first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
+        )
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -9363,6 +9370,8 @@ class SessionTurnManager:
                         and resume_successors
                         and replayed_unknown_start
                         and session_status == "active"
+                        # The ordinary claim below proves the context again, or sends letter by letter.
+                        and not delivery_store.continues_context(initial_batch[0])
                     ):
                         retry_rows = [
                             delivery_store.get_delivery(conn, str(initial["id"]))
@@ -13241,6 +13250,8 @@ class SessionTurnManager:
                 else:
                     reservation = latest
             if retired:
+                if delivery_store.is_web_composer_input(reservation):
+                    self._publish_queue_update(target_session)
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13272,6 +13283,8 @@ class SessionTurnManager:
                     admission=result.admission,
                 )
                 if result.state != "reserved":
+                    if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
+                        self._publish_queue_update(target_session)
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(

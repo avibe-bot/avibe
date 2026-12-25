@@ -16,9 +16,9 @@ const COUNTS_WAIT_MS = 2_000;
 const READ_BEAT_MS = 400;
 
 /** The sentences on what stops; whatever is zero is left out. */
-function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct }: BotRemovalCounts): string[] {
+function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct, topics }: BotRemovalCounts): string[] {
   const waiting = waits > 0 ? t('bots.removeConfirm.stops.waits', { count: waits }) : '';
-  const where = formatBoundRooms(t, { groups, direct });
+  const where = formatBoundRooms(t, { groups, direct, topics });
   return [
     waiting && where ? t('bots.removeConfirm.stops.waitsAndRooms', { waits: waiting, where })
       : waiting ? t('bots.removeConfirm.stops.waitsOnly', { waits: waiting })

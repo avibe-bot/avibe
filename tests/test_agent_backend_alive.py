@@ -177,6 +177,48 @@ class CodexBackendAliveTests(unittest.TestCase):
         self.assertIn("Resource diagnosis: shared cgroup limit event", diagnostic)
         self.assertIn("(0/4096)", visible)
 
+    def test_exit_notice_requires_the_current_unfinished_turn_and_no_teardown(self):
+        """HFR-002: process exit alone cannot distinguish a crash from our own cleanup."""
+        from modules.agents.codex.turn_state import CodexTurnRegistry
+
+        for cause in ("running", "stop", "completed", "notified", "shutdown", "transport_stop", "retiring", "teardown", "replaced"):
+            with self.subTest(cause=cause):
+                proc = types.SimpleNamespace(returncode=None)
+                transport = types.SimpleNamespace(_process=proc, is_alive=True, _vibe_resource_failure_checked=True)
+                agent = self._agent(cwd_for_session={"b1": "/repo"}, transports={"/repo": transport})
+                agent.controller = types.SimpleNamespace(shutdown_requested=False)
+                agent._turn_registry = CodexTurnRegistry()
+                agent._user_stopped_turn_ids = set()
+                context = self._ctx_base("b1")
+                agent._turn_registry.register_turn("turn", types.SimpleNamespace(base_session_id="b1", context=context))
+                diagnose = agent.capture_backend_exit_failure(context)
+                generation = agent._session_generations["b1"]
+                self.assertIsNone(diagnose())  # EOF alone is not exit.
+                if cause == "stop":
+                    agent._user_stopped_turn_ids.add("turn")
+                elif cause == "completed":
+                    agent._turn_registry.pop_turn("turn")
+                elif cause == "notified":
+                    agent._turn_registry.get_turn("turn").terminal_error_notified = True
+                elif cause == "shutdown":
+                    agent.controller.shutdown_requested = True
+                elif cause == "transport_stop":
+                    transport._stop_requested = True
+                elif cause == "retiring":
+                    generation.retiring = True
+                    transport._stop_requested = True
+                elif cause == "teardown":
+                    generation.runtime.teardown = object()
+                    transport._stop_requested = True
+                elif cause == "replaced":
+                    self._replace(agent, "/repo", types.SimpleNamespace(is_alive=True))
+                proc.returncode = -9
+                transport.is_alive = False
+                if cause == "running":
+                    self.assertEqual(diagnose()[1], "❌ Codex quit unexpectedly.")
+                else:
+                    self.assertIsNone(diagnose())
+
     def test_captured_exit_failure_caches_negative_pressure_check(self):
         process = types.SimpleNamespace(returncode=None)
         accepted = types.SimpleNamespace(is_alive=False, _process=process)
