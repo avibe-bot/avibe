@@ -1,4 +1,4 @@
-// 「不提醒的信：其中一封」 (One quiet letter, read-only) (`spec-contacts.md`: quiet-letter 1-5, 8;
+// One letter of 「垃圾箱」 or of 「陌生人的来信」, read-only (`spec-contacts.md`: quiet-letter 1-5, 8;
 // `kit/abilities.tsx` QuietLetter adapted to M2c blocked-friend letters).
 // The letter itself is drawn by `LetterPaper`.
 // Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`),
@@ -10,7 +10,8 @@ import { ChevronLeft } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { LETTERS_POST_DEADLINE_MS } from '@/components/workbench/letters/lettersWire';
-import type { QuietLetter } from '@/components/workbench/letters/quietMailApi';
+import type { QuietBoxKind, QuietLetter } from '@/components/workbench/letters/quietMailApi';
+import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import type { QuietActionResult, QuietLetterResult } from '@/components/workbench/letters/useQuietMail';
 import { withApiDeadline } from '@/lib/apiFetch';
 
@@ -18,12 +19,14 @@ import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import {
   daysUntilExpiry,
+  formatFriendsRefusal,
   formatShortLocalDate,
   resolvePartnerDisplayName,
 } from './friendsModel';
 import { LetterPaper } from './LetterPaper';
 
 export interface QuietLetterViewProps {
+  box?: QuietBoxKind;
   letterId: string;
   /** Optional already-loaded letter (used by design frames; bypasses live fetch when provided). */
   initialLetter?: QuietLetter | null;
@@ -36,6 +39,9 @@ export interface QuietLetterViewProps {
   resolveBotName: (handle: string) => string;
   onLoadLetter?: (id: string, signal?: AbortSignal) => Promise<QuietLetterResult>;
   onHandOver?: (id: string, nextOlderId?: string | null) => Promise<QuietActionResult<void>>;
+  /** A stranger's letter: the two things the owner can do about its writer. */
+  onAddFriend?: (address: string) => void;
+  onBlockStranger?: (letterId: string) => Promise<FriendsActionResult<void>>;
   onOpenSender?: (address: string) => void;
   onOpenOlderLetter?: (olderId: string) => void;
   onOpenQuietBox?: () => void;
@@ -49,6 +55,7 @@ type LetterFetchState = {
 };
 
 export function QuietLetterView({
+  box = 'quiet',
   letterId,
   initialLetter,
   redirectToListOnGone = false,
@@ -58,6 +65,8 @@ export function QuietLetterView({
   resolveBotName,
   onLoadLetter,
   onHandOver,
+  onAddFriend,
+  onBlockStranger,
   onOpenSender,
   onOpenOlderLetter,
   onOpenQuietBox,
@@ -70,6 +79,8 @@ export function QuietLetterView({
       : { id: letterId, letter: null, status: 'loading' },
   );
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [blocking, setBlocking] = useState(false);
+  const blockingRef = useRef(false);
   const [handingOverId, setHandingOverId] = useState<string | null>(null);
   const [handedOverId, setHandedOverId] = useState<string | null>(null);
   const [letterGoneId, setLetterGoneId] = useState<string | null>(null);
@@ -166,7 +177,7 @@ export function QuietLetterView({
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.mailFriends.quiet.letter.backToQuiet')}</span>
+      <span>{t(box === 'quiet' ? 'contacts.mailFriends.quiet.letter.backToQuiet' : 'contacts.mailFriends.strangers.title')}</span>
     </button>
   ) : null;
 
@@ -206,7 +217,9 @@ export function QuietLetterView({
   }
 
   const letter = activeState.letter;
-  const partnerLabel = resolvePartnerDisplayName(letter.to.bot, letter.to.name, resolveBotName);
+  const partnerLabel = letter.to.bot
+    ? resolvePartnerDisplayName(letter.to.bot, letter.to.name, resolveBotName)
+    : t('contacts.mailFriends.quiet.nobody', { address: letter.to.name });
   const rel = formatRelativeTimestamp(letter.at, t, now);
   const partnerRemoved = (botsListed && !isPartnerActive(letter.to.bot)) || noPartnerId === letter.id;
   const isHandingOver = handingOverId === letter.id;
@@ -214,7 +227,13 @@ export function QuietLetterView({
   const isLetterGone = letterGoneId === letter.id;
   const actionError = actionErrorState?.id === letter.id ? actionErrorState.message : null;
 
-  const factsLine = letter.verified
+  const factsLine = letter.reason === 'avibe' || letter.reason === 'new_key'
+    ? t(`contacts.mailFriends.strangers.facts.${letter.reason}`, { partner: partnerLabel, avibe: letter.address.split('@')[1] ?? '' })
+    : letter.reason === 'no_name'
+    ? t('contacts.mailFriends.quiet.letter.factsNoName', { name: letter.to.name.split('@')[0] })
+    : !letter.friend
+    ? t('contacts.mailFriends.quiet.letter.factsBlockedStranger')
+    : letter.verified
     ? letter.first
       ? t('contacts.mailFriends.quiet.letter.factsBlockedFirstVerified')
       : t('contacts.mailFriends.quiet.letter.factsBlockedVerified')
@@ -310,6 +329,27 @@ export function QuietLetterView({
     }
   };
 
+  const handleBlock = async () => {
+    // Two taps before the next render would leave this letter twice.
+    if (!onBlockStranger || blockingRef.current) return;
+    blockingRef.current = true;
+    const targetId = letter.id;
+    setActionErrorState(null);
+    setBlocking(true);
+    try {
+      const res = await onBlockStranger(targetId);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        onOpenQuietBox?.();
+        return;
+      }
+      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, { context: 'block', timedOut: res.timedOut }) });
+    } finally {
+      blockingRef.current = false;
+      if (mountedRef.current) setBlocking(false);
+    }
+  };
+
   return (
     <div className="flex w-full flex-col gap-4">
       {backButton}
@@ -320,13 +360,33 @@ export function QuietLetterView({
         time={rel}
         to={partnerLabel}
         facts={factsLine}
+        warning={letter.reason === 'new_key'}
         subject={letter.subject}
         text={letter.text}
         more={letter.more}
         onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
       />
 
-      {isHandedOver ? (
+      {box === 'strangers' ? (
+        <div className="flex flex-col gap-2 pt-1">
+          <div className="grid grid-cols-2 gap-2">
+            <Button type="button" variant="secondary" disabled={!onAddFriend} onClick={() => onAddFriend?.(letter.address)}>
+              {t('contacts.mailFriends.strangers.add')}
+            </Button>
+            <Button type="button" variant="secondary" disabled={!onBlockStranger || blocking} onClick={() => void handleBlock()}>
+              {t('contacts.mailFriends.strangers.block')}
+            </Button>
+          </div>
+          {actionError ? (
+            <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
+          ) : null}
+          <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
+            <p>{t('contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
+            <p>{t('contacts.mailFriends.strangers.blockHint')}</p>
+            <p>{autoDeleteLine}</p>
+          </div>
+        </div>
+      ) : isHandedOver ? (
         <div
           role="status"
           className="flex flex-col gap-2.5 rounded-xl border border-mint/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
@@ -338,7 +398,7 @@ export function QuietLetterView({
             </Button>
           ) : null}
         </div>
-      ) : onHandOver ? (
+      ) : onHandOver && letter.to.bot ? (
         <div className="flex flex-col gap-2 pt-1">
           <Button
             type="button"

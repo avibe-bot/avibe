@@ -32,7 +32,7 @@ ROTATED = replace(BOB, seal_key="x3", sign_key="a3", key_id="k3")
 ORIGIN = "https://example.test"
 BINDING = Binding(ORIGIN, HOME.instance_id)
 PRIVATE = [models.mail_changes, models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
-           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions]
+           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions, models.mail_known]
 REQUEST = "1d5894ab-1524-454c-a47f-43ec7c3bf431"
 HEADER = dict(v=2, type="letter", **{"from": "bob", "to": "alice"}, from_avibe="there",
               request=REQUEST, receipt="A" * 43, letter=None, head=None, subject="hi", date="2050-01-01T00:00:00Z", hops=0,
@@ -142,7 +142,7 @@ def test_restored_pre_attempt_sender_retries_same_identity_after_an_answer(clien
     _read_letters(second.store, "bob", received.row_id)
     reply = second.queue("ses_bob", HOME, "alice", "", "answer", reply_to=received.row_id)
     assert _receive(first, opened=_opened(BOB, reply.letter_id), content=second.prepare(reply.letter_id, HOME)).row_id
-    assert first.pending() == [(sent.letter_id, BOB)]
+    assert first.pending() == [(sent.letter_id, BOB, False)]
     again = first.prepare(sent.letter_id, BOB)
     assert again == data
     replay = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=again)
@@ -155,7 +155,7 @@ def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(c
     sent = first.queue("ses_alice", BOB, "bob", "界" * 200, "🙂" * 8192)
     assert sent.state == "waiting" and UUID(sent.letter_id).version == 4
     assert sent.letter_id not in (sent.envelope.id, sent.envelope.message_id)
-    assert first.pending() == [(sent.letter_id, BOB)]
+    assert first.pending() == [(sent.letter_id, BOB, False)]
     data = first.prepare(sent.letter_id, BOB)
     assert data == first.prepare(sent.letter_id, BOB)
     first.finish(sent.letter_id)
@@ -571,9 +571,11 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT peer_instance_id,peer_message_id,claimed_date FROM mail_letters").fetchall() == [(None,) * 3] * 2
-        subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at"}, models.mail_decisions: {"head_time", "receipt"},
+        subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at", "stranger"}, models.mail_decisions: {"head_time", "receipt"},
                       models.mail_pins: {"key_since"}}
         for table in PRIVATE:
+            if table is models.mail_known:
+                continue  # Of a later migration.
             original = set(table.c.keys()) - subsequent.get(table, set())
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == original
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):

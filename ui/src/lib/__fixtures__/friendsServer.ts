@@ -58,6 +58,8 @@ export interface FakeQuietLetter {
   name: string | null;
   to: QuietPartnerRef;
   at: string;
+  /** Defaults to a blocked friend's. */
+  reason?: QuietLetter['reason'];
   verified?: boolean;
   first?: boolean;
   subject: string;
@@ -76,6 +78,8 @@ export interface FakeFriendsServerState {
   sent: LetterSentRequest[];
   blocked: LetterBlockedEntry[];
   quietLetters?: FakeQuietLetter[];
+  /** Absent where this Avibe takes no letters of strangers. */
+  strangerLetters?: FakeQuietLetter[];
 }
 
 export interface FakeFriendsServerOptions {
@@ -131,6 +135,7 @@ const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   sent: s.sent.map((e) => ({ ...e, by: { ...e.by } })),
   blocked: s.blocked.map((b) => ({ ...b })),
   ...(s.quietLetters !== undefined ? { quietLetters: s.quietLetters.map(cloneQuietLetter) } : {}),
+  ...(s.strangerLetters !== undefined ? { strangerLetters: s.strangerLetters.map(cloneQuietLetter) } : {}),
 });
 
 const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
@@ -167,7 +172,10 @@ const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
   };
 };
 
-const toQuietSnapshot = (s: FakeFriendsServerState): QuietSnapshot => {
+const toQuietSnapshot = (s: FakeFriendsServerState, strangers = false): QuietSnapshot => {
+  if (strangers && s.available && !s.strangerLetters) {
+    return { available: false, reason: 'not_offered', count: 0, senders: [] };
+  }
   if (!s.available) {
     return {
       available: false,
@@ -176,7 +184,7 @@ const toQuietSnapshot = (s: FakeFriendsServerState): QuietSnapshot => {
       senders: [],
     };
   }
-  const letters = [...(s.quietLetters ?? [])].sort((a, b) =>
+  const letters = [...((strangers ? s.strangerLetters : s.quietLetters) ?? [])].sort((a, b) =>
     a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1,
   );
   const bySender = new Map<string, QuietSender>();
@@ -191,7 +199,7 @@ const toQuietSnapshot = (s: FakeFriendsServerState): QuietSnapshot => {
         to: [{ ...letter.to }],
         letters: 1,
         last: letter.at,
-        reason: 'blocked',
+        reason: letter.reason ?? 'blocked',
         newest: letter.id,
       });
     } else {
@@ -261,6 +269,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     sent: options.initial?.sent ?? [],
     blocked: options.initial?.blocked ?? [],
     quietLetters: options.initial?.quietLetters ?? [],
+    ...(options.initial?.strangerLetters ? { strangerLetters: options.initial.strangerLetters } : {}),
   });
 
   for (const f of state.friends) {
@@ -536,6 +545,26 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     },
     blockFriend: async (id) => {
       rt.checkRefusal('block', makeError);
+      const stranger = (state.strangerLetters ?? []).find((l) => l.id === id);
+      if (stranger) {
+        // As the server does it: the sender is blocked, and all its letters go to Junk.
+        const own = (state.strangerLetters ?? []).filter((l) => l.address === stranger.address);
+        const entry = `blocked-${stranger.address}`;
+        state.strangerLetters = (state.strangerLetters ?? []).filter((l) => !own.includes(l));
+        state.quietLetters = [
+          ...own.map((l) => ({ ...l, reason: 'blocked' as const, senderId: entry })),
+          ...(state.quietLetters ?? []),
+        ];
+        state.blocked = [
+          {
+            id: entry, avibe: stranger.avibe, address: stranger.address, name: null,
+            at: new Date(nowFn()).toISOString(), was: 'request', quiet: own.length,
+          },
+          ...state.blocked,
+        ];
+        rt.emitMutated();
+        return;
+      }
       const existing = state.friends.find((f) => f.id === id);
       if (!existing || (existing.state !== 'friend' && existing.state !== 'stopped')) {
         throw makeError(409, { error: 'changed' });
@@ -586,18 +615,18 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     },
   };
 
-  const getQuiet = async (): Promise<QuietSnapshot> => {
+  const getQuiet = async (strangers = false): Promise<QuietSnapshot> => {
     rt.checkRefusal('quiet', makeQuietError);
-    return toQuietSnapshot(state);
+    return toQuietSnapshot(state, strangers);
   };
 
-  const getQuietLetter = async (id: string): Promise<QuietLetter> => {
+  const getQuietLetter = async (id: string, strangers = false): Promise<QuietLetter> => {
     rt.checkRefusal('letter', makeQuietError);
     if (!state.available) {
       const reason = state.reason ?? 'not_paired';
       throw makeQuietError(statusForRefusal({ error: reason }), { error: reason });
     }
-    const letters = state.quietLetters ?? [];
+    const letters = (strangers ? state.strangerLetters : state.quietLetters) ?? [];
     const target = letters.find((l) => l.id === id);
     if (!target) throw makeQuietError(409, { error: 'changed' });
     const senderSorted = letters
@@ -611,6 +640,8 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       name: target.name,
       to: { ...target.to },
       at: target.at,
+      reason: target.reason ?? 'blocked',
+      friend: target.reason === undefined,
       verified: target.verified !== false,
       first: target.first === true,
       subject: target.subject,
@@ -651,6 +682,13 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         });
       }
       return rt.execute('quiet', () => getQuiet(), { holdAfterCompute: true });
+    }
+    if (method === 'GET' && url.pathname === '/api/mail/strangers') {
+      return rt.execute('quiet', () => getQuiet(true), { holdAfterCompute: true });
+    }
+    if (method === 'GET' && url.pathname === '/api/mail/strangers/stranger') {
+      const id = url.searchParams.get('id') ?? '';
+      return rt.execute('letter', () => getQuietLetter(id, true), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/quiet/letter') {
       const id = url.searchParams.get('id') ?? '';

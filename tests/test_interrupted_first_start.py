@@ -146,3 +146,165 @@ def test_live_wal_is_neither_ignored_nor_checkpointed(registry, monkeypatch):
             migrations.run_migrations(registry)
         assert raised.value is error
         assert _files(registry) == before
+
+
+def _stub_service_main_environment(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import main as service_main
+    from core import managed_skills, process_diagnostics
+    from vibe import device_cutover_handoff
+
+    config = SimpleNamespace(
+        platform='avibe',
+        runtime=SimpleNamespace(default_cwd=str(tmp_path), log_level='INFO'),
+        ui=SimpleNamespace(setup_host='127.0.0.1', setup_port=5123, open_browser=False),
+        has_configured_platform_credentials=lambda: True,
+    )
+    for name in (
+        'observe_service_startup',
+        'raise_open_file_limit',
+        'setup_logging',
+        'shutdown_service_logging',
+        'acquire_service_instance_lock',
+        'release_service_instance_lock',
+        'start_macos_session_diagnostics',
+    ):
+        monkeypatch.setattr(service_main, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(device_cutover_handoff, 'previous_service', lambda: ())
+    monkeypatch.setattr(managed_skills, 'prepare_builtin_skills', lambda: None)
+    monkeypatch.setattr(process_diagnostics, 'log_process_snapshot', lambda *_: None)
+    monkeypatch.setattr(service_main, 'load_config', lambda: config)
+    return service_main, config
+
+
+@pytest.mark.parametrize('exit_stage', ['during_spawn', 'during_readiness'])
+def test_cut_database_reaches_terminal_and_desktop_receipts_end_to_end(
+    registry, monkeypatch, tmp_path, capsys, exit_stage
+):
+    import json
+    import os
+
+    from vibe import cli, desktop_startup
+
+    service_main, config = _stub_service_main_environment(monkeypatch, tmp_path)
+    before = _files(registry)
+    expected_path = str(registry.resolve())
+    expected_text = (
+        'The first start was cut off. The database is still empty, so nothing is lost. '
+        f'Move this file somewhere else, then start Avibe again: {expected_path}'
+    )
+
+    def run_service_until_refusal():
+        with pytest.raises(SystemExit) as exited:
+            service_main.main()
+        assert exited.value.code == 1
+
+    monkeypatch.setattr(cli, '_ensure_config', lambda: config)
+    monkeypatch.setattr(cli, '_handover_superseded_desktop_runtime', lambda **_: 0)
+    monkeypatch.setattr(runtime, 'claim_desktop_runtime_start', lambda: None)
+    monkeypatch.setattr(runtime, 'offline_maintenance_holds_service_lock', lambda: False)
+    monkeypatch.setattr(runtime, 'roll_back_start', lambda *_: None)
+    monkeypatch.setattr(runtime, 'write_status', lambda *_: None)
+    monkeypatch.setattr(cli, '_write_status', lambda *_: None)
+
+    def start_and_exit(*, start_info, **_):
+        start_info.capture(os.getpid(), reused=False)
+        run_service_until_refusal()
+        if exit_stage == 'during_spawn':
+            raise RuntimeError(f'Vibe service process pid={os.getpid()} exited')
+        return os.getpid()
+
+    monkeypatch.setattr(runtime, 'start_service', start_and_exit)
+    monkeypatch.setattr(runtime, 'start_ui', lambda *args, **kwargs: os.getpid() + 1)
+    monkeypatch.setattr(runtime, 'wait_for_service_ready', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, 'wait_for_desktop_startup_ready', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda _: False)
+
+    # Terminal (`vibe` / `vibe start`): exact English guidance on stderr, exit 1, no traceback.
+    assert cli._start_from_cli(open_browser=False) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected_text
+    assert 'Traceback' not in captured.err
+    assert '@avibe-desktop-start:' not in captured.out
+    assert _files(registry) == before
+
+    # New Desktop shell (receipt v4) gets the dedicated code and path; older shells (v1-v3)
+    # get today's v1 runtime_not_ready fallback so they never fail frame parsing.
+    for version in (1, 2, 3, 4):
+        assert cli._start_from_cli(
+            open_browser=False, desktop_receipt=True, desktop_receipt_version=version
+        ) == 1
+        captured = capsys.readouterr()
+        assert captured.err.strip() == expected_text
+        frame = json.loads(captured.out.strip().removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX))
+        base = {'origin': 'http://127.0.0.1:5123', 'outcome': 'failed'}
+        if version < 4:
+            assert frame == {**base, 'schema_version': 1, 'reason': 'runtime_not_ready'}
+        else:
+            assert frame == {
+                **base,
+                'schema_version': 4,
+                'reason': 'interrupted_first_start',
+                'path': expected_path,
+            }
+
+    # An unsafe path on v4 also degrades cleanly to v1 runtime_not_ready.
+    unsafe = desktop_startup.desktop_start_receipt_line(
+        origin='http://127.0.0.1:5123',
+        outcome='failed',
+        reason='interrupted_first_start',
+        schema_version=4,
+        path='/tmp/bad\npath',
+    )
+    assert json.loads(unsafe.removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX)) == {
+        'schema_version': 1,
+        'outcome': 'failed',
+        'origin': 'http://127.0.0.1:5123',
+        'reason': 'runtime_not_ready',
+    }
+    assert _files(registry) == before
+
+
+def test_other_database_start_failure_stays_unchanged(registry, monkeypatch, tmp_path, capsys):
+    import json
+    import os
+
+    from vibe import cli, desktop_startup
+
+    # Add a user row so migration fails with an ordinary OperationalError, NOT InterruptedFirstStartError.
+    with closing(sqlite3.connect(registry)) as db:
+        db.executescript('CREATE TABLE "other_table"(n); INSERT INTO "other_table" VALUES (1)')
+        db.commit()
+
+    service_main, config = _stub_service_main_environment(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, '_ensure_config', lambda: config)
+    monkeypatch.setattr(cli, '_handover_superseded_desktop_runtime', lambda **_: 0)
+    monkeypatch.setattr(runtime, 'claim_desktop_runtime_start', lambda: None)
+    monkeypatch.setattr(runtime, 'offline_maintenance_holds_service_lock', lambda: False)
+    monkeypatch.setattr(runtime, 'roll_back_start', lambda *_: None)
+    monkeypatch.setattr(runtime, 'write_status', lambda *_: None)
+    monkeypatch.setattr(cli, '_write_status', lambda *_: None)
+
+    def start_and_fail(*, start_info, **_):
+        start_info.capture(os.getpid(), reused=False)
+        with pytest.raises(SystemExit) as exited:
+            service_main.main()
+        assert exited.value.code == 1
+        raise RuntimeError(f'Vibe service process pid={os.getpid()} exited')
+
+    monkeypatch.setattr(runtime, 'start_service', start_and_fail)
+
+    with pytest.raises(RuntimeError, match='exited'):
+        cli.cmd_start(open_browser=False)
+    assert runtime.service_start_failure() is None
+
+    with pytest.raises(RuntimeError, match='exited'):
+        cli.cmd_start(open_browser=False, desktop_receipt=True, desktop_receipt_version=4)
+    frame = json.loads(capsys.readouterr().out.strip().removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX))
+    assert frame == {
+        'schema_version': 1,
+        'outcome': 'failed',
+        'origin': 'http://127.0.0.1:5123',
+        'reason': 'runtime_not_ready',
+    }

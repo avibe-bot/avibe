@@ -3,6 +3,8 @@
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
 import { useTranslation } from 'react-i18next';
 
+import { cn } from '@/lib/utils';
+
 import { sanitizeDisplayText } from './friendsModel';
 
 export interface LetterPaperProps {
@@ -13,6 +15,8 @@ export interface LetterPaperProps {
   /** Whom it was written to, as the reader calls them. */
   to: string;
   facts: string;
+  /** Gold: something about this writer is not as it was. */
+  warning?: boolean;
   subject: string;
   text: string;
   /** How many older ones there are, and the way to the next of them. */
@@ -21,7 +25,7 @@ export interface LetterPaperProps {
   onOpenMore?: () => void;
 }
 
-export function LetterPaper({ address, onOpenAddress, time, to, facts, subject, text, more, moreLabel, onOpenMore }: LetterPaperProps) {
+export function LetterPaper({ address, onOpenAddress, time, to, facts, warning = false, subject, text, more, moreLabel, onOpenMore }: LetterPaperProps) {
   const { t } = useTranslation();
   const cleanSubject = sanitizeDisplayText(subject).trim();
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
@@ -47,7 +51,14 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, subject, 
         <span className="text-sm text-muted">{t('contacts.mailFriends.quiet.letter.writtenTo', { partner: to })}</span>
       </div>
 
-      <p className="rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed text-muted">{facts}</p>
+      <p
+        className={cn(
+          'rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed',
+          warning ? 'text-gold-ink' : 'text-muted',
+        )}
+      >
+        {facts}
+      </p>
 
       <article
         data-quiet-letter-frame=""

@@ -40,6 +40,7 @@ from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _sou
 from tests.test_session_model_cli import _row, _run, _seed, _setup
 from vibe import api, cli
 from vibe.cli_agent import _agent_models_current, _new_session_model_overrides
+from vibe.models_dev_catalog import models_dev_metadata_matches
 
 VENDORS = {"claude": "anthropic", "codex": "openai"}
 # A new version of a known family, and a family no table, prefix or pattern of ours can place.
@@ -267,6 +268,20 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatc
     assert service.adapter.synced == []
 
 
+@pytest.mark.parametrize("native", VENDORS, indirect=True)
+def test_what_models_dev_says_of_a_name_the_cli_lists_reaches_the_menu(native, monkeypatch):
+    service, backend, names = native.service, native.backend, NEW[native.backend]
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    monkeypatch.setattr("vibe.models_dev_catalog.cached_models_dev_catalog", lambda **_: {
+        "a-reseller": {"models": {name: {**chat, "limit": {"context": 1000, "output": 100}} for name in names}},
+        VENDORS[backend]: {"models": {name: {**chat, "limit": {"context": 321000, "output": 4000}} for name in names}}})
+    native.cli.lists(*names)
+    asyncio.run(service.refresh_source(SOURCE))
+    rows = {row.id: row for row in service.store.load().agents[backend].models}
+    for name in names:
+        assert (rows[name].models_dev_id, rows[name].context_window) == (f"{VENDORS[backend]}/{name}", 321000)
+
+
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 @pytest.mark.parametrize("account", [
     {}, {"apiProvider": "bedrock"}, {"apiKeySource": "x"}, {"tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"},
@@ -491,6 +506,114 @@ def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch)
         assert offered[name] == []
     assert api.direct_reasoning_efforts("claude", "claude-new-1") is None and offered["claude-new-1"]
     assert "high" in api.direct_reasoning_efforts("claude", "claude-sonnet-5-5")  # Mentioned only, which takes nothing back.
+
+
+@pytest.mark.parametrize("backend", VENDORS)
+def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tmp_path, monkeypatch, backend):
+    """Two witnesses say who made a model our map cannot place: a vendor's own subscription, and its own description."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    vendor, claude = VENDORS[backend], "claude-opus-9-9"
+    google = _source("src_google0001", (claude,), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("known-before",), kind="subscription", vendor=vendor)
+    key = _source("src_apikey0001", ("gust-1",), vendor=vendor)
+    config = _config([google, own, key])
+    config.agents["vibey"] = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
+    for name in (backend, "vibey"):
+        config.agents[name].mode, config.agents[name].sources.order = "hub", [google.id, own.id, key.id]
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    service.models_dev_catalog = lambda: {
+        "a-reseller": {"models": {name: {**chat, "name": "Resold"} for name in ("zephyr-1", "gust-1", "resold-1")}},
+        vendor: {"models": {"zephyr-1": {**chat, "name": "Zephyr"}, "gust-1": chat}},
+        "anthropic": {"models": {claude: chat, **({"zephyr-1": {**chat, "name": "Zephyr"}} if backend == "claude" else {})}},
+        "google": {"models": {claude: chat}},
+    }
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == []
+
+    before = _menu(service, backend)
+    for listing in store.load().sources[:2]:
+        listing.models += [ModelHubModelConfig(id=name, provenance="discovered") for name in ("zephyr-1", "resold-1")]
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["zephyr-1"]
+    asyncio.run(service.backfill_subscription_models())
+    # On its maker's own menu, and on nobody's for a name only a reseller describes, a key lists, or another vendor made.
+    added = {name for name in _menu(service, backend) if name not in before}
+    assert added == {"zephyr-1", *([claude] if backend == "claude" else [])}
+    [row] = [row for row in store.load().agents[backend].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.display_name) == (f"{vendor}/zephyr-1", "Zephyr")
+
+
+
+@pytest.mark.parametrize("listed_by, described_by, maker", [
+    ({"openai"}, ("a-reseller", "openai"), "openai"),
+    ({"google", "openai"}, ("a-reseller", "openai"), "openai"),
+    (set(), ("a-reseller", "openai"), None),  # Only a key lists it.
+    ({"openai"}, ("a-reseller",), None),
+    ({"openrouter"}, ("openrouter", "openai"), None),
+    ({"anthropic", "openai"}, ("anthropic", "openai"), None),  # Two that could both have made it.
+    ({"anthropic", "openai"}, ("openai", "anthropic"), None),
+])
+def test_a_new_familys_maker_is_the_one_vendor_that_lists_and_describes_it(listed_by, described_by, maker):
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    # A family our map knows keeps its maker, behind a prefix and in capitals too.
+    known = ("claude-opus-9-9", "router/claude-opus-9-9", "router/CLAUDE-opus-9-9")
+    catalog = {vendor: {"models": dict.fromkeys(("zephyr-1", *known), chat)} for vendor in described_by}
+    listing = dict.fromkeys(("zephyr-1", *known), listed_by)
+    found = models_dev_metadata_matches(listing, catalog, listed_by=listing)
+    assert (found["zephyr-1"]["provider_id"] if found["zephyr-1"]["first_party"] else None) == maker
+    assert {name: found[name] for name in known} == models_dev_metadata_matches(known, catalog)
+
+
+@pytest.mark.parametrize("listing", ["a guess stored for a CLI", "retired while models.dev was read"])
+def test_only_a_listing_that_still_stands_puts_a_new_family_on_a_menu(tmp_path, monkeypatch, listing):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    guess = listing.startswith("a guess")
+    google = _source("src_google0001", ("zephyr-1",), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai",
+                  **({"channel": "native_cli", "credential_ref": None, "status": "active"} if guess else {}))
+    own.models[0].discovered_at = own.last_discovered_at = "2026-12-01T00:00:00Z"
+    config = _config([google, own])
+    config.agents["codex"].mode, config.agents["codex"].sources.order = "hub", [google.id, own.id]
+    service, store, _ = _service(tmp_path, config)
+
+    def catalog():
+        if not guess:
+            later = service._clone_config(store.load())
+            later.sources[1].models[0].retired = True
+            store.save(later)
+        return {"openai": {"models": {"zephyr-1": {
+            "tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}}}}
+
+    service.models_dev_catalog = catalog
+    before = _menu(service, "codex")
+    asyncio.run(service.backfill_subscription_models())
+    assert _menu(service, "codex") == before
+
+
+def test_a_new_familys_limits_are_its_present_vendors(tmp_path, monkeypatch):
+    """A row's limits are filled once, so a vendor that stopped listing the model meanwhile does not state them."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    first = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai")
+    then = _source("src_vendor0002", ("claude-opus-9-9",), kind="subscription")
+    config = _config([first, then])
+    config.agents["codex"].models.append(ModelHubBackendModelConfig(id="zephyr-1", origin="provider"))
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+
+    def catalog():
+        later = service._clone_config(store.load())
+        later.sources[0].models[0].retired = True
+        later.sources[1].models.append(ModelHubModelConfig(id="zephyr-1", provenance="discovered"))
+        store.save(later)
+        service.models_dev_catalog = lambda: described
+        return described
+
+    described = {"openai": {"models": {"zephyr-1": {**chat, "limit": {"context": 256000, "output": 64000}}}},
+                 "anthropic": {"models": {"zephyr-1": {**chat, "limit": {"context": 32000, "output": 4000}}}}}
+    service.models_dev_catalog = catalog
+    asyncio.run(service.backfill_models_dev_limits())
+    asyncio.run(service.backfill_models_dev_limits())
+    [row] = [row for row in store.load().agents["codex"].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.context_window, row.max_output_tokens) == ("anthropic/zephyr-1", 32000, 4000)
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
