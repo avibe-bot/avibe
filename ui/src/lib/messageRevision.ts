@@ -591,7 +591,7 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
 
 /** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
 export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn'>,
+  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revision_restored'>,
   options: {
     enabled: boolean;
     isWithdrawn: boolean;
@@ -608,6 +608,9 @@ export function formatRevisionHeadStamp(
       ? t('chat.withdrawnStamp', { time: stampTime })
       : t('chat.withdrawnStampNoTime');
   }
+
+  // The words he answered stand there again: nothing about them is rewritten to him.
+  if (message.revision_restored === true) return null;
 
   const rev = revisionOf(message);
   if (rev !== null && rev > 1) {
