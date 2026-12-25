@@ -476,6 +476,25 @@ def _turn_outcome_rule(
     return matches[0]
 
 
+_PROVIDER_DETAIL_NONCONTENT_RE = re.compile(r"[\s\"'`()\[\]{},:]+")
+
+
+def has_readable_provider_detail(detail: str | None) -> bool:
+    """Whether provider error text holds something a person can read.
+
+    Empty JSON containers (``{}``, ``[]``), bare ``null``, quotes, brackets,
+    punctuation, or whitespace alone carry no explanation; a short word,
+    sentence, or code does.
+    """
+    if not isinstance(detail, str):
+        return False
+    tokens = [tok for tok in _PROVIDER_DETAIL_NONCONTENT_RE.split(detail) if tok]
+    return any(
+        tok.lower() != "null" and any(ch.isalnum() for ch in tok)
+        for tok in tokens
+    )
+
+
 def _turn_outcome_variant(
     projection: TurnOutcomeProjectionInput,
     rule: TurnOutcomeRenderingRule,
@@ -492,7 +511,7 @@ def _turn_outcome_variant(
         return "next_current"
     if projection.stream_started and "stream_started" in copy_keys:
         return "stream_started"
-    if projection.upstream_detail and "upstream_detail" in copy_keys:
+    if has_readable_provider_detail(projection.upstream_detail) and "upstream_detail" in copy_keys:
         return "upstream_detail"
     if (
         projection.supply_facts is not None
@@ -591,7 +610,7 @@ def produce_turn_outcome(
         source_transition_persisted=source_transition_persisted,
         upstream_detail=(
             upstream_detail
-            if "upstream_detail" in variants and upstream_detail
+            if "upstream_detail" in variants and has_readable_provider_detail(upstream_detail)
             else None
         ),
         refused_sources=refused_sources,
@@ -922,7 +941,7 @@ def render_turn_outcome_copy(
             else rule.upstream_failure_without_status_key
         )
     )
-    if failure is not None and failure.detail and suffix_key is not None:
+    if failure is not None and has_readable_provider_detail(failure.detail) and suffix_key is not None:
         text = " ".join((
             text,
             i18n_t(
