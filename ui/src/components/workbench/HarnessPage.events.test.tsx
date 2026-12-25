@@ -52,7 +52,7 @@ const makeApi = (): FakeApi => ({
   getWorkbenchPrefs: vi.fn().mockResolvedValue({ background_work_banner_enabled: false }),
   getHarnessBootstrap: vi.fn().mockResolvedValue({
     counts: { tasks: {}, watches: {}, runs: {} },
-    page: { tasks: [], counts: {}, has_more: false },
+    page: { tasks: [], runs: [], counts: {}, has_more: false },
   }),
   listVibeAgents: vi.fn().mockResolvedValue({ ok: true, agents: [], default_agent_name: null }),
   connectWorkbenchEvents: vi.fn((handlers: WorkbenchEventHandlers) => {

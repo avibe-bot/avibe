@@ -16,6 +16,7 @@ import {
 } from '../../../context/ApiContext';
 import { useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
+import { useToast } from '../../../context/ToastContext';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { Bot } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
@@ -142,6 +143,7 @@ function WaitsPageContent() {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
+  const { showToast } = useToast();
   const { bots, displayName } = useBots();
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
@@ -963,6 +965,12 @@ function WaitsPageContent() {
     setActionErrorState({ key: itemKey, value: null });
     return true;
   }, []);
+  const failWaitChange = useCallback((itemKey: string, err: unknown) => {
+    const text = errorMessage(err) ?? String(err);
+    setActionErrorState({ key: itemKey, value: text });
+    // What the server refuses is said in a toast by the request itself; that it was not reached, by nobody.
+    if (!(err instanceof ApiError)) showToast(text, 'error');
+  }, [showToast]);
   const endWaitChange = useCallback((itemKey: string) => {
     mutatingKeysRef.current.delete(itemKey);
     setMutatingKeys(new Set(mutatingKeysRef.current));
@@ -989,12 +997,11 @@ function WaitsPageContent() {
       }
       await Promise.all(refreshes);
     } catch (err) {
-      // The request itself has said it in a toast; the opened one keeps the words.
-      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
+      failWaitChange(itemKey, err);
     } finally {
       endWaitChange(itemKey);
     }
-  }, [api, beginWaitChange, endWaitChange, fetchOpenedRef, selectionRef]);
+  }, [api, beginWaitChange, endWaitChange, failWaitChange, fetchOpenedRef, selectionRef]);
 
   const handleTogglePause = useCallback(async () => {
     if (!openedItem || !openedKind || !canEdit) return;
@@ -1081,12 +1088,11 @@ function WaitsPageContent() {
       }
       await fetchListRef.current({ background: false, forceApply: true });
     } catch (err) {
-      // The request itself has said it in a toast; the opened one keeps the words.
-      setActionErrorState({ key: itemKey, value: errorMessage(err) ?? String(err) });
+      failWaitChange(itemKey, err);
     } finally {
       endWaitChange(itemKey);
     }
-  }, [api, beginWaitChange, endWaitChange, navigate, selectionRef, setSearchParams]);
+  }, [api, beginWaitChange, endWaitChange, failWaitChange, navigate, selectionRef, setSearchParams]);
 
   const handleDelete = useCallback(async () => {
     if (!openedItem || !openedKind || !canEdit) return;
