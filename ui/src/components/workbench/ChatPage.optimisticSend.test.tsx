@@ -819,6 +819,30 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[data-undelivered]')).toBeNull();
   }, 12_000);
 
+  it('keeps a held message where it was sent, above what came after it', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    act(() => mocks.events!.onMessageNew(message('m9', 'a late answer', { created_at: new Date(Date.parse(held.created_at) + 60_000).toISOString() })));
+    const mine = await screen.findByText('while nobody is there');
+    expect(mine.compareDocumentPosition(screen.getByText('a late answer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('says the same words again as a new message once the server has refused the first for certain', async () => {
+    await openChat();
+    const first = send('did it arrive?');
+    await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+    await act(async () => first.result);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [serverRow(first.post, 'd1', { type: null as never, state: 'retired', unconfirmed: true, unsent: true })] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    await screen.findByText('chat.queue.unconfirmed.unsent');
+    const again = send('did it arrive?');
+    expect(again.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+  });
+
   describe('the same words sent again after an answer', () => {
     const sentWith = async (answer: Response | Error, again = 'did it arrive?') => {
       await openChat();

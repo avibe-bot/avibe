@@ -1272,10 +1272,10 @@ export const ChatPage: React.FC = () => {
     () => (queue.length === 0 ? EMPTY_QUEUE_ROWS : queue.filter((row) => !isUnconfirmedRow(row) && !isWaitingRow(row))),
     [queue],
   );
-  // Sent, and not handed over yet: they stand in the chat, where he sent them.
+  // Sent, and not handed over yet: they stand in the chat, where he sent them (not in an older part of it).
   const waitingRows = useMemo(
-    () => (queue.some(isWaitingRow) ? queue.filter(isWaitingRow) : EMPTY_QUEUE_ROWS),
-    [queue],
+    () => (!historicalWindow && queue.some(isWaitingRow) ? queue.filter(isWaitingRow) : EMPTY_QUEUE_ROWS),
+    [historicalWindow, queue],
   );
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
   const resendingRef = useRef(new Set<string>());
@@ -1476,6 +1476,11 @@ export const ChatPage: React.FC = () => {
   }>());
   /** The last send whose answer did not say whether the server holds it (a 5xx, a lost connection). */
   const uncertainSendRef = useRef<{ same: string; clientId: string; at: number } | null>(null);
+  // Settled as not delivered: the same words said again are a new message.
+  useEffect(() => {
+    const uncertain = uncertainSendRef.current;
+    if (uncertain && unconfirmedRows.some((row) => clientMessageIdOf(row) === uncertain.clientId)) uncertainSendRef.current = null;
+  }, [unconfirmedRows]);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3253,6 +3258,7 @@ export const ChatPage: React.FC = () => {
       const latestWindow = place === 'transcript' && historicalWindowRef.current ? moveToLatest() : null;
       // Set when the pending row must outlive this call (a queued send).
       let settledLater = false;
+      const wasWorking = workingRef.current;
       markWorking();
       setError(null);
       try {
@@ -3388,7 +3394,8 @@ export const ChatPage: React.FC = () => {
             STEERING_STATES.has(String(body.state ?? '')) || body.state === 'reserved' ? 'transcript' : 'queue',
           );
           // Held until it can be handed over: nothing works on it yet, and its Turn says so when it starts.
-          if (body.state === 'reserved' && body.dispatch_pending === true) setWorking(false);
+          // A Turn that ran before it goes on.
+          if (body.state === 'reserved' && body.dispatch_pending === true && !wasWorking) setWorking(false);
           queuedSendsRef.current.set(clientId, {
             sessionId,
             deliveryId: String(body.id ?? ''),

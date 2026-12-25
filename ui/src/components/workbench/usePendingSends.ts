@@ -165,9 +165,16 @@ export function usePendingSends(
       if (clientId) shownIds.add(clientId);
     }
     const held = waiting.filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
-    return held.length === 0
-      ? withSteering
-      : [...withSteering, ...held.map((row) => ({ ...row, type: 'user', author: 'user', delivery_pending: true }) as WorkbenchMessage)];
+    if (held.length === 0) return withSteering;
+    // Where they were sent, which is where they stay once handed over: before anything that came later.
+    const placed = [...withSteering];
+    for (const row of held) {
+      const at = Date.parse(row.created_at);
+      let index = placed.length;
+      while (index > 0 && Date.parse(placed[index - 1]!.created_at) > at) index -= 1;
+      placed.splice(index, 0, { ...row, type: 'user', author: 'user', delivery_pending: true } as WorkbenchMessage);
+    }
+    return placed;
   }, [waiting, withSteering]);
   const shown = useMemo(() => {
     if (pending.length === 0) return EMPTY_PENDING_SENDS;

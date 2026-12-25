@@ -7784,6 +7784,8 @@
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
+        "unsent": "Not sent",
+        "unsentReason": "Not sent: {{reason}}",
         "sendAgain": "Send again",
         "remove": "Remove"
       },
