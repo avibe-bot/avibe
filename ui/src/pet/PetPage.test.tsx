@@ -2453,8 +2453,12 @@ describe('desktop mini v2 interaction contract', () => {
     const stop = await screen.findByLabelText('pet.stop.stop');
     await act(async () => { fireEvent.click(stop); });
     expect(summary()).toBe('pet.stop.failed');
+    // Two quick presses are one: the first has taken the button away before the second is handed out.
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+    expect(api.cancelSession).toHaveBeenCalledTimes(2);
     // What waited behind it may run at once: the button is ready for that too.
-    await act(async () => { fireEvent.click(stop); });
+    await act(async () => {});
     expect(api.cancelSession.mock.calls).toEqual([['S'], ['S']]);
     expect(summary()).toBe('pet.thinking');
     expect(stop.hasAttribute('disabled')).toBe(false);
