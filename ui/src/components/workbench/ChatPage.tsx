@@ -1476,11 +1476,9 @@ export const ChatPage: React.FC = () => {
   }>());
   /** The last send whose answer did not say whether the server holds it (a 5xx, a lost connection). */
   const uncertainSendRef = useRef<{ same: string; clientId: string; at: number } | null>(null);
-  // Settled as not delivered: the same words said again are a new message.
-  useEffect(() => {
-    const uncertain = uncertainSendRef.current;
-    if (uncertain && unconfirmedRows.some((row) => clientMessageIdOf(row) === uncertain.clientId)) uncertainSendRef.current = null;
-  }, [unconfirmedRows]);
+  // What the server settled as not delivered: those words said again are a new message.
+  const queueRowsRef = useRef(queue);
+  queueRowsRef.current = queue;
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3172,7 +3170,8 @@ export const ChatPage: React.FC = () => {
       uncertainSendRef.current = null;
       const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
-      const clientId = uncertain?.same === sameSend && !answered && Date.now() - uncertain.at <= SAME_SEND_MS
+      const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId);
+      const clientId = uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS
         ? uncertain.clientId
         : newClientMessageId();
       const baseMetadata = metadata
