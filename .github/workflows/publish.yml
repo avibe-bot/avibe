@@ -809,8 +809,10 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Dispatch @avibe/cli at this version
+      - name: Dispatch @avibe/cli
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-        run: gh workflow run publish_npm.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG"
+        # A red run here would disqualify this release's Show Runtime bundles for reuse.
+        run: |
+          gh workflow run publish_npm.yml --repo "$GITHUB_REPOSITORY" --ref master ||
+            echo '::warning::npm dispatch failed; run publish_npm.yml on master.'

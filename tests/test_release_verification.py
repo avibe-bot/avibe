@@ -1155,9 +1155,12 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     launcher = _job("publish.yml", "dispatch-npm-launcher")
     assert "publish-avibe-os" in launcher["needs"]
     assert launcher["if"] == stable["if"]
-    dispatch = _step(launcher, "Dispatch @avibe/cli at this version")
-    assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
-    assert dispatch["run"].endswith('publish_npm.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG"')
+    dispatch = _step(launcher, "Dispatch @avibe/cli")["run"]
+    for status in (0, 1):
+        result = subprocess.run(["bash", "-e", "-c", f'gh() {{ echo "$*"; return {status}; }}\n{dispatch}'],
+                                env={"PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r"}, capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0 and "workflow run publish_npm.yml --repo o/r --ref master" in result.stdout
+        assert ("::warning::" in result.stdout) == bool(status)
     assert set(stage2) == {
         "stage-macos", "windows-uia", "windows-withheld",
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
