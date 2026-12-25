@@ -389,16 +389,20 @@ def test_writer_rechecks_authority_without_resolving_paths(bots, monkeypatch):
     assert entered == [True] and row(bots, main.session_id)["workdir"] == "/another/project"
 
 
-def test_no_wait_on_real_writer_and_request_repairs_afterwards(bots):
+def test_no_wait_on_real_writer_and_request_repairs_afterwards(bots, monkeypatch, caplog):
     main = bots.ensure_main_bot()
     change(bots, main, workdir=old_dir(main))
     from time import monotonic
 
     with bots.engine.begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
+        cancel = Event()
+        monkeypatch.setattr(cancel, "wait", lambda seconds: True)  # Stop at the first pause.
+        caplog.set_level("INFO", logger=maintenance.__name__)
         start = monotonic()
-        maintenance.repair_existing_bot_sessions(Event())
+        maintenance.repair_existing_bot_sessions(cancel)
         assert monotonic() - start < maintenance.PASS_SECONDS
+        assert "aligned=0 left=1" in caplog.text
     assert row(bots, main.session_id)["workdir"] == old_dir(main)
     bots.ensure_home(main)
     assert row(bots, main.session_id)["workdir"] == str(main.directory)
@@ -415,9 +419,60 @@ def test_empty_catalog_never_visits_a_row_and_deadline_skips_unstarted_work(bots
     main = bots.ensure_main_bot()
     change(bots, main, workdir=old_dir(main))
     clock = iter((0.0, 0.0))
-    monkeypatch.setattr(maintenance, "monotonic", lambda: next(clock, maintenance.PASS_SECONDS))
+    monkeypatch.setattr(maintenance, "monotonic", lambda: next(clock, maintenance.RETRY_SECONDS))
     maintenance.repair_existing_bot_sessions(Event())
     assert row(bots, main.session_id)["workdir"] == old_dir(main)
+
+
+def test_busy_writer_is_retried_after_release(bots, monkeypatch, caplog):
+    main = bots.ensure_main_bot()
+    change(bots, main, model="chat")
+    cancel = Event()
+    caplog.set_level("INFO", logger=maintenance.__name__)
+    with bots.engine.connect() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        monkeypatch.setattr(cancel, "wait", lambda seconds: writer.rollback())
+        maintenance.repair_existing_bot_sessions(cancel)
+    assert bots.store.get_main_bot_agent().model == "chat"
+    assert "aligned=1 left=0" in caplog.text
+    maintenance.repair_existing_bot_sessions(Event())
+    assert "aligned=0 left=0" in caplog.text
+
+
+def test_ready_worker_survives_a_slow_first_read_and_a_busy_writer_after_two_pairs(bots, monkeypatch, caplog):
+    from core.controller import Controller
+
+    roster = [bots.ensure_main_bot()] + [bots.create_bot(display_name=f"Peer {i}") for i in range(5)]
+    for bot in roster:
+        change(bots, bot, model="chat")
+    controller = Controller.__new__(Controller)
+    controller._bot_session_maintenance = None
+    controller._bot_session_cancel = Event()
+    monkeypatch.setattr("vibe.runtime.service_instance_lock_attached_to_process", lambda: True)
+    monkeypatch.setattr("core.controller.current_process_owns_service_instance", lambda: True)
+    changes, pauses, reads = [], [], []
+    candidates, writer = maintenance._candidates, maintenance.try_admitted_sqlite_writer
+
+    def slow_list(conn, after):
+        reads.append(after)  # The first read alone takes longer than a write's entire budget.
+        return candidates(conn, after)
+
+    def busy_after_two():
+        if len(changes) == 2 and not pauses:
+            raise TimeoutError
+        return writer()
+
+    monkeypatch.setattr(maintenance, "_candidates", slow_list)
+    monkeypatch.setattr(maintenance, "try_admitted_sqlite_writer", busy_after_two)
+    monkeypatch.setattr(maintenance, "publish_bots_changed", changes.append)
+    monkeypatch.setattr(maintenance, "monotonic", lambda: float(len(reads) + len(pauses)))
+    monkeypatch.setattr(controller._bot_session_cancel, "wait", lambda seconds: pauses.append(len(changes)) or len(pauses) > 1)
+    caplog.set_level("INFO", logger=maintenance.__name__)
+    controller._schedule_bot_session_maintenance()
+    controller._bot_session_maintenance.join(5)
+    assert not controller._bot_session_maintenance.is_alive() and reads == [None] and pauses == [2]
+    assert [bots.store.get_by_id(bot.agent.id).model for bot in roster] == ["chat"] * 6
+    assert caplog.text.count("aligned=6 left=0") == 1
 
 
 @pytest.mark.parametrize(("stored", "home", "repair"), [

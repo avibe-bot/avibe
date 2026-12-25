@@ -272,6 +272,7 @@ class AnthropicAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -1118,14 +1119,30 @@ class AnthropicAdapter(ProviderAdapter):
                                     ),
                                 )
                                 return
+                            # A create uploaded the actual search history. If the provider identified a
+                            # bad payload, let the Agent repair it instead of replaying the same bytes.
+                            # A thread-format refusal, by contrast, still needs the plain full replay.
+                            refused_body = {}
+                            if encoded_body and not explicit_thread_refusal and (
+                                event.status == 400 or (event.kind == "invalid_request" and event.status is None)
+                            ):
+                                refused_body = await asyncio.to_thread(json.loads, encoded_body)
+                            repair = search_replay_refusal(event, sending, refused_body)
+                            repair_payload = (
+                                speculative and attempt.mode == "create" and repair is not None
+                                and repair.kind in ("opaque_refused", "search_history")
+                                and threads.contains_search(refused_body.get("messages", []))
+                            )
                             if (
                                 speculative
                                 and not replacement
+                                and not repair_payload
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
                                 and not (explicit_thread_refusal and message_started)
                             ):
+                                del refused_body
                                 if response_usage:
                                     attempt.record["discarded_usage"] = usage_to_dict(response_usage)
                                 failed = (
@@ -1169,14 +1186,8 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.partial else None,
                                 )
                                 return
-                            # An SSE refusal can arrive well after headers. Inspect the actual
-                            # submitted delta, not a re-render under possibly changed policy.
-                            refused_body = {}
-                            if encoded_body and (event.status == 400 or (event.kind == "invalid_request" and event.status is None)):
-                                refused_body = await asyncio.to_thread(json.loads, encoded_body)
                             if event.status == 400:
                                 _log_refused_request_shape(sending, refused_body, continuations)
-                            repair = search_replay_refusal(event, sending, refused_body)
                             del refused_body
                             if repair != event.refusal:
                                 event = replace(event, refusal=repair)
@@ -1341,6 +1352,7 @@ class AnthropicAdapter(ProviderAdapter):
                     media_loader=self._media_loader,
                     cancel=cancel,
                     endpoint=sending.endpoint,
+                    speaks_by_send=sending.speaks_by_send,
                 )
                 if isinstance(prepared, ProviderError):
                     # A paused response keeps what it streamed, as a failed continuation request does.

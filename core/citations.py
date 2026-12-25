@@ -1118,7 +1118,7 @@ def register_text_citations(
         if any(citation.end is None for citation in citations or ()):
             candidate = _find_envelope_candidate(text, mask_markdown_code(text))
             if candidate is not None:
-                envelope_start, envelope_end, _ = candidate
+                envelope_start, envelope_end = candidate
                 if envelope_end == len(text) or (
                     envelope_end < len(text) and not text[envelope_end:].strip("\r\n")
                 ):

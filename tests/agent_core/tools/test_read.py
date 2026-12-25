@@ -197,7 +197,7 @@ async def test_an_image_is_stored_through_the_sink_and_attached(tmp_path, make_c
 
     result = await ReadTool(image_sink=sink).execute({"path": "pic.png"}, make_ctx())
 
-    assert stored == [(_png(), "image/png", str(tmp_path / "pic.png"))]
+    assert stored == [(_png(), "image/png", "pic.png")]
     assert result.content == (
         TextBlock(text="Read image file [image/png]"),
         ImageBlock(mime_type="image/png", media_token="media_1", name="pic.png"),

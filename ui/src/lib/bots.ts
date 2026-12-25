@@ -110,7 +110,7 @@ export type AgentBotSummary = {
 export type BotEmojiAvatarInput = { emoji: string; hue: number };
 
 /** What stops when a Bot is removed: `waits` pause and can go on later, `stoppedCommands` end. */
-export type BotRemovalCounts = { waits: number; stoppedCommands: number; groups: number; direct: number };
+export type BotRemovalCounts = { waits: number; stoppedCommands: number; groups: number; direct: number; topics: number };
 
 /** Generated Session ids are `ses` plus characters without `_`, so `ses_` is the
  *  Bots' namespace alone (D2). Whether a Bot still owns the id is the list's call. */

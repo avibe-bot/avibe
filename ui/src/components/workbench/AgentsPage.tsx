@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronRight,
   ExternalLink,
@@ -33,7 +33,15 @@ import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
+import { useAppLaunch } from '../../apps/useAppLaunch';
+import { WindowManagerContext } from '../../context/WindowManagerContext';
+import { isDesktopViewport } from '../../lib/useIsDesktop';
+import { isNativeAppWindow } from '../../lib/desktopShell';
+import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
+import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './bots/partnerSettingsModel';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
+import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
+import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
@@ -1365,8 +1373,18 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     };
   }, [capabilities.can_use_agents, eventBridgeConnected, fetchRunningActiveCount]);
 
+  const clearAgentParam = useCallback(() => {
+    if (!searchParams.has('agent')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('agent');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
   const selectAgent = useCallback(
     async (name: string, openDetail = false, auto = false) => {
+      if (!auto && searchParams.has('agent') && searchParams.get('agent') !== name) {
+        clearAgentParam();
+      }
       beginSelectedIntent(name, { auto, openDetail, source: auto ? 'auto' : 'user' });
       clearResourceError('selection');
       await scheduleSelectedReadRef.current?.(name, {
@@ -1376,7 +1394,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
         obligationId: selectedCoordinatorRef.current.intentGeneration,
       });
     },
-    [beginSelectedIntent, clearResourceError],
+    [beginSelectedIntent, clearAgentParam, clearResourceError, searchParams],
   );
 
   // Applied once per value: the list arrives after mount, so this waits for the
@@ -1395,13 +1413,14 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
   }, [agentParam, agents, selectAgent]);
 
   const dismissSelected = useCallback(() => {
+    clearAgentParam();
     const coordinator = selectedCoordinatorRef.current;
     beginSelectedIntent(null);
     coordinator.autoSelectDismissed = true;
     coordinator.autoSelectReason = null;
     commitSelected(null);
     setDetailOpen(false);
-  }, [beginSelectedIntent, commitSelected]);
+  }, [beginSelectedIntent, clearAgentParam, commitSelected]);
 
   // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
   // never listed as an Agent. The live Bot list decides once it has answered, so a
@@ -2166,6 +2185,41 @@ const snapshotFromAgent = (value: VibeAgentFull) => ({
   systemPrompt: value.system_prompt ?? '',
 });
 
+function PartnerSettingsWithWindowLaunch({
+  memoryFolder,
+  chatApps,
+  navigateKeepingAgent,
+}: {
+  memoryFolder: PartnerMemoryFolderModel;
+  chatApps: PartnerChatAppsModel;
+  navigateKeepingAgent: (href: string) => void;
+}) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const launchApp = useAppLaunch('deep-link');
+
+  return (
+    <PartnerSettingsRows
+      memoryFolder={memoryFolder}
+      chatApps={chatApps}
+      onOpenMemoryFolder={(path) => {
+        if (isDesktopViewport() || isNativeAppWindow()) {
+          void launchApp({ appId: 'files', params: { path } });
+        } else {
+          navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`);
+        }
+      }}
+      onNavigate={(href) => {
+        if (href.startsWith('/settings/')) {
+          navigate(href, { state: settingsOverlayContinuationState(location) });
+        } else {
+          navigateKeepingAgent(href);
+        }
+      }}
+    />
+  );
+}
+
 export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canEdit, canRun, onChange, onSetDefault, onRename, onDelete, onClose }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -2174,12 +2228,25 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const locked = isSystemAgent(agent) || !canEdit;
   const system = isSystemAgent(agent);
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigateKeepingAgent = useCallback(
+    (href: string) => {
+      const nextSearch = new URLSearchParams(location.search);
+      nextSearch.set('agent', agent.name);
+      navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
+      navigate(href);
+    },
+    [agent.name, location.pathname, location.search, navigate],
+  );
+  const hasWindowManager = useContext(WindowManagerContext) !== null;
   const bots = useBots();
   // A Bot's Agent is drawn as the Bot (docs/plans/bots.md D1): the live Bot list
   // decides once it has answered, so a Bot removed here turns back into an Agent.
   const liveBotAgents = liveBotAgentNames(bots);
   const isBot = liveBotAgents ? liveBotAgents.has(agent.name) : Boolean(agent.bot);
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
+  const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
+  const partnerMeta = usePartnerSettingsMeta(botHandle);
   // A partner's model, effort and speed are Owner-only on the server (#6232),
   // even for members who may manage ordinary Agents.
   const canEditRoute = canEdit && (!isBot || bots.canManage);
@@ -2665,7 +2732,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           {bot && (
             <div className="flex flex-wrap items-center gap-2">
               {!(bot.builtin && bots.mainBotUnavailable) && (
-                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigate(botSessionPath(bot))}>
+                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigateKeepingAgent(botSessionPath(bot))}>
                   <MessageSquare className="size-3" />
                   {t('bots.agents.openConversation')}
                 </Button>
@@ -2888,6 +2955,29 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           )}
           {fastUnconfirmed && <FastUnconfirmedNote />}
         </Field>
+      )}
+
+      {isBot && (
+        hasWindowManager ? (
+          <PartnerSettingsWithWindowLaunch
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            navigateKeepingAgent={navigateKeepingAgent}
+          />
+        ) : (
+          <PartnerSettingsRows
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            onOpenMemoryFolder={(path) => navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`)}
+            onNavigate={(href) => {
+              if (href.startsWith('/settings/')) {
+                navigate(href, { state: settingsOverlayContinuationState(location) });
+              } else {
+                navigateKeepingAgent(href);
+              }
+            }}
+          />
+        )
       )}
 
       {/* System prompt: collapsed by default. Token

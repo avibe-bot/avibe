@@ -1001,6 +1001,10 @@ def test_agent_run_callback_session_records_sync_route_in_sqlite_store(tmp_path:
         assert result == 0
         payload = json.loads(capsys.readouterr().out)
         with create_sqlite_engine(db_path).connect() as conn:
+            assert payload["run"]["number"] == conn.exec_driver_sql(
+                "SELECT number FROM agent_messages WHERE run_id=? AND sender_session_id IS NULL",
+                (payload["run"]["id"],),
+            ).scalar_one()
             row = conn.execute(
                 select(agent_runs.c.callback_session_id, agent_runs.c.callback_status)
                 .where(agent_runs.c.id == payload["run"]["id"])

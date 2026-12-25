@@ -1,10 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Archive,
   ChevronDown,
-  ChevronRight,
   CodeXml,
   Ellipsis,
   FileText,
@@ -42,33 +41,31 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectList';
 import { SidebarProjectRowsSkeleton, SkeletonHandoverRows } from '../listSkeletons';
 import { SidebarTopicRow, SidebarTopicRowsSkeleton } from './SidebarTopicRow';
 import { TopicCount } from './TopicCount';
+import { TopicMoreRow } from './TopicMoreRow';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
+import { useTopicPaging } from './useTopicPaging';
 
-const SIDEBAR_ROOT_PREVIEW_LIMIT = 5;
-const SIDEBAR_PROJECT_PREVIEW_LIMIT = 8;
-
-const SIDEBAR_ALL_ROW_CLASS =
-  'flex items-center gap-1 rounded-md py-1.5 pr-2 text-scope-meta font-medium text-muted transition-colors hover:bg-wash hover:text-foreground';
 
 const SidebarTopicGroup = memo(function SidebarTopicGroup({
   project,
   open,
   rows,
-  total,
   loading,
+  loadingMore,
   error,
-  showAll,
+  showMore,
   activeSessionId,
   canChat,
   canManageMetadata,
@@ -76,6 +73,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   canOpenInEditor,
   onToggle,
   onReload,
+  onLoadMore,
   onNewTopic,
   newTopicOpen,
   onNavigate,
@@ -89,10 +87,11 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   project: WorkbenchProject;
   open: boolean;
   rows: TopicRowData[] | null;
-  total: number;
   loading: boolean;
+  loadingMore: boolean;
   error: boolean;
-  showAll: boolean;
+  /** 「加载更多」 stands at the end. */
+  showMore: boolean;
   activeSessionId: string | null;
   canChat: boolean;
   canManageMetadata: boolean;
@@ -100,6 +99,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   canOpenInEditor: boolean;
   onToggle: (projectId: string) => void;
   onReload: (projectId: string) => void;
+  onLoadMore: (projectId: string) => void;
   onNewTopic: (projectId: string, anchor: HTMLElement) => void;
   /** Its ＋ is open, so it stays in sight without the pointer. */
   newTopicOpen: boolean;
@@ -152,11 +152,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
     setRenaming(false);
   };
 
-  const shownRows = open ? (rows ?? []).slice(0, SIDEBAR_PROJECT_PREVIEW_LIMIT) : [];
-  const shownIds = shownRows.map((row) => row.id);
+  const shownRows = open ? (rows ?? []) : [];
   // Keep total unread visible on the header whenever closed OR open without loaded rows (loading/error).
   const headerUnread = !open || rows === null || (error && shownRows.length === 0) ? unread.total(project.id) : 0;
-  const beyondUnread = open && showAll ? unread.beyond(project.id, shownIds) : 0;
   const rowsLoading = (loading || rows === null) && shownRows.length === 0 && !error;
 
   return (
@@ -365,20 +363,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
               />
             ))}
           </SkeletonHandoverRows>
-          {showAll && (
-            <Link
-              to={`/topics/${encodeURIComponent(project.id)}`}
-              data-topics-all=""
-              data-flip-id={`more:${project.id}`}
-              className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-[52px]')}
-            >
-              <span className="pointer-events-none">{t('topics.all', { count: Math.max(total, shownRows.length) })}</span>
-              <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
-              <span className="pointer-events-none ml-auto flex items-center">
-                <TopicCount count={beyondUnread} />
-              </span>
-            </Link>
-          )}
+          {showMore && (loadingMore
+            ? <SidebarTopicRowsSkeleton rows={2} />
+            : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
         </div>
       )}
 
@@ -464,6 +451,10 @@ export function SidebarTopics({
     scrollElementRef: listRef,
   });
 
+  // Unlike the phone's, the sidebar keeps what he brought in when he folds a Project, as it always did.
+  const paging = useTopicPaging(topicList, hold, undefined, activeSessionId);
+  const { loadMore } = paging;
+
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
       if (onTopicMenu) {
@@ -540,41 +531,18 @@ export function SidebarTopics({
   }, [setTopicsOpen]);
 
   const liveRoot = topicList.group(null);
-  const liveRootShownCount = liveRoot.rows ? Math.min(liveRoot.rows.length, SIDEBAR_ROOT_PREVIEW_LIMIT) : 0;
-
   const held = useHeldTopicTree(hold, {
-    root: {
-      rows: liveRoot.rows,
-      limit: SIDEBAR_ROOT_PREVIEW_LIMIT,
-      total: liveRoot.total,
-      hasMore: liveRoot.hasMore,
-      showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
-    },
+    root: paging.slice(null),
     projects: topicList.projects
       ? topicList.projects.map((project) => {
           const open = topicList.isOpen(project.id);
-          const group = topicList.group(project.id);
-          const rows = open ? group.rows : [];
-          const shownCount = rows ? Math.min(rows.length, SIDEBAR_PROJECT_PREVIEW_LIMIT) : 0;
-          return {
-            project,
-            open,
-            slice: {
-              rows,
-              limit: SIDEBAR_PROJECT_PREVIEW_LIMIT,
-              total: group.total,
-              hasMore: group.hasMore,
-              showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
-            },
-          };
+          return { project, open, slice: paging.slice(project.id, open) };
         })
       : null,
   });
 
   const heldProjects = useMemo(() => held.projects ?? [], [held.projects]);
   const rootRows = held.root.rows ?? [];
-  const rootShownIds = rootRows.map((row) => row.id);
-  const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
   // Folded section carries the total unread on its heading; unfolded carries none (unread rule 4).
   const foldedUnread = topicsOpen ? 0 : unread.all();
 
@@ -723,20 +691,9 @@ export function SidebarTopics({
                           onRenameDone={effectiveOnRenameDone}
                         />
                       ))}
-                      {held.root.showAll && (
-                        <Link
-                          to="/topics/root"
-                          data-topics-all=""
-                          data-flip-id="more:root"
-                          className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-9')}
-                        >
-                          <span className="pointer-events-none">{t('topics.all', { count: Math.max(held.root.total, rootRows.length) })}</span>
-                          <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
-                          <span className="pointer-events-none ml-auto flex items-center">
-                            <TopicCount count={rootBeyondUnread} />
-                          </span>
-                        </Link>
-                      )}
+                      {held.root.showAll && (liveRoot.loadingMore
+                        ? <SidebarTopicRowsSkeleton rows={2} inGroup={false} />
+                        : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar inGroup={false} flipId="more:root" onMore={() => loadMore(null)} />)}
                     </div>
                   )}
 
@@ -757,10 +714,10 @@ export function SidebarTopics({
                             project={project}
                             open={entry?.open ?? false}
                             rows={entry?.slice.rows ?? null}
-                            total={entry?.slice.total ?? liveGroup.total}
                             loading={liveGroup.loading}
+                            loadingMore={liveGroup.loadingMore}
                             error={liveGroup.error}
-                            showAll={entry?.slice.showAll ?? false}
+                            showMore={entry?.slice.showAll ?? false}
                             activeSessionId={activeSessionId}
                             canChat={canChat && project.capabilities.can_chat}
                             canManageMetadata={canManageProjects || project.capabilities.can_chat}
@@ -768,6 +725,7 @@ export function SidebarTopics({
                             canOpenInEditor={canUseApps}
                             onToggle={handleToggleProject}
                             onReload={topicList.reload}
+                            onLoadMore={loadMore}
                             onNewTopic={handleNewTopicInProject}
                             newTopicOpen={newTopicPlace === project.id}
                             onNavigate={stableNavigate}
@@ -793,6 +751,8 @@ export function SidebarTopics({
                   {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
                 </button>
               )}
+
+              <ArchivedChatsRow variant="sidebar" />
             </>
           )}
         </div>

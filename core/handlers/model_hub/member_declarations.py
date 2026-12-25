@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import logging
@@ -26,7 +26,10 @@ def _path(source: ModelHubSourceConfig) -> Path | None:
         and source.credential_ref
     ):
         return None
-    digest = identity_digest(source).split(":")[1]
+    # This is the account's inventory, not wire evidence. Keep its released key across the
+    # Google cutover (and downgrade), still scoped to the same credential and generation.
+    binding = replace(source, protocol="openai_chat") if source.protocol == "google" else source
+    digest = identity_digest(binding).split(":")[1]
     return get_state_dir() / "model-hub" / "member-declarations" / source.id / (digest + ".json")
 
 

@@ -434,7 +434,8 @@ enum DirectRendezvous {
         publicFaults: [String] = [],
         routeFallbacks: [String] = [],
         pathGuard: [String] = [],
-        returns: [String] = []
+        returns: [String] = [],
+        turnCard: [String] = []
     ) -> String {
         let head = "{\"version\":\(version),\"client_endpoint_id\":\"\(clientEndpointID.hex)\""
         let faults = listenerFaults.suffix(maxListenerFaults).map { fault -> String in
@@ -479,6 +480,10 @@ enum DirectRendezvous {
         let returned = returns.suffix(DirectPathUse.returnLimit)
         if !returned.isEmpty {
             body += ",\"returns\":[" + returned.joined(separator: ",") + "]"
+        }
+        let cards = turnCard.suffix(DirectPathUse.turnCardLimit)
+        if !cards.isEmpty {
+            body += ",\"turn_card\":[" + cards.joined(separator: ",") + "]"
         }
         return body + "}"
     }

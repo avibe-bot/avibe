@@ -46,7 +46,7 @@ from vibe.backend_model_catalog import (
     HostedToolSpec,
     ImageModelSpec,
     bundled_provider_vendors,
-    executor_wire_protocol,
+    antigravity_search_model,
     hosted_tool_spec,
     image_key_route,
     listed_image_spec,
@@ -106,6 +106,10 @@ def _serves(source: ModelHubSourceConfig, model_id: str) -> bool:
     return not listed.retired if listed is not None else source.kind == "api_key"
 
 
+def _antigravity(source: ModelHubSourceConfig) -> bool:
+    return source.vendor == "gemini" and source.kind == "subscription"
+
+
 def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
     """The declaration a search ``tool`` runs with natively on this (Source, model), or None where it cannot.
 
@@ -117,25 +121,18 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
 
     if not credential_eligible(source):
         return None
-    if not _serves(source, model_id):
+    # A subscription supports Google Search alone, never alongside the agent's functions.
+    if _antigravity(source) or not _serves(source, model_id):
         return None
     return spec_for(source.vendor, source.protocol, model_id, tool)
 
 
 def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
-    """The declaration a proxied search executor call runs with on this (Source, model), or None.
+    """Both callers already require an active listed row; do not rescan the inventory."""
 
-    It is the same prior lookup as ``runs_on``, on the protocol a search-only executor call speaks
-    (``executor_wire_protocol``): a Gemini hub subscription's executor model runs on ``google``, while
-    the agent hop's own native-tool facts stay on the Source protocol.
-    """
-
-    if not credential_eligible(source):
+    if not credential_eligible(source) or (_antigravity(source) and not antigravity_search_model(model_id)):
         return None
-    # Both callers already require an active listed row; do not rescan a relay's
-    # entire inventory for each potential executor.
-    protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
-    return spec_for(source.vendor, protocol, model_id, tool)
+    return spec_for(source.vendor, source.protocol, model_id, tool)
 
 
 @dataclass(frozen=True)
@@ -169,22 +166,14 @@ def _engine_supports_antigravity_search_executor(engine: str | None) -> bool:
         return False
 
 
-def _executor_on_engine(source: ModelHubSourceConfig, model_id: str, evidence: HostedEvidence) -> bool:
+def _executor_on_engine(source: ModelHubSourceConfig, evidence: HostedEvidence) -> bool:
     """Whether the running engine can serve this Source executor without a wasted upstream rejection.
 
     Before engine ``v8.1.28-3`` the AGY content profile adds built-in function declarations to a search-only
     request, so an Antigravity source executor would always be rejected as mixed tools; do not offer it as one.
     """
 
-    if not (
-        source.vendor.strip().lower() == "gemini"
-        and source.protocol == "openai_chat"
-        and source.kind == "subscription"
-    ):
-        return True
-    if executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) != "google":
-        return True
-    return _engine_supports_antigravity_search_executor(evidence.engine)
+    return not _antigravity(source) or _engine_supports_antigravity_search_executor(evidence.engine)
 
 
 # A provider's dated snapshot of a model id, as `claude-haiku-4-5-20251001` is of `claude-haiku-4-5`.
@@ -442,7 +431,7 @@ def refused_executors(
             model_id = listed_executor_model(source, tool, spec_for=spec_for)
         if (
             model_id is not None
-            and _executor_on_engine(source, model_id, evidence)
+            and _executor_on_engine(source, evidence)
             and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call"))
             and (slot is not None or listed_executor_model(source, tool, spec_for=spec_for, evidence=evidence) is None)
         ):
@@ -464,7 +453,7 @@ def executor_candidate(
         source.kind == "api_key" or model.provenance == "discovered"
     ) for model in source.models):
         return None
-    if not _executor_on_engine(source, model_id, evidence):
+    if not _executor_on_engine(source, evidence):
         return None
     spec = _executor_runs_on(source, model_id, tool, spec_for=spec_for)
     if spec is None or evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):
@@ -682,13 +671,8 @@ def _own_source_google_executor(
         if (
             candidate.source.id == source_id
             and candidate.kind == "model"
-            and candidate.source.vendor.strip().lower() == "gemini"
-            and candidate.source.protocol == "openai_chat"
-            and candidate.source.kind == "subscription"
+            and _antigravity(candidate.source)
             and (candidate.settings or {}).get("enabled", True)
-            and executor_wire_protocol(
-                candidate.source.vendor, candidate.source.protocol, candidate.source.kind, candidate.model_id,
-            ) == "google"
         ):
             return candidate
     return None

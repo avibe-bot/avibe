@@ -265,6 +265,8 @@ class StreamAssembler:
         self._thinking_details: dict[Hashable, list[dict[str, Any]]] = {}
         self._thinking_detail_buffers: dict[tuple[Hashable, int, str], io.StringIO] = {}
         self._reasoning_items: dict[Hashable, dict[str, Any]] = {}
+        self.served_responses_reasoning: str | None = None
+        self._plain_reasoning: dict[int, dict[int, io.StringIO]] = {}
         self._reasoning_key_by_id: dict[str, Hashable] = {}
         self._closed_reasoning_keys: set[Hashable] = set()
         self._tool_argument_buffers: dict[Hashable, io.StringIO] = {}
@@ -398,9 +400,13 @@ class StreamAssembler:
                 text = self._text_value(index)
                 self.content[index] = TextBlock(text=text, citations=self._text_citations(index, text))
             elif isinstance(block, ThinkingBlock):
+                # Summaries share the visible stream, but are never typed replay data. Only
+                # choose the replay form here, after any terminal ciphertext has arrived.
+                signature = self._thinking_signature_value(index) or None
+                plain = self._plain_reasoning.get(index) if not signature else None
                 self.content[index] = ThinkingBlock(
-                    text=self._thinking_value(index),
-                    signature=self._thinking_signature_value(index) or None,
+                    text="".join(plain[i].getvalue() for i in sorted(plain)) if plain else self._thinking_value(index),
+                    signature="responses.reasoning_text" if plain else signature,
                     redacted=block.redacted,
                 )
 
@@ -744,6 +750,30 @@ class StreamAssembler:
         self.ensure_thinking_slot(key)
         if state["encrypted_content"]:
             self.set_thinking_signature(key, after)
+
+    def record_plain_reasoning(
+        self, key: Hashable, text: str, *, part: int | None = None, delta: bool = False,
+        terminal_backfill: bool = False,
+    ) -> None:
+        """Keep typed text apart from display deltas; terminal snapshots never reopen a block."""
+        if (key in self._closed_reasoning_keys and not terminal_backfill) or not text:
+            return
+        index = self._slots.get(("thinking", key))
+        if index is None or self._reasoning_items.get(key, {}).get("encrypted_content"):
+            return
+        parts = self._plain_reasoning.setdefault(index, {})
+        if part is None:
+            # An item snapshot supersedes all per-content-index delta/done events.
+            self._account_replacement("".join(parts[i].getvalue() for i in sorted(parts)), text)
+            self._plain_reasoning[index] = {0: _string_buffer(text)}
+        elif delta and part in parts:
+            self._account_output(text)
+            parts[part].write(text)
+        else:
+            if part not in parts:
+                self._account_output(BLOCK_SLOT_OVERHEAD_BYTES)
+            self._account_replacement(parts[part].getvalue() if part in parts else "", text)
+            parts[part] = _string_buffer(text)
 
     def reasoning_key_for_id(self, item_id: str | None) -> Hashable | None:
         if not item_id:
@@ -2123,6 +2153,11 @@ async def drive_sse_stream(
                             resolved_origin.source_id,
                             resolved_origin.source_identity,
                         )
+                        shape = response.headers.get("x-avibe-responses-reasoning")
+                        assembler.served_responses_reasoning = (
+                            shape if gateway and resolved_origin.verified and resolved_origin.origin.api == "openai_responses"
+                            and shape in ("part", "parts") else None
+                        )
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)
@@ -2407,6 +2442,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
 
@@ -2419,6 +2455,7 @@ async def prepare_messages(
             supports_images=supports_images,
             protocol=protocol,
             endpoint=endpoint,
+            speaks_by_send=speaks_by_send,
         )
         loaded_images = await load_images(transformed.messages, media_loader, cancel)
     except _CancelledDependency:
@@ -2488,9 +2525,10 @@ async def load_images(
             if isinstance(block, ImageBlock) and block.media_token not in tokens:
                 tokens.append(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    jpeg_deadline = time.monotonic() + 4.0 if tokens else None
     for token in tokens:
         raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type), cancel)
+        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
     return loaded
 
 

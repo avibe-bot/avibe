@@ -58,7 +58,8 @@ from vibe.ui_compat import (
 from config import paths
 from config.atomic_io import read_snapshot
 from core.services.settings import load_config_or_default as _default_config_reader
-from config.v2_config import CONFIG_LOCK, V2Config
+from config.v2_config import V2Config
+from vibe.system_secrets import resolve_remote_access
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
@@ -158,6 +159,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
+from storage import message_quotes
 from storage.project_access_service import can_read_partner_topic
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
@@ -221,27 +223,45 @@ def _desktop_computer_use_supported() -> bool:
     return desktop_computer_use_shell_is_live()
 
 
+def _desktop_control_profile(host: str) -> tuple[str, str] | None:
+    from core.computer_use import (
+        COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_SCHEMA_VERSION, windows_computer_use_supported,
+    )
+
+    if host == "macos":
+        return COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+    if host == "windows":
+        if COMPUTER_USE_WINDOWS_SCHEMA_VERSION != 1 or (os.name == "nt" and not windows_computer_use_supported()):
+            return None
+        return COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
+    return None
+
+
 async def _desktop_control_setting_supported() -> bool:
     """Compatibility predicate for callers that only need a boolean."""
 
-    if _desktop_host_platform() != "macos":
+    profile = _desktop_control_profile(_desktop_host_platform())
+    if profile is None:
         return False
     if not await asyncio.to_thread(_desktop_computer_use_supported):
         return False
     from vibe import internal_client
-    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
 
     try:
         capabilities = await internal_client.desktop_capabilities()
     except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
         return False
-    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+    return capabilities.get("computer_use_desktop_profile") == profile[0]
 
 
 async def _desktop_control_setting_availability() -> dict[str, Any]:
     """Describe whether the full-desktop switch can be enabled on this host."""
 
-    if _desktop_host_platform() != "macos":
+    host = _desktop_host_platform()
+    profile = _desktop_control_profile(host)
+    if profile is None:
         return {
             "supported": False,
             "available": False,
@@ -255,11 +275,6 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
         }
 
     from vibe import internal_client
-    from core.computer_use import (
-        COMPUTER_USE_DESKTOP_PROFILE,
-        COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
-        effective_computer_use_status,
-    )
 
     try:
         capabilities = await internal_client.desktop_capabilities()
@@ -269,7 +284,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": "controller_unavailable",
         }
-    if capabilities.get("computer_use_desktop_profile") != COMPUTER_USE_DESKTOP_PROFILE:
+    if capabilities.get("computer_use_desktop_profile") != profile[0]:
         return {
             "supported": True,
             "available": False,
@@ -282,7 +297,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
     from core.computer_use import effective_computer_use_status
 
     status = await asyncio.to_thread(effective_computer_use_status)
-    if status.status == "needs_permission":
+    if host == "macos" and status.status == "needs_permission":
         return {
             "supported": True,
             "available": False,
@@ -296,14 +311,20 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             reason = "desktop_runtime_unavailable"
         elif reason in {"state_unverified", "invalid_state_file", "snapshot_invalid"}:
             reason = "computer_use_state_unverified"
+        if host == "windows":
+            if reason in {"lock_unverified", "pipe_unverified", "token_unverified"}:
+                reason = "computer_use_state_unverified"
+            elif reason not in {
+                "computer_use_off", "desktop_runtime_unavailable", "desktop_profile_unavailable",
+                "controller_unavailable", "computer_use_state_unverified", "session_locked",
+            }:
+                reason = "unavailable"
         return {
             "supported": True,
             "available": False,
             "reason": reason,
         }
-    if status.state is None or (
-        status.state.tool_snapshot.sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
-    ):
+    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
         return {
             "supported": True,
             "available": False,
@@ -1967,7 +1988,7 @@ def _should_rotate_remote_session_secret(previous: V2Config | None, current: V2C
         return False
     previous_cloud = previous.remote_access.vibe_cloud
     current_cloud = current.remote_access.vibe_cloud
-    return bool(previous_cloud.enabled and not current_cloud.enabled and current_cloud.session_secret)
+    return bool(previous_cloud.enabled and not current_cloud.enabled and current_cloud.has_credential('session_secret'))
 
 
 def _activity_streaming_flag_touched(payload: dict) -> bool:
@@ -2279,7 +2300,9 @@ def _redirect_to_vibe_cloud_login(
 ):
     from vibe import remote_access
 
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     code_verifier = secrets.token_urlsafe(48)
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -2356,7 +2379,9 @@ def _redirect_to_vibe_cloud_login(
 
 
 def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     payload = _read_oauth_state(cloud.session_secret, state)
     if not payload or payload.get("retry"):
         return None
@@ -2954,7 +2979,10 @@ def enforce_remote_access_cookie():
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
-    if not config.remote_access.vibe_cloud.session_secret:
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'ok': False, 'error': custody.error})), 503
+    if not cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
@@ -3010,6 +3038,7 @@ def enforce_remote_access_cookie():
         if not identity.get('device_registered'):
             remote_access.register_device_session(config, identity, payload, request.headers)
         g.remote_session_payload = payload
+        g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
         if remote_access.session_needs_renewal(
@@ -3227,6 +3256,10 @@ async def enforce_instance_role_capabilities():
             raise InstanceAuthorizationError(minimum_role)
         require_instance_role(context, minimum_role)
     except InstanceAuthorizationError:
+        if request.method == 'POST' and request.path.endswith('/restore'):
+            resource = _project_access_resource(request.path)
+            if resource and resource[0] == 'session' and is_partner_topic(resource[1]):
+                return jsonify({'code': 'not_found'}), 404
         if _context_owner_path(request.path):
             return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
@@ -3529,9 +3562,11 @@ def enforce_project_role_capabilities():
             return None
         # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
+        if request.method == 'DELETE' and len(suffix) == 5 and re.fullmatch(r'queue/[^/]+', suffix[4]):
+            return None
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments', 'restore'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -4321,6 +4356,18 @@ class _MigrationWebSocketGuard:
                 await socket.accept()
                 await socket.close(code=1013)
                 return
+            socket = WebSocket(scope, receive, send)
+            config = await asyncio.to_thread(_load_remote_access_config, network_only=True)
+            if (config and not _websocket_is_local_request(socket, config)
+                    and _remote_access_host_allowed(config, _websocket_normalized_host(socket))):
+                _, custody = await asyncio.to_thread(resolve_remote_access, config)
+                if custody.error:
+                    if 'websocket.http.response' in scope.get('extensions', {}):
+                        await socket.send_denial_response(JSONResponse(_remote_failure({'error': custody.error}), status_code=503))
+                    else:
+                        await socket.accept()
+                        await socket.close(code=1013, reason=custody.error)
+                    return
         await self.app(scope, receive, send)
 
 
@@ -4432,6 +4479,32 @@ def _is_conversation_prefetch_request() -> bool:
     )
 
 
+_UI_STARTED_AT = int(time.time())
+
+
+def _observe_device_proof(response, config, *, session_cookie=None, identity=None):
+    """Already authenticated. Never put proof bytes (or errors) on the auth path."""
+    try:
+        from storage import device_proofs
+        from vibe import remote_access
+
+        cloud = config.remote_access.vibe_cloud
+        if cloud.instance_kind != "personal":
+            return
+        if session_cookie is not None:
+            identity = remote_access.parse_session_identity(config, session_cookie, allow_revoked=True)
+        if identity is None or identity['_device_binding'] != remote_access.device_binding(config):
+            return
+        value = device_proofs.observe(cloud, identity, request.cookies.get(device_proofs.COOKIE), request.headers,
+                                      callback=session_cookie is not None, started=_UI_STARTED_AT,
+                                      claims=getattr(g, "remote_session_payload", None))
+        if value is not None:
+            response.set_cookie(device_proofs.COOKIE, value, httponly=True, secure=True, samesite="Lax",
+                                path="/", max_age=device_proofs.LIFETIME)
+    except Exception:
+        pass  # Optional. Even the diagnostics must not include a cookie or digest.
+
+
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
@@ -4448,6 +4521,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         return response
     if _is_current_immutable_static_asset_request():
         return response
+    if response.status_code < 400 and getattr(g, "remote_session_payload", None) and _is_top_level_page_load():
+        _observe_device_proof(response, g.proof_config, identity=g.remote_session_identity)
     renew = getattr(g, "remote_session_renew", None)
     if not renew:
         return response
@@ -4461,7 +4536,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     if response.status_code >= 400:
         return response
     config = _load_remote_access_config(network_only=True)
-    if config is None or not config.remote_access.vibe_cloud.session_secret:
+    if config is None or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return response
     from vibe import remote_access
     from sqlalchemy.exc import OperationalError
@@ -4658,7 +4733,9 @@ async def api_health():
     identity = await internal_client.health_identity()
     if not identity or "system_credentials" not in identity:
         return jsonify({"ok": False}), 503
-    return jsonify({"ok": True, "system_credentials": identity["system_credentials"]})
+    from vibe.system_secrets import remote_health
+    summary = await asyncio.to_thread(remote_health, identity['system_credentials'])
+    return jsonify({'ok': True, 'system_credentials': summary})
 
 
 def _health_payload() -> dict[str, str]:
@@ -5406,7 +5483,7 @@ def _remote_access_websocket_session_claims(websocket: Any, config: V2Config | N
         return None
     from vibe import remote_access
 
-    if not config.remote_access.vibe_cloud.enabled or not config.remote_access.vibe_cloud.session_secret:
+    if not config.remote_access.vibe_cloud.enabled or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return None
     identity = remote_access.parse_session_identity(
         config,
@@ -6682,6 +6759,10 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/quiet", include_in_schema=False)
+@app.get("/api/mail/quiet/letter", include_in_schema=False)
+@app.post("/api/mail/quiet/hand_over", include_in_schema=False)
+@app.post("/api/mail/friends/block", include_in_schema=False)
 @app.get("/api/mail/friends", include_in_schema=False)
 @app.get("/api/mail/friends/count", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
@@ -6709,8 +6790,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if action == "suggest":
-                if len(query.multi_items()) != 1 or "bot" not in query:
+            if action in ("suggest", "letter"):
+                field = "id" if action == "letter" else "bot"
+                if len(query.multi_items()) != 1 or field not in query:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6718,13 +6800,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count"):
+                if action not in ("suggest", "count", "quiet", "letter"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            if path.startswith("/api/mail/friends"):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
@@ -7109,11 +7191,22 @@ def vault_agent_status_get():
     return response
 
 
+def _runtime_manager() -> str:
+    from vibe.upgrade import is_desktop_managed_runtime
+    return 'desktop' if is_desktop_managed_runtime() else 'cli'
+
+
+def _remote_failure(payload: dict) -> dict:
+    if payload.get('error') == 'remote_access_outside_gui_session':
+        return {**payload, 'runtime_manager': _runtime_manager()}
+    return payload
+
+
 @app.route("/api/macos/login-session", methods=["GET"])
 def macos_login_session_get():
     from vibe import api
 
-    return jsonify(api.get_macos_login_session_status())
+    return jsonify({**api.get_macos_login_session_status(), 'runtime_manager': _runtime_manager()})
 
 
 @app.route("/api/vault/avault-authorization", methods=["GET"])
@@ -9186,9 +9279,11 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
         return _runtime_refusal_payload("restart", refusal)
 
     def _schedule_restart() -> dict[str, Any]:
-        status = runtime.read_status()
-        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
-        return schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        restart = schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        if restart.get('ok') is not False:
+            status = runtime.read_status()
+            runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+        return restart
 
     with _RESTART_CONTROL_LOCK:
         if _restart_in_flight():
@@ -9207,6 +9302,8 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 except OSError:
                     logger.debug("Failed to remove stale pending restart marker", exc_info=True)
                 restart = _schedule_restart()
+                if restart.get('ok') is False:
+                    return restart
                 return {
                     "ok": True,
                     "restart": restart,
@@ -9219,7 +9316,7 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 "code": "restart_pending_after_in_progress",
             }
         restart = _schedule_restart()
-    return {"ok": True, "restart": restart}
+    return restart if restart.get('ok') is False else {"ok": True, "restart": restart}
 
 
 def _save_config_and_runtime_decisions(
@@ -9228,42 +9325,35 @@ def _save_config_and_runtime_decisions(
     from vibe import api
     from vibe import remote_access
 
-    with CONFIG_LOCK:
-        previous_config = _load_remote_access_config()
-        config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
-                                 direct_origin_writer=direct_origin_writer)
-        previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
-        current_cloud = config.remote_access.vibe_cloud
-        old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
-        instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
-        pairing_disabled = bool(
-            previous_cloud is not None
-            and previous_cloud.enabled
-            and not current_cloud.enabled
-        )
-        if instance_changed or pairing_disabled:
-            try:
-                from storage import remote_access_authorization_service
+    # Compare against the actual writer transaction's base. Both save and
+    # rotation prepare credentials before locking; rotation rechecks the binding.
+    base = []
+    config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
+                             direct_origin_writer=direct_origin_writer, _capture_base=base)
+    previous_config = base[0]
+    previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
+    current_cloud = config.remote_access.vibe_cloud
+    old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
+    instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
+    pairing_disabled = previous_cloud and previous_cloud.enabled and not current_cloud.enabled
+    if instance_changed or pairing_disabled:
+        try:
+            from storage import remote_access_authorization_service
 
-                remote_access_authorization_service.delete_for_instance(old_instance_id)
-            except Exception:
-                logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
-        should_reconcile_remote_access = False
-        if _remote_access_settings_changed(previous_config, config, payload):
-            if _should_rotate_remote_session_secret(previous_config, config, payload):
-                remote_access.rotate_session_secret(config)
-                config = V2Config.load()
-            should_reconcile_remote_access = True
-        should_reconcile_platforms = _platform_runtime_fields_changed(previous_config, config, payload)
-        should_reconcile_activity_streaming = _activity_streaming_flag_touched(payload)
-        changed_agent_backends = _changed_agent_backend_runtimes(previous_config, config, payload)
-        return (
-            config,
-            should_reconcile_remote_access,
-            should_reconcile_platforms,
-            should_reconcile_activity_streaming,
-            changed_agent_backends,
-        )
+            remote_access_authorization_service.delete_for_instance(old_instance_id)
+        except Exception:
+            logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
+    reconcile_remote = _remote_access_settings_changed(previous_config, config, payload)
+    if reconcile_remote and _should_rotate_remote_session_secret(previous_config, config, payload):
+        remote_access.rotate_session_secret(config)
+        config = V2Config.load()
+    return (
+        config,
+        reconcile_remote,
+        _platform_runtime_fields_changed(previous_config, config, payload),
+        _activity_streaming_flag_touched(payload),
+        _changed_agent_backend_runtimes(previous_config, config, payload),
+    )
 
 _DEVICE_LISTENER: str | None = None
 _UI_RUNTIME_ACTIVE = False
@@ -9385,8 +9475,10 @@ def control():
                     jsonify({**_runtime_refusal_payload("restart", refusal), "action": action, "status": runtime.read_status()}),
                     409,
                 )
-            runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
-            result = schedule_restart(delay_seconds=0.0, trigger="web-ui", scope=scope)
+            result = schedule_restart(delay_seconds=0.0, trigger='web-ui', scope=scope)
+            if result.get('ok') is False:
+                return jsonify(_remote_failure(result)), 503
+            runtime.write_status('restarting', 'restarting', status.get('service_pid'), status.get('ui_pid'))
         return jsonify({"ok": True, "action": action, "restart": result, "status": runtime.read_status()})
     return jsonify({"ok": True, "action": action, "status": runtime.read_status()})
 
@@ -9589,7 +9681,7 @@ def remote_access_direct_release():
         return jsonify({"ok": False, "error": "direct_suspend_forbidden"}), 403
     from vibe import direct_lifecycle
 
-    body = request.get_json(silent=True)
+    body = request.json
     token = body.get("token") if isinstance(body, dict) and set(body) == {"token"} else None
     if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
@@ -9715,6 +9807,11 @@ def direct_rendezvous():
     if "returns" in payload:
         try:
             rendezvous_state.log_returns(payload["returns"])
+        except Exception:
+            pass  # A failed diagnostic must not cost the client its offer.
+    if "turn_card" in payload:
+        try:
+            rendezvous_state.log_turn_card(payload["turn_card"])
         except Exception:
             pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
@@ -10070,6 +10167,8 @@ def remote_access_start():
     from vibe import remote_access
 
     result = remote_access.start()
+    if result.get('status') == 503:
+        return jsonify(_remote_failure(_remote_status_for_viewer(result))), 503
     if result.get("ok"):
         _ensure_remote_access_monitoring()
     return jsonify(_remote_status_for_viewer(result)), 200 if result.get("ok") else 400
@@ -10142,7 +10241,9 @@ def remote_access_login():
     config = _load_remote_access_config()
     if config is None or not _is_remote_access_request(config):
         return jsonify({"error": "remote_access_not_enabled"}), 400
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     if not cloud.enabled:
         return jsonify({"error": "remote_access_disabled"}), 503
     if not cloud.session_secret:
@@ -10181,9 +10282,13 @@ def remote_access_auth_callback():
     config = _load_remote_access_config()
     if config is None or not _is_remote_access_request(config):
         return jsonify({"error": "remote_access_not_enabled"}), 400
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     if not cloud.enabled:
         return jsonify({"error": "remote_access_disabled"}), 400
+    if not cloud.session_secret:
+        return jsonify({'error': 'remote_access_session_secret_missing'}), 503
     # Unauthenticated endpoint: bound floods before any store lookup / logging.
     if _auth_rate_limited():
         return _auth_rate_limit_response()
@@ -10293,6 +10398,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
 
@@ -10452,7 +10558,7 @@ def _beside(function, *args):
 @contextmanager
 def _device_health_access(viewer, *, clearing=False):
     """Prove direct human instance access before private I/O; fence logout and re-pair."""
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from core.handlers.mobile_health import context_is_owner, live_owner
     from core.mobile_health_contract import MobileError
     from storage.db import get_cached_sqlite_engine
@@ -10550,7 +10656,7 @@ def _device_health_access(viewer, *, clearing=False):
 @contextmanager
 def _paired_device_read(viewer):
     """Bind a general Devices read to its admitted caller; never refresh a grant here."""
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from core.handlers.devices import _preflight_read
     from storage.device_functions import DeviceError, live_caller
     from vibe.authorization import current_invocation_authority
@@ -10588,7 +10694,7 @@ def _paired_device_read(viewer):
 def _paired_device_catalog(viewer, *, write=False, require_health=False):
     """Bind the signed viewer, account and verified storage to this one catalog operation."""
     import sqlite3
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from contextlib import nullcontext
     from sqlalchemy.exc import SQLAlchemyError
     from core.mobile_health_contract import MobileError
@@ -11292,7 +11398,7 @@ _unbind_confirmations = {}
 _unbind_confirmation_lock = threading.Lock()
 
 
-def _unbind_request(*, preview):
+def _unbind_request(*, preview, damaged=False):
     from vibe import binding_admission, binding_reset
     from vibe.authorization import current_invocation_authority
     from vibe.personal_claim_client import ClaimError
@@ -11300,7 +11406,12 @@ def _unbind_request(*, preview):
     def answer(body, status):
         return _instance_address_response(body, status)
 
-    viewer = _device_viewer()
+    if damaged:
+        if _direct_rebind_denial() or not getattr(_request_authorization_context(), 'is_instance_owner', False):
+            return answer({'error': 'local_operator_required'}, 403)
+        viewer = ('damaged-reset', None, True, None)
+    else:
+        viewer = _device_viewer()
     if (not viewer or not viewer[2] or current_invocation_authority() is not None
             or 'X-Avibe-Delegated-Caller' in request.headers):
         return answer({'error': 'owner_required'}, 403)
@@ -11315,10 +11426,10 @@ def _unbind_request(*, preview):
     body = request.json
     if not isinstance(body, dict) or set(body) != (set() if preview else {'confirmation_id'}):
         return answer({'error': 'invalid_request'}, 400)
-    actor = (*viewer, origin, hashlib.sha256(csrf.encode()).digest())
+    actor = (damaged, *viewer, origin, hashlib.sha256(csrf.encode()).digest())
     try:
         if preview:
-            evidence = binding_reset.unbind_snapshot()
+            evidence = binding_reset.damaged_snapshot() if damaged else binding_reset.unbind_snapshot()
             key = secrets.token_urlsafe(32)
             with _unbind_confirmation_lock:
                 now = time.monotonic()
@@ -11328,18 +11439,33 @@ def _unbind_request(*, preview):
                 if len(_unbind_confirmations) >= 256:
                     return answer({'error': 'rate_limited'}, 429)
                 _unbind_confirmations[key] = (now + 120, actor, evidence)
-            return answer({'confirmation_id': key, 'instance_id': evidence['instance']}, 200)
+            preview_body = {'confirmation_id': key, 'instance_id': evidence['instance']}
+            if damaged:
+                preview_body['has_synced_health_data'] = evidence['has_synced_health_data']
+            return answer(preview_body, 200)
         key = body['confirmation_id']
         with _unbind_confirmation_lock:
             entry = _unbind_confirmations.get(key) if isinstance(key, str) and len(key) <= 64 else None
             if not entry or entry[0] <= time.monotonic() or entry[1] != actor:
                 return answer({'error': 'confirmation_expired'}, 409)
             del _unbind_confirmations[key]
+        if damaged:
+            return answer(binding_reset.reset_damaged(entry[2]), 202)
         return answer(binding_reset.accept_unbind(entry[2]), 202)
     except binding_admission.OperationBusy:
         return answer({'error': 'operation_in_progress'}, 409)
     except ClaimError as exc:
         return answer({'error': exc.code}, 409)
+
+
+@app.route('/api/remote-access/rebind/damaged-reset/preview', methods=['POST'])
+def damaged_reset_preview():
+    return _unbind_request(preview=True, damaged=True)
+
+
+@app.route('/api/remote-access/rebind/damaged-reset', methods=['POST'])
+def damaged_reset_commit():
+    return _unbind_request(preview=False, damaged=True)
 
 
 @app.route('/api/remote-access/unbind/preview', methods=['POST'])
@@ -11473,6 +11599,9 @@ def api_session():
             }
         )
     else:
+        _, custody = resolve_remote_access(config)
+        if custody.error:
+            return jsonify(_remote_failure({'ok': False, 'error': custody.error})), 503
         identity = remote_access.parse_session_identity(
             config,
             request.cookies.get(remote_access.SESSION_COOKIE_NAME),
@@ -11633,28 +11762,40 @@ def _cloud_token_response(result: dict[str, Any]):
 
 @app.route("/auth/logout", methods=["POST"])
 def remote_access_logout():
+    from storage import device_proofs
     from vibe import remote_access
 
     config = _load_remote_access_config()
+    # Desktop can retire an obsolete path without the user signing out.
+    # This only spares the proof; the session still ends by the usual route.
+    keep = request.headers.get("X-Avibe-Device-Proof") == "keep"
+    session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
+    proof_cookie = request.cookies.get(device_proofs.COOKIE)
+    custody_unavailable = bool(config is not None and resolve_remote_access(config)[1].error)
+    proof = None if (keep or custody_unavailable) else device_proofs.logout_target(config, proof_cookie)
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
     identity = (
         remote_access.parse_session_identity(
             config,
-            request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+            session_cookie,
             allow_revoked=True,
         )
-        if config is not None
+        if config is not None and not custody_unavailable
         else None
     )
-    revocation_recorded = True
+    revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
-        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(identity)
+        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
+            identity, logout=not keep, proof=proof,
+        )
+    elif proof:
+        device_proofs.forget_cookie(proof)
     if signed_in:
         body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
@@ -11679,15 +11820,18 @@ def remote_access_logout():
     else:
         response = jsonify({"ok": False, "error": "remote_logout_unavailable"})
         response.status_code = 503
-    _clear_remote_browser_cookie(response)
+    _clear_remote_browser_cookie(response, keep_proof=keep)
     return response
 
 
-def _clear_remote_browser_cookie(response):
+def _clear_remote_browser_cookie(response, *, keep_proof=False):
     from vibe import remote_access
 
     g.remote_session_renew = None
     g.remote_session_logout = True
+    from storage import device_proofs
+    if not keep_proof and device_proofs.COOKIE in request.cookies:
+        response.delete_cookie(device_proofs.COOKIE, path="/", secure=True, httponly=True, samesite="Lax")
     response.delete_cookie(
         remote_access.SESSION_COOKIE_NAME,
         path="/",
@@ -12588,11 +12732,15 @@ def sessions_list():
     before_id = request.args.get("before_id") or None
     # ``q`` powers the chat composer ``#``-mention global title search.
     title_query = request.args.get("q") or None
+    unscoped = request.args.get("unscoped") == "1"
 
     engine = _projects_engine()
     with track_read_op("ui_sessions_list") as span, engine.connect() as conn:
+        if unscoped:
+            conn.exec_driver_sql("BEGIN")  # same snapshot for switch, page and unread
         result = workbench_sessions_service.list_sessions(
             conn,
+            unscoped=unscoped,
             scope_id=scope_id,
             status=status,
             limit=limit,
@@ -12705,17 +12853,32 @@ def sessions_create():
                 if not _has_runtime_management_access(context):
                     raise workbench_sessions_service.ProjectAccessDeniedError
                 if not agent_id and not agent_name:
-                    default = ensure_default_agent_access(conn, user_context=context, missing_is_error=True)
+                    default = ensure_default_agent_access(conn, user_context=context)
+                    if default is None:
+                        return _coded_error_response(
+                            "root_chat_default_agent_missing", t("error.rootChatDefaultAgentMissing", _request_ui_language()), 404,
+                        )
                     agent_id = default.id
-                workdir = sessions_service.root_chat_workdir()
             if agent_id or agent_name:
                 identity = _workbench_selected_identity(conn, None if root else project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
+            if root:
+                from config.workdirs import ensure_workdir
+
+                try:
+                    workdir = sessions_service.root_chat_workdir()
+                    ensure_workdir(workdir)
+                except (OSError, RuntimeError) as err:
+                    return _coded_error_response(
+                        "root_chat_workdir_unavailable", t("error.rootChatWorkdirUnavailable", _request_ui_language()),
+                        403 if isinstance(err, PermissionError) else 500,
+                    )
             session = workbench_sessions_service.create_session(
                 conn,
                 scope_id=scope_id,
+                workdir_prepared=root,
                 agent_backend=agent_backend,
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -13127,7 +13290,7 @@ def _active_unmaterialized_input(conn, session_id: str, authorization_context=No
     )
     if not _queue_item_for_context(conn, session_id, payload, authorization_context):
         return None
-    payload = message_deliveries.public_delivery_payload(payload)
+    payload = message_deliveries.public_delivery_payload(payload, conn, authorization_context)
     payload.update(
         projection="claimed_delivery",
         delivered_at=turn.get("started_at") or turn.get("created_at"),
@@ -13323,7 +13486,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         )
         can_access_draft = can_chat
         draft = (
-            message_deliveries.get_draft_state(conn, session_id)
+            message_deliveries.get_draft_state(conn, session_id, authorization_context)
             if can_access_draft
             else None
         )
@@ -13676,7 +13839,7 @@ async def sessions_update(session_id: str):
     payload = request.json or {}
     if is_partner_topic(session_id):
         if payload == {"status": "active"}:
-            return await _partner_topic_archive(session_id, False)
+            return await _restore_session(session_id, wrapped=False)
         if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
@@ -13926,6 +14089,10 @@ async def sessions_cli_activity(session_id: str):
 
 @app.route("/api/sessions/<session_id>/restore", methods=["POST"])
 async def sessions_restore(session_id: str):
+    return await _restore_session(session_id, wrapped=True)
+
+
+async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
     from vibe.sse_broker import broker
 
@@ -13946,7 +14113,7 @@ async def sessions_restore(session_id: str):
             "session_id": session_id, "event": "restored", "visibility": session["visibility"],
             "scope_id": session["scope_id"], "project_id": session["project_id"],
         })
-    return jsonify({"session": session})
+    return jsonify({"session": session} if wrapped else session)
 
 
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
@@ -14071,7 +14238,7 @@ async def _archive_publish_run_updates(
         )
 
 
-async def _partner_topic_archive(session_id: str, archived: bool):
+async def _partner_topic_archive(session_id: str):
     from storage.workbench_sessions_service import set_partner_topic_archived
     from vibe.sse_broker import broker
 
@@ -14079,14 +14246,14 @@ async def _partner_topic_archive(session_id: str, archived: bool):
 
     def commit():
         with _projects_engine().begin() as conn:
-            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+            return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
 
     try:
         session = await asyncio.to_thread(commit)
     except LookupError:
         return jsonify({"code": "not_found"}), 404
     broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
-                                        "event": "archived" if archived else "created"})
+                                        "event": "archived"})
     return jsonify(session)
 
 
@@ -14111,7 +14278,7 @@ async def sessions_archive(session_id: str):
     from vibe.sse_broker import broker
 
     if is_partner_topic(session_id):
-        return await _partner_topic_archive(session_id, True)
+        return await _partner_topic_archive(session_id)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
@@ -15182,6 +15349,11 @@ def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = F
     return session, user_context
 
 
+def _taken_message(body: dict, *, pending: bool = True):
+    """An uncertain wake does not undo a durable send."""
+    return jsonify({**body, **({'dispatch_pending': True} if pending else {})}), 200
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -15233,18 +15405,33 @@ async def sessions_messages_create(session_id: str):
         if delivery['state'] not in ('accepted', 'retired'):
             row['delivery_pending'] = True
         draft = {'draft': _session_draft_payload(row.pop('_draft')), 'draft_advanced': row.pop('_draft_advanced', False)}
+        # The user row and its Delivery already committed. Neither a missed
+        # live event nor an uncertain controller reply is a reason to resend.
+        pending = False
         if not row.pop('duplicate', False):
-            if answered := row.pop('_answered', None):
-                broker.publish('message.updated', answered)
-            broker.publish('message.new', row)
-            broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
-            broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            answered = row.pop('_answered', None)
+            successor = row.pop('_successor', None)
+            try:
+                if answered:
+                    broker.publish('message.updated', answered)
+                broker.publish('message.new', row)
+                if successor:
+                    broker.publish('message.new', successor)
+                broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
+                broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic publication failed: %s', type(exc).__name__)
         if delivery['state'] in ('queued', 'reserved'):
             try:
-                await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
-            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                return jsonify({**row, **draft, 'dispatch_error': 'dispatch_pending'}), 503
-        return jsonify({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
+                wake = await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
+                if wake['status_code'] != 202 or wake['body'].get('ok') is not True:
+                    pending = True
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic wake pending recovery: %s', type(exc).__name__)
+        return _taken_message({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']},
+                              pending=pending)
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -15273,6 +15460,10 @@ async def sessions_messages_create(session_id: str):
     native_answer = answer is not None and not answer.legacy
     text = payload.get("text")
     content = payload.get("content")
+    if isinstance(content, dict):
+        content.pop(message_quotes.KEY, None)
+        content.pop('quote', None)
+    quote = payload.get('quote') if not retry_for else None
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
     # A quick-reply click tags the row with the agent message it answers.
@@ -15394,11 +15585,11 @@ async def sessions_messages_create(session_id: str):
 
             broker.publish("message.updated", answered)
 
-    def _delivery_response_payload(row: dict) -> dict:
+    def _delivery_response_payload(row: dict, conn) -> dict:
         from storage import message_deliveries
 
-        payload = message_deliveries.public_delivery_payload(row)
-        if row["state"] in ENQUEUED_SUBMISSION_STATES:
+        payload = message_deliveries.public_delivery_payload(row, conn, getattr(g, "authorization_context", None))
+        if row["state"] in ENQUEUED_SUBMISSION_STATES or row["state"] == "reserved":
             payload["queued"] = True
         if row["state"] == "queued":
             payload["type"] = "queued"
@@ -15411,20 +15602,25 @@ async def sessions_messages_create(session_id: str):
         # Accepted segments can share one transcript Message. Return its
         # canonical id, while preserving this segment's delivery_id.
         accepted = (
-            messages_service.get_message(conn, existing["message_id"], session_id=session_id)
+            messages_service.get_message(conn, existing["message_id"], session_id=session_id,
+                                         authorization_context=getattr(g, "authorization_context", None))
             if existing.get("message_id") else None
         )
-        body = accepted or _delivery_response_payload(existing)
+        body = accepted or _delivery_response_payload(existing, conn)
         body.update(
             delivery_id=existing["id"], delivery_state=state, duplicate=True,
-            draft=_session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+            draft=_session_draft_payload(message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))),
             draft_advanced=False,
         )
         status = 200 if accepted else 202
         if state == "reserved":
-            body["dispatch_error"] = "dispatch_pending"
-            status = 503  # No controller acceptance yet; the sender must keep its input.
-        elif state == "retired":
+            if message_deliveries.last_history_event(existing).get("kind") != "web_replay":
+                message_deliveries.cas_delivery(
+                    conn, existing["id"], expected_version=existing["version"], expected_states=("reserved",),
+                    values={}, history_event={"kind": "web_replay"},
+                )
+            return {"_response": {"body": body, "pending": True}}
+        if state == "retired":
             body["dispatch_error"] = "dispatch_failed"
             status = 409
         return {"_response": {"body": body, "status": status}}
@@ -15474,18 +15670,40 @@ async def sessions_messages_create(session_id: str):
                         if reply is not None:
                             reply.hint = None
                 elif refused is not None:
+                    # A repeated operation has an answer receipt, not a second input.
+                    if refused['body'].get('dispatch_error') == 'dispatch_pending':
+                        prior = message_deliveries.get_delivery(conn, refused['body']['answer']['delivery_id'])
+                        if prior and prior['session_id'] == session_id and prior['state'] == 'reserved':
+                            replay = _replay(prior, conn)
+                            replay['_response']['body'].update(refused['body'])
+                            return replay
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
             # their 24h key under the same write lock as the new reservation.
-            dedupe_key = message_deliveries.composer_delivery_key(
-                session_id, _notification_user_key_for_context(getattr(g, "authorization_context", None)),
-                (payload.get("metadata") or {}).get("client_message_id"),
-                text=dispatch_text, content=content if isinstance(content, dict) else None,
-                answer_to=answer.request_id if answer else None,
-                message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
-            ) if reserved_answer is None else None  # Bound answers own operation-level receipts.
+            client_id = (payload.get("metadata") or {}).get("client_message_id")
+            reader = _notification_user_key_for_context(authorization)
+            # Only the direct owner's resend is one action across devices. Keep
+            # the actual sender for admission, attribution and notifications.
+            owner_resend = (
+                isinstance(client_id, str) and client_id.startswith("resend:")
+                and authorization is not None and authorization.can_change_owner_machine_settings
+            )
+
+            def composer_key(actor):
+                return message_deliveries.composer_delivery_key(
+                    session_id, actor, client_id,
+                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote,
+                    answer_to=answer.request_id if answer else None,
+                    message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
+                )
+
+            # Bound answers own operation-level receipts.
+            dedupe_key = composer_key("owner" if owner_resend else reader) if reserved_answer is None else None
             if dedupe_key is not None:
                 existing = message_deliveries.existing_composer_delivery(conn, dedupe_key)
+                if owner_resend and existing is None:
+                    # A receipt written before upgrade still has its device key.
+                    existing = message_deliveries.existing_composer_delivery(conn, composer_key(reader))
                 if existing is not None:
                     retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
                     if retried is None:
@@ -15493,8 +15711,8 @@ async def sessions_messages_create(session_id: str):
                     # Only the request that reclaimed the definitive rejection may
                     # wake the controller. This is not a second submit or draft clear.
                     return {
-                        **_delivery_response_payload(retried),
-                        "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id)),
+                        **_delivery_response_payload(retried, conn),
+                        "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id, authorization)),
                         "draft_advanced": False,
                     }
             delivery_id = message_deliveries.new_delivery_id()
@@ -15538,6 +15756,9 @@ async def sessions_messages_create(session_id: str):
                 message_metadata[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [
                     web_push_authorization_context
                 ]
+            stored = content if isinstance(content, dict) else None
+            if quote is not None:
+                stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
             envelope = InputEnvelope(
                 session_id=session_id,
                 scope_id=session["scope_id"],
@@ -15549,7 +15770,7 @@ async def sessions_messages_create(session_id: str):
                 ),
                 dispatch_text=dispatch_text,
                 text=text if isinstance(text, str) else None,
-                content=content if isinstance(content, dict) else None,
+                content=stored,
                 metadata=message_metadata,
                 message_kind=message_kind,
                 to_bot=is_bot_session(conn, session_id),
@@ -15589,6 +15810,7 @@ async def sessions_messages_create(session_id: str):
                     envelope=envelope,
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
+                    authorization=authorization,
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
@@ -15609,9 +15831,9 @@ async def sessions_messages_create(session_id: str):
                                      unverified=bool(reply and reply.unverified))
             if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
-            draft = message_deliveries.get_draft_state(conn, session_id)
+            draft = message_deliveries.get_draft_state(conn, session_id, authorization)
             workbench_sessions_service.touch_session(conn, session_id)
-        result = message_deliveries.public_delivery_payload(row)
+            result = message_deliveries.public_delivery_payload(row, conn, authorization)
         result["draft"] = _session_draft_payload(draft)
         result["draft_advanced"] = not bool(answer_action or retry_for or keep_draft)
         return result
@@ -15650,8 +15872,13 @@ async def sessions_messages_create(session_id: str):
         return jsonify({"error": str(err)}), 403
     if message is not None and "_response" in message:
         result = message["_response"]
+        if result.get("pending"):
+            return _taken_message(result["body"])
         if result.get("publish_answer"):
-            await asyncio.to_thread(_publish_answered_message)
+            try:
+                await asyncio.to_thread(_publish_answered_message)
+            except Exception:
+                logger.warning("Could not publish replayed answer", exc_info=True)
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.
@@ -15661,7 +15888,10 @@ async def sessions_messages_create(session_id: str):
     if switched.get("session") is not None:
         from vibe.sse_broker import broker
 
-        _publish_session_update_activity(broker, session_id=session_id, session=switched["session"])
+        try:
+            _publish_session_update_activity(broker, session_id=session_id, session=switched["session"])
+        except Exception:
+            logger.warning("Could not publish committed retry switch", exc_info=True)
     if retry_for:
         # Retained pre-write input comes from its immutable Delivery, including
         # attachments. The controller independently reconstructs the same input.
@@ -15720,6 +15950,14 @@ async def sessions_messages_create(session_id: str):
 
         with engine.connect() as conn:
             current = message_deliveries.get_delivery(conn, str(message["id"]))
+            if current is None:
+                return {**message, "state": "retired"}
+            held_retry = retry_for and current["state"] == "queued" and message_deliveries.failure_retry_state(current) == "reserved"
+            materialized_payload = (
+                message_deliveries.execution_delivery_payload(conn, current)
+                if current is not None and current.get("snapshot_json") is None and current.get("message_id")
+                else None
+            )
             # A workspace-addressed notice retries in the Session its failure names
             # (``core.backend_failure_retry``); its row stays in the workspace Session.
             retry_notice = (
@@ -15730,9 +15968,9 @@ async def sessions_messages_create(session_id: str):
                 session_id, WORKSPACE_NOTICE_SESSION_ID,
             }:
                 retry_notice = None
-        if current is None:
-            return dict(message)
-        payload = _delivery_response_payload(current)
+            payload = _delivery_response_payload(materialized_payload or current, conn)
+        if held_retry:
+            payload["_held_retry"] = True
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -15748,64 +15986,85 @@ async def sessions_messages_create(session_id: str):
                 ),
             }
             # An upsert of an existing notice is not new user communication.
-            broker.publish("message.updated", retry_notice)
+            try:
+                broker.publish("message.updated", retry_notice)
+            except Exception:
+                logger.warning("Could not publish retry notice", exc_info=True)
         return payload
 
-    def _retire_unclaimed_delivery(reason: str) -> dict:
+    def _retire_unclaimed_delivery(reason: str) -> bool:
         from storage import message_deliveries
         from storage.agent_session_rows import reserve_write_lock
 
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            message_deliveries.retire_reserved(
+            retired = message_deliveries.retire_reserved(
                 conn,
                 session_id,
                 str(message["id"]),
                 reason=reason,
             )
-            if reserved_answer is not None:
+            if reserved_answer is not None and retired:
                 message_answers.failed(conn, session_id, web_push_user_key, reserved_answer, str(message["id"]), reason)
-        return _current_delivery_response()
+        return retired
 
     try:
         result = await internal_client.dispatch_async(dispatch_payload)
-    except internal_client.InternalServerTimeout as exc:
-        current = await asyncio.to_thread(_current_delivery_response)
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "dispatch_pending",
-                "detail": str(exc),
-            }
-        ), 504
-    except internal_client.InternalServerUnavailable as exc:
-        current = await asyncio.to_thread(_retire_unclaimed_delivery, "internal_dispatch_unavailable")
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "internal_unavailable",
-                "detail": str(exc),
-            }
-        ), 502
+        status = result.get("status_code")
+        body = result.get("body") or {}
+        if not isinstance(body, dict) or not isinstance(status, int):
+            raise ValueError("invalid dispatch response")
     except Exception as exc:
-        logger.warning(
-            "dispatch_async acceptance is unknown for session %s: %s",
-            session_id,
-            exc,
-            exc_info=True,
-        )
+        # Even a missing socket leaves a durable input for startup and periodic recovery.
+        logger.warning("Wake unconfirmed for Delivery %s: %s", message["id"], type(exc).__name__)
+        status, body = None, {}
+
+    rejected = status is not None and status >= 400 and (body.get("ok") is False or body.get("error") or body.get("code"))
+    retired = False
+    if rejected:
+        try:
+            retired = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
+        except Exception as exc:
+            # A rolled-back retirement still leaves the reservation recoverable.
+            logger.warning("Could not retire Delivery %s: %s", message["id"], type(exc).__name__)
+    try:
         current = await asyncio.to_thread(_current_delivery_response)
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "dispatch_pending",
-                "detail": str(exc),
-            }
-        ), 502
-    status = result.get("status_code", 500)
-    body = result.get("body") or {}
+    except Exception as exc:
+        logger.warning("Could not refresh Delivery %s: %s", message["id"], type(exc).__name__)
+        current = dict(message)
+        if retired:
+            current["state"] = "retired"
+        elif not rejected:
+            status = None
+        current["_held_retry"] = bool(retry_for and message["state"] == "queued")
+    held_retry = current.pop("_held_retry", False)
+    state = current["state"]
+    if state in ("reserved", "retired") and not retry_for:
+        from vibe.sse_broker import broker
+
+        try:
+            broker.publish("queue.updated", {"session_id": session_id})
+        except Exception:
+            logger.warning("Could not refresh the committed queue", exc_info=True)
+    if state == "retired":
+        if status == 202 and not retry_for:
+            # Stop may have won after admission. It is not a refused send.
+            return jsonify({**current, **body}), 202
+        if retry_for and status == 409:
+            return jsonify({**current, **body}), 409
+        if retry_for and not rejected:
+            return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
+        return jsonify({**current, "dispatch_error": "dispatch_failed", "detail": body}), 502 if rejected else 409
+
+    pending = status != 202 or body.get("delivery_state") == "reserved"
+    if pending and held_retry:
+        # The original hold predates this Retry click. Keep the action available.
+        if status == 409:
+            return jsonify({**current, **body}), 409
+        return jsonify({**current, "dispatch_error": "dispatch_failed" if rejected else "internal_unavailable"}), 502
+
     answer_receipt = None
-    if status == 202 and reserved_answer is not None:
+    if reserved_answer is not None and state in ADMITTED_DELIVERY_STATES:
         def acknowledge():
             from storage.agent_session_rows import reserve_write_lock
 
@@ -15816,50 +16075,37 @@ async def sessions_messages_create(session_id: str):
                 )
             return receipt, changed
 
-        answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
-        if newly_acknowledged:
-            await asyncio.to_thread(_publish_answered_message)
-    if status == 202:
-        delivery_state = str(body.get("delivery_state") or "")
-        current = await asyncio.to_thread(_current_delivery_response)
-        if retry_for and current.get("state") == "retired":
-            return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
-        if delivery_state == "accepted":
-            accepted_message_id = str(
-                body.get("message_id")
-                or current.get("message_id")
-                or message["id"]
-            )
-            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_message_id)
-            if accepted is None:
-                return jsonify(
-                    {
-                        **current,
-                        **body,
-                        "dispatch_error": "dispatch_pending",
-                    }
-                ), 502
-            return jsonify(
-                {
-                    **accepted,
-                    **body,
-                    **({"answer": answer_receipt} if answer_receipt else {}),
-                    "draft": message["draft"],
-                    "draft_advanced": message["draft_advanced"],
-                    **({"retry_notice": current["retry_notice"]} if retry_for else {}),
-                }
-            ), 201
-        return jsonify({**current, **body, **({"answer": answer_receipt} if answer_receipt else {})}), 202
-    current = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
-    if retry_for and status == 409:
-        return jsonify({**current, **body}), 409
-    return jsonify(
-        {
-            **current,
-            "dispatch_error": "dispatch_failed",
-            "detail": body,
-        }
-    ), 502
+        try:
+            answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
+            if newly_acknowledged:
+                await asyncio.to_thread(_publish_answered_message)
+        except Exception:
+            logger.warning("Answer receipt can be recovered by operation id", exc_info=True)
+            pending = True
+    if reserved_answer is not None:
+        current["answer"] = answer_receipt or reserved_answer.receipt(None, message["id"])
+        if not answer_receipt:
+            current["dispatch_error"] = "dispatch_pending"  # Native operation receipt contract.
+    if state == "accepted" or (status == 202 and body.get("delivery_state") == "accepted"):
+        accepted_id = current.get("message_id") or body.get("message_id") or message["id"]
+        try:
+            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_id, session_id=session_id,
+                                         authorization_context=getattr(g, "authorization_context", None))
+        except Exception as exc:
+            logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
+            accepted = None
+        if accepted is not None:
+            response = {
+                **accepted, **(body if status == 202 else {}),
+                "delivery_id": message["id"], "state": "accepted", "delivery_state": "accepted",
+                "message_id": accepted_id, "queued": False,
+                **{key: current[key] for key in ("draft", "draft_advanced", "answer", "retry_notice") if key in current},
+            }
+            return _taken_message(response) if pending else (jsonify(response), 201)
+        pending = True
+    if pending:
+        return _taken_message({**current, "delivery_state": state, "queued": state == "reserved" or bool(current.get("queued"))})
+    return jsonify({**current, **body}), 202
 
 
 def _is_browser_handover_response(path):
@@ -16051,6 +16297,18 @@ def sessions_mark_read(session_id: str):
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
+            if payload.get('mark_read') is False and 'on_screen' in payload and not seen:
+                if not authorization_context.is_remote or (
+                    authorization_context.subject and user_key == f'remote:{authorization_context.subject}'
+                ):
+                    try:
+                        conn.rollback()  # A concurrent Turn commit can invalidate the access snapshot for writes.
+                        conn.exec_driver_sql('BEGIN IMMEDIATE')
+                        web_push_notifications.record_on_screen(conn, session_id, user_key, payload['on_screen'])
+                        conn.commit()
+                    except Exception:
+                        logger.warning('web push: could not record displayed messages')
+                return jsonify({'updated': 0})
             has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
@@ -16237,12 +16495,13 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
+    from storage.sender_identity import attach_sender_labels
 
-    return [
-        message_deliveries.public_delivery_payload(row)
-        for row in message_deliveries.list_queued(conn, session_id, include_steering=True)
-        if _queue_item_for_context(conn, session_id, row, context)
-    ]
+    rows = message_deliveries.list_queued(conn, session_id, include_steering=True)
+    visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
+    visible = message_deliveries.public_delivery_payloads(visible, conn, context)
+    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
+    return visible
 
 
 @app.route("/api/sessions/<session_id>/queue", methods=["GET"])
@@ -16262,6 +16521,19 @@ def sessions_queue_remove(session_id: str, message_id: str):
     from vibe.sse_broker import broker
 
     engine = _projects_engine()
+    if is_partner_topic(session_id):
+        from core import partner_topics
+        from storage.topic_list import ListError
+
+        try:
+            with run_update_event_transaction(engine) as conn:
+                changed = partner_topics.take_back(conn, session_id, message_id, _request_authorization_context(),
+                                                   _workbench_author_id())
+        except ListError as exc:
+            return jsonify({'removed': False, 'code': exc.code}), exc.status
+        if changed:
+            broker.publish('message.updated', {'session_id': session_id, 'id': message_id, 'removed': True})
+        return jsonify({'removed': True})
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         context = getattr(g, "authorization_context", None)
@@ -16270,6 +16542,8 @@ def sessions_queue_remove(session_id: str, message_id: str):
             return jsonify({"removed": False})
         if row["state"] == "retired":
             removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+        elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
+            removed = message_deliveries.retire_reserved(conn, session_id, message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
@@ -16311,6 +16585,7 @@ def _session_draft_payload(draft: dict | None) -> dict:
     return {
         "text": (draft or {}).get("text") or "",
         "updated_at": (draft or {}).get("updated_at"),
+        **({'quote': draft['quote']} if draft and 'quote' in draft else {}),
     }
 
 
@@ -16321,7 +16596,7 @@ def sessions_draft_get(session_id: str):
 
     engine = _projects_engine()
     with engine.connect() as conn:
-        draft = message_deliveries.get_draft_state(conn, session_id)
+        draft = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     return jsonify(_session_draft_payload(draft))
 
 
@@ -16357,9 +16632,9 @@ def sessions_draft_set(session_id: str):
             # composer flushing as it unmounts right after archive) so it can't
             # recreate a draft on a session whose drafts were just reclaimed.
             if session.get("status") == "archived":
-                current = message_deliveries.get_draft_state(conn, session_id)
+                current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
                 return jsonify({"ok": True, "draft": _session_draft_payload(current)})
-            current = message_deliveries.get_draft_state(conn, session_id)
+            current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
             current_updated_at = (current or {}).get("updated_at")
             if (
                 (not expected_supplied and current_updated_at is not None)
@@ -16376,8 +16651,9 @@ def sessions_draft_set(session_id: str):
                 conn,
                 session_id,
                 text if isinstance(text, str) else None,
+                quote=payload.get('quote', ...), previous=current_updated_at,
             )
-            saved = message_deliveries.get_draft_state(conn, session_id)
+            saved = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     return jsonify({"ok": True, "draft": _session_draft_payload(saved)})
@@ -16496,6 +16772,13 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                 if is_bot_session(conn, session_id):
                     if visible_bot_session_agent_id(conn, session_id) is None:
                         return False
+                    if event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call'):
+                        from storage.agent_activity_service import private_steps
+
+                        metadata = data.get('metadata')
+                        tid = metadata.get('turn_id') if isinstance(metadata, dict) else None
+                        if private_steps(conn, session_id, context, (tid,)):
+                            return False
                     if context is not None and not context.is_instance_owner:
                         if event_type in _BOT_MESSAGE_EVENTS:
                             from storage.messages_service import TRANSCRIPT_TYPES
@@ -16590,10 +16873,23 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         data = dict(envelope["data"])
         changed = False
+        if data.pop('quote', None) is not None:
+            with _projects_engine().connect() as conn:
+                message_quotes.saved(conn, [(data.get('session_id'), data)], context)
+            changed = True
+        from storage.project_access_service import partner_topic_owner
+
+        if data.get('type') in ('harness', 'annotation') and not partner_topic_owner(context):
+            from storage.messages_service import project_triggers
+
+            with _projects_engine().connect() as conn:
+                if project_triggers(conn, [data], context):
+                    return json.dumps({'type': event_type, 'data': data}, separators=(',', ':'))
         if 'revision' in data or 'withdrawn' in data:
             from storage import revision_display
             with _projects_engine().connect() as conn:
-                if not revision_display.Projection(conn, context).enabled:
+                if not (revision_display.may_answer(context, data.get('session_id'))
+                        and revision_display.Projection(conn, context).enabled):
                     # Without a revision the client cannot fence an old frame.
                     # Drop superseded words rather than stripping their fence.
                     if 'revision' in data:
@@ -16659,7 +16955,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
                 data = messages_service.get_inbox_session(conn, data['session_id'])
                 if not data:
                     return None
-                if context is not None and not context.has_role('member'):
+                if not revision_display.may_answer(context, data['session_id']):
                     for key in (*revision_display.FIELDS, 'message_id'):
                         data.pop(key, None)
             envelope['data'] = data
@@ -18657,22 +18953,6 @@ def _unsupported_show_event_type_response():
     )
 
 
-def _load_session_message(session_id: str, message_id: str) -> dict[str, Any] | None:
-    from storage import messages_service
-
-    with _projects_engine().connect() as conn:
-        window = messages_service.list_session_messages(
-            conn,
-            session_id=session_id,
-            around_id=message_id,
-            limit=1,
-        )
-    return next(
-        (item for item in window["messages"] if item.get("id") == message_id),
-        None,
-    )
-
-
 def _show_event_dispatch_text(event_payload: dict[str, Any]) -> str:
     delivery = event_payload.get("delivery")
     if isinstance(delivery, dict):
@@ -20471,17 +20751,25 @@ async def _show_identity_callback_fields() -> dict[str, str]:
     return fields
 
 
-def _show_guest_lease(config: V2Config | None, share_id: str):
+def _show_guest_lease(
+    config: V2Config | None,
+    share_id: str,
+    cookies: Any = None,
+    request_host: str | None = None,
+):
     from core.show_pages import ShowPageError
     from vibe import show_identity
 
     if config is None:
         return None
+    cookie_jar = request.cookies if cookies is None else cookies
+    if request_host is None:
+        request_host = _effective_request_host()
     try:
         return show_identity.read_show_guest_lease(
             config,
-            request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
-            request_host=_effective_request_host(),
+            cookie_jar.get(show_identity.show_guest_cookie_name(share_id)),
+            request_host=request_host,
             expected_share_id=share_id,
         )
     except (ShowPageError, show_identity.ShowIdentityError):
@@ -20514,15 +20802,17 @@ async def complete_show_identity_login():
 
     if _auth_rate_limited():
         return _auth_rate_limit_response()
-    config = _load_remote_access_config()
+    config = await asyncio.to_thread(_load_remote_access_config)
     if config is None:
         return _show_identity_error_response("identity_unavailable", 503)
     try:
         fields = await _show_identity_callback_fields()
-        state = show_identity.read_show_identity_state(
+        callback_origin = _current_origin()
+        state = await asyncio.to_thread(
+            show_identity.read_show_identity_state,
             config,
             fields.get("state"),
-            callback_origin=_current_origin(),
+            callback_origin=callback_origin,
         )
         if "error" in fields:
             if fields["error"] not in {"identity_not_verified", "identity_unavailable"}:
@@ -20753,8 +21043,14 @@ async def serve_public_show_page(share_id, asset_path):
     )
     request._request.state.public_show_representation_varies = representation_candidate
     markdown_requested = _is_public_show_page_markdown_request(asset_path, request._request)
-    config = _load_remote_access_config()
-    lease = _show_guest_lease(config, share_id)
+    config = await asyncio.to_thread(_load_remote_access_config)
+    lease = await asyncio.to_thread(
+        _show_guest_lease,
+        config,
+        share_id,
+        dict(request.cookies),
+        _effective_request_host(),
+    )
     request._request.state.public_show_representation_varies_cookie = lease is not None
     editor_admitted = False
     limited_authenticated = False
@@ -20904,10 +21200,12 @@ async def serve_public_show_page(share_id, asset_path):
                 if config is None:
                     return _show_identity_error_response("identity_unavailable", 503)
                 return_target = request.full_path if request.query_string else request.path
+                callback_origin = _current_origin()
                 try:
-                    authorization_url = show_identity.begin_show_identity_authorization(
+                    authorization_url = await asyncio.to_thread(
+                        show_identity.begin_show_identity_authorization,
                         config,
-                        callback_origin=_current_origin(),
+                        callback_origin=callback_origin,
                         share_id=share_id,
                         return_target=return_target,
                     )
@@ -21207,7 +21505,10 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
     try:
         from vibe import remote_access
 
+        from vibe.system_secrets import record_remote_startup
         result = remote_access.restore_connector()
+        record_remote_startup(serving=bool(result.get('ok') and config.remote_access.vibe_cloud.enabled
+                                           and remote_access._connector_requested_path().is_file()))
         if isinstance(result, dict) and result.get("ok") is False:
             logger.warning("Remote access reconcile after UI start failed: %s", result.get("error"))
     except Exception:

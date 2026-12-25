@@ -16,7 +16,7 @@ vi.mock('../../../context/BotsContext', () => ({ useBots: () => ({ afterWrite: v
 vi.mock('../../../context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 
 const bot = { handle: 'cso', display_name: 'Security' } as Bot;
-const none: BotRemovalCounts = { waits: 0, stoppedCommands: 0, groups: 0, direct: 0 };
+const none: BotRemovalCounts = { waits: 0, stoppedCommands: 0, groups: 0, direct: 0, topics: 0 };
 
 async function ask(lng: 'zh' | 'en' = 'zh') {
   const i18n = createInstance();
@@ -35,6 +35,9 @@ afterEach(() => { cleanup(); vi.useRealTimers(); });
 describe('the question before a Bot is removed', () => {
   it.each<[Partial<BotRemovalCounts>, string[]]>([
     [{ waits: 14, groups: 2, direct: 1 }, ['它约的 14 件定时和等待会停下，2 个群和 1 个私聊里不再有人回答。']],
+    [{ waits: 14, groups: 2, direct: 1, topics: 3 }, ['它约的 14 件定时和等待会停下，2 个群、1 个私聊和 3 个话题里不再有人回答。']],
+    [{ groups: 2, topics: 3 }, ['2 个群和 3 个话题里不再有人回答。']],
+    [{ topics: 3 }, ['3 个话题里不再有人回答。']],
     [{ waits: 14 }, ['它约的 14 件定时和等待会停下。']],
     [{ groups: 2 }, ['2 个群里不再有人回答。']],
     [{ direct: 1 }, ['1 个私聊里不再有人回答。']],
@@ -48,10 +51,10 @@ describe('the question before a Bot is removed', () => {
   });
 
   it('counts one and many in English', async () => {
-    api.getBotRemovalCounts.mockResolvedValue({ waits: 1, stoppedCommands: 1, groups: 1, direct: 2 });
+    api.getBotRemovalCounts.mockResolvedValue({ waits: 1, stoppedCommands: 1, groups: 1, direct: 2, topics: 1 });
     await ask('en');
     await waitFor(() => expect(stops()).toEqual([
-      'The 1 Task or Watch it set stops, and no one answers any more in 1 group and 2 direct chats.',
+      'The 1 Task or Watch it set stops, and no one answers any more in 1 group, 2 direct chats and 1 topic.',
       '1 running command will be stopped and will not start again.',
     ]));
   });

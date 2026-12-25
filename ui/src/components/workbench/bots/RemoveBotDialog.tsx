@@ -8,6 +8,7 @@ import { useToast } from '../../../context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
 import type { Bot, BotRemovalCounts } from '@/lib/bots';
 import { ConfirmDialog } from '../../ui/confirm-dialog';
+import { formatBoundRooms } from './formatBoundRooms';
 
 /** How long the button waits for the counts, so that it does not move under a finger. */
 const COUNTS_WAIT_MS = 2_000;
@@ -15,13 +16,9 @@ const COUNTS_WAIT_MS = 2_000;
 const READ_BEAT_MS = 400;
 
 /** The sentences on what stops; whatever is zero is left out. */
-function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct }: BotRemovalCounts): string[] {
+function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct, topics }: BotRemovalCounts): string[] {
   const waiting = waits > 0 ? t('bots.removeConfirm.stops.waits', { count: waits }) : '';
-  const inGroups = groups > 0 ? t('bots.removeConfirm.stops.groups', { count: groups }) : '';
-  const inDirect = direct > 0 ? t('bots.removeConfirm.stops.direct', { count: direct }) : '';
-  const where = inGroups && inDirect
-    ? t('bots.removeConfirm.stops.groupsAndDirect', { groups: inGroups, direct: inDirect })
-    : inGroups || inDirect;
+  const where = formatBoundRooms(t, { groups, direct, topics });
   return [
     waiting && where ? t('bots.removeConfirm.stops.waitsAndRooms', { waits: waiting, where })
       : waiting ? t('bots.removeConfirm.stops.waitsOnly', { waits: waiting })

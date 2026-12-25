@@ -399,9 +399,9 @@ def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
 @pytest.mark.parametrize(("vendor", "protocol", "models", "available"), [
     ("openai", "openai_responses", ("gpt-image-1.5", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst"), 3),
     ("xai", "openai_chat", ("grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0"), 3),
-    ("gemini", "openai_chat", ("gemini-3.1-flash-image", "imagen-next", "gpt-image-2"), 1),
+    ("gemini", "google", ("gemini-3.1-flash-image", "imagen-next", "gpt-image-2"), 1),
     ("anthropic", "anthropic", ("claude-opus-5-5", "gpt-image-2"), 0),
-    ("gemini", "google", ("gemini-3.1-flash-image",), 0),
+    ("gemini", "openai_chat", ("gemini-3.1-flash-image",), 0),
     ("openai", "openai_chat", ("gpt-image-2.6",), 0),
 ])
 def test_subscription_images_require_native_protocol_and_inventory(tmp_path, monkeypatch, vendor, protocol, models, available):
@@ -413,7 +413,7 @@ def test_subscription_images_require_native_protocol_and_inventory(tmp_path, mon
 
 
 @pytest.mark.parametrize(("kind", "protocol", "edits"), [
-    ("api_key", "google", True), ("subscription", "openai_chat", True), ("api_key", "openai_chat", False),
+    ("api_key", "google", True), ("subscription", "google", True), ("api_key", "openai_chat", False),
 ])
 def test_gemini_edit_inventory_follows_the_selected_source(tmp_path, monkeypatch, kind, protocol, edits):
     """MH-HOSTED-001: the same model can be served over three different image transports."""

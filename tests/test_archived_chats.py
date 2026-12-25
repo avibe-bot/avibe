@@ -10,7 +10,7 @@ from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_partner_topics import partner, topic  # noqa: F401
 from tests.test_session_archive import NOW, _insert_def, _insert_run
 from tests.test_topic_list import _chat, _create, _restrict
-from vibe.authorization import instance_owner_context
+from vibe.sse_broker import broker
 
 
 URL = '/api/archived-chats'
@@ -46,7 +46,7 @@ def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path,
     assert first['total'] == 4 and first['next']
     assert [r['id'] for r in first['rows']] == [root, hidden]
     assert first['rows'][0] == dict(id=root, project_id=None, project_name=None, title='at home',
-                                    archived_at='2026-11-04', restorable=True, code=None)
+                                    archived_at='2026-11-04', restorable=True, code=None, partner=None)
     assert owner('POST', f'/api/sessions/{hidden}/restore').status_code == 200
     last = owner('GET', URL + '?limit=2&cursor=' + first['next']).get_json()
     assert last['next'] is None and last['total'] == 3
@@ -59,16 +59,77 @@ def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path,
     assert owner('GET', URL + '?limit=-1').status_code == 400
 
 
-def test_owner_archive_count_and_page_exclude_partner_topics(management_http, topic):
-    # The live list includes partner topics for the owner, but the archive is for chats only.
+def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(management_http, topic, monkeypatch):
+    sid, pid = topic
+    owner = management_http('owner')
+    path = f'/api/sessions/{sid}'
     with get_cached_sqlite_engine().begin() as conn:
-        sessions.set_partner_topic_archived(conn, topic[0], True, authorization_context=instance_owner_context())
         chat = _chat(conn)
         sessions.archive_session(conn, chat)
-    owner = management_http('owner')
+    stamp = '2099-01-01T00:00:00Z'
+    monkeypatch.setattr(sessions, '_utc_now_iso', lambda: stamp)
+    assert owner('DELETE', path).get_json()['updated_at'] == stamp
+    assert owner('GET', URL + '?limit=0').get_json()['total'] == 2
+    first = owner('GET', URL + '?limit=1').get_json()
+    [row] = first['rows']
+    assert first['total'] == 2 and first['next'] and row['restorable']
+    assert (row['id'], row['partner'], row['project_id'], row['archived_at']) == (sid, 'research', pid, stamp)
+    last = owner('GET', URL + '?limit=1&cursor=' + first['next']).get_json()
+    assert last['next'] is None and [r['id'] for r in last['rows']] == [chat]
+    for role in ('member', 'viewer', 'owner'):
+        reader = management_http(role, access_source='organization_group')
+        page = reader('GET', URL).get_json()
+        expected = int(role != 'viewer')  # Members still see the ordinary root chat.
+        assert page['total'] == reader('GET', URL + '?limit=0').get_json()['total'] == expected
+        assert [r['id'] for r in page['rows']] == ([chat] if expected else [])
+        assert reader('POST', path + '/restore').status_code == 404
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
     assert owner('GET', URL + '?limit=0').get_json()['total'] == 1
-    page = owner('GET', URL).get_json()
-    assert page['total'] == 1 and [row['id'] for row in page['rows']] == [chat]
+    assert [r['id'] for r in owner('GET', URL).get_json()['rows']] == [chat]
+    assert owner('POST', path + '/restore').status_code == 404
+
+
+def test_archived_topic_keeps_a_late_answer_after_partner_removal(management_http, topic, partner, monkeypatch):
+    from core import partner_topics
+
+    sid, pid = topic
+    owner = management_http('owner')
+    path = f'/api/sessions/{sid}'
+    assert owner('DELETE', path).get_json()['status'] == 'archived'
+    with get_cached_sqlite_engine().begin() as conn:
+        _, _, reply = partner_topics._answer(conn, sid, 'ses_research', [], 'Late answer', native='late-test')
+        answer = reply['id']
+    partner[1].remove_bot(partner[0].handle)
+    [row] = owner('GET', URL).get_json()['rows']
+    assert row['id'] == sid and row['partner'] == 'research' and row['restorable']
+    assert owner('GET', f'/api/topic-list/row/{sid}').status_code == 404
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+    monkeypatch.setattr(sessions, '_utc_now_iso', lambda: '2099-02-01T00:00:00Z')
+    restored = owner('POST', path + '/restore').get_json()['session']
+    assert restored['updated_at'] == '2099-02-01T00:00:00Z'
+    assert restored['session_anchor'] == sid and restored['project_id'] == pid
+    assert owner('POST', path + '/restore').get_json()['session'] == restored
+    [(kind, event)] = events
+    assert (kind, event['event'], event['project_id']) == ('session.activity', 'restored', pid)
+    live = owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']
+    assert live['unread'] == 1 and live['sentence']['message_id'] == answer
+    assert answer in owner('GET', path + '/messages').text
+    assert owner('POST', path + '/messages', payload={'text': 'no'}).get_json()['code'] == 'bot_unavailable'
+
+
+def test_archived_project_blocks_both_topic_restore_paths(management_http, topic):
+    sid, pid = topic
+    owner = management_http('owner')
+    path = f'/api/sessions/{sid}'
+    assert owner('DELETE', path).status_code == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        projects_service.archive_project(conn, pid)
+    [row] = owner('GET', URL).get_json()['rows']
+    assert not row['restorable'] and row['code'] == 'project_archived'
+    for response in (owner('POST', path + '/restore'), owner('PATCH', path, payload={'status': 'active'})):
+        assert response.status_code == 409 and response.get_json()['code'] == row['code']
 
 
 def test_archive_preview_distinguishes_live_offline_and_absent_pages(management_http):

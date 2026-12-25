@@ -1,8 +1,10 @@
-# Task and Watch wakes in partner topics
+# Task and Watch routing after rc20
 
-A definition created from exactly one private topic should wake the same partner there. Keep other targets and ordinary work on today's path. No migration: snapshot the active Turn's accepted inputs on the two CLI creation paths and on manual Task runs; check the target again where a Run becomes a Delivery. Keep the trusted room in the admission event, separate from the sender, with the existing private id. Render the existing room fields without a title request, and let existing answer and notification code own the end. Failures retain their own retry and notice policy.
+What a Turn heard does not tell us what a new Task or Watch is about. Neither creation nor dispatch selects a topic from those inputs. Old `wake_topic_id` fields on definitions and Runs stay on disk but no longer control admission, manual runs or failure reports. No new option or migration.
 
-Checks at the talk boundary:
-- Creation on a private Turn, then after mixed input and in a child wake. Regressions: stale focus, last room wins or ignored wake. Current tests only admit owner messages, not definitions.
-- Submit the committed Run through scheduled admission, recover the accepted Delivery, check audience, transcript and settlement including archive, disable and no topic. Regression: losing the room at acceptance, exposing a main result or creating unread without a question. Existing scheduled tests have no topic.
-- Explicit reply plus end, silence, failed Turn and repeated last-resort notice. Regression: two outputs or silent failure lost. The owner tests require pending inputs which a wake must never create.
+The privacy boundary is a Delivery, not a Run. A private Delivery still queued at the update has a `topic:` id. Do not batch it with a public input. Its end stays in the partner's memory, shown neither in the topic nor in main chat. The Run retains its terminal status, not the private output or diagnostic. Skip its failure report instead of replaying it into a shared Session.
+
+Checks:
+- Create from a Turn with only one topic. The old creation helper inferred that topic without an explicit destination.
+- Submit stored rc20 metadata with the switch on and a valid partner. The old Run lookup would change the room or priority. A new failure report must not inherit the mark either.
+- Start instead from the rc20 queued Delivery shape. Exercise the FIFO boundary, restart and periodic recovery, including a failed end with a private diagnostic. A new unbound Run cannot reach this upgrade case.

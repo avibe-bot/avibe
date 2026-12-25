@@ -14,8 +14,9 @@ from core.mail_exchange import Outcome, State
 from core.mail_friends import Friends
 from core.mail_relay import Failure, Mark, Relay, RelayError
 from storage.models import (
-    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_pins,
+    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_numbers, mail_pins,
 )
+from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_peer import BOB, OTHER, ROTATED, _receive, client as client, clients as clients
 
@@ -59,11 +60,11 @@ def _ask(homes):
 def _both_ways(homes):
     assert homes.send().outcome == Outcome.ACCEPTED
     assert _next(homes, "Two") == State.READY
-    first, = homes.received()
+    first, = _read_letters(homes.store("Two").store, "bob")
     answer = homes.use("Two").send("ses_bob", None, "Re", "answer", reply_to=first.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert _next(homes, "One") == State.READY
-    reply, = homes.store("One").store.read_unread("alice", 1, "ses_alice")
+    reply, = _read_letters(homes.store("One").store, "alice")
     assert reply.body == "answer" and not homes.relay.rows
 
 
@@ -86,6 +87,9 @@ def test_lost_list_ack_and_lost_yes_preserve_the_delivery_and_never_create_an_in
     assert _next(homes, "One") == State.READY
     assert _only(one).state == _only(two).state == "friend" and _only(one).request == _only(two).request
     assert not one.store.log() and not two.store.log() and not homes.relay.notes
+    for book in (one, two):
+        with book.store.engine.connect() as conn:
+            assert not conn.execute(select(mail_numbers)).first()
     with one.store.engine.connect() as conn:
         assert conn.execute(select(mail_decisions.c.receipt)).scalar_one()
     _both_ways(homes)
@@ -176,12 +180,12 @@ def test_a_real_first_letter_can_arrive_before_confirmation(homes):
     assert result.outcome == Outcome.ACCEPTED
     _next(homes, "One")
     assert _only(one).state == "friend"
-    letter, = one.store.read_unread("alice", 1, "ses_alice")
+    letter, = _read_letters(one.store, "alice")
     assert letter.body == "letter" and _only(one).display_name is None
     _next(homes, "Two")
     _next(homes, "One")
     assert not _rows(two, "yes") and _only(one).display_name == "Desk"
-    assert not one.store.read_unread("alice", 1, "ses_alice")
+    assert not _read_letters(one.store, "alice")
 
 
 def test_late_confirmation_must_match_and_cannot_change_an_existing_name(client):
@@ -217,7 +221,7 @@ def test_rename_between_request_and_yes_uses_the_same_number(homes):
     assert renamed.outcome == Outcome.ACCEPTED and renamed.to_addr == "alice@renamed.avibe.email"
     assert _only(two).label == "renamed"
     _next(homes, "One")
-    assert one.store.read_unread("alice", 1, "ses_alice")[0].body == "letter"
+    assert _read_letters(one.store, "alice")[0].body == "letter"
 
 
 def test_add_and_agree_roll_back_a_partial_grant(homes):

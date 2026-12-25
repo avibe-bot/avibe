@@ -116,9 +116,12 @@ class ModelEndpoint:
     hosted_tools: Mapping[str, HostedToolRoute] = field(default_factory=dict)
     #: A Model Hub launch (including a read-only description); its gateway URL is not a provider route identity.
     via_hub: bool = False
+    google_subscription: bool = False
     # Live controller admission only. Never project into ordinary headers, previews or artifacts.
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
+    # Only declared Sources accept clear reasoning content, as one typed part or an array.
+    responses_reasoning: Literal["part", "parts"] | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,8 @@ class ModelCapabilities:
     #: The context sizes past which the model's list price steps up, ascending; empty when flat or unknown. C-9 keeps
     #: the compaction threshold below the smallest one it can (``context.md`` section 1).
     context_price_steps: tuple[int, ...] = ()
+    #: Saved efforts outside the current hop's menu may map to a declared level.
+    effort_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 class MediaLoader(Protocol):
@@ -169,6 +174,7 @@ class ModelRequest:
     cache: Literal["default", "none"] = "default"
     supports_images: bool = False
     """Resolved by the loop from ``ModelCapabilities``; an unknown capability counts as False."""
+    speaks_by_send: bool = False
     thread_observation: ThreadObservation | None = field(default=None, compare=False, repr=False)
     # One receipt per completed adapter POST, including completed pause_turn subrequests.
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)

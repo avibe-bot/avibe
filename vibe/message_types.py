@@ -154,6 +154,9 @@ def is_detached_completion(message_type: str, metadata: Any = None) -> bool:
 # Metadata on a process-log row whose text the transcript already draws as
 # another row type (the Web ``interim`` bubble). The Activity timeline omits it.
 TRANSCRIPT_COPY_KEY = "transcript_copy"
+# Metadata on an ``interim`` row: the answer broke off here and its Turn ended without another. It names the
+# response row that broke off, or is true where the backend keeps none.
+UNFINISHED_KEY = "unfinished"
 
 
 # Metadata on a ``result`` that released versions promoted from Turn text when its

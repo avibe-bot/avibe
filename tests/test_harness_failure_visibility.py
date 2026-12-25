@@ -13738,7 +13738,7 @@ def _real_translator(service, language: str):
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_the_notice_names_where_the_definition_was_created_and_links_to_it(
+def test_notice_names_the_conversation_without_linking_the_turn_starter(
     tmp_path: Path,
     language: str,
 ) -> None:
@@ -13790,9 +13790,7 @@ def test_the_notice_names_where_the_definition_was_created_and_links_to_it(
     assert "C0123" in body, f"named by the captured channel id: {body}"
     assert "1710000000.000100" in body, f"and by the captured thread: {body}"
 
-    # --- the deep link ------------------------------------------------------
-    assert _SLACK_ORIGIN_PERMALINK in body, f"with a followable permalink: {body}"
-    assert i18n_t("harness.notice.originLink", language).split("{")[0].strip() in body
+    assert _SLACK_ORIGIN_PERMALINK not in body and "http" not in body and "U0AUTHOR" not in body
 
     # --- and nothing leaked -------------------------------------------------
     assert "harness.notice." not in body, f"no dotted key path: {body}"
@@ -13881,13 +13879,13 @@ def test_a_definition_with_no_captured_origin_gets_no_origin_line(tmp_path: Path
         (
             {
                 "platform": "telegram",
-                "user_id": "42",
+                "user_id": "987654321",
                 "channel_id": "-1001234567890",
                 "session_key": "telegram::channel::-1001234567890::thread::7",
                 "message_id": "99",
             },
-            True,
-            "a Telegram supergroup does have a t.me/c link",
+            False,
+            "a Telegram thread identifies a conversation, not the requesting person or message",
         ),
     ],
 )
@@ -13919,6 +13917,8 @@ def test_an_origin_that_cannot_be_linked_is_still_named(
         f"the origin is named regardless of linkability ({why}): {body}"
     )
     assert i18n_t(f"harness.notice.platform.{caller['platform']}", "en") in body
+    if caller["platform"] == "telegram":
+        assert caller["channel_id"] in body and caller["user_id"] not in body
     link_line = i18n_t("harness.notice.originLink", "en").split("{")[0].strip()
     assert (link_line in body) is expects_link, f"{why}: {body}"
     if not expects_link:
@@ -13964,8 +13964,9 @@ def test_an_unmappable_origin_platform_takes_no_line_rather_than_leaking_itself(
     )
 
 
-def test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs(tmp_path: Path) -> None:
-    """A non-definition failure can still reach the creating thread and then its owner DM."""
+@pytest.mark.parametrize("key", [_SLACK_ORIGIN_CALLER["session_key"], "slack::user::U0DM"])
+def test_legacy_origin_routes_only_to_the_actual_conversation(tmp_path: Path, key: str) -> None:
+    """HFR-079: keep a real DM or thread, never infer a new DM from a legacy user_id."""
 
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
@@ -13973,7 +13974,7 @@ def test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs(tmp_path: Path
     run = requests.enqueue_agent_run(
         message="nightly report",
         deliver_key="slack::channel::C999",
-        metadata=_origin_metadata(_SLACK_ORIGIN_CALLER),
+        metadata=_origin_metadata(dict(_SLACK_ORIGIN_CALLER, session_key=key)),
     )
 
     service = _drain_service(tmp_path, _StubShell(), sqlite, requests)
@@ -13984,10 +13985,9 @@ def test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs(tmp_path: Path
 
     assert rungs == [
         ("slack::channel::C999", None),
-        ("slack::channel::C0123::thread::1710000000.000100", None),
-        ("slack::user::U0AUTHOR", None),
+        (key, None),
         (f"avibe::project::{WORKSPACE_NOTICE_SESSION_ID}", WORKSPACE_NOTICE_SESSION_ID),
-    ], f"the captured origin must produce rungs (3) and (4), in that order: {rungs}"
+    ]
 
     # The five-part origin key is delivered to as a THREAD, not downgraded to its parent
     # channel — ``scope_id`` is present in the same caller and is deliberately NOT the

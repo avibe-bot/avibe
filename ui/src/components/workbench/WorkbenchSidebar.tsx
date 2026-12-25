@@ -13,6 +13,7 @@ import {
   FolderPlus,
   Inbox,
   Loader2,
+  MessageSquare,
   Pencil,
   Plus,
   Search,
@@ -30,7 +31,8 @@ import { useLatestRef } from '../../lib/useLatestRef';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
-import { useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
+import { useWorkbenchProjectsActions, useWorkbenchProjectsTree, type ProjectSessionsState } from '../../context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '../../lib/unscopedSessionsKey';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
 import type { InboxSession, WorkbenchProject, WorkbenchSession } from '../../context/ApiContext';
@@ -54,6 +56,7 @@ import { LazyNewProjectDialog } from './LazyNewProjectDialog';
 
 /** Start fetching the new-project dialog ahead of the press that opens it. */
 const preloadNewProjectDialog = () => { void LazyNewProjectDialog.preload().catch(() => {}); };
+import { ArchivedChatsRow } from './ArchivedChatsRow';
 const LazyProjectSettingsDialog = lazyPage(() =>
   import('./ProjectSettingsDialog').then((module) => module.ProjectSettingsDialog),
 );
@@ -152,6 +155,13 @@ const STATUS_DOT_CLASS: Record<string, string> = {
 };
 
 const EMPTY_UNREAD: Record<string, number> = {};
+const EMPTY_UNSCOPED_STATE: ProjectSessionsState = {
+  sessions: null,
+  loading: false,
+  loadingMore: false,
+  cursor: null,
+  error: false,
+};
 const PROJECT_SESSIONS_INITIAL = 30;
 const PROJECT_SESSIONS_BATCH = 30;
 const SIDEBAR_PROJECTS_INITIAL = 60;
@@ -191,7 +201,7 @@ function shallowEqualDragHandle(a?: ProjectDragHandle, b?: ProjectDragHandle): b
 // never subscribe to ComposerBridgeContext, ApiContext, ToastContext, or
 // router blockers via useSessionActions.
 const SessionRowActionsHost: React.FC<{
-  projectId: string;
+  projectId: string | null;
   session: WorkbenchSession;
   active: boolean;
   canChat: boolean;
@@ -249,7 +259,7 @@ const SessionRowActionsHost: React.FC<{
 SessionRowActionsHost.displayName = 'SessionRowActionsHost';
 
 interface SessionRowCoreProps {
-  projectId: string;
+  projectId: string | null;
   session: WorkbenchSession;
   active?: boolean;
   unread: number;
@@ -480,7 +490,7 @@ SessionRowCore.displayName = 'SessionRowCore';
 // Exported for the row-level test: the rail's controls only exist when the row's
 // Popover can actually open, and that pairing is what a test has to hold onto.
 export const SessionRow: React.FC<{
-  projectId: string;
+  projectId: string | null;
   session: WorkbenchSession;
   active?: boolean;
   unread: number;
@@ -495,7 +505,9 @@ export const SessionRow: React.FC<{
 SessionRow.displayName = 'SessionRow';
 
 interface ProjectSessionListProps {
-  projectId: string;
+  projectId: string | null;
+  /** Key used for incremental slicing, flip ids, and loadMore routing (defaults to ``projectId``). */
+  groupKey?: string;
   sessions: WorkbenchSession[] | null;
   activeSessionId: string | null;
   loading: boolean;
@@ -515,6 +527,7 @@ function areProjectSessionListPropsEqual(
 ): boolean {
   return (
     prev.projectId === next.projectId &&
+    prev.groupKey === next.groupKey &&
     prev.sessions === next.sessions &&
     prev.activeSessionId === next.activeSessionId &&
     prev.loading === next.loading &&
@@ -535,6 +548,7 @@ function areProjectSessionListPropsEqual(
 // in where it was. Load more is replaced by two skeleton rows while it reads.
 const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
   projectId,
+  groupKey,
   sessions,
   activeSessionId,
   loading,
@@ -570,12 +584,13 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
     return min;
   }, [activeSessionId, interactingSessionId, sessions]);
 
+  const listKey = groupKey ?? projectId ?? UNSCOPED_SESSIONS_KEY;
   const {
     visibleCount,
     hasMore: hasLocalMore,
     loadMore: loadMoreLocal,
     sentinelRef,
-  } = useIncrementalList(totalSessions, projectId, {
+  } = useIncrementalList(totalSessions, listKey, {
     initialCount: PROJECT_SESSIONS_INITIAL,
     batchSize: PROJECT_SESSIONS_BATCH,
     minVisibleCount,
@@ -614,7 +629,7 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
       {hasLocalMore && (
         <button
           type="button"
-          data-flip-id={`more:${projectId}`}
+          data-flip-id={`more:${listKey}`}
           onClick={loadMoreLocal}
           className="flex items-center gap-1.5 rounded-md py-1.5 pl-[30px] pr-2.5 text-left text-[11px] font-medium text-muted transition hover:bg-wash hover:text-foreground"
         >
@@ -626,8 +641,8 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
       {!hasLocalMore && hasMore && !loadingMore && (
         <button
           type="button"
-          data-flip-id={`more:${projectId}`}
-          onClick={() => onLoadMore(projectId)}
+          data-flip-id={`more:${listKey}`}
+          onClick={() => onLoadMore(listKey)}
           className="flex items-center gap-1.5 rounded-md py-1.5 pl-[30px] pr-2.5 text-left text-[11px] font-medium text-muted transition hover:bg-wash hover:text-foreground"
         >
           <ChevronDown className="size-3" />
@@ -1170,7 +1185,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
     () => visibleAbilityEntries(capabilities),
     [capabilities],
   );
-  const { unreadBySession } = useWorkbenchInbox({
+  const { unreadBySession, unreadLoaded } = useWorkbenchInbox({
     feed: false,
   });
   const topicListEnabled = useTopicListEnabled();
@@ -1180,6 +1195,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const {
     projects,
     projectsError,
+    activateUnscoped,
     sessionsOf,
     isExpanded,
     toggleExpanded,
@@ -1191,6 +1207,32 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
     reorderProjects,
     isReorderingProjects,
   } = useWorkbenchProjectsTree({ active: surfaceActive && !topicListEnabled });
+  const unscopedActive = surfaceActive && !topicListEnabled && capabilities.can_manage_instance;
+  useEffect(() => {
+    if (!unscopedActive || !activateUnscoped) return;
+    return activateUnscoped();
+  }, [unscopedActive, activateUnscoped]);
+  const unscopedState = !topicListEnabled
+    ? (sessionsOf(UNSCOPED_SESSIONS_KEY) ?? EMPTY_UNSCOPED_STATE)
+    : EMPTY_UNSCOPED_STATE;
+  const unscopedRows = unscopedState.sessions ?? null;
+  const showUnscopedGroup = !topicListEnabled && projects !== null && Array.isArray(unscopedRows) && unscopedRows.length > 0;
+  const unscopedExpanded = showUnscopedGroup && isExpanded(UNSCOPED_SESSIONS_KEY);
+  const unscopedActiveSessionId =
+    unscopedExpanded && activeSessionId && unscopedRows.some((s) => s.id === activeSessionId)
+      ? activeSessionId
+      : null;
+  const unscopedUnreadBySession = useMemo(() => {
+    if (!unscopedExpanded) return EMPTY_UNREAD;
+    if (unreadLoaded || !unscopedRows?.length) return unreadBySession;
+    const merged: Record<string, number> = { ...unreadBySession };
+    for (const row of unscopedRows) {
+      if (merged[row.id] === undefined && typeof row.unread === 'number' && row.unread > 0) {
+        merged[row.id] = row.unread;
+      }
+    }
+    return merged;
+  }, [unreadBySession, unreadLoaded, unscopedExpanded, unscopedRows]);
   const projectListRef = useRef<HTMLDivElement | null>(null);
   const projectsRef = useLatestRef(projects);
   // Keep every expanded project (and any project holding the active session)
@@ -1429,7 +1471,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
                 </div>
               )}
               {/* True empty state — a real row, not a centered illustration. */}
-              {projects !== null && projects.length === 0 && (
+              {projects !== null && projects.length === 0 && !showUnscopedGroup && (
                 <div className="flex items-center gap-[7px] rounded-md px-1.5 py-[7px]">
                   <FolderPlus className="size-[14px] shrink-0 text-muted" />
                   <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
@@ -1493,6 +1535,51 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
               {t('workbench.sessionsLoadMore')}
             </button>
           )}
+          {projectsOpen && showUnscopedGroup && (
+            <div data-unscoped-sessions-group="" className="flex flex-col gap-0.5">
+              <div
+                data-settings-interaction-owner="true"
+                data-flip-id={`project:${UNSCOPED_SESSIONS_KEY}`}
+                className="group flex items-center gap-1.5 rounded-md py-1.5 pl-[13px] pr-2 transition hover:bg-wash"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleExpanded(UNSCOPED_SESSIONS_KEY)}
+                  aria-expanded={unscopedExpanded}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  {/* Matches Project rows (no chevron): a quiet MessageSquare sits in the folder slot so names align. */}
+                  <MessageSquare
+                    className={clsx(
+                      'size-3.5 shrink-0',
+                      unscopedExpanded ? 'text-cyan-ink' : 'text-muted',
+                    )}
+                  />
+                  <span className="flex-1 truncate text-[12px] font-medium text-foreground">
+                    {t('workbench.unscopedSessions.title')}
+                  </span>
+                </button>
+              </div>
+              {unscopedExpanded && (
+                <ProjectSessionList
+                  projectId={null}
+                  groupKey={UNSCOPED_SESSIONS_KEY}
+                  sessions={unscopedState.sessions}
+                  activeSessionId={unscopedActiveSessionId}
+                  loading={unscopedState.loading}
+                  loadingMore={unscopedState.loadingMore}
+                  hasMore={!!unscopedState.cursor}
+                  onLoadMore={loadMore}
+                  unreadBySession={unscopedUnreadBySession}
+                  canChat={canChat}
+                  canManageMetadata={canManageProjects || canChat}
+                  onNavigate={stableNavigate}
+                  scrollRootRef={projectListRef}
+                />
+              )}
+            </div>
+          )}
+          {projectsOpen && <ArchivedChatsRow variant="sidebar" />}
         </div>
       </div>
       )}

@@ -236,10 +236,20 @@ def test_stale_and_missing_answers_do_not_dispatch(answer_route, cause):
     assert r["dispatches"] == []
 
 
+def _legacy_ask(conn, r, subject='Continue?', closed=None):
+    from storage.models import session_envelopes
+
+    conn.execute(session_envelopes.insert().values(
+        message_id=r['question']['id'], session_id=r['session'], subject=subject, subject_key=subject.lower(),
+        expects='reply', when_='whenever', created_at=r['question']['created_at'],
+        closed_at=closed, closed_by='author' if closed else None,
+    ))
+
+
 @pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'off', 'wrong_chat'])
 def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route, case):
     """MESSAGE-DELIVERY-340: preserve ordering, identity and revision checks."""
-    from storage import message_deliveries as deliveries, messages_service, session_digest, session_envelopes
+    from storage import message_deliveries as deliveries, messages_service, session_digest
     from storage.models import messages
     from tests.test_inbox_questions import _chat, _message
 
@@ -249,15 +259,11 @@ def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route,
         session_digest.update_settings(conn, {'enabled': case != 'off'})
         if case == 'no_buttons':
             conn.execute(messages.update().where(messages.c.id == mid).values(content_json='{}'))
-        session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Continue?'},
-                                 created_at=r['question']['created_at'])
         newer = messages_service.append(conn, session_id=sid, scope_id=r['scope'], author='agent',
                                         platform='avibe', message_type='result', source='agent', text='Later')
         if case == 'pending':
             deliveries.enqueue_queued(conn, scope_id=r['scope'], session_id=sid, text='queued')
-        if case == 'closed':
-            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Continue?'},
-                                     created_at=newer['created_at'])
+        _legacy_ask(conn, r, closed=newer['created_at'] if case == 'closed' else None)
         if case == 'wrong_chat':
             _chat(conn, 'other')
             _message(conn, 'other', 'elsewhere')
@@ -274,18 +280,14 @@ def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route,
 @pytest.mark.parametrize('target', ['open', 'closed', 'absent'])
 def test_tap_and_replay_leave_legacy_envelope_state_untouched(answer_route, target):
     """A tap still owns the choice but no longer writes an envelope timestamp."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
 
     r = answer_route
-    mid, sid = r['question']['id'], r['session']
+    mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
         if target != 'absent':
-            session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Tap'},
-                                     created_at=r['question']['created_at'])
-        if target == 'closed':
-            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Tap'},
-                                     created_at=r['question']['created_at'])
+            _legacy_ask(conn, r, 'Tap', r['question']['created_at'] if target == 'closed' else None)
     def evidence():
         with r['engine'].connect() as conn:
             return conn.exec_driver_sql('SELECT answered_at, closed_by FROM session_envelopes WHERE message_id=?',
@@ -580,7 +582,7 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
 
     from core.handlers.message_handler import MessageHandler
     from modules.im import MessageContext
-    from storage import message_deliveries as deliveries, session_digest, session_envelopes
+    from storage import message_deliveries as deliveries, session_digest
     from storage.models import messages
 
     r = answer_route
@@ -590,10 +592,7 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
         body = '\n \t\u200e\n' + '\u200e' * 80 + '"继续吗？"\x01\u202e\nnot the first line'
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text=body))
         if kind.startswith('envelope_'):
-            session_envelopes.record(
-                conn, session_id=r['session'], message_id=mid, created_at=r['question']['created_at'],
-                envelope={'subject': '"Q"\x01\u202e' + '长' * 90},
-            )
+            _legacy_ask(conn, r, '"Q"\x01\u202e' + '长' * 90)
     metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'},
                 'input_surface': 'board' if kind.startswith('envelope_') or kind in ('ordinary', 'off') else 'invalid'}
     if kind in ('tap', 'legacy', 'envelope_tap'):
@@ -619,7 +618,7 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
 
 def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route, monkeypatch):
     """Board admission must not turn a non-transcript room receipt into a Web message.updated payload."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
     from storage.models import messages
     from vibe.sse_broker import broker
 
@@ -631,13 +630,53 @@ def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route,
             type='assistant', native_message_id='native', metadata_json='{"reply_tool_envelope":true}',
             content_text='room body', content_json='{"envelope":{"subject":"Q"}}',
         ))
-        session_envelopes.record(conn, message_id=mid, session_id=r['session'],
-                                 envelope={'subject': 'Q'}, created_at=r['question']['created_at'])
+        _legacy_ask(conn, r)
     updates = []
     monkeypatch.setattr(broker, 'publish', lambda event, data, *args, **kwargs: updates.append((event, data)))
     response = r['post'](free=True, revision=revision([]))
     assert response.status_code == 404 and not r['dispatches']
     assert not any(event == 'message.updated' and data.get('id') == mid for event, data in updates)
+
+
+def test_composer_quote_and_draft_are_not_duplicated_or_client_authored(answer_route):
+    from vibe.ui_server import app
+    from storage.models import messages
+
+    r = answer_route
+    sid, mid = r['session'], r['question']['id']
+    client = app.test_client()
+    path = f'/api/sessions/{sid}/draft'
+    mark = {'message_id': mid, 'text': 'inue', 'author': 'user', 'at': 'fake'}
+
+    def save(**body):
+        response = client.put(path, json=body, headers=csrf_headers(client))
+        assert response.status_code == 200
+        return response.get_json()['draft']
+
+    first = save(text='', quote=mark)
+    assert first['quote']['selection'] == 'inue'
+    assert first['quote']['author'] == 'agent'
+    assert first['quote']['at'] == r['question']['created_at']
+    updated = save(text='revised', expected_updated_at=first['updated_at'])
+    assert client.get(path).get_json()['quote'] == first['quote']
+    removed = save(text='kept', quote=None, expected_updated_at=updated['updated_at'])
+    assert 'quote' not in removed
+    save(text='', quote=mark, expected_updated_at=removed['updated_at'])
+    body = dict(legacy=True, metadata={'client_message_id': 'same'}, text='Body', quote=mark)
+    response = r['post'](**body)
+    assert response.status_code in (201, 202), response.text
+    assert response.get_json()['quote']['text'] == 'inue'
+    assert 'quote' not in client.get(path).get_json()
+    assert r['post'](**body).get_json()['duplicate'] is True
+    with r['engine'].connect() as conn:
+        raw = conn.execute(messages.select().where(messages.c.session_id == sid, messages.c.author == 'user')).one()
+        assert raw.content_text == 'Body' and 'inue' not in raw.content_json
+    body['quote'] = {'message_id': 'missing', 'text': None}
+    response = r['post'](**body, content={'_chat_quote': mark, 'quote': mark})
+    assert response.status_code in (201, 202)
+    assert response.get_json()['quote_dropped'] is True
+    assert 'quote' not in response.get_json()
+    assert len(r['dispatches']) == 2
 
 
 def test_ordinary_composer_send_advances_draft(answer_route):
@@ -705,19 +744,18 @@ def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_save
     assert not any("SCAN " in plan for plan in plans), plans
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "timeout", "lost_ack"])
+@pytest.mark.parametrize("failure", ["refused", "unavailable", "timeout", "lost_ack"])
 @pytest.mark.parametrize('free', [False, True])
 def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure, free):
     """MESSAGE-DELIVERY-340: a reservation fences contenders but is not evidence of admission."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
     from vibe import internal_client
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
-        session_envelopes.record(conn, session_id=r['session'], message_id=mid,
-                                 envelope={'subject': 'Continue?'}, created_at=r['question']['created_at'])
+        _legacy_ask(conn, r)
 
     def answered_at():
         with r['engine'].connect() as conn:
@@ -728,24 +766,35 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
     async def failed(payload):
         if failure == "lost_ack":
             await real_dispatch(payload)
+        if failure == "refused":
+            return {"status_code": 400, "body": {"error": "invalid input"}}
         if failure == "unavailable":
             raise internal_client.InternalServerUnavailable("not connected")
         raise internal_client.InternalServerTimeout("ack lost")
 
     monkeypatch.setattr(internal_client, "dispatch_async", failed)
-    assert r["post"](free=free).status_code in (502, 504)
+    first = r["post"](free=free)
+    assert first.status_code == (502 if failure == "refused" else 200)
+    if failure in ("unavailable", "timeout"):
+        assert first.get_json()["dispatch_pending"] is True
+        assert first.get_json()["answer"]["outcome"] is None
     assert answered_at() is None
     monkeypatch.setattr(internal_client, "dispatch_async", real_dispatch)
-    replay = r["post"](free=free).get_json()["answer"]
+    replay_response = r["post"](free=free)
+    replay = replay_response.get_json()["answer"]
+    if failure in ("unavailable", "timeout"):
+        assert replay_response.status_code == 200
+        assert replay_response.get_json()["dispatch_pending"] is True
+        assert replay_response.get_json()["id"] == first.get_json()["id"] == replay["delivery_id"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
     assert answered_at() is None
     contender = r["post"]("second")
-    if failure == "unavailable":
+    if failure == "refused":
         assert contender.get_json()["answer"]["outcome"] == "accepted"
     else:
         assert contender.get_json()["answer"]["outcome"] == "already_handled"
-    assert len(r["starts"]) == (0 if failure == "timeout" else 1)
+    assert len(r["starts"]) == (0 if failure in ("timeout", "unavailable") else 1)
 
 
 def test_question_revision_shared_vectors(answer_route):

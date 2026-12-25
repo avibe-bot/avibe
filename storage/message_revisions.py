@@ -7,7 +7,7 @@ import logging
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.context_boundary import latest
 
 from storage import topic_list_setting
@@ -38,6 +38,13 @@ def writer_generation(conn: Connection) -> str | None:
 
 
 def revision_author(conn: Connection, sid: str) -> str | None:
+    if is_partner_topic(sid):
+        from storage.workbench_sessions_service import partner_handles
+
+        agent = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.partner_agent_id')
+            FROM agent_sessions WHERE id=? AND visibility='topic' AND status='active' ''', (sid,)).scalar()
+        handle = partner_handles(conn, {agent}).get(agent) if agent else None
+        return agent if handle and visible_bot_session_agent_id(conn, f'ses_{handle}') == agent else None
     # A Bot's permanent Session is its conversation with its owner. An ordinary
     # Session's final text can also be a return to a dispatcher; extending this
     # requires first deciding who that message is for.
@@ -56,10 +63,12 @@ def rollback_guard(conn: Connection):
 def optional(conn: Connection, *, invalidate: str | None = None):
     """A nonessential index must not undo the authoritative message write."""
     lost_write = rollback_guard(conn)
+    effects = {}
     try:
         with conn.begin_nested():
-            yield
+            yield effects
     except Exception as exc:
+        effects.clear()  # Never publish a projection from a rolled-back savepoint.
         if lost_write():
             raise
         # SQLite exceptions can contain the message text and model payload.
@@ -138,9 +147,34 @@ def unanswered(conn: Connection, sid: str, target, cut) -> bool:
                 continue
             if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
                 continue
+            # A version without topic receipts may have appended another
+            # answer under the same switch generation, leaving a stale head.
+            if is_partner_topic(sid) and author == 'agent' and kind in ('result', 'error'):
+                return False
             if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):
                 return False
     return True
+
+
+def pending_person(conn: Connection, sid: str, after: str) -> bool:
+    """A member or Show action can still be waiting for its first transcript row."""
+    from sqlalchemy import select
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
+    from storage.message_deliveries import TOPIC_INPUT
+    from storage.models import message_deliveries as d
+
+    waiting = [state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != 'terminal']
+    query = select(d.c.id, d.c.snapshot_json).where(
+        d.c.session_id == sid, d.c.state.in_(waiting), d.c.submitted_at >= after).limit(501)
+    with conn.execute(query) as rows:
+        for n, (did, snapshot) in enumerate(rows):
+            if n == 500:
+                return True
+            if not did.startswith(TOPIC_INPUT):
+                row = json.loads(snapshot)
+                if _person_row(row['author'], row.get('author_name'), row['metadata_json']):
+                    return True
+    return False
 
 
 def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
@@ -151,6 +185,8 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
     Turn needs only its existing indexed Delivery read. The legacy mirror can
     have a runtime token rather than a durable Turn; commands never can.
     """
+    from storage import message_deliveries as store
+
     try:
         pending = {turn}
         visited = set()
@@ -174,7 +210,8 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                     return False
                 facts = json.loads(metadata)
                 spec, im = _input_route(facts)
-                if im:
+                # A partner's topic is a room of the Web, whose words can change there.
+                if im and not did.startswith(store.TOPIC_INPUT):
                     return False
                 # The quota key is cleared on acceptance. Its immutable history
                 # outlives both that key and the individual dispatch snapshots.
@@ -242,14 +279,7 @@ def pending(conn: Connection, row: dict) -> None:
             _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
 
 
-def _has_envelope(conn: Connection, row: dict) -> bool:
-    # Keep the previous release's private index as a rollback fence until its removal.
-    return 'envelope' in row['content'] or conn.exec_driver_sql(
-        'SELECT 1 FROM session_envelopes WHERE message_id=?', (row['id'],),
-    ).first() is not None
-
-
-def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> str | None:
+def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
     content, metadata, text = row['content'], row['metadata'], row['text']
     if files or content.get('attachments') or metadata.get('attachments') or 'file://' in text:
         return 'attachment'
@@ -260,8 +290,6 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
         return 'card'
     if secrets or '$<' in text or metadata.get('vault_request_type') or content.get('secret_requests'):
         return 'vault_marker'
-    if _has_envelope(conn, row):
-        return 'envelope'
     return None
 
 
@@ -273,12 +301,22 @@ def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     return None
 
 
+def topic_receipt(conn: Connection, row: dict, parsed) -> None:
+    """A direct append to the topic is already the outward receipt."""
+    from storage.revision_display import Projection
+
+    sid = row['session_id']
+    with optional(conn, invalidate=sid):
+        display = _receipt(conn, row, final=parsed is not None, committed=False, files=bool(parsed and parsed.files),
+                           secrets=bool(parsed and parsed.secret_requests), author_id=row['author_id'])
+        if display:
+            row.update(Projection(conn).take(display, sid, row['type']))
+
+
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
             author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
-    if not is_bot_session_id(sid):
-        return
     generation = writer_generation(conn)
     if not generation or not (author := revision_author(conn, sid)):
         return
@@ -318,7 +356,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         'SELECT 1 FROM context_message_epochs WHERE message_id=? AND event_id=?', (mid, root),
     ).first():
         return
-    reason = _unsupported(conn, row, files=files, secrets=secrets) if final else None
+    reason = _unsupported(row, files=files, secrets=secrets) if final else None
     turn = row['metadata'].get('turn_id') or turn_token
     if (not final or row['type'] != 'result' or identity != author or author_id != author or reason
             or (turn and (not isinstance(turn, str) or not web_only(conn, sid, turn)))):

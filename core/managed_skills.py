@@ -1039,7 +1039,7 @@ def resolve_skills(
     enabled = _enabled_switches(keys, db_path)
     winners: dict[str, ManagedSkill] = {}
     for candidate in candidates:
-        if candidate.name == "use-mail" and candidate.priority[0] == 0:
+        if candidate.name == "use-letters" and candidate.priority[0] == 0:
             session = os.environ.get("AVIBE_SESSION_ID", "") if mailbox_session is None else mailbox_session
             path = resolved_avibe_home / "state/vibe.sqlite" if avibe_home is not None else paths.get_sqlite_state_path()
             if not _has_mailbox(session, path):

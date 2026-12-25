@@ -115,6 +115,9 @@ def test_window_queries_are_covering_then_bounded_pk_seeks(engine, session):
                                 assert seeks and all("ix_who_messages_legacy (author=? AND session_id=? AND type=?"
                                                      in p for p in seeks), plan
                                 assert not any(p == "USE TEMP B-TREE FOR ORDER BY" for p in plan), plan
+                        elif 'JOIN agent_messages n' in sql:
+                            assert any('ix_agent_messages_room (room_message_id=?)' in p for p in plan), plan
+                            assert not any('SCAN n' in p for p in plan), plan
                         else:
                             assert any("sqlite_autoindex_messages_1 (id=?)" in p for p in plan), plan
                             if "id IN (" in sql:

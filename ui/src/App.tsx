@@ -18,6 +18,7 @@ import { SearchPage } from './components/workbench/SearchPage';
 import { AgentsRoute } from './components/workbench/AgentsRoute';
 import { HarnessRoute } from './components/workbench/HarnessRoute';
 import {
+  ArchivedChatsPage,
   BalancePage,
   ChannelList,
   ChatPage,
@@ -1301,6 +1302,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/harness" element={<HarnessRoute />} />
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
+    <Route path="/archived" element={<ArchivedChatsPage />} />
     <Route path="/topics/new" element={<NewTopicPage />} />
     <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />

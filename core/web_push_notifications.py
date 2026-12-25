@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from sqlalchemy import literal_column, or_, select
@@ -20,7 +20,7 @@ from storage.device_push_registry import linked_push_device
 from storage.web_push_cutover import may_dispatch
 from storage import messages_service, web_push_service
 from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, WORKSPACE_NOTICE_UNREAD_METADATA_KEY
-from storage.models import agent_sessions, messages
+from storage.models import agent_sessions, messages, runtime_records
 from vibe.message_types import spec_for, types_with
 from vibe.authorization import AuthorizationContext, context_from_session_payload
 
@@ -32,6 +32,7 @@ _NOTIFIABLE_TYPES = {
 }
 _UNREAD_GATED_TYPES = set(types_with("unread"))
 WEB_PUSH_NOTIFICATION_DELAY_SECONDS = 3.0
+_ON_SCREEN_DELAY = 30.0
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 WEB_PUSH_USER_KEYS_METADATA = "_web_push_user_keys"
 WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA = "_web_push_authorization_contexts"
@@ -971,7 +972,7 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     cloud = config.remote_access.vibe_cloud
     if not cloud.enabled:
         raise _WorkspaceSkip("workspace_remote_disabled")
-    if not cloud.session_secret:
+    if not cloud.has_credential('session_secret'):
         raise _WorkspaceSkip("workspace_missing_binding")
     try:
         subject = live_owner(config)["owner_subject"]
@@ -1061,6 +1062,14 @@ def _web_push_owner_metadata_for_message(
     ):
         return None, {}
     session_id, result_insertion_order = agent_row[0], agent_row[1]
+    from storage.quota_episode import UNREAD
+
+    meta = _parse_metadata(agent_row[3])
+    if meta.get(UNREAD) and '_web_push_topic_input' in meta:
+        # Only the original sender, never an earlier main-chat author, even if the input is gone.
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == meta['_web_push_topic_input'],
+                          messages.c.author == 'user', messages.c.platform == 'avibe'))
+        return session_id, _parse_metadata(raw)
     if session_id == WORKSPACE_NOTICE_SESSION_ID:
         # The last-resort routes supply a creator field even when its value is
         # empty. The general failure ladder also ends here but has no marker.
@@ -1603,20 +1612,65 @@ def _remote_access_enabled() -> bool:
         return True
 
 
+def _screen_key(session_id, message_id, owner):
+    return 'screen:' + hashlib.sha256(json.dumps([session_id, message_id, owner]).encode()).hexdigest()
+
+
+def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
+    """A cross-process hint, never a read or a request to send."""
+    if not isinstance(ids, list) or not 0 < len(ids) <= 20 or not all(isinstance(i, str) for i in ids):
+        return
+    m, r = messages.c, runtime_records.c
+    # Evaluate eligibility in the projection so only the supplied IDs drive the lookup.
+    eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
+        *messages_service.unread_message_predicates(session_id))
+    rows = conn.execute(select(m.id, eligible).where(m.id.in_(ids)))
+    keys = [_screen_key(session_id, mid, owner) for mid, unread in rows if unread]
+    if not keys:
+        return
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    expiry = (now + timedelta(seconds=_ON_SCREEN_DELAY)).isoformat()
+    expired = select(r.id).where(r.record_type == 'on_screen', r.scope_id.is_(None), r.expires_at < stamp).limit(40)
+    conn.execute(runtime_records.delete().where(r.id.in_(expired)))
+    conn.execute(runtime_records.insert().prefix_with('OR IGNORE').values([
+        dict(id=k, record_type='on_screen', record_key=k, payload_json='{}', created_at=stamp,
+             updated_at=stamp, expires_at=expiry) for k in keys]))
+
+
+def _on_screen(conn, session_id, message_id, owners, cutoff):
+    keys = {_screen_key(session_id, message_id, key): key for key in owners}
+    r = runtime_records.c
+    try:
+        return {keys[k] for k in conn.scalars(select(r.id).where(
+            r.id.in_(list(keys)), r.created_at <= cutoff, r.expires_at > datetime.now(timezone.utc).isoformat()))}
+    except Exception:
+        logger.warning('web push: screen hints unavailable')
+        return set()
+
+
 def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
+    deadline = time.monotonic() + _ON_SCREEN_DELAY
+    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+    deferred: set[str] = set()
     if delay:
         time.sleep(delay)
 
     attempt = _new_delivery_attempt(payload)
     try:
-        _deliver_inbox_push(payload, attempt)
+        _deliver_inbox_push(payload, attempt, deferred, cutoff)
     except Exception as exc:
         if attempt["session_id"] != WORKSPACE_NOTICE_SESSION_ID:
             raise
         reason = str(exc) if isinstance(exc, _WorkspaceSkip) else "workspace_lookup_failed"
         _record_workspace_skip(attempt, reason)
         _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED)
+    finally:
+        # No connection or owner lock across the wait. Recheck all delivery gates.
+        if deferred:
+            time.sleep(max(0.0, deadline - time.monotonic()))
+            _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
 
 
 def _record_workspace_skip(attempt, reason):
@@ -1626,7 +1680,7 @@ def _record_workspace_skip(attempt, reason):
         entry.update(disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, reason=reason)
 
 
-def _deliver_inbox_push(payload, attempt):
+def _deliver_inbox_push(payload, attempt, deferred, cutoff):
     from config.json_time import utc_now_iso_z
     from core.web_push import is_native_relay_subscription, send_web_push
     from storage.models import web_push_subscriptions
@@ -1635,6 +1689,8 @@ def _deliver_inbox_push(payload, attempt):
     with sqlite_engine_scope() as engine:
         with engine.connect() as conn:
             session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
+            if cutoff is None and session_id != payload.get('session_id'):
+                return
             workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
             if workspace:
                 attempt["session_id"] = session_id
@@ -1655,7 +1711,7 @@ def _deliver_inbox_push(payload, attempt):
                 # Attribute the suppression to the resolved owners so the
                 # scoped status surface can still explain this outcome.
                 logger.debug("web push: skip notification for message already read or missing")
-                for user_key in _metadata_user_keys(owner_metadata):
+                for user_key in deferred if cutoff is None else _metadata_user_keys(owner_metadata):
                     attempt["owners"][user_key] = {
                         "policy": "local" if user_key == "local" else "unknown",
                         "disposition": WEB_PUSH_DISPOSITION_SUPPRESSED_READ,
@@ -1789,6 +1845,16 @@ def _deliver_inbox_push(payload, attempt):
                     notification_category,
                 )
             authorized_keys = loud_authorized_keys
+            if cutoff is not None and not workspace and authorized_keys:
+                deferred.update(_on_screen(conn, session_id, payload.get('message_id'), authorized_keys, cutoff))
+            if deferred:
+                # Partition only after authorization, including any local fallback.
+                owners = attempt['owners']
+                keep = owners.keys() - deferred if cutoff is not None else owners.keys() & deferred
+                if not keep:
+                    return
+                attempt['owners'] = {key: owners[key] for key in keep}
+                authorized_keys = [key for key in authorized_keys if key in keep]
             if not authorized_keys:
                 disposition = next(
                     (

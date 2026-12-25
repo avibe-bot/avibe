@@ -1099,7 +1099,7 @@
           "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this computer.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
           "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
@@ -5150,6 +5150,9 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
+    "unscopedSessions": {
+      "title": "Not in a Project"
+    },
     "addProject": "Open project",
     "addSession": "New session in this project",
     "projectActions": "Project actions",
@@ -5175,17 +5178,33 @@
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
     "archiveSession": {
-      "title": "Archive this session permanently?",
-      "body": "“{{name}}” will be permanently archived and can't be restored.",
+      "title": "Archive \"{{name}}\"?",
+      "body": "You can bring it back later with everything in it.",
+      "bodyWithDetail": "You can bring it back later with everything in it. {{detail}}",
+      "endsTasks": "Its Tasks are deleted.",
+      "endsWatches": "Its Watches are deleted.",
+      "endsShowPage": "Its Show Page goes offline.",
+      "endsTasksWatches": "Its Tasks and Watches are deleted.",
+      "endsTasksShowPage": "Its Tasks are deleted and its Show Page goes offline.",
+      "endsWatchesShowPage": "Its Watches are deleted and its Show Page goes offline.",
+      "endsTasksWatchesShowPage": "Its Tasks and Watches are deleted and its Show Page goes offline.",
       "checking": "Checking linked resources…",
-      "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
-      "reclaimIntro": "These linked resources will be permanently deleted:",
+      "previewError": "Couldn't verify linked Tasks, Watches, Show Page, or running work — archiving will still end them.",
+      "reclaimIntro": "Will also end:",
       "reclaimTasks": "{{n}} scheduled task(s)",
       "reclaimWatches": "{{n}} watch(es)",
       "reclaimRuns": "{{n}} in-progress run(s)",
       "reclaimQueued": "{{n}} queued message(s)",
-      "noReclaim": "No scheduled tasks or watches are linked to this session.",
-      "confirm": "Archive permanently"
+      "noReclaim": "No running work or queued messages.",
+      "confirm": "Archive",
+      "permanent": {
+        "title": "Archive this session permanently?",
+        "body": "“{{name}}” will be permanently archived and can't be restored.",
+        "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
+        "reclaimIntro": "These linked resources will be permanently deleted:",
+        "noReclaim": "No scheduled tasks or watches are linked to this session.",
+        "confirm": "Archive permanently"
+      }
     },
     "projectsEmpty": "Add a project to get started",
     "projectsLoading": "Loading projects…",
@@ -5896,7 +5915,13 @@
     "headerSummaryPlatform": "{{platform}} · {{active}} active · {{discovered}} discovered",
     "noChannelsForSearch": "No groups match your search.",
     "discordNeedsGuild": "Pick a Discord guild from the Discord tab to see channels here.",
-    "platformDisabled": "Platform disabled — enable it in Settings to see groups."
+    "platformDisabled": "Platform disabled — enable it in Settings to see groups.",
+    "filteredByBot": "Showing groups bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreDirectChats_one": "{{count}} more direct chat",
+    "moreDirectChats_other": "{{count}} more direct chats",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noChannelsForBot": "No groups are bound to {{name}}."
   },
   "summary": {
     "eyebrow": "Summary",
@@ -6175,7 +6200,13 @@
     "remarkHintCustom": "Custom",
     "remarkReset": "Clear remark",
     "remarkClear": "Clear remark name",
-    "remarkSaveFailed": "Failed to save remark name"
+    "remarkSaveFailed": "Failed to save remark name",
+    "filteredByBot": "Showing direct chats bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreGroups_one": "{{count}} more group",
+    "moreGroups_other": "{{count}} more groups",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noUsersForBot": "No direct chats are bound to {{name}}."
   },
   "bindCode": {
     "title": "Bind Codes",
@@ -6487,7 +6518,10 @@
         "groups_other": "{{count}} groups",
         "direct_one": "{{count}} direct chat",
         "direct_other": "{{count}} direct chats",
-        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "topics_one": "{{count}} topic",
+        "topics_other": "{{count}} topics",
+        "comma": "{{first}}, {{second}}",
+        "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
       }
@@ -6511,16 +6545,18 @@
       "avatar": "Choose an avatar",
       "role": "What it handles",
       "rolePlaceholder": "e.g. Audits dependencies and permissions, and reports every Monday",
-      "roleHint": "Goes into its instructions; you can change it later on the Agents page.",
+      "roleHint": "Goes into its instructions; you can change it later in Edit profile.",
       "handleGenerating": "Generating a handle…",
       "handleHint": "Generated for @ mentions and the CLI",
       "handleLocked": "The Agent name, locked while it is a Bot",
       "handleFrozen": "Fixed once the Bot exists",
       "handleEdit": "Edit handle",
       "handleInvalid": "Use 2 to 24 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen.",
-      "advancedFollows": "Advanced: model follows {{name}} ({{model}})",
+      "advancedFollows": "Advanced: same model {{name}} uses now ({{model}})",
+      "advancedInherited": "Advanced: model {{model}}",
+      "advancedPlain": "Advanced",
       "advancedModel": "Advanced: model {{model}}",
-      "followMain": "Follow {{name}}'s model",
+      "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
       "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
@@ -6611,6 +6647,13 @@
       "setAsBot": "Set as Bot",
       "openConversation": "Open conversation",
       "editProfile": "Edit profile"
+    },
+    "settings": {
+      "memoryFolder": "Memory folder",
+      "chatApps": "Chat apps",
+      "noBoundRooms": "None",
+      "noChatAppsConnected": "No chat apps connected",
+      "readFailed": "Unavailable right now"
     }
   },
   "editor": {
@@ -7055,8 +7098,17 @@
     "back": "Back",
     "untitled": "Untitled session",
     "archived": {
+      "label": "Archived",
+      "restore": "Bring back",
+      "archiveUnfinished": "It is still finishing up. Try again in a moment.",
+      "cannotRestore": "This Session can't be brought back.",
+      "notFound": "This Session is no longer here.",
+      "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
+      "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
+      "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed."
+      "editBlocked": "This session is archived and can no longer be changed.",
+      "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
       "quote": "Quote",
@@ -7295,6 +7347,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
+    "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
@@ -7329,6 +7382,7 @@
       "earlier_other": "{{count}} earlier notices"
     },
     "turnInProgress": "A turn is already running — wait for the reply.",
+    "stopNow": "Stop now",
     "stopFailed": "Couldn't reach the agent to stop it — it may still be running.",
     "source": {
       "scheduled": "Scheduled task",
@@ -7351,8 +7405,10 @@
       "vaultDeleteExpired": "Deletion request expired",
       "turnCarry": {
         "stopped": "The user stopped the previous Turn. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
-        "failed": "The previous Turn failed before handling the messages below.",
-        "failed_user": "The previous Turn failed before answering the user's last message and before handling the messages below."
+        "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
+        "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
+        "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
+        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled."
       },
       "agentFallback": "agent"
     },
@@ -7432,7 +7488,6 @@
       "send": "Send",
       "queueSend": "Send to queue",
       "sending": "Sending…",
-      "stop": "Stop",
       "attach": "Attach files",
       "voice": "Voice input",
       "voiceShortcutHint": "Press {{shortcut}} for voice input, press it again to finish, or press Esc to cancel",
@@ -7788,6 +7843,8 @@
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
+        "unsent": "Not sent",
+        "unsentReason": "Not sent: {{reason}}",
         "sendAgain": "Send again",
         "remove": "Remove"
       },
@@ -8948,7 +9005,7 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can converse, trigger tools, and manage this Avibe. What you limit is not shown to them, but an Agent they ask can still find it.",
+      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
       "reads": {
         "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
         "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
@@ -8971,6 +9028,7 @@
       "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
+      "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
       "bindingRequired": "Add at least one binding for restricted access.",
       "bindingCount": "{{count}} binding",
       "bindingCount_other": "{{count}} bindings",
@@ -9732,6 +9790,7 @@
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
+      "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
       "updatedNamed": "{{name}} updated",
@@ -10562,7 +10621,6 @@
   "topics": {
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
-    "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
     "menu": {
       "move": "Move to…",
@@ -10804,6 +10862,12 @@
         "failed": "Could not close the mailbox. Try again."
       }
     }
+  },
+  "archived": {
+    "title": "Archived",
+    "entry": "Archived · {{count}}",
+    "empty": "No archived sessions.",
+    "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "Contacts",

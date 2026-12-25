@@ -1,5 +1,8 @@
 name: Publish npm package
 
+# publish.yml starts this once a stable release is on PyPI. It publishes master's launcher at the
+# version of the latest official release; the one in npm/avibe/package.json is never used.
+# Keep it on master: old release tags carry versions of this file that publish any ref given to them.
 on:
   workflow_dispatch:
 
@@ -15,15 +18,31 @@ jobs:
       - name: Validate npm publish ref
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/master && ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo '::error::npm publish requires master or a vX.Y.Z release tag.'
+          if [[ "$GITHUB_REF" != refs/heads/master ]]; then
+            echo '::error::npm publish runs on master only.'
             exit 1
           fi
+
+      - name: Resolve the latest official release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::The latest release is not an official vX.Y.Z release: $TAG"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          # The launcher installs Avibe from PyPI; a new release can take a moment to appear there.
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 15 -o /dev/null "https://pypi.org/pypi/avibe-os/$VERSION/json"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -47,4 +66,12 @@ jobs:
 
       - name: Publish @avibe/cli
         working-directory: npm/avibe
-        run: npm publish --access public
+        run: |
+          # npm's own check against moving `latest` back passes when it cannot read the registry.
+          CURRENT="$(npm view @avibe/cli dist-tags.latest)"
+          if [ "$(printf '%s\n' "$CURRENT" "$VERSION" | sort -V | tail -n 1)" = "$CURRENT" ]; then
+            echo "@avibe/cli is at $CURRENT; $VERSION is not newer."
+            exit 0
+          fi
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm publish --access public

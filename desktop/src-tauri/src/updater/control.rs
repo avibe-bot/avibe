@@ -272,6 +272,7 @@ mod tests {
             active_request: None,
             control_request: None,
             update_hold: None,
+            rolled_back_from: None,
         }
     }
 

@@ -12,7 +12,7 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Square, Trash2, X } from 'lucide-react';
+import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useToast } from '../../context/ToastContext';
@@ -124,10 +124,6 @@ export type ComposerAttachment = {
 // Parallel-upload pool size. Multipart keeps each request binary, but bounded
 // concurrency still prevents a large drop from saturating the connection.
 const UPLOAD_CONCURRENCY = 4;
-
-// Send and Stop occupy the same pointer target. A fast second click from the
-// send gesture can otherwise land on the newly-rendered destructive control.
-const STOP_ARM_DELAY_MS = 400;
 
 // Unique-enough id for an optimistic attachment chip before the server token
 // lands. Date.now() collides within a batch, so the random suffix separates
@@ -490,11 +486,9 @@ export interface ComposerProps {
     /** Set on spoken messages (``{ input: 'voice' }`` plus optional ``held_revision`` when supplied). */
     metadata?: Record<string, unknown>,
   ) => boolean | void | Promise<boolean | void>;
-  /** A turn is running — the send button becomes a Stop button. Ignored while
+  /** A turn is running: the box says so, and a message may wait for it. Ignored while
    *  ``disabled`` (see the ``busyControls`` note in the body). */
   busy?: boolean;
-  /** Pressed while busy. */
-  onStop?: () => void;
   /** Seed the box once from a saved draft (chat sessions). */
   initialDraft?: string | null;
   /** Persist draft changes (chat sessions). */
@@ -630,7 +624,6 @@ const keepInputFocusOnMouseDown = (event: React.MouseEvent<HTMLButtonElement>) =
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   onSend,
   busy = false,
-  onStop,
   initialDraft = null,
   onDraftChange,
   placeholder,
@@ -1757,18 +1750,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ``turn_state.foreground``, not the row's ``agent_status``, so an archived chat
   // opened inside that window loads read-only AND busy.
   const busyControls = busy && !disabled;
-  // Send and Stop trade places with a morph (docs/plans/web-ui-motion.md M2): the
-  // control that arrives grows in where the other was. Once they have traded,
-  // not as the composer first draws. Each control has its own key, so the one
-  // that arrives is a new element: React would otherwise turn Stop's element
-  // into Send, which keeps its finished animation and only shifts colours.
-  const [controlsTraded, setControlsTraded] = useState(false);
-  const [lastBusyControls, setLastBusyControls] = useState(busyControls);
-  if (lastBusyControls !== busyControls) {
-    setLastBusyControls(busyControls);
-    setControlsTraded(true);
-  }
-  const tradedControl = controlsTraded ? 'motion-morph-in' : undefined;
   const voiceProcessing = transcribing || recordingStarting || restoringRecording;
   const voiceControlMode = voiceProcessing
     ? 'loading'
@@ -1799,8 +1780,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       Boolean(voiceRetainedSession),
     )
   );
-  const [stopArmed, setStopArmed] = useState(false);
-
   // Hold the empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
   // a press that stays put records, and releasing sends what was heard to this conversation,
   // with any staged files. Only while the box is empty and no tap dictation owns it; on a touch
@@ -2339,16 +2318,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     revealComposerAboveKeyboard();
   }, [value, useMentions, revealComposerAboveKeyboard]);
 
-  useEffect(() => {
-    if (!busyControls) {
-      setStopArmed(false);
-      return;
-    }
-    setStopArmed(false);
-    const timer = window.setTimeout(() => setStopArmed(true), STOP_ARM_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [busyControls, sessionId]);
-
   const update = (next: string) => {
     if (!next.trim() && !attachments.length) setInputSurface(undefined);
     draftEditedRef.current = true;
@@ -2755,74 +2724,33 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </Button>
   );
 
-  const sendControls = (
-    <>
-        {busyControls ? (
-          <>
-            {/* Sending while a turn runs is allowed — the backend enqueues it
-                (202) instead of refusing (Enter does this too). Surface a visible
-                affordance for it, but only when there's something to send (or when
-                Stop is unavailable, so the action slot keeps a Send control): a cyan
-                "queue" button left of Stop. Paper-plane + a small clock badge
-                reads as "send, but later / into the queue". */}
-            {!voiceCaptureActive && (canSubmitNow || !onStop) && (
-              <Button
-                key="queue-send"
-                type="button"
-                variant={onStop ? 'accent' : 'default'}
-                size="icon"
-                onMouseDown={keepInputFocusOnMouseDown}
-                onClick={submit}
-                disabled={!canSubmitNow}
-                aria-label={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
-                title={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
-                // It comes with text to send, beside Stop, the way Stop came.
-                className={clsx('size-9 shrink-0', onStop ? 'motion-morph-in' : tradedControl)}
-              >
-                <span className="relative inline-flex">
-                  <Send className="size-4" />
-                  {!busySendsNow && (
-                    <Clock
-                      className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-surface-2"
-                      strokeWidth={2.5}
-                    />
-                  )}
-                </span>
-              </Button>
-            )}
-            {onStop && (
-              <Button
-                key="stop"
-                type="button"
-                variant="destructive-soft"
-                size="icon"
-                onMouseDown={keepInputFocusOnMouseDown}
-                onClick={onStop}
-                disabled={!stopArmed}
-                aria-label={t('chat.compose.stop')}
-                className={clsx('size-9 shrink-0', tradedControl)}
-              >
-                <Square className="size-4" />
-              </Button>
-            )}
-          </>
-        ) : !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
-          <Button
-            key="send"
-            type="button"
-            variant="default"
-            size="icon"
-            onMouseDown={keepInputFocusOnMouseDown}
-            onClick={submit}
-            disabled={!canSubmitNow}
-            aria-label={t('chat.compose.send')}
-            className={clsx('size-9 shrink-0', tradedControl)}
-          >
-            <Send className="size-4" />
-          </Button>
-        ) : null}
-    </>
-  );
+  // One send button, working or not. What is sent while a Turn runs may have to wait for it (the
+  // server enqueues it): then the button says so, with a small clock on the plane.
+  const sendsLater = busyControls && !busySendsNow;
+  const sendLabel = t(sendsLater ? 'chat.compose.queueSend' : 'chat.compose.send');
+  const sendControls = !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
+    <Button
+      type="button"
+      variant="default"
+      size="icon"
+      onMouseDown={keepInputFocusOnMouseDown}
+      onClick={submit}
+      disabled={!canSubmitNow}
+      aria-label={sendLabel}
+      title={busyControls ? sendLabel : undefined}
+      className="size-9 shrink-0"
+    >
+      <span className="relative inline-flex">
+        <Send className="size-4" />
+        {sendsLater && (
+          <Clock
+            className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-primary"
+            strokeWidth={2.5}
+          />
+        )}
+      </span>
+    </Button>
+  ) : null;
 
   // While the microphone is open, locked, interrupted, or settling, the box stays above the shield
   // and halo so the live recorder bar and its Send button remain bright and interactive.

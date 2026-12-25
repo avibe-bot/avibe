@@ -23,11 +23,12 @@ import { isDesktopViewport } from './useIsDesktop';
 
 export type NavMotion = 'push' | 'pop' | 'fade';
 
-/** The phone's lists a conversation is opened from: the tab pages, Search, and the home. */
+/** The phone's lists a conversation is opened from: the tab pages, Search, Archived, and the home. */
 const LIST_PATHS = new Set([
   '/',
   '/inbox',
   '/projects',
+  '/archived',
   '/search',
   '/agents',
   '/contacts',
