@@ -1932,11 +1932,11 @@ function PartnerSettingsWithWindowLaunch({
     <PartnerSettingsRows
       memoryFolder={memoryFolder}
       chatApps={chatApps}
-      onOpenMemoryFolder={(path, href) => {
+      onOpenMemoryFolder={(path) => {
         if (isDesktopViewport() || isNativeAppWindow()) {
           void launchApp({ appId: 'files', params: { path } });
         } else {
-          navigateKeepingAgent(href);
+          navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`);
         }
       }}
       onNavigate={(href) => {
@@ -2698,6 +2698,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           <PartnerSettingsRows
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
+            onOpenMemoryFolder={(path) => navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`)}
             onNavigate={(href) => {
               if (href.startsWith('/settings/')) {
                 navigate(href, { state: settingsOverlayContinuationState(location) });

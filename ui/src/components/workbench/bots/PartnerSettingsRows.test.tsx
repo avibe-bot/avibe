@@ -186,9 +186,9 @@ describe('PartnerSettingsRows (记忆文件夹 and 聊天应用)', () => {
     expect(pathEl.lastElementChild?.className).toContain('shrink-0');
 
     const folderLink = within(folderRow).getByRole('link');
-    expect(folderLink.getAttribute('href')).toBe('/apps/files?path=%2Fsrv%2Fcustom-home%2Fbots%2Fmain');
+    expect(folderLink.getAttribute('href')).toBe('/apps/files?standalone=1&path=%2Fsrv%2Fcustom-home%2Fbots%2Fmain');
     fireEvent.click(folderLink);
-    expect(nav).toHaveBeenCalledWith('/apps/files?path=%2Fsrv%2Fcustom-home%2Fbots%2Fmain');
+    expect(nav).toHaveBeenCalledWith('/apps/files?standalone=1&path=%2Fsrv%2Fcustom-home%2Fbots%2Fmain');
 
     const chatRow = document.querySelector('[data-partner-chat-apps]') as HTMLElement;
     expect(within(chatRow).getByText('2 个群和 1 个私聊')).toBeTruthy();

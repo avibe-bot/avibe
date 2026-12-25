@@ -275,7 +275,7 @@ describe('AgentDetailPanel & AgentsPage partner navigation (Decisions 5, 6, C)',
       const row = document.querySelector('[data-partner-memory-folder]') as HTMLElement;
       return within(row).getByRole('link');
     });
-    expect(folderLink.getAttribute('href')).toBe('/apps/files?path=%2FUsers%2Flin%2F.avibe%2Fbots%2Fcso');
+    expect(folderLink.getAttribute('href')).toBe('/apps/files?standalone=1&path=%2FUsers%2Flin%2F.avibe%2Fbots%2Fcso');
 
     fireEvent.click(folderLink);
     await waitFor(() =>

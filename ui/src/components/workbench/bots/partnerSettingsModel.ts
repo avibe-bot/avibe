@@ -2,6 +2,7 @@
 // shared with RemoveBotDialog and reconciling the two room-count sources by read order.
 import type { TFunction } from 'i18next';
 
+import { APP_TAB_PARAM } from '@/apps/appLaunch';
 import type { BotRooms } from '@/lib/bots';
 import {
   getEnabledPlatforms,
@@ -85,7 +86,9 @@ export function resolvePartnerMemoryFolderModel(
     return {
       kind: 'ready',
       path: directory,
-      href: canOpenFiles ? `/apps/files?path=${encodeURIComponent(directory)}` : null,
+      // Standalone flag ensures Ctrl/Cmd-click or "Open in New Tab" opens Files
+      // without restored workbench windows floating above the requested folder.
+      href: canOpenFiles ? `/apps/files?${APP_TAB_PARAM}=1&path=${encodeURIComponent(directory)}` : null,
     };
   }
   if (directoryOmitted) return { kind: 'hidden' };

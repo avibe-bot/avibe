@@ -149,7 +149,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
 
   useEffect(() => {
     if (!isPage || !botFilter || !allPlatformsLoaded) return;
-    void refreshBots();
+    void refreshBots?.();
   }, [allPlatformsLoaded, botFilter, isPage, lastPageLoadOrder, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
@@ -826,7 +826,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       // Refresh before the stale-version early return so two quick edits never drop the roster sync.
       if (bindingChanged) {
         setLastBindingSaveOrder(nextBotActivityReadOrder());
-        void refreshBots();
+        void refreshBots?.();
       }
       if (scopeSaveVersionRef.current[rowKey] !== version) return null;
       if (!stored) return null;
@@ -991,7 +991,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       });
       if (previousTopic?.routing?.bot_handle) {
         setLastBindingSaveOrder(nextBotActivityReadOrder());
-        void refreshBots();
+        void refreshBots?.();
       }
       setExpandedTopicKey((current) => current === `${channelId}::${topicId}` ? null : current);
       const topicRowKey = scopeRowKey('telegram', channelId, topicId);
@@ -1016,7 +1016,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const loadAllPlatformsData = async (force = false) => {
     if (!isPage) return;
     const platforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
-    if (platforms.length === 0) return;
+    if (platforms.length === 0) {
+      setAllChannelsByPlatform({});
+      setAllConfigsByPlatform({});
+      setChannelsLoadFailed(false);
+      setAllPlatformsLoaded(true);
+      setLastPageLoadOrder(nextBotActivityReadOrder());
+      return;
+    }
     const requestVersion = nextAllPlatformsRequestVersion();
     beginAllPlatformsLoading();
     try {
@@ -1129,6 +1136,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     config.slack?.has_bot_token,
     config.discord?.bot_token,
     config.discord?.has_bot_token,
+    selectedGuild,
     config.telegram?.bot_token,
     config.telegram?.has_bot_token,
     config.lark?.app_id,
@@ -1448,6 +1456,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       });
 
     const handleRescan = () => {
+      if (botFilter) {
+        setPinnedBotFilterRows({ bot: botFilter, keys: new Set() });
+      }
       if (pageTab === 'all') {
         void loadAllPlatformsData(true);
       } else {
@@ -1804,7 +1815,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               ) : botFilter ? (
                 unreadableGroupsCount > 0 ? null : (
                   <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
-                    {channelsLoadFailed
+                    {channelsLoadFailed || (countedBoundGroups > 0 && !rosterFreshForFilter)
                       ? t('bots.settings.readFailed')
                       : t('channelList.noChannelsForBot', { name: botFilterName })}
                   </div>

@@ -864,7 +864,7 @@ export const UserList: React.FC = () => {
 
   useEffect(() => {
     if (!botFilter || !usersLoaded) return;
-    void refreshBots();
+    void refreshBots?.();
   }, [botFilter, lastPageLoadOrder, refreshBots, usersLoaded]);
 
   const activePinnedUsers = botFilter && pinnedBotFilterUsers.bot === botFilter
@@ -924,7 +924,7 @@ export const UserList: React.FC = () => {
       // Refresh before the stale-version early return so two quick edits never drop the roster sync.
       if (bindingChanged) {
         setLastBindingSaveOrder(nextBotActivityReadOrder());
-        void refreshBots();
+        void refreshBots?.();
       }
       if (userSaveVersionRef.current[rowKey] !== version) return;
       if (stored) {
@@ -1179,7 +1179,12 @@ export const UserList: React.FC = () => {
               type="button"
               variant="secondary"
               size="sm"
-              onClick={() => setRefreshTrigger((v) => v + 1)}
+              onClick={() => {
+                if (botFilter) {
+                  setPinnedBotFilterUsers({ bot: botFilter, keys: new Set() });
+                }
+                setRefreshTrigger((v) => v + 1);
+              }}
               title={t('common.refresh')}
               className="px-3"
             >
@@ -1255,7 +1260,7 @@ export const UserList: React.FC = () => {
             ) : botFilter ? (
               unreadableDirectCount > 0 ? null : (
                 <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
-                  {usersLoadFailed
+                  {usersLoadFailed || (countedBoundDirect > 0 && !rosterFreshForFilter)
                     ? t('bots.settings.readFailed')
                     : t('userList.noUsersForBot', { name: botFilterName })}
                 </div>

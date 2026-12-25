@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
     getSettings: vi.fn(),
     slackChannels: vi.fn(),
     telegramChats: vi.fn(),
+    discordGuilds: vi.fn(),
+    discordChannels: vi.fn(),
     getUsers: vi.fn(),
     getBindCodes: vi.fn(),
     patchScopeSettings: vi.fn(),
@@ -136,6 +138,8 @@ beforeEach(() => {
     ],
   });
   mocks.api.telegramChats.mockResolvedValue({ ok: true, channels: [] });
+  mocks.api.discordGuilds.mockResolvedValue({ ok: true, guilds: [] });
+  mocks.api.discordChannels.mockResolvedValue({ ok: true, channels: [] });
   mocks.api.getBindCodes.mockResolvedValue({ ok: true, bind_codes: [] });
   mocks.api.getSettings.mockImplementation(async (platform: string) => ({
     channels:
@@ -486,5 +490,118 @@ describe('Settings › 通讯平台 ?bot=<handle> filter, guards, and cross-link
     fireEvent.click(screen.getByRole('button', { name: 'userList.clearBotFilter' }));
     await waitFor(() => expect(screen.getByText('Bob')).toBeTruthy());
     expect(screen.getByTestId('current-url').textContent).toBe('/settings/platforms/users');
+  });
+
+  it('Decision A1: with platforms.enabled [] and no filter, ChannelList settles in noChannelsLoaded instead of spinning on loading forever', async () => {
+    mocks.api.getConfig.mockResolvedValue({
+      platform: 'avibe',
+      platforms: { enabled: [] },
+      agent_catalog: { agents: [], default_agent_name: 'vibey' },
+    });
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <BotsContext.Provider value={makeBotsState(csoBot)}>
+          <MemoryRouter initialEntries={['/settings/platforms/groups']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('channelList.noChannelsLoaded')).toBeTruthy());
+    expect(screen.queryByText('common.loading')).toBeNull();
+  });
+
+  it('Decision A2: Discord alone with guild allowlist only in settings re-runs all-platforms load, settles cleanly, and refreshes roster', async () => {
+    const refreshSpy = vi.fn();
+    mocks.api.getConfig.mockResolvedValue({
+      platform: 'discord',
+      platforms: { enabled: ['discord'] },
+      discord: { bot_token: 'discord-test' },
+      agent_catalog: { agents: [], default_agent_name: 'vibey' },
+    });
+    mocks.api.getSettings.mockResolvedValue({
+      channels: {},
+      guild_allowlist: ['G_OPS'],
+      agent_catalog: { agents: [], default_agent_name: 'vibey' },
+    });
+    mocks.api.discordGuilds.mockResolvedValue({
+      ok: true,
+      guilds: [{ id: 'G_OPS', name: 'Ops Guild' }],
+    });
+    mocks.api.discordChannels.mockResolvedValue({
+      ok: true,
+      channels: [{ id: 'DC_1', name: 'ops-alerts', type: 0 }],
+    });
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 0, direct: 0 } }} onRefresh={refreshSpy}>
+          <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </LiveBotsHarness>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText('channelList.noChannelsForBot:{"name":"首席安全官"}')).toBeTruthy(),
+    );
+    expect(mocks.api.discordChannels).toHaveBeenCalledWith('discord-test', 'G_OPS', false, false);
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalled());
+  });
+
+  it('Decision A3: while known count > 0 and roster is not fresh yet, empty filtered ChannelList and UserList show readFailed instead of noChannelsForBot/noUsersForBot', async () => {
+    mocks.api.getSettings.mockResolvedValue({
+      channels: { C_GEN: { enabled: true, routing: { bot_handle: null } } },
+      threads: {},
+      agent_catalog: { agents: [], default_agent_name: 'vibey' },
+    });
+    mocks.api.getUsers.mockResolvedValue({
+      ok: true,
+      users: { U_BOB: { enabled: true, display_name: 'Bob', routing: { bot_handle: null } } },
+    });
+
+    const view1 = render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 2, direct: 0 } }} holdRefresh>
+          <MemoryRouter initialEntries={['/settings/platforms/groups?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/groups" element={<ChannelList isPage />} />
+            </Routes>
+          </MemoryRouter>
+        </LiveBotsHarness>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByText('bots.settings.readFailed')).toBeTruthy());
+    expect(screen.queryByText(/channelList\.noChannelsForBot/)).toBeNull();
+    view1.unmount();
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <LiveBotsHarness bot={{ ...csoBot, rooms: { groups: 0, direct: 1 } }} holdRefresh>
+          <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
+            <Routes>
+              <Route path="/settings/platforms/users" element={<UserList />} />
+            </Routes>
+          </MemoryRouter>
+        </LiveBotsHarness>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByText('bots.settings.readFailed')).toBeTruthy());
+    expect(screen.queryByText(/userList\.noUsersForBot/)).toBeNull();
   });
 });
