@@ -395,8 +395,7 @@ async def test_disconnect_before_queued_completion_preserves_callback(monkeypatc
 
 @pytest.mark.parametrize("broken", [None, [], {"request_id": "req", "timeout": 5},
                                     {"auth": "KEY", "request_id": "req", "timeout": True},
-                                    {"auth": "KEY", "request_id": "req", "timeout": -1},
-                                    {"auth": "KEY", "request_id": "req", "timeout": 5, "stands_in": 7}])
+                                    {"auth": "KEY", "request_id": "req", "timeout": -1}])
 def test_malformed_approval_response_never_consumes_continuation(monkeypatch, capfd, broken):
     calls = []
 

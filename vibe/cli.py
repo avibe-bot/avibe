@@ -6386,14 +6386,18 @@ def _add_vault_topic_arg(parser) -> None:
     parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...), not where the user spoke to you last")
 
 
-def _card_topic(conn, session_id: str | None, named: str, begun: str | None) -> dict[str, str]:
-    """The topic a partner's card stands in: the one it named, else the one its Owner spoke in last in this Turn."""
+def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]) -> dict[str, str]:
+    """The topic a partner's card stands in: the one it named, else the one its Owner spoke in last in this Turn.
+
+    ``caller`` is who runs the command. Another Session, or a person in a terminal, knows nothing of that Turn.
+    """
     from storage import rooms
     from storage.resource_access_service import resolve_resource_access_context
 
     reader = resolve_resource_access_context()
     if not named:
-        topic = rooms.card_topic_unnamed(conn, reader, session_id, begun)
+        own = session_id and caller.get("session_id") == session_id
+        topic = rooms.card_topic_unnamed(conn, reader, session_id, caller.get("message_id")) if own else None
     elif (topic := rooms.card_topic(conn, reader, session_id, named)) is None:  # Before anybody is asked.
         raise TaskCliError(f"{named} is not an open topic of this Session", code="room_not_found")
     return {"topic": topic} if topic else {}
@@ -6405,11 +6409,10 @@ def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
     named = (getattr(args, "topic", None) or "").strip()
     if not named and not is_bot_session_id(session_id):
         return {}
-    begun = _vault_caller_metadata().get("message_id")
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
-            return _card_topic(conn, session_id, named, begun)
+            return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
 
@@ -6430,8 +6433,8 @@ def _card_stands(request_id: str) -> str:
         return ""
 
 
-def _stands_in(room: str | None) -> str:
-    return f"The card stands in {room}." if room else ""
+def _stands_in(room: object) -> str:
+    return f"The card stands in {room}." if room and isinstance(room, str) else ""
 
 
 def _and_where(request_id: str, message: str) -> str:
@@ -9995,6 +9998,7 @@ def _fetch_replacement_approval(response: dict, *, prior_approval: dict) -> dict
         "auth": prior_approval["auth"],
         "request_id": request_id,
         "timeout": prior_approval["timeout"],
+        "stands_in": details.get("stands_in"),
     }
     if "provision_request_id" in prior_approval:
         replacement["provision_request_id"] = prior_approval["provision_request_id"]
@@ -10042,7 +10046,9 @@ def cmd_vault_fetch(args):
         and response["execution"] == "not_executed"
         and response["payload"].get("code") == "approval_required"
     ):
-        waited_replacement = bool((response["payload"].get("details") or {}).get("replacement"))
+        details = response["payload"].get("details") or {}
+        waited_replacement = bool(details.get("replacement"))
+        approval["stands_in"] = details.get("stands_in")
         while approval is not None:
             response = _wait_for_vault_fetch_approval(args, approval)
             if not (

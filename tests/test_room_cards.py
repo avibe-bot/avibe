@@ -127,8 +127,11 @@ async def test_a_card_nobody_placed_stands_where_he_spoke_last_in_this_turn(talk
 
 
 @pytest.mark.asyncio
-async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, management_http, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('unknown', [False, True])
+async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, management_http, monkeypatch, unknown):  # noqa: F811
+    from storage.vault_crypto import Sealed
     from tests.two_rooms import begin, hear
+    from tests.vault_record_helpers import create_fixture_secret
 
     engine, owner, wakes = talk
     here, other = create(owner, 'main'), create(owner, 'main')
@@ -139,6 +142,10 @@ async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, 
     said = management_http('member')('POST', f'/api/sessions/{PERSON}/messages', payload={'text': 'Me too'})
     assert said.status_code in (200, 202), said.text
     await hear(engine, tid, wakes[-1])
+    if unknown:  # Whose snapshot no longer holds is nobody we know, and not the Owner.
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.resource_user_context','gone') WHERE id=?",
+                                 (wakes[-1]['id'],))
     assert ask('OWNERS_KEY') == 0 and set(cards(owner, here)) == {'OWNERS_KEY'}
     # A command in the background outlives its Turn. The next one works in another topic; this card is still the first one's.
     assert end(engine, tid)
@@ -148,6 +155,17 @@ async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, 
     assert ask('LATE_KEY') == 0 and set(cards(owner, here)) == {'OWNERS_KEY', 'LATE_KEY'}
     monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', wakes[-1]['id'])
     assert ask('NEXT_KEY') == 0 and set(cards(owner, other)) == {'NEXT_KEY'}
+    # Nor has a command of a chat app's Turn, of another Session or of a person in a terminal anything to do with it.
+    monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', '1735000000.123456')
+    assert ask('CHAT_APP_KEY') == 0
+    monkeypatch.delenv('AVIBE_CALLER_MESSAGE_ID')
+    with engine.begin() as conn:
+        for name in ('OTHERS_KEY', 'TERMINAL_KEY'):
+            create_fixture_secret(conn, name=name, sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
+    for name, session in (('OTHERS_KEY', 'ses01J8XK5M8T'), ('TERMINAL_KEY', '')):
+        monkeypatch.setenv('AVIBE_SESSION_ID', session)
+        assert cli.cmd_vault_access(cli.build_parser().parse_args(['vault', 'access', name, '--session-id', PERSON])) == 0
+    assert set(cards(owner, other)) == {'NEXT_KEY'} and set(cards(owner, PERSON)) == {'CHAT_APP_KEY', 'OTHERS_KEY', 'TERMINAL_KEY'}
 
 
 @pytest.mark.asyncio
@@ -170,18 +188,24 @@ async def test_a_waiting_fetch_says_where_the_card_stands_only_to_the_owners_tur
         create_fixture_secret(conn, name='A_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected',
                               policy={'allowed_hosts': ['api.example.com']})
     _pair_instance()
+    said_by = {**_snapshot('owner'), 'vibe_instance_access_source': 'owner'}  # He is signed in at this instance.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE id=?",
+                             (json.dumps(said_by), wakes[0]['id']))
     snapshot = {**_snapshot(role), 'vibe_instance_access_source': 'owner' if role == 'owner' else 'email'}
     caller = CallerContext(session_id=PERSON, is_remote=True, resource_user_context=snapshot, message_id=wakes[0]['id'])
     for key, value in caller.to_env().items():
         monkeypatch.setenv(key, value)
     request = new_request('vault.fetch', {'auth': 'A_KEY', 'url': 'https://api.example.com', 'caller_pid': 1, 'approval_wait': 5})
     answer = validate_vault_result(await handle_control_request(SimpleNamespace(), request.to_payload()), 'vault.fetch')
-    assert answer.get('approval', {}).get('stands_in') == (here if role == 'owner' else None), answer
-    monkeypatch.setattr(cli, '_vault_control_request', lambda *_a, **_k: {})
+    stands = f'The card stands in {here}.' if role == 'owner' else None
+    assert answer['payload'].get('hint') == stands  # What it reads that does not wait.
+    answers = iter([answer, {'execution': 'completed', 'payload': {'kind': 'error', 'ok': False}, 'exit_code': 1}])
+    monkeypatch.setattr(cli, '_vault_control_request', lambda *_a, **_k: next(answers))
     monkeypatch.setattr(cli, '_open_vault_engine', lambda **_: pytest.fail('the client opened the database'))
-    cli._wait_for_vault_fetch_approval(cli.argparse.Namespace(session_id=PERSON), answer['approval'])
-    line = capsys.readouterr().err
-    assert line.endswith(f'... The card stands in {here}.\n' if role == 'owner' else ')...\n')
+    cli.cmd_vault_fetch(cli.build_parser().parse_args(['vault', 'fetch', '--auth', 'A_KEY', '--url', 'https://api.example.com']))
+    line = capsys.readouterr().err.splitlines()[0]
+    assert line.startswith('Waiting for Vault approval') and line.endswith(f'... {stands}' if stands else ')...')
 
 
 @pytest.mark.asyncio

@@ -201,7 +201,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         host = cli._vault_fetch_host(args.url)
         with engine.connect() as conn, conn.begin_nested():
             requester.update(cli._card_topic(
-                conn, args.session_id, (getattr(args, "topic", None) or "").strip(), getattr(args, "begun", None)))
+                conn, args.session_id, (getattr(args, "topic", None) or "").strip(), getattr(args, "caller", None) or {}))
             if provision_request_id is not None:
                 vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode="fetch")
             record_meta = vault_service.get_secret_record_meta(
@@ -363,13 +363,14 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                 details={**error.details, "replacement": True},
             )
         payload = cli._task_error_payload(error, help_command=HELP)
+        asks = (execution == "not_executed" and isinstance(error, cli.TaskCliError)
+                and error.code == "approval_required" and (error.details or {}).get("request_id"))
+        if asks and (stands_in := _stands_in(engine, asks)):
+            payload["details"] = {**payload["details"], "stands_in": stands_in}
+            payload.setdefault("hint", cli._stands_in(stands_in))
         response = result(payload, execution=execution)
         # Only an explicit pre-handoff approval result (nothing executed) permits continuation.
-        if (
-            execution == "not_executed" and isinstance(error, cli.TaskCliError)
-            and error.code == "approval_required" and (error.details or {}).get("request_id")
-            and approval_wait > 0
-        ):
+        if asks and approval_wait > 0:
             response["approval"] = {
                 "auth": name,
                 "request_id": error.details["request_id"],
@@ -378,8 +379,6 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             }
             if provision_request_id is not None:
                 response["approval"]["provision_request_id"] = provision_request_id
-            if stands_in := _stands_in(engine, error.details["request_id"]):
-                response["approval"]["stands_in"] = stands_in
         if execution == "execution_unknown":
             payload["execution"] = execution
             payload.setdefault("hint", "The request may have executed. Do not retry blindly.")
@@ -536,7 +535,7 @@ async def handle_vault_control_request(
             cli._require_command_path_admission(("vault", "fetch"))
         context = caller_context_from_env(request.caller_env)
         args.session_id = (args.session_id or "").strip() or cli._default_session_id_from_caller(context)
-        args.begun = context.message_id if context else None
+        args.caller = context.to_metadata() if context else {}
         if request.expired:
             return failure("deadline_expired", "Control request expired before execution")
         return None
