@@ -4486,7 +4486,16 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
     return result.rowcount == 1
 
 
+def owns_draft(context) -> bool:
+    """A Session stores one unsent text: its Owner's. No context is the Owner at this machine."""
+    from storage.project_access_service import partner_topic_owner
+
+    return context is None or partner_topic_owner(context)
+
+
 def get_draft_state(conn: Connection, session_id: str, context=None) -> dict[str, Any] | None:
+    if not owns_draft(context):
+        return {"text": "", "updated_at": None}
     row = conn.execute(
         select(
             agent_sessions.c.composer_draft_text,

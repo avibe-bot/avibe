@@ -191,7 +191,8 @@ export const reconcileWorkbenchClaimedDeliveries = (
   // ``held`` is what the page showed when the read began. A line that came since is not in the read, and stays.
   const mayBeGone = (message: WorkbenchMessage) => (
     (isConversationResetNotice(message) || isContextReturnedNotice(message))
-    && held.includes(message) && incoming.length > 0 && byCreatedThenId(incoming[0], message) <= 0
+    && held.some((row) => row.id === message.id)
+    && (incoming.length === 0 || byCreatedThenId(incoming[0], message) <= 0)
   );
   const reconciled = existing.flatMap((message) => {
     if (!isWorkbenchClaimedDelivery(message) && !mayBeGone(message)) return [message];
