@@ -5092,7 +5092,7 @@ class SessionTurnManager:
                                 str(tx_delivery["id"]),
                                 expected_version=int(tx_delivery["version"]),
                                 expected_states=("reserved",),
-                                values={"state": "queued"},
+                                values={"priority": "p3", "state": "queued"},
                                 history_event={"kind": "admission", "turn_id": str(current["id"]), "outcome": "waits_for_next_turn"},
                             )
                             if waits is None:

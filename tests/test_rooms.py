@@ -315,6 +315,7 @@ def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door
     manager._engine = engine
     manager._active_identity = lambda *_: (tid, 'native')
     manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
     with run_update_event_transaction(engine) as conn:
         row = store.get_delivery(conn, wakes[-1]['id'])
         if door == 'send_now':
@@ -327,6 +328,11 @@ def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door
         result = asyncio.run(manager.deliver(manager._request_from_delivery(row), context=_context()))
         assert (result.state, result.turn_id) == ('queued', None)
     assert waiting(owner, sid) == [row['id'].removeprefix('topic:')]
+    # They open the next one.
+    assert asyncio.run(manager.terminalize_turn(tid))
+    with engine.connect() as conn:
+        after = store.get_delivery(conn, row['id'])
+    assert after['turn_id'] not in (None, tid)
 
 
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
