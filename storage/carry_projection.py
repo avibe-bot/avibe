@@ -24,6 +24,7 @@ from storage.context_boundary import Boundary, base_rows, latest
 from storage.models import agent_sessions, message_deliveries, messages, session_turns
 
 logger = logging.getLogger(__name__)
+_WITHDRAWAL_NOTE = '[A message was here. It was withdrawn after the work below had begun.]'
 
 
 @lru_cache(maxsize=None)
@@ -86,12 +87,13 @@ class CarryProjection:
                     row = replace(row, payload={k: v for k, v in row.payload.items() if k != "request"})
             if row.kind == "input" and row.row_id in self.occurrences:
                 if row.row_id not in self.replacements:
-                    self.replacements[row.row_id] = self._survivor(row)
+                    message = self._survivor(row)
+                    # An inseparable legacy batch comes back unchanged: no gap to explain.
+                    if row.row_id in self.withdrawn and message is not row.message:
+                        blocks = message.content if message is not None else ()
+                        message = UserMessage((*blocks, TextBlock(_WITHDRAWAL_NOTE)))
+                    self.replacements[row.row_id] = message
                 message = self.replacements[row.row_id]
-                if row.row_id in self.withdrawn:
-                    note = TextBlock('[A message was here. Its sender withdrew it after the work below had begun.]')
-                    blocks = message.content if message is not None and message is not row.message else ()
-                    message = UserMessage((*blocks, note))
                 if message is None:
                     continue
                 row = replace(row, message=message)
@@ -142,13 +144,7 @@ class CarryProjection:
 # id is immediate; original_id in the event refers instead to the root of a chain.
 _CARRY_SQL = """
     SELECT d.id, d.message_id, m.context_seq, json_extract(e.value,'$.at') AS created,
-        CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN (
-            WITH RECURSIVE copies(id,state) AS (SELECT c.id,c.state UNION ALL
-                SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n ON n.id=p.id||'~carry'
-                WHERE p.state='accepted' AND +n.session_id=:member
-            ) SELECT coalesce(json_extract(r.delivery_history_json,'$.events[#-1].sender_withdrew'),0)
-              FROM copies CROSS JOIN message_deliveries AS r ON r.id=copies.id WHERE copies.state='retired'
-        ) END AS withdrawal
+           json_extract(e.value,'$.keep_request')=1 AS withdrawal
     FROM session_turns AS t INDEXED BY ix_session_turns_session_outcome
     CROSS JOIN message_deliveries AS d INDEXED BY ix_message_deliveries_turn ON d.turn_id=t.id AND d.session_id=t.session_id
     CROSS JOIN message_deliveries AS c ON c.id=d.id || '~carry' AND c.session_id=t.session_id
@@ -162,7 +158,13 @@ _CARRY_SQL = """
     -- Only new writes can attest to a later response. Cancellation wins,
     -- even after parking and another replay. Follow this letter's exact
     -- child keys only; neither read the transcript nor infer old markers.
-    AND CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN withdrawal IS NOT NULL ELSE (
+    AND CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN EXISTS (
+        WITH RECURSIVE copies(id,state) AS (
+            SELECT c.id,c.state UNION ALL
+            SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n
+            ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
+        ) SELECT 1 FROM copies WHERE state='retired'
+    ) ELSE (
     -- At most three continuation facts before parking. A replay at any of
     -- these four exact child keys replaces the original, not just the fact.
     -- A letter called off while it waited is no longer open work either.
