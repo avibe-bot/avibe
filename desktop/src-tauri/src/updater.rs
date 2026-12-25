@@ -165,6 +165,10 @@ struct State {
     update_hold: Option<activity::UpdateHold>,
     /// Version that failed to start and was rolled back from; shown once after Ready.
     rolled_back_from: Option<String>,
+    /// Whether `rolled_back_from` has been delivered to a mounted Workbench via state read/emit.
+    rolled_back_delivered: bool,
+    /// Whether the Workbench update listener has announced readiness in this process.
+    panel_ready_seen: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -640,6 +644,20 @@ fn is_installing_update(state: &State) -> bool {
     matches!(state.phase, Phase::Downloading | Phase::Installing | Phase::Installed) || state.install.is_some()
 }
 
+fn consume_delivered_rollback_notice(state: &mut State) {
+    if state.rolled_back_delivered || state.panel_ready_seen {
+        state.rolled_back_from = None;
+        state.rolled_back_delivered = false;
+    }
+    state.panel_ready_seen = true;
+}
+
+pub(crate) fn on_panel_ready(app: &AppHandle) {
+    if let Some(updater) = app.try_state::<Updater>() {
+        consume_delivered_rollback_notice(&mut updater.state.lock().expect("updater state"));
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn surface_unnotified_rollback(
     app: &AppHandle,
@@ -650,7 +668,11 @@ fn surface_unnotified_rollback(
         return;
     };
     if let Some(updater) = app.try_state::<Updater>() {
-        updater.state.lock().expect("updater state").rolled_back_from = Some(failed_version);
+        {
+            let mut state = updater.state.lock().expect("updater state");
+            state.rolled_back_from = Some(failed_version);
+            state.rolled_back_delivered = false;
+        }
         emit_state(app);
     }
 }
@@ -870,6 +892,8 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             control_request,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
         }),
         busy: AtomicBool::new(remote_busy),
         source: AtomicUsize::new(0),
@@ -1130,6 +1154,8 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 control_request: None,
                 update_hold: None,
                 rolled_back_from: None,
+                rolled_back_delivered: false,
+                panel_ready_seen: false,
             }),
             busy: AtomicBool::new(false),
             source: AtomicUsize::new(0),
@@ -1536,6 +1562,7 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
         state.availability_interactive = interactive;
         if interactive {
             state.rolled_back_from = None;
+            state.rolled_back_delivered = false;
         }
         state.channel
     };
@@ -1589,6 +1616,12 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
 #[tauri::command]
 pub fn desktop_update_state(window: Webview, app: AppHandle) -> Result<DesktopUpdateState, String> {
     ensure_workbench(&window)?;
+    if let Some(updater) = app.try_state::<Updater>() {
+        let mut state = updater.state.lock().expect("updater state");
+        if state.rolled_back_from.is_some() {
+            state.rolled_back_delivered = true;
+        }
+    }
     let snapshot = state_snapshot(&app);
     if snapshot.update_hold.is_some() {
         let refresh_app = app.clone();
@@ -2225,6 +2258,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Available,
             latest: Some("3.1.2".to_owned()),
             channel: Channel::Stable,
@@ -2300,6 +2335,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Available,
             latest: Some(target.to_owned()),
             channel: Channel::Stable,
@@ -2341,6 +2378,8 @@ mod tests {
                     active_request: None,
                     update_hold: None,
                     rolled_back_from: None,
+                    rolled_back_delivered: false,
+                    panel_ready_seen: false,
                     phase: Phase::Checking,
                     latest: None,
                     channel: Channel::Stable,
@@ -2382,6 +2421,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Current,
             latest: None,
             channel: Channel::Stable,
@@ -2627,6 +2668,8 @@ mod tests {
                 active_request: None,
                 update_hold: None,
                 rolled_back_from: None,
+                rolled_back_delivered: false,
+                panel_ready_seen: false,
                 phase,
                 latest: Some("3.2.3".to_owned()),
                 channel: Channel::Test,
@@ -2658,6 +2701,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -2692,6 +2737,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Error,
             latest: Some("3.2.4".to_owned()),
             channel: Channel::Stable,
@@ -2782,6 +2829,8 @@ mod tests {
             active_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -3518,5 +3567,24 @@ mod tests {
             rolled_back_from: Some("3.2.15-rc.18".into()),
         };
         assert_eq!(serde_json::to_value(state).unwrap()["rolledBackFrom"], "3.2.15-rc.18");
+
+        // Native dismissal: once delivered to a mounted Workbench, panel_ready consumes rolled_back_from
+        // so remounting or switching instances and returning does not repeat the one-time notice.
+        let mut live = state_with_manifest();
+        live.rolled_back_from = Some("3.2.15-rc.18".into());
+        // Before delivery on initial mount, panel_ready records readiness without discarding an unseen notice.
+        consume_delivered_rollback_notice(&mut live);
+        assert!(live.panel_ready_seen);
+        assert_eq!(live.rolled_back_from.as_deref(), Some("3.2.15-rc.18"));
+        // After delivery via desktop_update_state, panel_ready clears the native notice cleanly.
+        let mut from_read = state_with_manifest();
+        from_read.rolled_back_from = Some("3.2.15-rc.18".into());
+        from_read.rolled_back_delivered = true;
+        consume_delivered_rollback_notice(&mut from_read);
+        assert_eq!(from_read.rolled_back_from, None);
+        assert!(!from_read.rolled_back_delivered);
+        // Late emit_state after mount: listener calls panel_ready (panel_ready_seen already true) -> consumed.
+        consume_delivered_rollback_notice(&mut live);
+        assert_eq!(live.rolled_back_from, None);
     }
 }

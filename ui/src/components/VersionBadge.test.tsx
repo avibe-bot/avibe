@@ -2525,39 +2525,92 @@ describe('Windows pip self-update block contract', () => {
     }
   });
 
-  it('opens the update panel once after a rollback with the failed version line and hides it on reopen', async () => {
-    desktopInvoke.mockImplementation(async (command: string) => {
+  it('opens the update panel once after a rollback, survives background check failure, and stays dismissed across remounts', async () => {
+    let nativeRolledBackFrom: string | undefined = '3.2.15-rc.18';
+    let delivered = false;
+    let stateListener: ((event: { payload: DesktopUpdateState }) => void) | null = null;
+    desktopInvoke.mockImplementation(async (command: string, args?: unknown) => {
       if (command === 'desktop_update_state') {
+        if (nativeRolledBackFrom) delivered = true;
         return {
-          phase: 'current',
+          phase: 'error',
           latest: null,
           channel: 'test',
           prereleases: true,
           skippedVersion: '3.2.15-rc.18',
           interactive: false,
-          rolledBackFrom: '3.2.15-rc.18',
+          ...(nativeRolledBackFrom ? { rolledBackFrom: nativeRolledBackFrom } : {}),
         };
       }
+      if (command === 'desktop_update_panel_ready') {
+        if (delivered) {
+          nativeRolledBackFrom = undefined;
+          delivered = false;
+        }
+        return undefined;
+      }
+      if (command === 'plugin:event|listen') return (args as { handler?: number } | undefined)?.handler ?? 1;
       return undefined;
     });
-    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+    const first = renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
       current: '3.2.15rc17',
       latest: null,
       has_update: false,
       managed_by: 'desktop',
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {
+        invoke: desktopInvoke,
+        transformCallback: (cb: (event: { payload: DesktopUpdateState }) => void) => {
+          stateListener = cb;
+          return 1;
+        },
+      },
+      configurable: true,
     });
 
     const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
     expect(await screen.findByText(notice)).toBeTruthy();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
     expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_check');
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_panel_ready'));
+    expect(nativeRolledBackFrom).toBeUndefined();
+    await vi.waitFor(() => expect(stateListener).not.toBeNull());
+
+    // A background startup check finishing with an event without rolledBackFrom must not wipe the open notice.
+    await act(async () => {
+      stateListener?.({
+        payload: {
+          phase: 'error',
+          latest: null,
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: '3.2.15-rc.18',
+          interactive: false,
+        },
+      });
+    });
+    expect(screen.getByText(notice)).toBeTruthy();
 
     // Dismissing the popover shows the one-time notice no more when reopened.
     fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }));
     await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     fireEvent.click(await screen.findByTitle('v3.2.15-rc.17'));
-    expect(await screen.findByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    expect(screen.queryByText(notice)).toBeNull();
+
+    // Remounting the Workbench (e.g. reload or returning from a remote instance) must not reopen or repeat it.
+    first.unmount();
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+    await screen.findByTitle('v3.2.15-rc.17');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText(notice)).toBeNull();
   });
 });

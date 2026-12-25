@@ -57,6 +57,8 @@ export type UpdatePanelModel = {
   installStartedAt?: string | null;
   /** Suppresses the slow-network notice while the instance is not answering. */
   suppressSlowInstallNotice?: boolean;
+  /** Version that failed to start and was rolled back from; kept visible even if a newer version is offered. */
+  rolledBackFrom?: string | null;
   /** None for a source build, which has no release to check. */
   status: UpdatePanelStatus | null;
 };
@@ -103,11 +105,11 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
       case 'installing': return { kind: 'installing' };
       case 'installed': return { kind: 'updated', version: latest, restarting: true };
-      case 'disabled': return { kind: 'disabled' };
+      case 'disabled': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'disabled' };
       case 'error':
         return installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
-          : { kind: 'check-failed' };
+          : rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'check-failed' };
       case 'current': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'current' };
       case 'idle': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'not-checked' };
     }
@@ -123,6 +125,7 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
     // each control is offered as far as this shell's IPC takes it.
     legacyHost: false,
     checkedAt: state.checkedAt ?? checkedAt,
+    rolledBackFrom: status.kind === 'rolled-back' ? null : rolledBackFrom,
     status,
   };
 }

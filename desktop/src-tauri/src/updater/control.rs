@@ -273,6 +273,8 @@ mod tests {
             control_request: None,
             update_hold: None,
             rolled_back_from: None,
+            rolled_back_delivered: false,
+            panel_ready_seen: false,
         }
     }
 

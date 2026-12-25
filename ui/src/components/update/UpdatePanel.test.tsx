@@ -524,7 +524,7 @@ it('shows the exact slow-install line under the spinner after 5 minutes in en an
   }
 });
 
-it('UpdatePanel shows the one-line post-rollback notice in EN and ZH, hides it once dismissed, and still offers a newer release', async () => {
+it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offline/error/disabled/available states and hides it once dismissed', async () => {
   try {
     const rolled = modelFromDesktopState({
       phase: 'current',
@@ -546,6 +546,21 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH, hides it o
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={rolled} actions={{}} /></I18nextProvider>);
     expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
     cleanup();
+    await i18n.changeLanguage('en');
+
+    // Offline / startup discovery error and disabled updater still show the rollback notice instead of hiding it.
+    for (const phase of ['error', 'disabled', 'idle'] as const) {
+      const preserved = modelFromDesktopState({
+        phase,
+        latest: null,
+        channel: 'test',
+        prereleases: true,
+        skippedVersion: '3.2.15-rc.18',
+        interactive: false,
+        rolledBackFrom: '3.2.15-rc.18',
+      }, { current: '3.2.15-rc.17' });
+      expect(preserved.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
+    }
 
     // Once dismissed, the panel returns to the normal up-to-date status.
     const dismissed = modelFromDesktopState({
@@ -558,8 +573,9 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH, hides it o
       rolledBackFrom: '3.2.15-rc.18',
     }, { current: '3.2.15-rc.17', rollbackNoticeDismissed: true });
     expect(dismissed.status).toEqual({ kind: 'current' });
+    expect(dismissed.rolledBackFrom).toBeNull();
 
-    // A newer release than the failed one is still offered normally.
+    // A newer release than the failed one is still offered while keeping the rollback warning visible.
     const newer = modelFromDesktopState({
       phase: 'available',
       latest: '3.2.15-rc.19',
@@ -570,6 +586,10 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH, hides it o
       rolledBackFrom: '3.2.15-rc.18',
     }, { current: '3.2.15-rc.17' });
     expect(newer.status).toEqual({ kind: 'available', version: '3.2.15rc19' });
+    expect(newer.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={newer} actions={{ update: { run: () => {} } }} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
   } finally {
     await i18n.changeLanguage('en');
     cleanup();

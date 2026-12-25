@@ -122,12 +122,15 @@ export const VersionBadge: React.FC<{
   const standaloneManager = standalone && capabilities.can_manage_instance;
   const [desktopUpdateState, setDesktopUpdateState] = React.useState<DesktopUpdateState | null>(null);
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
-  const [dismissedRollbackFrom, setDismissedRollbackFrom] = React.useState<string | null>(null);
+  // Latch the one-time rollback notice locally once delivered so a background
+  // startup check finishing while the popover is open cannot wipe it; native
+  // `desktop_update_panel_ready` consumes it so remounts/reloads never repeat it.
+  const [activeRollbackFrom, setActiveRollbackFrom] = React.useState<string | null>(null);
   const autoOpenedRollbackRef = React.useRef<string | null>(null);
   const closePopup = React.useCallback(() => {
     setIsPopupOpen(false);
-    setDismissedRollbackFrom((prev) => desktopUpdateState?.rolledBackFrom ?? prev);
-  }, [desktopUpdateState?.rolledBackFrom]);
+    setActiveRollbackFrom(null);
+  }, []);
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
   const [installClickedAt, setInstallClickedAt] = React.useState<string | null>(null);
@@ -408,6 +411,7 @@ export const VersionBadge: React.FC<{
         if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
         if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
           autoOpenedRollbackRef.current = state.rolledBackFrom;
+          setActiveRollbackFrom(state.rolledBackFrom);
           setIsPopupOpen(true);
         }
         setDesktopUpdaterStatus('available');
@@ -592,7 +596,9 @@ export const VersionBadge: React.FC<{
       if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
       if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
         autoOpenedRollbackRef.current = state.rolledBackFrom;
+        setActiveRollbackFrom(state.rolledBackFrom);
         setIsPopupOpen(true);
+        void desktopActions?.panelReady().catch(() => undefined);
       }
       setChecking(state.phase === 'checking');
       setUpgrading(['downloading', 'installing'].includes(state.phase));
@@ -1051,13 +1057,15 @@ export const VersionBadge: React.FC<{
         : { kind: versionLoadFailed && !checking ? 'check-failed' : 'checking' },
     }
     : nativeState
-      ? modelFromDesktopState(nativeState, {
-        current: currentVersion,
-        checkedAt: versionInfo?.checked_at ?? null,
-        installFailed: nativeInstall.failed,
-        hidden: false,
-        rollbackNoticeDismissed: Boolean(nativeState.rolledBackFrom && dismissedRollbackFrom === nativeState.rolledBackFrom),
-      })
+      ? modelFromDesktopState(
+        { ...nativeState, rolledBackFrom: activeRollbackFrom },
+        {
+          current: currentVersion,
+          checkedAt: versionInfo?.checked_at ?? null,
+          installFailed: nativeInstall.failed,
+          hidden: false,
+        },
+      )
       : isDesktopManaged && versionInfo
         ? modelFromDesktopRelay(versionInfo, {
           requesting: remoteRequesting,
@@ -1093,10 +1101,11 @@ export const VersionBadge: React.FC<{
   const legacyHost = !nativeState && isDesktopManaged && Boolean(versionInfo?.phase)
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => versionInfo?.host_actions?.includes(action));
   const refresh = () => {
-    // A new check supersedes the last install's result.
+    // A new check supersedes the last install's result and any one-time rollback notice.
     setUpgradeResult(null);
     setRestartRefused(false);
     setRemoteRequestError(null);
+    setActiveRollbackFrom(null);
     nativeInstall.reset();
     resetOutage();
     void checkVersion(true);

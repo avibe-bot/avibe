@@ -436,6 +436,12 @@ export function UpdatePanel({ model, actions, extra, title }: {
         <Offered model={model} />
         <CheckedAt model={model} />
 
+        {model.rolledBackFrom && status?.kind !== 'rolled-back' && (
+          <StatusNote
+            status={{ kind: 'rolled-back', version: model.rolledBackFrom }}
+            copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: model.rolledBackFrom }), plain: true }}
+          />
+        )}
         <StatusNote status={status} copy={copy} />
 
         {legacy && (
@@ -547,6 +553,12 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
             {section.unavailable === 'unauthorized' ? t('update.status.instanceUnauthorized', { name: named.name }) : t('desktopClient.disconnected')}
           </p>
         </div>
+      )}
+      {model?.rolledBackFrom && status?.kind !== 'rolled-back' && (
+        <StatusNote
+          status={{ kind: 'rolled-back', version: model.rolledBackFrom }}
+          copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: model.rolledBackFrom }), plain: true }}
+        />
       )}
       <StatusNote status={status} copy={copy} />
       {model?.legacyHost && (
