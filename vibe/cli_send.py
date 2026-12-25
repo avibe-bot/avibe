@@ -75,7 +75,7 @@ def add_send_parser(subparsers: Any) -> None:
                                    usage=_HELP.splitlines()[0].removeprefix("usage: "), exact_help=_HELP,
                                    plain_error=_PARSE_ERROR, allow_abbrev=False)
     parser.add_argument("address")
-    parser.add_argument("extra", nargs="*")
+    parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
