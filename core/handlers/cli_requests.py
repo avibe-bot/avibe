@@ -713,12 +713,12 @@ def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
             if expect_value:
                 expect_value = False
                 continue
-            if token in {"--bot", "--session-id"}:
+            if token in {"--bot", "--session-id", "--q"}:
                 expect_value = True
                 continue
-            if token.startswith(("--bot=", "--session-id=")):
+            if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set", "add", "remove", "-h", "--help"} or not token.startswith("-"):
+            if token in {"--", "set", "add", "remove", "-h", "--help"}:
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
