@@ -99,11 +99,18 @@ def read_menu(
     *,
     fallback: Sequence[PickerModel] = (),
     removed: bool = False,
+    recommends: bool = False,
     db_path: Path | None = None,
 ) -> Snapshot:
-    """Normal picker, or only restorable rows for the Owner. Fallback must be public/static."""
+    """Normal picker, or only restorable rows for the Owner. Fallback must be public/static.
+
+    ``recommends``: the backend's answer is a selection, not all the account may run, so it adds to ``fallback``.
+    """
     inventory = read_inventory(backend, identity, db_path=db_path)
     rows = inventory.models if inventory.observed_at is not None else fallback
+    if recommends and inventory.observed_at is not None:
+        listed, known = {row.id: row for row in rows}, {row.id for row in fallback}
+        rows = (*(row for row in rows if row.id not in known), *(listed.get(row.id, row) for row in fallback))
     hidden = set(get_state_meta(_prefix(backend) + "removed", db_path=db_path) or ())
     return Snapshot(tuple(row for row in rows if (row.id in hidden) == removed), inventory.observed_at)
 

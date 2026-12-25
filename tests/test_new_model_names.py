@@ -26,7 +26,7 @@ from config.v2_config import (
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
 from core.handlers.model_hub.service import ModelHubError
-from core.native_inventory_refresh import ask_source_cli
+from core.native_inventory_refresh import NativeInventoryRefresh, ask_source_cli
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.opencode.utils import normalize_claude_reasoning_effort
 from tests.cli_control_support import lent
@@ -157,7 +157,7 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
     # The CLI said nothing about reasoning, so an ordinary choice is passed on, not dropped.
     assert "high" in launch.reasoning_efforts
     if backend == "claude":
-        assert normalize_claude_reasoning_effort(name, "high", list(launch.reasoning_efforts)) == "high"
+        assert normalize_claude_reasoning_effort("high", list(launch.reasoning_efforts)) == "high"
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
@@ -293,46 +293,88 @@ def test_an_answer_that_arrives_after_another_sign_in_is_dropped(native):
 
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native, monkeypatch):
-    service, asked, withdrawn = native.service, [], []
-    config = service._clone_config(service.store.load())
-    config.sources.append(replace(config.sources[0], id="src_native0002", vendor="openai", protocol="openai_responses"))
-    asyncio.run(service._save_config(config))
-    monkeypatch.setattr(service, "native_source_ready", lambda *_: True)
+    service, asked, ended = native.service, [], []
 
-    async def silence(backend, _source_id):
-        asked.append(backend)
+    async def silence(*_):
+        asked.append(True)
         try:
             await asyncio.Event().wait()
         finally:
-            withdrawn.append(backend)
+            ended.append(True)
 
-    service.ask_source_cli = silence
+    monkeypatch.setattr("core.native_inventory_refresh.discover", silence)
 
     class Login(OAuthAdapter):
         async def start_reauth(self, *args, **kwargs):
-            # Until the sign-in holds the credential, nobody else may ask for it.
-            assert withdrawn == ["claude"]
-            with pytest.raises(ModelHubError):
-                await service._discover(service.store.load().sources[0])
+            assert ended == [True]  # Its CLI is gone before the sign-in starts one.
             return await super().start_reauth(*args, **kwargs)
+
+    service.native_oauth_adapter = Login()
 
     async def meanwhile():
         asking = asyncio.create_task(service.refresh_source(SOURCE))
-        other = asyncio.create_task(service.refresh_source("src_native0002"))
-        while len(asked) < 2:
+        while not asked:
             await asyncio.sleep(0.01)
         await asyncio.wait_for(service._mutation_lock.acquire(), timeout=1)
         service._mutation_lock.release()
-        service.native_oauth_adapter = Login()
         await asyncio.wait_for(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}), timeout=5)
         with pytest.raises(ModelHubError):
             await asking
-        assert not other.done()  # The other CLI's listing is none of this sign-in's business.
-        other.cancel()
-        await asyncio.wait({other})
 
     asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
-    assert sorted(asked) == ["claude", "codex"] and withdrawn == ["claude", "codex"]
+
+
+@pytest.fixture
+def direct(request, tmp_path, monkeypatch):
+    """A person who uses the CLI Directly, signed in to a subscription."""
+    backend = request.param
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    native_cli = _NativeCli(backend, tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "native"))
+    (tmp_path / "native/.claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "account-a", "organizationUuid": "organization-a", "emailAddress": "fixture@example.invalid"}}))
+    config = V2Config.default()
+    config.model_hub.agents[backend].mode = "direct"
+    settings = getattr(config.agents, backend)
+    settings.enabled, settings.cli_path = True, str(native_cli.binary)
+    config.save()
+    refresh = NativeInventoryRefresh(SimpleNamespace(
+        agent_service=SimpleNamespace(is_backend_ready=lambda _: True),
+        agent_auth_service=SimpleNamespace(_disconnect_claude_probe_client=AsyncMock()),
+    ))
+    return SimpleNamespace(
+        backend=backend, cli=native_cli, home=tmp_path / "native",
+        menu=lambda: [entry["value"] for entry in api.route_menu_options(backend)["models"]],
+        ask=lambda: asyncio.run(refresh._refresh(V2Config.load(), backend, None)),
+    )
+
+
+@pytest.mark.parametrize(("direct", "name"), [(b, n) for b, names in NEW.items() for n in names], indirect=["direct"])
+def test_a_model_only_the_cli_lists_is_on_the_direct_menu(direct, name):
+    before = direct.menu()
+    assert name not in before
+    # Nobody states what it takes yet: the effort a person chose is sent as chosen.
+    assert normalize_claude_reasoning_effort("max", api.direct_reasoning_efforts(direct.backend, name)) == "max"
+
+    direct.cli.lists(name, supportedEffortLevels=["high", "persistent"],
+                     supported_reasoning_levels=[{"effort": "high"}, {"effort": "persistent"}])
+    direct.ask()
+
+    # Claude Code recommends a few of the models an account may run; Codex lists them all.
+    assert direct.menu() == [name, *(before if direct.backend == "claude" else ())]
+    assert api.direct_reasoning_efforts(direct.backend, name) == ["high", "persistent"]
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+def test_another_claude_account_never_sees_this_ones_models(direct):
+    direct.cli.lists("claude-opus-9-9")
+    direct.ask()
+    assert "claude-opus-9-9" in direct.menu()
+    state = direct.home / ".claude.json"
+    state.write_text(state.read_text().replace("organization-a", "organization-b"))
+    assert "claude-opus-9-9" not in direct.menu()
+    state.write_text("{}")  # Signed out.
+    assert "claude-opus-9-9" not in direct.menu()
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

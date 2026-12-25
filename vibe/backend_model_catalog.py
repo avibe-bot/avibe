@@ -1799,23 +1799,6 @@ def _versioned_builtin_snapshot(
     return {**content, "generation": generation}
 
 
-def catalog_reasoning_efforts_for_model(backend: str, model: str | None) -> list[str] | None:
-    if not model:
-        return None
-    snapshot = backend_model_snapshot(backend, schedule_refresh=False)
-    if not snapshot.get("ok"):
-        return None
-    entries = snapshot.get("reasoning_options", {}).get(model)
-    if not isinstance(entries, list):
-        return None
-    efforts = []
-    for entry in entries:
-        value = entry.get("value") if isinstance(entry, dict) else None
-        if isinstance(value, str) and value and value != "__default__":
-            efforts.append(value)
-    return efforts or None
-
-
 def merge_model_sources(
     sources: Sequence[tuple[str, Sequence[dict[str, Any]]]],
     *,
@@ -1870,7 +1853,7 @@ def _claude_sources(
     ]:
         entry = {
             "id": model,
-            "reasoning_efforts": _legacy_claude_reasoning_efforts(model),
+            "reasoning_efforts": _DEFAULT_REASONING_EFFORTS["claude"],
         }
         label = format_claude_model_label(model)
         if label != model:
@@ -1896,16 +1879,6 @@ def _codex_sources(
         ("remote", [entry for entry in remote_entries if not _model_hidden(entry)]),
         ("bundled", bundled_entries),
         ("legacy", built_in),
-    ]
-
-
-def _legacy_claude_reasoning_efforts(model: str) -> list[str]:
-    from modules.agents.opencode.utils import build_claude_reasoning_options
-
-    return [
-        entry["value"]
-        for entry in build_claude_reasoning_options(model)
-        if entry.get("value") != "__default__"
     ]
 
 

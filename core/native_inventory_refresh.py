@@ -14,8 +14,8 @@ import time
 from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
-from core.handlers.direct_inventory_identity import SOURCE_SIGN_IN, NativeScope, inventory_scope
-from core.handlers.direct_model_menu import publish_inventory
+from core.handlers.direct_inventory_identity import SUBSCRIPTION, NativeScope, inventory_scope
+from core.handlers.direct_model_menu import PickerModel, publish_inventory
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
 
@@ -77,12 +77,19 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
             binary = await asyncio.to_thread(_binary, config, backend)
             if binary is None:
                 raise InventoryNotReady(backend)
-            scope = NativeScope(source_id, source_id, SOURCE_SIGN_IN)
-            return await discover(backend, getattr(config.agents, backend), binary, "", scope, controller)
+            scope = NativeScope(source_id, source_id, SUBSCRIPTION)
+            rows = await lease.run_listing(
+                backend, discover(backend, getattr(config.agents, backend), binary, "", scope, controller))
+            if rows is None:
+                raise InventoryNotReady(backend)
+            return rows
         finally:
             lease.release()
 
-    rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
+    return _named_models(backend, await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT))
+
+
+def _named_models(backend, rows) -> dict[str, tuple[str, ...] | None]:
     if backend != "claude":
         return {row.id: row.reasoning_efforts for row in rows}
     # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
@@ -175,20 +182,28 @@ class NativeInventoryRefresh:
                 if not service.is_backend_ready(backend):
                     return
                 rows = await asyncio.wait_for(
-                    discover(
+                    lease.run_listing(
                         backend,
-                        getattr(config.agents, backend),
-                        source.binary,
-                        source.directory,
-                        source.scope,
-                        self.controller,
+                        discover(
+                            backend,
+                            getattr(config.agents, backend),
+                            source.binary,
+                            source.directory,
+                            source.scope,
+                            self.controller,
+                        ),
                     ),
                     timeout=_ANSWER_TIMEOUT,
                 )
+                if rows is None:
+                    raise InventoryNotReady(backend)
                 # Follow withdrawals too, but never replace a working Codex menu
                 # with a reply that has no visible, eligible models.
                 if backend == "codex" and not rows:
                     raise ValueError("empty Codex inventory")
+                if backend == "claude" and source.scope.mode == SUBSCRIPTION:
+                    rows = [PickerModel(name, reasoning_efforts=efforts)
+                            for name, efforts in _named_models(backend, rows).items()]
 
                 def commit_if_current():
                     if _source(V2Config.load(persist_migrations=False), backend, cwd) != source:

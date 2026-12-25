@@ -9,7 +9,8 @@ import logging
 import os
 import re
 import stat
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
@@ -27,6 +28,8 @@ _POLL_INTERVAL_SECONDS = 0.1
 # accurate and a retry afterwards proceeds. It stays well inside the 300 s
 # Model Hub RPC timeout the Web UI waits under.
 _INTERRUPT_SETTLE_SECONDS = 120.0
+# A withdrawn listing has only its CLI left to end, which the probes bound to about five seconds.
+_LISTING_ENDS_WITHIN_SECONDS = 10.0
 _NATIVE_BACKENDS = frozenset(NATIVE_CLI_BACKENDS)
 _T = TypeVar("_T")
 
@@ -73,6 +76,10 @@ class NativeCredentialLease:
     Every acquire opens a separate file description (not a thread-reentrant
     MigrationFileLock). Never unlink these files: waiters must share one inode.
     An explicit lease may be passed to nested owned operations across threads.
+
+    A listing only asks a CLI for its models, so whoever needs the credential
+    goes first. A listing marks its lease; ``claim`` removes the mark, which
+    ends the listing in whichever process it runs, and takes the lease over.
     """
 
     def __init__(self, backends: tuple[str, ...], *, state_dir: Path | None = None) -> None:
@@ -122,10 +129,64 @@ class NativeCredentialLease:
             if not recovery:
                 if pending_native_backends(self.directory).intersection(self.backends):
                     raise NativeMigrationBlockedError("migration_recovery_pending", self.backends)
+            for backend in self.backends:
+                self._listing_mark(backend).unlink(missing_ok=True)
             return self
         except BaseException:
             self.release()
             raise
+
+    def _listing_mark(self, backend: str) -> Path:
+        return self.directory / f"{backend}.listing"
+
+    def held_by_listing(self) -> bool:
+        return any(self._listing_mark(backend).exists() for backend in self.backends)
+
+    def _claims(self, recovery: bool) -> Iterator[None]:
+        """Yield between attempts, so that each kind of caller waits in its own way."""
+
+        # The first moment covers a listing that holds the lock and has yet to mark it.
+        deadline = time.monotonic() + 0.1
+        while True:
+            try:
+                self.acquire(recovery=recovery)
+                return
+            except NativeMigrationBlockedError as error:
+                if error.reason != "native_auth_in_progress":
+                    raise
+                for mark in map(self._listing_mark, self.backends):
+                    if mark.exists():
+                        mark.unlink(missing_ok=True)
+                        deadline = time.monotonic() + _LISTING_ENDS_WITHIN_SECONDS
+                if time.monotonic() >= deadline:
+                    raise
+            yield
+
+    def claim_blocking(self) -> NativeCredentialLease:
+        for _ in self._claims(False):
+            time.sleep(0.05)
+        return self
+
+    async def claim(self, *, recovery: bool = False) -> NativeCredentialLease:
+        for _ in self._claims(recovery):
+            await asyncio.sleep(0.05)
+        return self
+
+    async def run_listing(self, backend: str, listing: Awaitable[_T]) -> _T | None:
+        """Run ``listing`` under this lease until it ends, or end it when someone claims the lease: then ``None``."""
+
+        self.assert_owned(backend)
+        mark, task = self._listing_mark(backend), asyncio.ensure_future(listing)
+        try:
+            mark.touch(mode=0o600)
+            while not task.done() and mark.exists():
+                await asyncio.wait({task}, timeout=0.1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task})
+            mark.unlink(missing_ok=True)
+        return None if task.cancelled() else task.result()
 
     def assert_owned(self, backend: str) -> None:
         if backend not in self.backends or len(self._handles) != len(self.backends):
@@ -541,7 +602,7 @@ class BackendRestartCoordinator:
                     )
                     raise NativeMigrationBlockedError(reason, (backend,))
             self._assert_no_native_login(targets)
-            lease = NativeCredentialLease(targets, state_dir=self._native_state_dir()).acquire(recovery=True)
+            lease = await NativeCredentialLease(targets, state_dir=self._native_state_dir()).claim(recovery=True)
             self._migration_backends.update(targets)
             try:
                 for backend in targets:

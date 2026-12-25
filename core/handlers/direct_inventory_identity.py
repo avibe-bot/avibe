@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 
+from core.mcp_hub.native import claude_path
 from vibe.native_inventory_files import read_native_file
 
 
@@ -15,9 +17,9 @@ def _key(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-# The scope of a Hub ``native_cli`` Source. It names the Source, not an account: the Source holds no credential and
-# its turns run on whatever sign-in its CLI has, so the same CLI's answer is that account's.
-SOURCE_SIGN_IN = "source-sign-in"
+# A CLI's own subscription sign-in answers. In Direct mode the scope names its account. A Hub ``native_cli`` Source's
+# names the Source: it holds no credential, and its turns run on whatever sign-in the same CLI has.
+SUBSCRIPTION = "subscription"
 
 
 @dataclass(frozen=True)
@@ -27,8 +29,8 @@ class NativeScope:
     mode: str
 
 
-def _read_object(path: Path) -> dict:
-    raw = read_native_file(path, 1024 * 1024)
+def _read_object(path: Path, limit: int = 1024 * 1024) -> dict:
+    raw = read_native_file(path, limit)
     if raw is None:
         return {}
     value = json.loads(raw)
@@ -107,6 +109,14 @@ def claude_auth_overridden(file, env, *, include_masked=False) -> bool:
     return bool(env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_AUTH_TOKEN"))
 
 
+@lru_cache(maxsize=4)
+def _claude_account(path: Path, _version: tuple) -> tuple[str, str] | None:
+    # Claude Code keeps every project's history in this file, so it is parsed once per version.
+    account = _read_object(path, 64 * 1024 * 1024).get("oauthAccount") or {}
+    ids = account.get("accountUuid"), account.get("organizationUuid")
+    return ids if all(isinstance(value, str) and value.strip() for value in ids) else None
+
+
 def _claude_scope(settings):
     file, env = claude_picker_environment(settings)
     if claude_auth_overridden(file, env, include_masked=True):
@@ -115,7 +125,13 @@ def _claude_scope(settings):
     if key:
         identity = _key("api", env.get("ANTHROPIC_BASE_URL"), key)
         return NativeScope(identity, identity, "api")
-    return None  # An email or org name cannot prove a stable organization ID.
+    # The CLI's own record of its sign-in; its answer names only an email and an organization.
+    path = claude_path()
+    info = path.stat()
+    if account := _claude_account(path, (info.st_ino, info.st_mtime_ns, info.st_size)):
+        identity = _key("claude-subscription-v1", str(path), *account)
+        return NativeScope(identity, identity, SUBSCRIPTION)
+    return None
 
 
 def claude_subscription(account: dict) -> tuple[str, str] | None:
@@ -129,10 +145,9 @@ def claude_subscription(account: dict) -> tuple[str, str] | None:
 
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
-    if scope.mode == SOURCE_SIGN_IN:
+    if scope.mode == SUBSCRIPTION:
         return claude_subscription(account) is not None
     if account.get("apiProvider") != "firstParty" or scope.mode != "api":
-        # The SDK does not attest an OAuth organization's stable identity.
         return False
     return (
         account.get("apiKeySource") == "ANTHROPIC_API_KEY"

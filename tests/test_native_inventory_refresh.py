@@ -6,9 +6,10 @@ probe as [], restoring a deleted row on upgrade, or relabeling one account's rep
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,6 +18,8 @@ from core.handlers.direct_inventory_identity import NativeScope, inventory_ident
 from core.handlers.direct_model_menu import read_inventory, read_menu, set_removed
 from core.native_inventory_refresh import NativeInventoryRefresh
 from modules.agents.direct_inventory import discover
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.asyncio
@@ -271,3 +274,61 @@ async def test_codex_names_are_taken_as_listed(tmp_path, monkeypatch):
     monkeypatch.setattr(refresh.NativeCredentialLease, "assert_auth_custody", lambda *_, **__: None)
     controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
     assert await refresh.ask_source_cli(controller, "codex", "src_native0001") == {"default": None, "new[1m]": None}
+
+
+@pytest.mark.asyncio
+async def test_a_setting_is_saved_while_a_cli_is_only_asked_for_its_models(tmp_path, monkeypatch):
+    """Whoever needs the credential goes first, from any process. Only a real sign-in is reported as one."""
+    from core import native_inventory_refresh as refresh
+    from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    config = V2Config.default()
+    config.model_hub.agents["claude"].mode = "direct"
+    config.save()
+    scope = NativeScope("A", "A", "api")
+    monkeypatch.setattr(refresh, "_source", lambda *_: refresh._Source(scope, "claude", (1,), "."))
+    asked, ended = [], []
+
+    async def listing(*_):
+        asked.append(True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.2)  # A CLI takes a moment to end, and the credential is its until then.
+            ended.append(True)
+
+    monkeypatch.setattr(refresh, "discover", listing)
+    worker = NativeInventoryRefresh(SimpleNamespace(agent_service=SimpleNamespace(is_backend_ready=lambda _: True)))
+
+    async def ask():
+        task = asyncio.create_task(worker._refresh(config, "claude", None))
+        while len(asked) == len(ended):
+            await asyncio.sleep(0.01)
+        return task
+
+    task = await ask()
+    await asyncio.to_thread(api._assert_direct_claude_custody)  # A status read neither ends it nor calls it a sign-in.
+    assert not task.done() and not ended
+
+    save = (
+        "from vibe.api import _native_auth_write as w\n"
+        "print(w('claude', authentication=False)(lambda: 'saved')())"
+    )
+    other = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", save, stdout=asyncio.subprocess.PIPE, cwd=str(REPO))
+    out, _ = await asyncio.wait_for(other.communicate(), timeout=60)
+    assert out.decode().strip().endswith("saved") and ended == [True]
+    await asyncio.wait_for(task, timeout=5)
+    assert ("claude", None) not in worker.attempts  # Not a failed answer: the next poll asks again.
+
+    task = await ask()
+    assert await api._native_auth_write("claude", authentication=False)(AsyncMock(return_value="saved"))() == "saved"
+    await asyncio.wait_for(task, timeout=5)
+
+    with NativeCredentialLease(("claude",)):
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(NativeMigrationBlockedError, match="native_auth_in_progress"):
+            await NativeCredentialLease(("claude",)).claim()
+        assert asyncio.get_running_loop().time() - started < 2
