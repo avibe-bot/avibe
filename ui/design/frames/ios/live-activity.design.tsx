@@ -26,6 +26,9 @@ const runningChat = chatFixtures({
   turnState: runningTurn,
   extra: { nativeShell: { ...IOS_APP_CAPABILITIES, lockScreenProgress: 1 } },
 });
+const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
+const pick = (zh: string, en: string) => (isEn ? en : zh);
+
 const partnerChat = chatFixtures({
   session: bot,
   messages: [userSays('看一下这周新增依赖有没有高危漏洞，有问题直接开修复 PR。', 42)],
@@ -96,11 +99,25 @@ const designFrames = frames([
     fixtures: partnerChat,
     render: () => (
       <SpecimenSheet>
-        <Specimen label="at work · no clock; gone when the partner stops, no last card"><Card state="partnerWorking" /></Specimen>
-        <Specimen label="needsYou"><Card state="partnerNeedsYou" /></Specimen>
-        <Specimen label="interrupted · stays up to 1 h; Retry is in the conversation"><Card state="partnerInterrupted" /></Specimen>
-        <Specimen label="stopped · stays up to 1 h"><Card state="partnerStopped" /></Specimen>
-        <Specimen label="stale · past stale date"><Card state="partnerStale" /></Specimen>
+        <Specimen label={pick('正在忙 · 没有计时；它停下来，卡片消失', 'at work · no clock; gone when the partner stops, no last card')}><Card state="partnerWorking" /></Specimen>
+        <Specimen label={pick('等你处理 · 留着', 'needs you · stays')}><Card state="partnerNeedsYou" /></Specimen>
+        <Specimen label={pick('中断了 · 留着，最多一小时；重试在对话里', 'interrupted · stays up to 1 h; Retry is in the conversation')}><Card state="partnerInterrupted" /></Specimen>
+        <Specimen label={pick('已停止 · 留着，最多一小时', 'stopped · stays up to 1 h')}><Card state="partnerStopped" /></Specimen>
+        <Specimen label={pick('四十分钟没有消息', 'no news for forty minutes')}><Card state="partnerStale" /></Specimen>
+      </SpecimenSheet>
+    ),
+  },
+  {
+    name: 'partner-lock-before',
+    title: '锁屏卡片 · 伙伴 · 今天的样子（对照用）：计时在走；结束时写「已完成」',
+    width: 420,
+    height: 300,
+    status: 'proposed',
+    fixtures: partnerChat,
+    render: () => (
+      <SpecimenSheet>
+        <Specimen label={pick('原来 · 计时在走', 'today · a running clock')}><Card state="partnerTodayWorking" /></Specimen>
+        <Specimen label={pick('原来 · 结束时留一张「已完成」', 'today · a last card when it ends')}><Card state="partnerTodayDone" /></Specimen>
       </SpecimenSheet>
     ),
   },
@@ -113,12 +130,12 @@ const designFrames = frames([
     fixtures: partnerChat,
     render: () => (
       <SpecimenSheet>
-        <Specimen label="compact · at work"><Compact state="partnerWorking" /></Specimen>
-        <Specimen label="compact · needsYou"><Compact state="partnerNeedsYou" /></Specimen>
-        <Specimen label="compact · interrupted"><Compact state="partnerInterrupted" /></Specimen>
-        <Specimen label="minimal · at work / needsYou"><div className="flex gap-3"><Minimal state="partnerWorking" /><Minimal state="partnerNeedsYou" /></div></Specimen>
-        <Specimen label="expanded · at work"><Expanded state="partnerWorking" /></Specimen>
-        <Specimen label="expanded · interrupted"><Expanded state="partnerInterrupted" /></Specimen>
+        <Specimen label={pick('收起 · 正在忙：绿点，没有计时', 'compact · at work: the green dot, no clock')}><Compact state="partnerWorking" /></Specimen>
+        <Specimen label={pick('收起 · 等你处理', 'compact · needs you')}><Compact state="partnerNeedsYou" /></Specimen>
+        <Specimen label={pick('收起 · 中断了', 'compact · interrupted')}><Compact state="partnerInterrupted" /></Specimen>
+        <Specimen label={pick('最小 · 正在忙 / 等你处理', 'minimal · at work / needs you')}><div className="flex gap-3"><Minimal state="partnerWorking" /><Minimal state="partnerNeedsYou" /></div></Specimen>
+        <Specimen label={pick('展开 · 正在忙', 'expanded · at work')}><Expanded state="partnerWorking" /></Specimen>
+        <Specimen label={pick('展开 · 中断了', 'expanded · interrupted')}><Expanded state="partnerInterrupted" /></Specimen>
       </SpecimenSheet>
     ),
   },
