@@ -17505,7 +17505,7 @@ def build_parser(*, account_browser: bool = False):
                 continue
             first_pos = tok
             break
-        if first_pos == 'set':
+        if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
         return who_read.parse_known_args(tokens, namespace)
 

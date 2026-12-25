@@ -22,7 +22,12 @@ import uvicorn
 
 from core import control_ipc, internal_server
 from core.caller_context import CALLER_CONTEXT_ENV_NAMES, CallerContext
-from core.handlers.cli_requests import FAST_CLI_VERSION, WarmCliStores, handle_fast_cli_dispatch
+from core.handlers.cli_requests import (
+    FAST_CLI_VERSION,
+    WarmCliStores,
+    handle_fast_cli_dispatch,
+    is_allowed_fast_cli_argv,
+)
 from storage.importer import ensure_sqlite_state
 from storage.resource_access_service import (
     RESOURCE_USER_CONTEXT_METADATA_KEY,
@@ -750,4 +755,28 @@ def test_vibe_argument_parser_get_formatter_accepts_python315_file_kwarg():
     # and calling with zero args must always work across all Python versions.
     plain = parser._get_formatter()
     assert plain._prog == "vibe"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_fields", "expected_fast"),
+    [
+        (["who", "add", "qa@harbor", "--say", "why"], {"who_command": "add", "address": "qa@harbor", "say": "why"}, False),
+        (["who", "remove", "qa@harbor"], {"who_command": "remove", "address": "qa@harbor"}, False),
+        (["who", "set", "busy"], {"who_command": "set", "line": "busy"}, False),
+        (["who", "product"], {"who_command": None, "address": "product"}, True),
+    ],
+)
+def test_who_subcommands_and_address_parsing_and_fast_path_selectors(
+    monkeypatch, argv, expected_fields, expected_fast,
+):
+    monkeypatch.delenv("TZ", raising=False)
+    parsed = cli.build_parser().parse_args(argv)
+    got = {
+        key: value
+        for key, value in vars(parsed).items()
+        if key in ("who_command", "address", "say", "line")
+    }
+    assert got == expected_fields
+    assert _fast_cli._is_fast_path_argv(argv) is expected_fast
+    assert is_allowed_fast_cli_argv(argv) is expected_fast
 
