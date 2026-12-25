@@ -266,6 +266,9 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
             created_at,updated_at,delivered_at,read_at) VALUES(?,?,'avibe','agent','output','agent',?,?,'{}',?,?,?,?)
     ''', (successor_id, sid, text, json.dumps(body), at, at, at, at)))
     stamp_message(conn, sid, successor_id)
+    from storage import room_numbers
+
+    room_numbers.promoted(conn, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
     return successor_id

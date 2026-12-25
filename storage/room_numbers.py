@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.optional_step import StepFailed, optional_step
 from vibe.message_types import types_with
 
 
@@ -24,6 +26,19 @@ def record(conn: Connection, row: dict) -> None:
     if (not sid or row['platform'] != 'avibe' or row['type'] not in _SHOWN
             or row['id'].startswith('topic:') or row.get('scope_id') is not None):
         return
+    if not (is_partner_topic(sid) or is_bot_session_id(sid)):
+        return
+    try:
+        with optional_step(conn):
+            number = _allocate(conn, sid, row)
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable for Message=%s', row['id'])
+        return
+    if number is not None:
+        row['number'] = number
+
+
+def _allocate(conn, sid, row):
     if is_partner_topic(sid):
         sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
             JOIN agents a ON a.id=json_extract(t.metadata_json,'$.partner_agent_id')
@@ -31,7 +46,7 @@ def record(conn: Connection, row: dict) -> None:
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif is_bot_session_id(sid) and visible_bot_session_agent_id(conn, sid):
+    elif visible_bot_session_agent_id(conn, sid):
         sender = sid
     else:
         return
@@ -42,13 +57,17 @@ def record(conn: Connection, row: dict) -> None:
         SELECT ?, ?, ?, 'room', 'room', 0, ?
         WHERE NOT EXISTS (SELECT 1 FROM agent_messages WHERE room_message_id=? AND receiver_session_id=?)''',
         (row['id'], sender if row['author'] == 'agent' else None, sid, row['created_at'], row['id'], sid))
-    if result.rowcount:
-        row['number'] = result.lastrowid
+    return result.lastrowid if result.rowcount else None
 
 
 def promoted(conn: Connection, mid: str) -> None:
-    row = conn.exec_driver_sql('''SELECT id, session_id, scope_id, platform, author, type, created_at
-        FROM messages WHERE id=?''', (mid,)).mappings().first()
+    try:
+        with optional_step(conn):
+            row = conn.exec_driver_sql('''SELECT id, session_id, scope_id, platform, author, type, created_at
+                FROM messages WHERE id=?''', (mid,)).mappings().first()
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room promotion lookup failed for Message=%s', mid)
+        return
     if row:
         record(conn, dict(row))
 

@@ -67,19 +67,46 @@ def test_one_insert_per_visible_row_and_one_indexed_batch_for_the_page(talk):
             assert any('ix_agent_messages_room' in row[-1] and 'room_message_id=?' in row[-1] for row in plan), plan
 
 
-def test_number_failure_rolls_back_the_room_message(talk):
+@pytest.mark.parametrize('failure', ['ABORT', 'ROLLBACK'])
+def test_number_failure_keeps_the_message_unless_sqlite_aborted_the_writer(talk, failure):
     from sqlalchemy.exc import IntegrityError
 
     engine, owner, _ = talk
     sid = create(owner)
     with engine.begin() as conn:
-        conn.exec_driver_sql("""CREATE TRIGGER refuse_room BEFORE INSERT ON agent_messages
-            WHEN NEW.room_message_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'room refused'); END""")
+        conn.exec_driver_sql(f"""CREATE TRIGGER refuse_room BEFORE INSERT ON agent_messages
+            WHEN NEW.room_message_id IS NOT NULL BEGIN SELECT RAISE({failure}, 'room refused'); END""")
+    if failure == 'ABORT':
+        with engine.begin() as conn:
+            row = messages.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+                                  text='still delivered', message_type='result')
+            assert 'number' not in row
+        with engine.connect() as conn:
+            saved = messages.get_message(conn, row['id'])
+            assert saved['text'] == 'still delivered' and 'number' not in saved
+        return
     with pytest.raises(IntegrityError, match='room refused'), engine.begin() as conn:
         messages.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
                         text='uncommitted', message_type='result')
     with engine.connect() as conn:
         assert not messages.list_session_messages(conn, session_id=sid)['messages']
+
+
+def test_preexisting_nonstandard_duplicate_room_rows_fail_without_rewriting(tmp_path):
+    from sqlalchemy.exc import IntegrityError
+
+    path = tmp_path / 'collision.sqlite'
+    migrations.run_migrations(path, revision='20261225_0143')
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('ALTER TABLE agent_messages ADD COLUMN room_message_id VARCHAR')
+        db.executemany('INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at,room_message_id) '
+                       "VALUES('ses_main','room',0,'now',?)", [('msg_a',), ('msg_a',)])
+    with pytest.raises(IntegrityError, match='UNIQUE'):
+        command.upgrade(migrations.alembic_config(path), '20261225_0144')
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('SELECT number,room_message_id FROM agent_messages ORDER BY number').fetchall() == [
+            (1, 'msg_a'), (2, 'msg_a')]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261225_0143',)
 
 
 def test_previous_writer_omits_room_columns_and_keeps_high_water(tmp_path):
@@ -93,10 +120,14 @@ def test_previous_writer_omits_room_columns_and_keeps_high_water(tmp_path):
                               "VALUES('sesabc','now',1,'before')").lastrowid
 
     first = old_writer()
+    assert old_writer() > first
     migrations.run_migrations(path, revision=current)
     with closing(sqlite3.connect(path)) as db, db:
         number = db.execute("INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at,room_message_id) "
                             "VALUES('ses_main','room',0,'now','msg_a')").lastrowid
+        with pytest.raises(sqlite3.IntegrityError, match='UNIQUE'):
+            db.execute("INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at,room_message_id) "
+                       "VALUES('ses_main','room',0,'now','msg_a')")
     command.downgrade(migrations.alembic_config(path), previous)
     assert old_writer() > number > first
     migrations.run_migrations(path, revision=current)

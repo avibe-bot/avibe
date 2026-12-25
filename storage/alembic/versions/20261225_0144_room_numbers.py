@@ -21,9 +21,12 @@ def upgrade() -> None:
         op.add_column("agent_messages", sa.Column("operation_key", sa.String()))
     if "fingerprint" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("agent_messages")}:
         op.add_column("agent_messages", sa.Column("fingerprint", sa.String()))
-    op.create_index("ix_agent_messages_room", "agent_messages", ["room_message_id", "receiver_session_id"], unique=False, if_not_exists=True)
-    op.create_index("ix_agent_messages_turn", "agent_messages", ["sender_turn_id", "number"], unique=False, if_not_exists=True)
-    op.create_index("ix_agent_messages_operation", "agent_messages", ["operation_key", "sender_session_id"], unique=False, if_not_exists=True)
+    op.create_index("ix_agent_messages_room", "agent_messages", ["room_message_id", "receiver_session_id"],
+                    unique=True, sqlite_where=sa.text("room_message_id IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_agent_messages_turn", "agent_messages", ["sender_turn_id", "number"],
+                    sqlite_where=sa.text("sender_turn_id IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_agent_messages_operation", "agent_messages", ["operation_key", "sender_session_id"],
+                    sqlite_where=sa.text("operation_key IS NOT NULL"), if_not_exists=True)
 
 
 def downgrade() -> None:
