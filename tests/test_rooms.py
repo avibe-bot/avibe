@@ -681,6 +681,9 @@ async def test_a_return_tells_the_topics_that_have_words_after_the_point(talk, m
     send(owner, spoken, 'After the return')
     assert end(engine, await begin(engine, wakes.pop(), 'turn_then'), text='ok')
     [forgot] = lines(spoken)
+    with engine.begin() as conn:  # A line from before it had an id of its own kind is found as well.
+        conn.exec_driver_sql("UPDATE messages SET id=? WHERE id=?", ('msg_older_line', forgot['id']))
+    forgot['id'] = 'msg_older_line'
     later = save()
     published.clear()
     await back_to(result['saved_point_id'], save_present=False)

@@ -68,7 +68,7 @@ def _tell_topics(conn: Connection, sid: str, point_at: str, notice) -> list[tupl
     for topic in rooms.topics_of(conn, sid):
         rows = conn.exec_driver_sql(
             "SELECT id,type,created_at,metadata_json FROM messages WHERE session_id=? AND type IN ('notify','topic_removed') "
-            "AND id LIKE ? ORDER BY created_at", (topic, messages_service.BOT_PROFILE_ID_PREFIX + "%")).all()
+            "ORDER BY created_at", (topic,)).all()
         for mid, kind, drawn, raw in rows:
             facts = json.loads(raw or "{}")
             if facts.get("event") not in messages_service.ROOM_LINE_EVENTS:

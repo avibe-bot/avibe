@@ -1863,6 +1863,7 @@ export const ChatPage: React.FC = () => {
     try {
       // tail: the RECENT window (not the oldest page), so a missed latest row in
       // a long chat is actually recovered (Codex P2).
+      const held = messagesRef.current;
       const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
       if (!claimTranscriptSnapshot()) return;
       const fresh = res.messages.filter(isTranscriptMessage);
@@ -1870,7 +1871,7 @@ export const ChatPage: React.FC = () => {
         // The tail endpoint includes the one active claimed projection, if any,
         // so every successful recovery read is authoritative for projection
         // replacement/removal even when turn.end was missed.
-        const reconciled = reconcileWorkbenchClaimedDeliveries(prev, fresh);
+        const reconciled = reconcileWorkbenchClaimedDeliveries(prev, fresh, held);
         if (historicalWindowRef.current) return reconciled;
         const merged = mergeById(reconciled, fresh);
         // Following the tail: keep the window capped. A gap larger than the tail
@@ -2916,6 +2917,8 @@ export const ChatPage: React.FC = () => {
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
         setMessages((current) => applyMessageUpdateById(current, msg));
+        // A read that began before the row was taken away may still land with it.
+        if (msg.removed) void cb.reconcile({ force: true });
       },
       // NB: match against sessionIdRef.current (the CURRENT route), NOT a
       // captured ``sessionId`` — this subscription stays alive across direct

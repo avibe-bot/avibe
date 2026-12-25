@@ -311,4 +311,18 @@ describe('reconcileWorkbenchClaimedDeliveries', () => {
 
     expect(reconcileWorkbenchClaimedDeliveries([durable], [])).toEqual([durable]);
   });
+
+  it('drops a line about the partner that the server no longer has, and no other row', () => {
+    const line = (id: string, at: string, event = 'context_returned') => (
+      { ...mk(id, at), type: 'notify', metadata: { event } } as WorkbenchMessage);
+    const held = [
+      line('earlier-page', t(1)), mk('first', t(2)), line('reset-gone', t(3), 'conversation_reset'),
+      line('stands', t(4)), mk('said', t(5)), line('gone', t(6)),
+    ];
+    const existing = [...held, line('came-meanwhile', t(7))];
+    const fresh = [held[1], held[3], held[4]];
+    expect(ids(reconcileWorkbenchClaimedDeliveries(existing, fresh, held))).toEqual([
+      'earlier-page', 'first', 'stands', 'said', 'came-meanwhile',
+    ]);
+  });
 });

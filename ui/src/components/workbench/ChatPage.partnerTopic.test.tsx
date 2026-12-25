@@ -444,8 +444,11 @@ describe('a topic with a partner', () => {
     expect(line.textContent).toBe('bots.conversation.returnedDivider');
     expect(line.getAttribute('role')).toBe('separator');
     // It goes when a later return makes it untrue.
+    mocks.api.listSessionMessages.mockClear();
     act(() => mocks.events!.onMessageUpdated({ id: 'r1', session_id: TOPIC, removed: true } as never));
     expect(document.querySelector('[data-context-returned]')).toBeNull();
+    // A read that began before may still bring it: one that begins now lands after it.
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(1);
     expect(screen.getByText('I looked.')).toBeTruthy();
   });
 
