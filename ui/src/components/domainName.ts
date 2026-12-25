@@ -8,15 +8,17 @@ export const cleanDomainName = (typed: string) => typed.trim().toLowerCase();
  *  (product, 2026-11-25): characters, then length, then where the hyphens are. */
 export type DomainNameProblem = 'characters' | 'short' | 'long' | 'hyphenEnds' | 'doubleHyphen';
 
-export const DOMAIN_NAME_MIN = 2;
+export const DOMAIN_NAME_MIN = 3;
+export const DOMAIN_NAME_HELD_MIN = 2;
 export const DOMAIN_NAME_MAX = 46;
 
 /** The first rule `name` breaks, or null when avibe.bot can take it. An empty name breaks none:
- *  the field says nothing yet, and nothing can be pressed. */
-export function domainNameProblem(name: string): DomainNameProblem | null {
+ *  the field says nothing yet, and nothing can be pressed. `allowHeld` permits taking back a
+ *  person's own held two-character name. */
+export function domainNameProblem(name: string, allowHeld = false): DomainNameProblem | null {
   if (!name) return null;
   if (!/^[a-z0-9-]+$/.test(name)) return 'characters';
-  if (name.length < DOMAIN_NAME_MIN) return 'short';
+  if (name.length < (allowHeld ? DOMAIN_NAME_HELD_MIN : DOMAIN_NAME_MIN)) return 'short';
   if (name.length > DOMAIN_NAME_MAX) return 'long';
   if (name.startsWith('-') || name.endsWith('-')) return 'hyphenEnds';
   // The shape reserved for internationalized names (`xn--`).
@@ -24,6 +26,8 @@ export function domainNameProblem(name: string): DomainNameProblem | null {
   return null;
 }
 
-/** A name avibe.bot can take: 2–46 lowercase letters, digits and hyphens, not starting or ending
- *  with a hyphen, and no `--` in the third and fourth places. Anything else is never checked. */
-export const validDomainName = (name: string) => Boolean(name) && domainNameProblem(name) === null;
+/** A name avibe.bot can take: 3–46 lowercase letters, digits and hyphens (2–46 when taking back
+ *  an already-held name), not starting or ending with a hyphen, and no `--` in the third and
+ *  fourth places. Anything else is never checked. */
+export const validDomainName = (name: string, allowHeld = false) =>
+  Boolean(name) && domainNameProblem(name, allowHeld) === null;

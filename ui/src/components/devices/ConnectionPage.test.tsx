@@ -353,6 +353,9 @@ describe('ConnectionPage · the domain', () => {
     // One reason at a time, the same sentences as claiming.
     fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'm' } });
     expect(screen.getByText(i18n.t('domainField.short'))).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'ab' } });
+    expect(screen.getByText('至少 3 个字符')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
     fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'max-' } });
     expect(screen.getByText(i18n.t('domainField.hyphenEnds'))).toBeTruthy();
     // Emptied: nothing said, nothing to press.
@@ -395,10 +398,33 @@ describe('ConnectionPage · the domain', () => {
     }
     fireEvent.click(screen.getByRole('button', { name: '更改域名' }));
 
-    expect(await screen.findByText(said('这个名字不可用，请换一个。'))).toBeTruthy();
+    expect(await screen.findByText(said('这个名字已被注册。'))).toBeTruthy();
     expect(change).toHaveBeenCalledWith('conf-1');
     // Refused: what renaming would do is folded away, and nothing was changed.
     expect(screen.queryByText('改名后')).toBeNull();
+  });
+
+  it('allows taking back a held two-letter retired name while still rejecting other two-letter names', async () => {
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(address({
+      retired: [{ hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] }],
+    }));
+    const preview = vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
+      confirmationId: 'conf-ab', hostname: 'ab-app.avibe.bot', isReturn: true, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [],
+    });
+    mount('/settings/remote-access/connection/address');
+
+    const input = await screen.findByRole('textbox', { name: '新名称' });
+    fireEvent.change(input, { target: { value: 'xy' } });
+    expect(screen.getByText('至少 3 个字符')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
+
+    // Clicking the held two-letter take-back chip enables submitting without triggering the 3-char error.
+    fireEvent.click(screen.getByRole('button', { name: /ab/ }));
+    expect(screen.queryByText('至少 3 个字符')).toBeNull();
+    const takeBack = screen.getByRole('button', { name: '拿回这个名字' });
+    expect(takeBack.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(takeBack);
+    await waitFor(() => expect(preview).toHaveBeenCalledWith('ab', undefined));
   });
 
   it('keeps following a change whose answer was lost after its dialog is closed, and shows where it ended', async () => {

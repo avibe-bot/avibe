@@ -9985,7 +9985,7 @@
       "signedInHere": "signed in to this App",
       "name": "Name",
       "suffix": "-app.avibe.bot",
-      "taken": "This name is not available. Choose another.",
+      "taken": "This name is already registered.",
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
@@ -9999,7 +9999,7 @@
         "rateLimitedSoon": "avibe.bot asked to wait, so nothing was bound. Try again shortly.",
         "recovering": "The last attempt may have completed on avibe.bot, but this computer has not finished saving it. Avibe is continuing that same attempt and does not start another.",
         "freshClaim": "The reply from avibe.bot was lost after you accepted, and it cannot be asked for again. This computer is not bound. Turn it on and approve once more.",
-        "nameTaken": "That domain became unavailable before the binding finished. Nothing was bound. Turn it on again and choose another name.",
+        "nameTaken": "This name is already registered.",
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
@@ -10534,11 +10534,11 @@
   },
   "domainField": {
     "free": "Available",
-    "taken": "Not available",
+    "taken": "This name is already registered.",
     "reclaim": "Yours from before",
     "checking": "Checking…",
     "invalid": "Lowercase letters, digits and hyphens only",
-    "short": "At least 2 characters",
+    "short": "At least 3 characters",
     "long": "At most 46 characters",
     "hyphenEnds": "Can’t start or end with a hyphen",
     "doubleHyphen": "The 3rd and 4th characters can’t both be hyphens"

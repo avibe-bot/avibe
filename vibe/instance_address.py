@@ -41,7 +41,9 @@ logger = logging.getLogger(__name__)
 MANAGED_HOSTNAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-app\.avibe\.bot$")
 _MANAGED_SUFFIX = "-app.avibe.bot"
 # The claims grammar for a prefix; avibe.bot remains the authority on a name.
-_PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]{0,44}[a-z0-9]$")
+# New names require 3–46 chars; taking back an own held two-letter name keeps 2–46.
+_PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]{1,44}[a-z0-9]$")
+_HELD_PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]{0,44}[a-z0-9]$")
 
 CLEANUP_AUTHORITY_SECONDS = 60.0
 STATE_READ_MIN_INTERVAL_SECONDS = 5.0
@@ -108,12 +110,14 @@ def hostname_for_prefix(prefix: str) -> str:
     return f"{prefix}{_MANAGED_SUFFIX}"
 
 
-def _valid_prefix(prefix: Any) -> bool:
+def _valid_prefix(prefix: Any, *, allow_held: bool = False) -> bool:
     # avibe.bot's rule for a new prefix (avibe-bot-backend lib/claims/prefix.ts):
+    # 3–46 chars for a new name, 2–46 for taking back an own held two-letter name;
     # also, ``<prefix>-app`` must not read as an IDNA label (``xx--``).
+    pattern = _HELD_PREFIX if allow_held else _PREFIX
     return (
         isinstance(prefix, str)
-        and _PREFIX.fullmatch(prefix) is not None
+        and pattern.fullmatch(prefix) is not None
         and f"{prefix}-app"[2:4] != "--"
         and is_managed_name(hostname_for_prefix(prefix))
     )
@@ -1233,7 +1237,7 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
     if not _state_ever_read(binding):
         # avibe.bot has not answered for this address yet: nothing is asked of it here.
         raise AddressError(409, "rename_ineligible", reason=STATE_UNKNOWN_REASON)
-    if not _valid_prefix(prefix):
+    if not _valid_prefix(prefix, allow_held=True):
         raise AddressError(400, "invalid_prefix")
     target = hostname_for_prefix(prefix)
     if target == binding.active_host:
@@ -1265,6 +1269,9 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
         raise AddressError(503, "unavailable")
     if isinstance(state.get("journal"), dict) or current_binding() != binding:
         raise AddressError(409, "address_changed")
+    is_return = any(entry.get("hostname") == target for entry in state.get("cleanup", []))
+    if not is_return and not _valid_prefix(prefix):
+        raise AddressError(400, "invalid_prefix")
     confirmation_id = secrets.token_urlsafe(32)
     expires_at = _wall() + CONFIRMATION_TTL_SECONDS
     with _LOCK:
@@ -1285,7 +1292,7 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
         "confirmation_id": confirmation_id,
         "expires_at": int(expires_at),
         "hostname": target,
-        "is_return": any(entry.get("hostname") == target for entry in state.get("cleanup", [])),
+        "is_return": is_return,
         "hold_days": _hold_days(state),
         "release_at_if_changed_now": state.get("active_release_at_if_renamed_now"),
         "devices": _device_rows(binding),

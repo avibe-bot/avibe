@@ -42,6 +42,7 @@ const mixed: RenameDevice[] = devices.filter((each) => each.kind !== 'host').map
 const withGuest: RenameDevice[] = [...mixed, { id: 'sara', name: 'Chrome · macOS', kind: 'browser', account: 'sara@example.test', person: 'sara@example.test', cleanup: 'cleared' }];
 const retiredMax: RetiredName = { hostname: host, releaseAt: RELEASE, devices: mixed };
 const studio: RetiredName = { hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z', devices: [] };
+const heldShort: RetiredName = { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z', devices: [] };
 
 const base: ConnectionPageViewProps = {
   load: 'ready', connection, tunnel: { state: 'up', ms: 120, active: 'quic' }, remote: false,
@@ -80,7 +81,7 @@ const designFrames = frames([
   // 2026-11-25); at 390 no sentence may wrap.
   ...([
     ['characters', '用了不允许的字符', 'max well'],
-    ['short', '太短', 'm'],
+    ['short', '太短', 'ab'],
     ['long', '太长（47 个字符）', 'a'.repeat(47)],
     ['hyphen-ends', '以连字符开头或结尾', 'max-'],
     ['double-hyphen', '第 3、4 个字符都是连字符', 'ab--cd'],
@@ -94,6 +95,8 @@ const designFrames = frames([
     { address: address({ healthConnected: false }), rename: { step: 'form', name: 'maxwell' } }),
   frame('form-take-back', '更改域名 · 等待期内自己的旧名字：带真实日期，可以直接拿回', WIDE,
     { address: address({ retired: [studio] }), rename: { step: 'form', name: 'studio' } }),
+  frame('form-take-back-short', '更改域名 · 等待期内自己持有的 2 字符旧名字：可直接拿回', WIDE,
+    { address: address({ retired: [heldShort] }), rename: { step: 'form', name: 'ab' } }),
   frame('form-taken', '更改域名 · 名字拿不到：只说不可用，下面收起', MID, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
   frame('form-limit', '更改域名 · 账号持有的名字到上限：数字和日期来自 avibe.bot，下面收起', MID,
     { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),

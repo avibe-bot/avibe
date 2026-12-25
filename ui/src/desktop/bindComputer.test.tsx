@@ -395,7 +395,7 @@ it('a recovery code native cannot take is marked wrong in place: nothing sent, t
 });
 
 it.each<[string, keyof typeof en.domainField]>([
-  ['a', 'short'], ['ab--cd', 'doubleHyphen'], [`${'a'.repeat(47)}`, 'long'], ['-ab', 'hyphenEnds'], ['ab-', 'hyphenEnds'], ['max well', 'invalid'],
+  ['a', 'short'], ['ab', 'short'], ['ab--cd', 'doubleHyphen'], [`${'a'.repeat(47)}`, 'long'], ['-ab', 'hyphenEnds'], ['ab-', 'hyphenEnds'], ['max well', 'invalid'],
 ])('keeps %s in the field, says why, and never checks it', async (typed, reason) => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const page = mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')) });
@@ -719,6 +719,31 @@ it('offers held names other than the one already typed', async () => {
   await screen.findByText(en.domainField.reclaim);
   expect(screen.queryByRole('button', { name: 'maxlab' })).toBeNull();
   expect(screen.getByRole('button', { name: 'maxhome' })).toBeTruthy();
+});
+
+it('allows typing or picking a held two-letter own name while rejecting other two-letter names', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const names = { holding: { limit: 10, held_count: 2, active_count: 1, at_limit: false, reason: null, earliest_release_at: null },
+    eligible: [{ prefix: 'ab', hostname: 'ab-app.avibe.bot', release_at: null }] };
+  const page = mount({
+    open: { receipt: 'r' },
+    read: review(NEW('maxwell', { prefilled_prefix: 'maxwell', names })),
+    check: (action) => review(NEW(String(action.prefix ?? ''), { prefilled_prefix: 'maxwell', names }), 'rev-2'),
+  });
+  await opened();
+  await screen.findByText(en.domainField.free);
+
+  const field = screen.getByRole('textbox');
+  fireEvent.change(field, { target: { value: 'xy' } });
+  await act(async () => { vi.advanceTimersByTime(600); });
+  expect(screen.getByText('At least 3 characters')).toBeTruthy();
+  expect(page.actions.filter((each) => each.type === 'check')).toHaveLength(0);
+
+  fireEvent.change(field, { target: { value: 'ab' } });
+  await act(async () => { vi.advanceTimersByTime(600); });
+  await screen.findByText(en.domainField.reclaim);
+  expect(page.actions.filter((each) => each.type === 'check')).toContainEqual({ type: 'check', revision: 'rev-1', prefix: 'ab' });
+  expect((screen.getByRole('button', { name: copy.confirm }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 it.each(['local_instance_conflict', 'pairing_recovery_required'])('an older attempt still holding this computer (%s) says to wait, not to start again', async (code) => {
