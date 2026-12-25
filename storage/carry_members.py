@@ -31,6 +31,7 @@ class RenderedInput(UserMessage):
     body_text_block: bool = True
     # (uploaded token, index in the canonical images OR exact rendered file line)
     files: tuple[tuple[str, int | str], ...] = ()
+    image_lines: tuple[str, ...] = ()
     quoted_body: bool = False
     unnumbered_room_header: bool = False
 
@@ -302,6 +303,7 @@ def surviving_input(
     files = defaultdict(deque)
     for token, outcome in render.get("files", []):
         files[token].append(outcome)
+    image_lines = render.get("image_lines")
     images = [b for b in original.content if isinstance(b, ImageBlock)]
     kept_images, listed, survivors = [], [], []
     for i, record in zip(ids, records):
@@ -313,6 +315,8 @@ def surviving_input(
                 if i not in removed_ids:
                     if isinstance(outcome, int):
                         kept_images.append(images[outcome])
+                        if isinstance(image_lines, list) and 0 <= outcome < len(image_lines) and isinstance(image_lines[outcome], str):
+                            listed.append(image_lines[outcome])
                     else:
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]

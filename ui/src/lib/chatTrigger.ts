@@ -146,10 +146,12 @@ export function chatTriggerLink(message: TriggerFields, agentFallback: string): 
   return null;
 }
 
-// The input a person's Retry press admits (backend_failure_retry, sender ``retry``).
-// It draws nothing in the transcript: the notice's own button reads "Retried".
-export function isRetryInput(message: Partial<Pick<WorkbenchMessage, 'source' | 'author_name'>>): boolean {
-  return message.source === 'harness' && message.author_name === 'retry';
+// Input that draws nothing in the transcript (UNSHOWN_HARNESS_SOURCES in core/agent_input.py): what a
+// person's Retry press admits (sender ``retry``; the notice's own button reads "Retried"), and what a
+// Session goes on with by itself after a failed run (``failure_continuation``), which is for the Agent.
+export function isUnshownInput(message: Partial<Pick<WorkbenchMessage, 'source' | 'author_name'>>): boolean {
+  return message.source === 'harness'
+    && (message.author_name === 'retry' || message.author_name === 'failure_continuation');
 }
 
 // i18n key for a harness chip's leading label. Branches on source presence:

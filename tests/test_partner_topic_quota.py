@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from core import partner_topics
+from core import partner_topics, web_push_notifications
 from core.backend_failure_retry import notice_retryable
 from storage import message_deliveries as store, messages_service, quota_continuations
 from storage.background import run_update_event_transaction
@@ -26,13 +26,16 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
     from unittest.mock import Mock
     from storage import quota_episode
 
-    push = Mock()
+    push = Mock(return_value=True)
     monkeypatch.setattr('core.web_push_notifications.maybe_notify_inbox_message', push)
 
     engine, owner, wakes = talk
+    with engine.begin() as conn:
+        # A different sender in main must never inherit a topic notification.
+        messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', author='user',
+                                message_type='user', text='Earlier', metadata={'_web_push_user_key': 'earlier-member'})
     topics = [create(owner, 'main') for _ in range(2 if rooms == 'two_topics' else 1)]
-    for sid in topics:
-        send(owner, sid, 'PrivateQuestion')
+    questions = [send(owner, sid, 'PrivateQuestion') for sid in topics]
     rows = list(wakes)
     if 'main' in rooms:
         rows.insert(0 if rooms.startswith('main') else 1, main_delivery(engine))
@@ -49,14 +52,12 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
         else:
             evidence = _evidence(backend='vibey', reset_at=reset) if ending == 'quota' else {}
             evidence.update(result_text='PrivateResult', terminal_error='PrivateDiagnostic', topic_buttons=['PrivateButton'],
-                            output_provenance={'turn_failure_notification': {'failure_id': 'failure:123'}})
+                            output_provenance={'error_kind': 'overloaded', 'turn_failure_notification': {'failure_id': 'failure:123'}})
             result = store.terminalize_turn(conn, tid, outcome='failed', settled_by='result',
                                             evidence_kind='terminal_result', evidence=evidence)
         assert not store.terminalize_turn(conn, tid, outcome='failed', settled_by='late', evidence_kind='late')['changed']
     if ending != 'stop':
         quota_episode.publish(engine, 'ses_main', result['quota_effect'])
-    if 'main' not in rooms:
-        push.assert_not_called()  # Do not look up an unrelated previous main-chat author.
     member = management_http('member')
     for sid in topics:
         assert history(engine, sid) == [('user', 'PrivateQuestion')]
@@ -69,19 +70,26 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
     assert not [r for e, r in published if r.get('session_id') in topics and e != 'session.status']
     shared = member('GET', '/api/sessions/ses_main/messages').get_json()['messages']
     live = [r for event, r in published if event == 'message.new' and r.get('session_id') == 'ses_main']
-    assert not any(word in str((shared, live)) for word in ['Private', *topics])
+    assert not any(word in str((shared, live)) for word in ['Private', '_web_push_', *topics, *(q['id'] for q in questions)])
     with engine.connect() as conn:
         lines = conn.execute(select(messages.c.type).where(
             messages.c.session_id == 'ses_main', messages.c.type.in_(['turn_stopped', 'notify']))).all()
         if 'main' not in rooms:
             assert not quota_continuations.pending(conn, 'ses_main')
     if ending == 'stop':
-        assert not lines and not live
+        assert not lines and not live and not push.called
         return
     assert [line.type for line in lines] == ['notify']
     notice, = [r for r in shared if r['type'] == 'notify']
     assert [r['id'] for r in live] == [notice['id']]
     assert notice['metadata']['failure_id'] == 'failure:123'
+    assert [call.args[0]['id'] for call in push.call_args_list] == [notice['id']]
+    with engine.connect() as conn:
+        assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
+        original = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == questions[0]['id']))
+        assert web_push_notifications._web_push_user_keys_for_message(conn, notice['id']) == [json.loads(original)['_web_push_user_key']]
+    if ending == 'failure':
+        assert notice['text'] == 'The model provider is overloaded. Try again in a moment.'
     assert notice_retryable(notice) == ('main' in rooms)
     if 'main' not in rooms:
         assert 'turn_id' not in notice['metadata']
@@ -97,7 +105,9 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+    from dataclasses import replace
     from core.backend_failure import emit_backend_failure
+    from core.message_output import terminal_turn_output
     from tests.test_quota_episode import _accept, _manager
 
     engine, owner, wakes = talk
@@ -125,7 +135,9 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
             if case == 'mixed':
                 assert store.materialize_acceptance(conn, delivery_id=steer['id'], expected_attempt_id='steer',
                                                     turn_id=tid, evidence={'kind': 'accepted'})
-    await emit_backend_failure(gate.controller, context, 'vibey', 'PrivateDiagnostic', display_text='PrivateQuestion')
+    output = replace(terminal_turn_output(), metadata={'error_kind': 'overloaded'})
+    await emit_backend_failure(gate.controller, context, 'vibey', 'PrivateDiagnostic', display_text='PrivateQuestion',
+                               output=output)
     recovery.assert_not_awaited()
     for _ in range(150):
         if any(e == 'message.new' and r.get('type') == 'notify' for e, r in published):
@@ -136,6 +148,7 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
     notice, = [r for r in shared if r['type'] == 'notify']
     assert [r['id'] for r in live] == [notice['id']]
     assert 'Private' not in str((live, shared)) and sid not in str((live, shared))
+    assert notice['text'] == 'The model provider is overloaded. Try again in a moment.'
     assert notice_retryable(notice) == (case != 'topic')
 
 

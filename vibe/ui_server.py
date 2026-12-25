@@ -3561,6 +3561,8 @@ def enforce_project_role_capabilities():
             return None
         # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
+        if request.method == 'DELETE' and len(suffix) == 5 and re.fullmatch(r'queue/[^/]+', suffix[4]):
+            return None
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
         if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments', 'restore'}:
@@ -16490,6 +16492,19 @@ def sessions_queue_remove(session_id: str, message_id: str):
     from vibe.sse_broker import broker
 
     engine = _projects_engine()
+    if is_partner_topic(session_id):
+        from core import partner_topics
+        from storage.topic_list import ListError
+
+        try:
+            with run_update_event_transaction(engine) as conn:
+                changed = partner_topics.take_back(conn, session_id, message_id, _request_authorization_context(),
+                                                   _workbench_author_id())
+        except ListError as exc:
+            return jsonify({'removed': False, 'code': exc.code}), exc.status
+        if changed:
+            broker.publish('message.updated', {'session_id': session_id, 'id': message_id, 'removed': True})
+        return jsonify({'removed': True})
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         context = getattr(g, "authorization_context", None)

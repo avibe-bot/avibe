@@ -2706,6 +2706,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
+        advice: dict | None = None,
     ) -> int | None:
         from storage.agent_messages import enqueue_message_run
 
@@ -2733,6 +2734,15 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
+            if values['source_kind'] == 'agent' and values.get('source_actor') and values['run_type'] == 'agent_run':
+                # Sample envelope time after any concurrent change of the receiver's card.
+                from storage.message_when import message_when
+
+                reserve_write_lock(conn)
+                number = enqueue_message_run(conn, values, admitted_at=_utc_now_iso())
+                if number and advice is not None and (line := message_when(conn, number)):
+                    advice['when'] = line
+                return number
             return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(

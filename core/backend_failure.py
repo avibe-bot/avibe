@@ -62,7 +62,7 @@ def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
     if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
         return False
     with get_cached_sqlite_engine().connect() as conn:
-        return store.has_topic_input(store.deliveries_for_turn(conn, tid))
+        return store.topic_input(store.deliveries_for_turn(conn, tid)) is not None
 
 
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:
@@ -609,8 +609,8 @@ async def emit_backend_failure(
     if owns_failure_contract and live_delivery is None:
         live_delivery = DeliveryEvidence()
 
-    # Auth recovery is unconditional for non-Harness live callers, and there is no
-    # switch to turn it off. A real interactive 401 should offer its reset-OAuth
+    # Auth recovery writes directly, so exclude private diagnostics before it runs.
+    # A real interactive 401 should offer its reset-OAuth
     # affordance immediately; a Harness Turn uses the ordinary backend failure
     # notification so the Run fallback remains backend-neutral.
     #

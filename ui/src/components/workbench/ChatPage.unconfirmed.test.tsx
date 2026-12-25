@@ -330,7 +330,7 @@ describe('after the old row was dismissed', () => {
 
     await screen.findByText('also add the concurrency limits');
     await act(async () => sendsAgain().click());
-    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1', { quiet: true });
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
 
     // An older read, begun before the DELETE, answers after it: it still lists the row.
@@ -354,7 +354,7 @@ describe('when the server holds the new message but could not confirm its dispat
     await act(async () => sendsAgain().click());
 
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1', { quiet: true });
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 });
@@ -479,7 +479,7 @@ describe('an unconfirmed typed message', () => {
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
     await act(async () => answer({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) }));
-    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1', { quiet: true });
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 
@@ -558,7 +558,7 @@ describe('an unconfirmed typed message', () => {
     await screen.findByText('also add the concurrency limits');
     await act(async () => sendsAgain().click());
 
-    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'dlv_stop_1');
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'dlv_stop_1', { quiet: true });
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 

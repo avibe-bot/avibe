@@ -115,7 +115,7 @@ RECALL_VIEWS = {
                 WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
         AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
             JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))
-        WHERE m.content_text IS NOT NULL AND m.content_text != ''
+        WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != ''
     """,
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "
@@ -293,7 +293,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             ).fetchone():
                 select = (f'SELECT session_id, coalesce(delivered_at,created_at) AS at, author AS role, type AS kind, '
                           f'content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, id AS message_id, NULL AS number '
-                          "FROM messages WHERE content_text IS NOT NULL AND content_text != ''")
+                          "FROM messages WHERE type != 'topic_removed' AND content_text IS NOT NULL AND content_text != ''")
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():

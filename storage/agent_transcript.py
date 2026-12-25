@@ -405,6 +405,7 @@ class SQLiteTranscriptStore:
                     "header": rendered.header,
                     "body_text_block": rendered.body_text_block,
                     "files": [list(item) for item in rendered.files],
+                    **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
                     **({"quoted_body": True} if rendered.quoted_body else {}),
                 }
             if rendered is not None and rendered.handoff_chars:

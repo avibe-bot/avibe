@@ -3206,7 +3206,8 @@ class ConsolidatedMessageDispatcher:
         )
 
         failure = (is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure'))
-        topic_private = self._topic_private(context, output_semantics, failure=failure)
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        topic_private = self._topic_private(context, output_semantics, failure=failure and not marked)
         if topic_private and not mutates_turn_lifecycle:
             return None
 
@@ -3317,7 +3318,7 @@ class ConsolidatedMessageDispatcher:
                 has_visible_result=level != "silent" and bool(text and text.strip()),
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
-            if not quota_evidence:
+            if 'quota_cut' not in quota_evidence:
                 output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
             else:
                 # The terminal writer alone decides whether these inputs transfer.

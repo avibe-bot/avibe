@@ -463,13 +463,18 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
     assert len(history(engine, sid)) == 1 and status(owner, sid) == 'idle'
 
 
-def test_person_stop_retires_unwritten_topic_privately(talk):
-    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
+def test_person_stop_retires_unwritten_topic_privately(talk, management_http, published):
+    """MESSAGE-DELIVERY-022: only the originating topic message carries the unsent fact."""
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from tests.test_partner_topic_media import upload
 
     engine, owner, wakes = talk
-    sid = create(owner)
-    send(owner, sid)
+    sid, other = create(owner), create(owner)
+    url = f'/api/sessions/{sid}'
+    card = upload(owner, sid)
+    quote = '> private quote\n\ncheck the file'
+    body = {'text': quote, 'content': {'attachments': [card]}, 'metadata': {'client_message_id': 'original'}}
+    original = owner('POST', url + '/messages', payload=body).get_json()
     start(engine, wakes)
     partner_id = wakes[0]['session_id']
     manager = SessionTurnManager(_Controller(), build_context=_context)
@@ -482,7 +487,115 @@ def test_person_stop_retires_unwritten_topic_privately(talk):
         assert store.get_delivery(conn, wakes[0]['id'])['state'] == 'retired'
         assert not store.list_queued(conn, partner_id, include_steering=True)
     assert status(owner, sid) == 'idle'
-    assert len(history(engine, sid)) == 1
+    assert history(engine, sid) == [('user', quote)]  # also readable on downgrade
+    assert not owner('GET', f'/api/sessions/{partner_id}/messages').get_json()['messages']
+    assert original['delivery_pending'] and 'unsent' not in original
+    assert ('queue.updated', {'session_id': sid}) not in published
+    item, = [data for event, data in published if event == 'message.updated' and data['id'] == original['id']]
+    duplicate = owner('POST', url + '/messages', payload=body).get_json()
+    for msg in (item, duplicate, *(owner('GET', url + suffix).get_json()['messages'][0]
+                                   for suffix in ('/messages', '/bootstrap'))):
+        assert msg['id'] == original['id'] and msg['unsent'] is True and not msg.get('delivery_pending')
+        assert msg['text'] == quote and msg['content']['attachments'] == [card]
+    for foreign in (partner_id, other, sid):
+        base = f'/api/sessions/{foreign}'
+        assert not owner('GET', base + '/queue').get_json()['queued']
+        if foreign != sid:
+            assert original['id'] not in owner('GET', base + '/messages').text
+    for denied in (management_http('member'), management_http('owner', access_source='organization_group')):
+        for suffix in ('/messages', '/bootstrap', '/messages/find?q=private'):
+            assert denied('GET', url + suffix).status_code == 404
+    body['metadata']['client_message_id'] = 'resend:' + item['id']
+    one, two = [page('POST', url + '/messages', payload=body).get_json() for page in (owner, management_http('owner'))]
+    assert original['id'] != one['id'] == two['id']
+    assert original['delivery_id'] != one['delivery_id'] == two['delivery_id']
+    assert one['session_id'] == sid and one['text'] == quote and one['content']['attachments'] == [card]
+    assert wakes[-1]['session_id'] == partner_id and len(history(engine, sid)) == 2
+    assert 'unsent' not in one and one['delivery_pending']
+    assert status(owner, sid) == 'running'
+
+
+@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown', 'mixed', 'disabled',
+                                  'model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted'])
+def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monkeypatch, management_http):
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from tests.test_partner_topic_media import path_of, post, upload
+    from storage import messages_service
+
+    engine, owner, wakes = talk
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
+    sid = create(owner, 'main')
+    if case == 'refused':
+        card = upload(owner, sid)
+        question = post(owner, sid, [card]).get_json()
+        path_of(engine, card['token']).unlink()
+    else:
+        question = send(owner, sid)
+    delivery, = wakes
+    did = delivery['id']
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    if case == 'refused':
+        with run_update_event_transaction(engine) as conn:
+            assert not path_of(engine, card['token']).exists()
+            assert store.retire_not_written(conn, delivery['session_id'], did, reason='invalid_input_before_fifo_claim')
+    else:
+        if case == 'mixed':
+            wakes.append(main_delivery(engine))
+        tid = start(engine, wakes)
+        if case == 'unknown':
+            with engine.begin() as conn:
+                assert store.mark_start_unknown(conn, tid, expected_version=store.get_turn(conn, tid)['version'],
+                                                receipt={'reason': 'lost_receipt'})
+            manager._active_identity = lambda *_: None
+            assert asyncio.run(manager.cancel(delivery['session_id'], person_stop=True))['ok']
+        elif case == 'forced':
+            manager._settle_durable_prewrite_failure(tid, outcome='invalid_input', failure_evidence={'retire_input': True})
+        elif case == 'disabled' or case.startswith('model_'):
+            if case == 'disabled':
+                manager.controller.config.language = 'zh'
+            manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', failure_evidence={
+                'requires_explicit_retry': True, 'reason': 'model_hub_disabled' if case == 'disabled' else case,
+                'terminal_error': 'private detail'})
+        else:
+            for attempt in range(3):
+                manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
+                if attempt < 2:
+                    assert not push.called and not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+                    assert status(owner, sid) == 'running'
+                    with engine.connect() as conn:
+                        batch = [store.get_delivery(conn, r['id']) for r in wakes]
+                    assert all(r['state'] == 'queued' for r in batch)
+                    tid = start(engine, batch, tid=f'retry_{attempt}')
+    assert status(owner, sid) == 'idle'
+    row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'][0]
+    assert row['id'] == question['id'] and not row.get('delivery_pending')
+    assert bool(row.get('unsent')) == (case != 'unknown')
+    assert [kind for kind, _ in history(engine, sid)] == ['user']
+    if case != 'unknown':
+        assert any(e == 'message.updated' and r.get('unsent') for e, r in published)
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, did)['state'] == 'retired'
+    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    if case in ('refused', 'forced', 'mixed', 'unknown'):
+        assert not shared and not push.called
+        return
+    line, = shared
+    assert line['type'] == 'notify' and line['metadata']['failure_id'] == 'turn:' + tid
+    assert 'turn_id' not in line['metadata'] and '_web_push_' not in str(line)
+    assert all(secret not in str(line) for secret in (sid, question['id'], 'A question', 'private detail'))
+    assert line['metadata'].get('failure_next_step') == ('models' if case.startswith('model_') else None)
+    if case == 'disabled':
+        assert '模型网关' in line['text'] and line['text'].endswith('话题里有消息没有发出。')
+    else:
+        assert line['text'] == "Couldn't start. A message in a topic was not sent."
+    assert [r['id'] for e, r in published if e == 'message.new' and r.get('type') == 'notify'] == [line['id']]
+    assert [call.args[0]['id'] for call in push.call_args_list] == [line['id']]
+    with engine.connect() as conn:
+        assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
+        assert web_push_notifications._web_push_user_keys_for_message(conn, line['id']) == [
+            json.loads(conn.scalar(select(messages.c.metadata_json).where(messages.c.id == question['id'])))['_web_push_user_key']]
 
 
 @pytest.mark.parametrize('claimed', [False, True])
@@ -800,6 +913,105 @@ async def test_first_input_only_invites_its_partner_to_title_once(talk, partner,
     assert not harness_hints(store.scheduled_delivery_provenance(store.delivery_payload(wakes[-1]))['platform_specific'])
 
 
+@pytest.mark.parametrize('from_phone', [True, False])
+def test_topic_take_back_across_owner_devices(talk, from_phone):
+    """MESSAGE-DELIVERY-022: strict author ids differ between the owner's two authenticated entry points."""
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+
+    engine, phone, _ = talk
+    client = ui_server.app.test_client()
+    base = 'http://127.0.0.1:5123'
+    headers = csrf_headers(client, base_url=base)
+
+    def local(method, route, *, payload=None):
+        return client.request(method, route, json=payload, headers=headers, base_url=base,
+                              environ_base={'REMOTE_ADDR': '127.0.0.1'})
+
+    sender, other = (phone, local) if from_phone else (local, phone)
+    sid = create(phone)
+    row = send(sender, sid)
+    route = f"/api/sessions/{sid}/queue/{row['id']}"
+    with engine.begin() as conn:
+        m = messages.c
+        author = conn.scalar(select(m.author_id).where(m.id == row['id']))
+        assert author == ('remote:owner' if from_phone else 'local')
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id='remote:someone-else'))
+    assert other('DELETE', route).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id=author))
+    resend = 'resend:' + row['id']
+    sent = [send(device, sid, key=resend) for device in (sender, other)]
+    assert sent[0]['id'] == sent[1]['id'] and sent[0]['delivery_id'] == sent[1]['delivery_id']
+    for device in (other, sender):
+        response = device('DELETE', route)
+        assert response.status_code == 200 and response.get_json()['removed']
+    remaining, = phone('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert remaining['id'] == sent[0]['id'] and remaining['metadata']['client_message_id'] == resend
+
+
+def test_topic_take_back_hides_only_own_waiting_row(talk, management_http, monkeypatch):
+    """MESSAGE-DELIVERY-022: withdrawal wins before claim; retain the number, not the visible words."""
+    from pathlib import Path
+    from storage import messages_service, room_numbers
+    from storage.read_only_query import run_read_only_query
+    from vibe.sse_broker import broker
+
+    engine, owner, wakes = talk
+    sid, other = create(owner), create(owner)
+    url = f'/api/sessions/{sid}'
+    keep = send(owner, sid, 'Leave this one')
+    row = send(owner, sid, 'privatewalnut', key='second')
+    mid, delivery = row['id'], wakes[1]
+    route = url + '/queue/' + mid
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda name, data: events.append((name, data)))
+    for denied in (management_http('member'), management_http('owner', access_source='organization_group')):
+        assert denied('DELETE', route).status_code == 404
+    owner = management_http('owner')  # the group case above changed the grant for this same subject
+    assert owner('DELETE', route.replace(sid, other)).status_code == 404
+    assert owner('DELETE', url + '/queue/' + delivery['id']).status_code == 404
+    assert owner('POST', route + '/send-now').status_code == 409
+    with engine.begin() as conn:
+        m = messages.c
+        author, native = conn.execute(select(m.author_id, m.native_message_id).where(m.id == mid)).one()
+        number = room_numbers.number_for(conn, sid, mid)
+        assert author and number
+        conn.execute(messages.update().where(m.id == mid).values(author_id='another-person'))
+    assert owner('DELETE', route, payload={'author_id': 'another-person'}).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(m.id == mid).values(author_id=author))
+    reads = [url + '/messages', url + '/bootstrap', url + '/messages/find?q=privatewalnut',
+             '/api/search/messages?q=privatewalnut']
+    for path in reads:
+        assert mid in owner('GET', path).text, path
+    for page in (owner, management_http('owner')):
+        response = page('DELETE', route)
+        assert response.status_code == 200 and response.get_json()['removed']
+    assert [data for name, data in events if name == 'message.updated'] == [
+        {'session_id': sid, 'id': mid, 'removed': True}]
+    for path in reads:
+        response = owner('GET', path)
+        assert response.status_code == 200 and mid not in response.text and 'privatewalnut' not in response.text
+    assert [r['id'] for r in owner('GET', url + '/messages').get_json()['messages']] == [keep['id']]
+    assert status(owner, sid) == 'running'
+    with pytest.raises(RuntimeError, match='claim lost'):
+        start(engine, [delivery])
+    with engine.connect() as conn:
+        retired = store.get_delivery(conn, delivery['id'])
+        assert retired['state'] == 'retired' and retired['snapshot_json'] == delivery['snapshot_json']
+        assert conn.scalar(select(m.content_text).where(m.id == mid)) == 'privatewalnut'
+        assert room_numbers.number_for(conn, sid, mid) == number
+        assert messages_service.get_message(conn, mid) is None
+        assert messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native) is None
+        assert [r['id'] for r in messages_service.list_session_messages(conn, session_id=sid)['messages']] == [keep['id']]
+    result = run_read_only_query(f"SELECT text FROM transcript WHERE session_id='{sid}'",
+                                 db_path=Path(engine.url.database), page_request=None)
+    assert result.rows == [{'text': 'Leave this one'}]
+    assert owner('DELETE', url + '/queue/' + keep['id']).status_code == 200
+    assert status(owner, sid) == 'idle'
+
+
 def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published):
     engine, owner, wakes = talk
     sid = create(owner)
@@ -807,8 +1019,11 @@ def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published)
     send(owner, sid, 'Another', key='two')
     assert first['delivery_pending'] is True
     tid = start(engine, wakes[:1])
+    route = f"/api/sessions/{sid}/queue/{first['id']}"
+    assert owner('DELETE', route).status_code == 409  # claimed: no longer safe even before acceptance
     with engine.begin() as conn:
         accept(conn, tid)
+    assert owner('DELETE', route).status_code == 409
     from core.partner_topics import publish_accepted
     publish_accepted(engine, wakes[0]['id'])
     assert any(e == 'message.updated' and r.get('id') == first['id'] and not r.get('delivery_pending')
@@ -843,7 +1058,7 @@ async def _start_topic(gate, engine, sid, delivery):
 @pytest.mark.asyncio
 async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http):
     from storage import quota_continuations as quota
-    from tests.test_quota_episode import _manager, _fail
+    from tests.test_quota_episode import _manager, _fail, _accept
 
     engine, owner, wakes = talk
     main = "ses_main"
@@ -856,12 +1071,22 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
     await _fail(gate, context, 0)
     with engine.connect() as conn:
         wait = quota.pending(conn, main)
-    assert wait is None
+    if not wait:
+        got = management_http("member")("GET", "/api/sessions/ses_main/messages")
+        assert got.status_code == 200 and 'PrivateQuestion' not in got.text
+        line, = got.get_json()['messages']
+        assert line['content']['quota_notice'] == {'source': 'Fixture0', 'waiting': False}
+        assert 'turn_id' not in line['metadata']
+        assert status(owner, sid) == 'idle' and len(history(engine, sid)) == 1
+        return
+    from storage.agent_transcript import SQLiteTranscriptStore
+    context, trial = await _accept(gate, main)
+    await SQLiteTranscriptStore(engine).append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
+    gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
+                                   evidence={"result_text": "PrivateAnswer to your question"})
     got = management_http("member")("GET", "/api/sessions/ses_main/messages")
-    assert got.status_code == 200 and "PrivateQuestion" not in got.text
-    line, = got.get_json()["messages"]
-    assert line["content"]["quota_notice"] == {"source": "Fixture0", "waiting": False}
-    assert "turn_id" not in line["metadata"] and len(history(engine, sid)) == 1
+    assert got.status_code == 200 and "PrivateAnswer" not in got.text
+    assert wait is None
 
 
 @pytest.mark.asyncio
