@@ -578,6 +578,10 @@ def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monke
     with engine.connect() as conn:
         assert store.get_delivery(conn, did)['state'] == 'retired'
     shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    if case == 'unknown':
+        # Existing uncertain-write reporting is separate from a failed start.
+        assert not shared and all(call.args[0]['session_id'] == sid for call in push.call_args_list)
+        return
     if case not in ('exhausted', 'disabled'):
         assert not shared and not push.called
         return
