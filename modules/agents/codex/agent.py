@@ -79,9 +79,12 @@ from modules.agents.runtime_generations import (
     RuntimeGenerationSet,
     RuntimeUnitStopping,
 )
+from modules.agents import native_quota
 from vibe.codex_config import (
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
+    _load_auth,
+    _load_toml,
     codex_credential_identity,
 )
 from vibe.codex_launch_environment import codex_interpreter_path_fallback
@@ -159,6 +162,7 @@ class _LaunchInputs:
     env: Mapping[str, str] = field(repr=False)
     # Renewal epoch, binary and credential identity, and the cwd's inode.
     identity: Mapping[str, Any] = field(repr=False)
+    subscription: bool | None = None
 
 
 @dataclass(eq=False)
@@ -712,6 +716,10 @@ class CodexAgent(BaseAgent):
                     config=inputs.hub_config,
                 )
                 bind_launch(request.context, launch)
+            if not native_quota.admit(request.context, codex_inputs=inputs):
+                self._event_handler._release_stream_turn(request.context)
+                await self._remove_ack_reaction(request)
+                return
             binding = await self._acquire_generation(request.working_path, launch, inputs=inputs)
             bindings.append(binding)
             await self._move_session_to(binding.generation, request)
@@ -2204,7 +2212,15 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
+        home = Path(codex_home).expanduser()
+        auth, config = _load_auth(home / "auth.json"), _load_toml(home / "config.toml")
+        credential = codex_credential_identity(home, auth=auth, config=config)
+        try:
+            subscribed = native_quota.codex_subscription(auth, config, env, codex_config.extra_args)
+        except Exception:
+            subscribed = None
         return _LaunchInputs(
+            subscription=subscribed,
             hub_config=hub_config,
             binary=binary,
             extra_args=tuple(codex_config.extra_args),
@@ -2212,7 +2228,7 @@ class CodexAgent(BaseAgent):
             identity={
                 "epoch": self._runtime_epoch,
                 "binary": self._binary_identity(binary, env),
-                "credential": codex_credential_identity(Path(codex_home).expanduser()),
+                "credential": credential,
                 # A directory deleted and re-created under the same path leaves
                 # a running app-server in a dead inode (#561).
                 "cwd": [cwd, self._cwd_inode(cwd)],
@@ -4926,6 +4942,10 @@ class CodexAgent(BaseAgent):
         if callable(snapshot_generated_images):
             snapshot_generated_images(thread_id, request.base_session_id)
         turn_params["input"] = self._build_input(request)
+        windows = getattr(transport, "quota_windows", None)
+        if windows is not None:
+            request.context._codex_window_start = (windows.epoch, time.monotonic())
+            request.context._codex_window_reset = None
         mark_backend_dispatch_attempted(request.context)
         try:
             resp = await transport.send_request("turn/start", turn_params)
@@ -5139,6 +5159,13 @@ class CodexAgent(BaseAgent):
             if runtime is not None:
                 self._touch_runtime(runtime)
             self._touch_session_activity(request.base_session_id)
+        if runtime is not None and method in ("error", "turn/completed"):
+            from modules.agents.codex.quota_windows import refused_turn
+
+            if (tid := refused_turn(method, params)) and self._turn_registry.is_active_turn(tid):
+                windows = getattr(runtime.transport, "quota_windows", None)
+                if windows is not None:
+                    windows.attach(request.context)
         await self._event_handler.handle_notification(method, params, request)
         if runtime is not None and method == "turn/completed":
             # A turn that ends on a retiring generation may be its last work.

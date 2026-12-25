@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
@@ -3295,16 +3295,20 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    if registry is not None:
-                        cut = registry.quota_cut_facts(turn_id, backend=backend)
-                        if cut is not None and cut.cause == "quota_exhausted":
-                            from core.backend_failure import _controller_language
+                    from modules.agents.native_quota import quota_cut, sign_in_for_cut
 
-                            quota_evidence["quota_cut"] = {
-                                **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
-                                "notice_language": _controller_language(self.controller),
-                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
-                            }
+                    cut = quota_cut(context, registry, turn_id, backend)
+                    if cut:
+                        from core.backend_failure import _controller_language
+
+                        if cut.get("native_channel"):
+                            cut["native_sign_in"] = await asyncio.to_thread(
+                                sign_in_for_cut, self.controller.session_turns._sqlite_engine(), turn_id, context,
+                            )
+                        quota_evidence["quota_cut"] = {
+                            **cut, "notice_language": _controller_language(self.controller),
+                            **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
+                        }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
@@ -3845,9 +3849,10 @@ class ConsolidatedMessageDispatcher:
                 spec = context.platform_specific or {}
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
                 try:
-                    if registry and spec.get("turn_token"):
-                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
-                        stage = cut is not None and cut.cause == "quota_exhausted"
+                    if spec.get("turn_token"):
+                        from modules.agents.native_quota import quota_cut
+
+                        stage = bool(quota_cut(context, registry, spec["turn_token"], spec.get("agent_backend")))
                 except Exception:
                     logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
             if stage and not persists_without_delivery:

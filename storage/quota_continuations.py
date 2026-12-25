@@ -18,6 +18,7 @@ from storage import message_deliveries as store
 from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
+_CLOCK_MARGIN = timedelta(minutes=1)
 Row = dict[str, Any]
 
 
@@ -117,6 +118,27 @@ def try_wake(controller: Any, *, turn_id: str | None = None) -> None:
         logging.getLogger(__name__).warning("Quota wake failed for Turn=%s", turn_id or "-")
 
 
+async def native_selection(controller: Any, session_id: str, route: tuple[str, str], channel: str) -> bool | None:
+    import asyncio
+
+    from core.scheduled_tasks import UnresolvableSessionTarget
+
+    def matches():
+        scheduler = getattr(controller, "scheduled_task_service", None)
+        runtime = getattr(controller, "model_hub_runtime", None)
+        if scheduler is None or runtime is None:
+            return None
+        selected = scheduler._failure_notice_route(session_id)
+        if channel == "direct":
+            return selected == route and runtime.turn_mode(route[0]) == "direct"
+        return selected[0] == route[0] and runtime.turn_mode(route[0]) == "hub"
+
+    try:
+        return await asyncio.to_thread(matches)
+    except UnresolvableSessionTarget:
+        return None
+
+
 async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | None:
     import asyncio
 
@@ -144,12 +166,37 @@ def latest_cut_turn_id(row: Row) -> str | None:
     return history[-1]["cut_turn_id"] if history else None
 
 
+def native_wait(row: Row) -> Row:
+    history = cuts(row) if store.is_quota_row(row) else []
+    return history[-1] if history and history[-1].get("native_channel") else {}
+
+
+def deferred(row: Row, spaced: bool) -> bool:
+    # A provider's named reset binds this wait, even after verified recovery
+    # on another Session or hop. Neither inherit nor clear Hub route pacing.
+    if wait := native_wait(row):
+        try:
+            return store._utc_instant(wait["not_before"]) + _CLOCK_MARGIN > store._utc_instant(store.turn_now_iso())
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            return True  # A damaged marker cannot authorize a launch.
+    return spaced and store.is_quota_row(row)
+
+
 def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
     from core.restart_resume import stop_requested
 
     if (facts.get("cause") != "quota_exhausted" or facts.get("backend") != turn["backend"]
             or turn["start_receipt_outcome"] != "accepted" or stop_requested(conn, turn)):
         return None
+    if channel := facts.get("native_channel"):
+        from core.handlers.model_hub.retry import provider_quota_reset
+        from storage.quota_notices import future_reset
+
+        now = store._utc_instant(at)
+        reset = future_reset(facts, now)
+        if (not reset or reset.utcoffset() != timedelta(0) or not provider_quota_reset(reset, None, now)
+                or channel not in ("native_cli", "direct") or not facts.get("native_sign_in")):
+            return None
     counts = Counter(conn.scalars(select(agent_events.c.event_type).where(
         agent_events.c.turn_id == turn["id"], agent_events.c.event_type.in_(("tool_call", "tool_result")),
     )))
@@ -163,7 +210,7 @@ def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
 def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | None:
     """Called only after winning the terminal CAS, before carry/Run settlement."""
     accepted = [row for row in inputs if row["state"] == "accepted"]
-    from storage import quota_callers, turn_speech
+    from storage import quota_callers, quota_episode, turn_speech
 
     runs = quota_callers.candidates(conn, accepted)
     if not accepted or runs is None:
@@ -196,7 +243,8 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         "input_ids": [row["id"] for row in accepted], "at": cut["at"],
         "episode_turn_id": previous[0]["episode_turn_id"] if previous else turn["id"],
     }
-    if previous and (owner or cut.get("model_output_possible") is False
+    if previous and (owner or (cut.get("native_channel") and not quota_episode._progress(conn, turn, cut))
+                     or cut.get("model_output_possible") is False
                      and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])):
         # An empty attempt retains the last work. A new input (including a
         # steer into a trial) also needs an answer, even after another retry.
@@ -207,6 +255,17 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             event["unanswered"] = turn["id"]
         elif not marked and last.get("unanswered"):
             event["unanswered"] = last["unanswered"]
+    previous_wait = native_wait(owner) if owner else {}
+    if owner and (previous_wait or cut.get("native_channel")):
+        # Never move earlier work or shorten its reset because B failed too.
+        if (previous_wait.get("native_channel") != cut.get("native_channel")
+                or previous_wait.get("original_route") != list(route)
+                or previous_wait.get("native_sign_in") != cut.get("native_sign_in")):
+            return None
+        if store._utc_instant(cut["reset_at"]) < store._utc_instant(previous_wait["not_before"]):
+            cut["reset_at"] = previous_wait["not_before"]
+    if channel := cut.get("native_channel"):
+        event.update(native_channel=channel, not_before=cut["reset_at"], native_sign_in=cut["native_sign_in"])
     # Do not turn a private reply into a cross-Session quote merely because
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
@@ -256,8 +315,9 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         owner["submitted_at"] = place
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
-    store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
-                                person=any(p["author"] == "user" for p in payloads))
+    if not cut.get("native_channel"):
+        store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
+                                    person=any(p["author"] == "user" for p in payloads))
     return owner["id"]
 
 
@@ -309,7 +369,7 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
     if not history:
         return None
     latest = history[-1]
-    turn = store.get_turn(conn, latest["cut_turn_id"])
+    turn = store.get_turn(conn, latest.get("cut_turn_id"))
     if (not turn or turn["session_id"] != owner["session_id"] or turn["state"] != "terminal"
             or turn["terminal_outcome"] != "failed" or turn["start_receipt_outcome"] != "accepted"
             or turn["settled_by"] in {"stopped", "canceled", "replaced"}):
@@ -317,9 +377,12 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
     facts = store._json_object(turn["terminal_evidence_json"])
     cut = facts.get("ending")
     if (not isinstance(cut, dict) or cut.get("cause") != "quota_cut" or cut.get("turn_id") != turn["id"]
-            or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest["at"]
-            or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
-            or not cut.get("source_id") or not cut.get("source_label")):
+            or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest.get("at")
+            or [cut.get("backend"), cut.get("requested_model")] != latest.get("original_route")
+            or (not cut.get("source_id") and cut.get("native_channel") != "direct") or not cut.get("source_label")
+            or latest.get("native_channel") != cut.get("native_channel")
+            or (cut.get("native_channel") and (cut.get("reset_at") != latest.get("not_before")
+                                               or cut.get("native_sign_in") != latest.get("native_sign_in")))):
         return None
     if cut.get("quota_delivery_id") != owner["id"]:
         return None

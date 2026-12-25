@@ -1459,10 +1459,10 @@ async def _quota_wait_remains(controller: "Controller", session_id: Optional[str
         return False
     from storage import quota_continuations as quota
 
-    def _ending_still_live() -> bool:
+    def _ending_still_live():
         with get_engine().connect() as conn:
             owner = quota.pending(conn, session_id)
-            return owner is not None and quota.current_ending(conn, owner, for_notice=True) is not None
+            return owner if owner and quota.current_ending(conn, owner, for_notice=True) else None
 
     run_off_loop = getattr(manager, "_run_off_loop", None)
     try:
@@ -1474,6 +1474,9 @@ async def _quota_wait_remains(controller: "Controller", session_id: Optional[str
             live_ending = await asyncio.to_thread(_ending_still_live)
         if not live_ending:
             return False
+        wait = quota.native_wait(live_ending)
+        if wait.get("native_channel") == "direct":
+            return await quota.native_selection(controller, session_id, tuple(wait["original_route"]), "direct") is True
         return await quota.selected_route(controller, session_id) is not None
     except Exception:  # noqa: BLE001
         logger.warning("end: quota wait could not be verified after Disconnect")

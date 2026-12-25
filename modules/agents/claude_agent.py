@@ -696,14 +696,21 @@ class ClaudeAgent(BaseAgent):
                 return
             runtime_base_session_id = getattr(client, "_vibe_runtime_base_session_id", runtime_base_session_id)
             runtime_session_key = getattr(client, "_vibe_runtime_session_key", runtime_session_key)
+            # Before the first wait below: a Stop during it has won this input.
+            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
+            from modules.agents import native_quota
+
+            if not native_quota.admit(context, await native_quota.claude_account(client)):
+                self.controller.mark_turn_complete(context)
+                self._release_service_runtime_turn(context)
+                await self._remove_ack_reaction(request)
+                return
             mark_session_active = getattr(self.session_handler, "mark_session_active", None)
             if callable(mark_session_active):
                 mark_session_active(runtime_session_key)
-
             # Prepare message with file attachment info if present
             message = self._prepare_message_with_files(request)
             message = self.render_input(message, getattr(request, "input_metadata", None))
-            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
 
             try:
                 # A direct teardown can detach a client during its last write.
@@ -4058,9 +4065,11 @@ class ClaudeAgent(BaseAgent):
             )
             kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
         await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
+        # The long-lived receiver adopts tokens but not the current request's
+        # private typed failure and launch; keep these on their actual owner.
         handled_auth = await emit_backend_failure(
             self.controller,
-            context,
+            failure_context if kind == "quota_exhausted" and reset else context,
             self.name,
             diagnostic,
             display_text=f"❌ Claude error: {diagnostic}",

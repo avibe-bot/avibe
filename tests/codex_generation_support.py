@@ -128,7 +128,7 @@ def acquire_returning(agent: Any, *transports: Any, session: str | None = "sessi
     """
     from unittest.mock import AsyncMock
 
-    agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config)
+    agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config, identity={})
     queue = list(transports)
     served = itertools.count(1)
 
