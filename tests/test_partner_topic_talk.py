@@ -359,6 +359,63 @@ async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, part
     assert sid not in management_http('member')('GET', '/api/inbox').text
 
 
+@pytest.mark.asyncio
+async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, partner, management_http, tmp_path, published):
+    from core.backend_failure_retry import admission_denial
+    from storage import turn_speech
+
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    other = create(owner)
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    send(owner, sid, 'PrivateQuestion')
+    [delivery] = wakes
+    tid = start(engine, wakes)
+    assert status(owner, other) == 'running'
+    h = _Harness(engine, tmp_path, 'avibe', [[ProviderError('invalid_request', 'private diagnostic', False)]],
+                 session_id=bot.session_id)
+    h.controller.vibe_agent_store = bots.store
+    context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
+    context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    body = delivery['dispatch_text']
+    request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
+                           base_session_id=bot.session_id, composite_session_id=bot.session_id,
+                           session_key='avibe::' + bot.session_id, vibe_agent_model='test-model')
+    await h.agent.handle_message(_as_agent(request, bot.agent))
+    assert end(engine, tid, 'failed', 'private diagnostic')
+    assert history(engine, sid) == [('user', 'PrivateQuestion')]
+    assert status(owner, sid) == status(owner, other) == 'idle'
+    url = f'/api/sessions/{bot.session_id}/messages'
+    member = management_http('member')
+    rows = member('GET', url).get_json()['messages']
+    [notice] = [row for row in rows if row['type'] == 'notify']
+    assert notice['metadata']['retry_owner_only'] is True
+    assert 'PrivateQuestion' not in repr(rows) and 'private diagnostic' not in repr(rows)
+    press = {'retry_for': notice['id']}
+    assert member('POST', url, payload=press).status_code == 409
+    assert len(wakes) == 1
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, False)
+    assert owner('POST', url, payload=press).status_code == 409
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    assert owner('POST', url, payload=press).status_code in (200, 202)
+    assert member('POST', url, payload=press).status_code == 409
+    retry = wakes[-1]
+    with engine.begin() as conn:
+        assert store.failure_retry_binding(retry)['retry_owner_only'] is True
+        assert admission_denial(conn, retry) is None
+        turn_speech.set_enabled(conn, bot.session_id, False)
+        assert admission_denial(conn, retry) == 'retry_not_available'
+        turn_speech.set_enabled(conn, bot.session_id, True)
+    again = start(engine, [retry], tid='private_retry')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+        assert turn_speech.private_retry(conn, again)
+
+
 @pytest.mark.parametrize('outcome,text,kind', [('completed', 'visible', 'result'), ('completed', '', 'error'),
                                                ('failed', 'private failure', 'error')])
 def test_restart_terminal_covers_each_unanswered_room_once(talk, outcome, text, kind):

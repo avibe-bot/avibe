@@ -117,6 +117,21 @@ def read(engine, tid, key):
         return _facts(conn, tid).get(key) is True
 
 
+def private_retry(conn: Connection, turn_id: str) -> bool:
+    """Only server-owned Delivery history can carry private authority into a retry."""
+    from storage import message_deliveries as store
+
+    if not marked(conn, turn_id):
+        return False
+    turn = store.get_turn(conn, turn_id)
+    rows = store.deliveries_for_turn(conn, turn_id)
+    if turn['terminal_outcome'] == 'not_written':
+        rows = rows + store.historical_initial_deliveries(conn, turn)
+    return turn['initial_delivery_id'].startswith(store.TOPIC_INPUT) or any(
+        row['id'].startswith(store.TOPIC_INPUT) or (store.failure_retry_binding(row) or {}).get('retry_owner_only')
+        for row in rows)
+
+
 def run_outcome(conn: Connection, run_id: str) -> dict | None:
     from storage.session_delegations import dispatched_turn_query
 

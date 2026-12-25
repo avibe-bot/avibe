@@ -15779,6 +15779,7 @@ async def sessions_messages_create(session_id: str):
                     envelope=envelope,
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
+                    authorization=authorization,
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
