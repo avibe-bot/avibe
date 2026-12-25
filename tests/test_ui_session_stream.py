@@ -775,7 +775,10 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     lands first. Both carry it."""
     from vibe.ui_server import app
 
-    _, session_id = _make_session(tmp_path)
+    scope_id, session_id = _make_session(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        original = messages_service.append(conn, scope_id=scope_id, session_id=session_id, platform='avibe',
+                                           author='agent', message_type='result', text='Earlier answer')
 
     async def dispatch(payload):
         settled = _settle_reserved_delivery(payload, state="queued")
@@ -785,7 +788,8 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
         client = app.test_client()
         response = client.post(
             f"/api/sessions/{session_id}/messages",
-            json={"text": "while busy", "metadata": {"client_message_id": "client-2"}},
+            json={"text": "while busy", "metadata": {"client_message_id": "client-2"},
+                  "quote": {"message_id": original['id'], "text": "answer"}},
             headers=csrf_headers(client),
         )
     assert response.status_code == 202
@@ -796,6 +800,9 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     [row] = queue.get_json()["queued"]
     assert row["id"] == response.get_json()["id"]
     assert row["metadata"]["client_message_id"] == "client-2"
+    assert row['quote'] == response.get_json()['quote']
+    assert row['quote']['selection'] == row['quote']['text'] == 'answer'
+    assert '_chat_quote' not in row['content']
 
 
 @pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500", "busy_read"])

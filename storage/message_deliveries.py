@@ -35,7 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
-from storage import revision_replies, turn_speech
+from storage import message_quotes, revision_replies, turn_speech
 from storage.optional_step import StepFailed, optional_step
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
@@ -334,7 +334,7 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
 
 def composer_delivery_key(
     session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
-    answer_to: str | None, message_kind: str, voice: bool,
+    answer_to: str | None, message_kind: str, voice: bool, quote=None,
 ) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
@@ -343,6 +343,8 @@ def composer_delivery_key(
     # its presentation URL or thumbnail dimensions, identifies an upload.
     body = dict(content or {})
     body["text"] = text
+    if quote is not None:
+        body[message_quotes.KEY] = message_quotes.request_key(quote)
     if isinstance(body.get("attachments"), list):
         attachments = body.pop("attachments")
         if attachments:
@@ -971,7 +973,15 @@ def public_message_metadata(
     return without_private_fields(metadata if isinstance(metadata, dict) else {})
 
 
-def public_delivery_payload(row: dict[str, Any]) -> dict[str, Any]:
+def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dict[str, Any]:
+    return public_delivery_payloads([row], conn, context)[0]
+
+
+def public_delivery_payloads(rows, conn, context):
+    return message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+
+
+def _public_delivery(row):
     """Return a Delivery payload without server-owned identity metadata."""
 
     payload = (
@@ -1059,6 +1069,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
+        # One materialized Message has room for exactly one quote.
+        _canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(message_quotes.KEY)),
         # A single frozen reference cannot describe unrelated queued inputs.
         metadata.get('answers_message') if isinstance(metadata.get('answers_message'), str) else None,
         # A batch carries one terminal label, just as it carries one input mode.
@@ -4467,7 +4479,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4481,10 +4493,12 @@ def set_draft(conn: Connection, session_id: str, text: str | None) -> bool:
             updated_at=now,
         )
     )
+    if result.rowcount == 1:
+        message_quotes.save_draft(conn, session_id, now, quote, previous)
     return result.rowcount == 1
 
 
-def get_draft_state(conn: Connection, session_id: str) -> dict[str, Any] | None:
+def get_draft_state(conn: Connection, session_id: str, context=None) -> dict[str, Any] | None:
     row = conn.execute(
         select(
             agent_sessions.c.composer_draft_text,
@@ -4493,12 +4507,12 @@ def get_draft_state(conn: Connection, session_id: str) -> dict[str, Any] | None:
     ).first()
     if row is None:
         return None
-    return {"text": str(row[0] or ""), "updated_at": row[1]}
+    return {"text": str(row[0] or ""), "updated_at": row[1], **message_quotes.draft(conn, session_id, row[1], context)}
 
 
 def get_draft(conn: Connection, session_id: str) -> dict[str, Any] | None:
     state = get_draft_state(conn, session_id)
-    if state is None or not state["text"]:
+    if state is None or not (state['text'] or state.get('quote')):
         return None
     return state
 

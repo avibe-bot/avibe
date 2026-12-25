@@ -56,6 +56,97 @@ def _seed_session(conn, scope_id: str, session_id: str) -> None:
     )
 
 
+def test_quote_pointer_replays_the_right_revision_and_hides_withdrawn_text(isolated_state):
+    from sqlalchemy import event
+    from storage import message_quotes
+    from storage.models import message_revisions
+    from vibe import ui_server
+
+    engine = create_sqlite_engine()
+    sid = 'ses_quote'
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, sid)
+        base = dict(session_id=sid, scope_id=scope, platform='avibe')
+        source = messages_service.append(conn, **base, author='agent', message_type='result',
+                                         text='Header\nOriginal words', content={'revision': 1})
+        mid = source['id']
+        conn.execute(message_revisions.insert().values(message_id=mid, revision=1, author_session_id=sid,
+                     author_agent_id='bot', at=source['created_at'],
+                     display_json=json.dumps({'text': source['text'], 'revision': 1})))
+        plans = []
+
+        def explain(_, cursor, statement, parameters, *args):
+            if 'INDEXED BY sqlite_autoindex_messages_1' in statement:
+                plans.extend(step[-1] for step in cursor.execute('EXPLAIN QUERY PLAN ' + statement, parameters))
+
+        event.listen(conn, 'before_cursor_execute', explain)
+        selected = message_quotes.capture(conn, sid, {'message_id': mid, 'text': 'Original words'})
+        event.remove(conn, 'before_cursor_execute', explain)
+        assert any('SEARCH messages USING INDEX sqlite_autoindex_messages_1' in step for step in plans), plans
+        fallback = message_quotes.capture(conn, sid, {'message_id': mid, 'text': 'invented'})
+        assert not message_quotes.capture(conn, 'elsewhere', {'message_id': mid, 'text': None})
+        notice = messages_service.append(conn, **base, author='agent', message_type='notify', text='Notice')
+        assert not message_quotes.capture(conn, sid, {'message_id': notice['id'], 'text': None})
+        assert 'Original words' not in json.dumps(selected)
+        one = {'content': {message_quotes.KEY: selected}}
+        two = {'content': {message_quotes.KEY: fallback}}
+        assert message_deliveries.message_merge_identity(one) != message_deliveries.message_merge_identity(two)
+        row = messages_service.append(conn, **base, author='user', text='Look here', **one)
+        assert row['quote']['text'] == 'Original words' and row['quote']['number'] is None
+        assert messages_service.append(conn, **base, author='user', text='Look again', **two)['quote']['text'] == 'Header'
+        update = messages.update().where(messages.c.id == mid)
+        conn.execute(update.values(metadata_json='{"delivery_suppressed":true}'))
+        assert message_quotes.capture(conn, sid, {'message_id': mid, 'text': None}) is False
+        hidden = messages_service.get_message(conn, row['id'])['quote']
+        assert hidden['state'] == 'withdrawn' and 'text' not in hidden
+        conn.execute(update.values(metadata_json='{}', content_text='Edited', content_json='{"revision":2}'))
+        assert messages_service.get_message(conn, row['id'])['quote']['text'] == 'Original words'
+        plans.clear()
+        event.listen(conn, 'before_cursor_execute', explain)
+        found = messages_service.find_in_session(conn, session_id=sid, query='Look')['matches']
+        event.remove(conn, 'before_cursor_execute', explain)
+        assert {r['quote']['text'] for r in found} == {'Original words', 'Header'}
+        assert sum('SEARCH messages USING INDEX sqlite_autoindex_messages_1' in step for step in plans) == 1
+        hit = messages_service.search_messages(conn, query='Look here')['sessions'][0]['matches'][0]
+        assert hit['quote']['text'] == 'Original words'
+        assert not messages_service.search_messages(conn, query='Original words')['total']
+        conn.execute(message_revisions.delete().where(message_revisions.c.message_id == mid))
+        assert messages_service.get_message(conn, row['id'])['quote']['text'] == 'Edited'
+        conn.execute(update.values(content_text='', content_json='{"revision":3,"withdrawn":true}'))
+        assert message_quotes.capture(conn, sid, {'message_id': mid, 'text': None}) is False
+        window = messages_service.list_session_messages(conn, session_id=sid)['messages']
+        quotes = [r['quote'] for r in window if 'quote' in r]
+        assert len(quotes) == 2 and all(q['state'] == 'withdrawn' and 'text' not in q for q in quotes)
+    frame = json.dumps({'type': 'message.new', 'data': row})
+    data = json.loads(ui_server._workbench_event_payload_for_context(None, 'message.new', frame))['data']
+    assert data['quote']['state'] == 'withdrawn' and 'text' not in data['quote']
+    engine.dispose()
+
+
+def test_quote_media_and_limit_on_editable_delivery(isolated_state):
+    from storage import message_quotes
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        sid = 'ses_media'
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, sid)
+        for kind, text in [('file', ''), ('image', ''), ('image', 'a' * 510)]:
+            original = messages_service.append(conn, scope_id=scope, session_id=sid, platform='avibe', author='user',
+                text=text, content={'attachments': [{'kind': kind, 'name': 'first'}]})
+            ref = message_quotes.capture(conn, sid, {'message_id': original['id'], 'text': None})
+            row = {'session_id': sid, 'content': {message_quotes.KEY: ref}, 'metadata': {}, 'state': 'queued'}
+            quote = message_deliveries.public_delivery_payload(row, conn)['quote']
+            assert quote['selection'] is None
+            if text:
+                assert quote['text'] == 'a' * 499 + '…' and 'kind' not in quote
+            else:
+                assert quote['kind'] == kind and not quote['text']
+                assert quote.get('name') == ('first' if kind == 'file' else None)
+    engine.dispose()
+
+
 def test_native_message_identity_is_scoped_to_conversation(isolated_state):
     engine = create_sqlite_engine(isolated_state / "state" / "vibe.sqlite")
     with engine.begin() as conn:

@@ -638,6 +638,47 @@ def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route,
     assert not any(event == 'message.updated' and data.get('id') == mid for event, data in updates)
 
 
+def test_composer_quote_and_draft_are_not_duplicated_or_client_authored(answer_route):
+    from vibe.ui_server import app
+    from storage.models import messages
+
+    r = answer_route
+    sid, mid = r['session'], r['question']['id']
+    client = app.test_client()
+    path = f'/api/sessions/{sid}/draft'
+    mark = {'message_id': mid, 'text': 'inue', 'author': 'user', 'at': 'fake'}
+
+    def save(**body):
+        response = client.put(path, json=body, headers=csrf_headers(client))
+        assert response.status_code == 200
+        return response.get_json()['draft']
+
+    first = save(text='', quote=mark)
+    assert first['quote']['selection'] == 'inue'
+    assert first['quote']['author'] == 'agent'
+    assert first['quote']['at'] == r['question']['created_at']
+    updated = save(text='revised', expected_updated_at=first['updated_at'])
+    assert client.get(path).get_json()['quote'] == first['quote']
+    removed = save(text='kept', quote=None, expected_updated_at=updated['updated_at'])
+    assert 'quote' not in removed
+    save(text='', quote=mark, expected_updated_at=removed['updated_at'])
+    body = dict(legacy=True, metadata={'client_message_id': 'same'}, text='Body', quote=mark)
+    response = r['post'](**body)
+    assert response.status_code in (201, 202), response.text
+    assert response.get_json()['quote']['text'] == 'inue'
+    assert 'quote' not in client.get(path).get_json()
+    assert r['post'](**body).get_json()['duplicate'] is True
+    with r['engine'].connect() as conn:
+        raw = conn.execute(messages.select().where(messages.c.session_id == sid, messages.c.author == 'user')).one()
+        assert raw.content_text == 'Body' and 'inue' not in raw.content_json
+    body['quote'] = {'message_id': 'missing', 'text': None}
+    response = r['post'](**body, content={'_chat_quote': mark, 'quote': mark})
+    assert response.status_code in (201, 202)
+    assert response.get_json()['quote_dropped'] is True
+    assert 'quote' not in response.get_json()
+    assert len(r['dispatches']) == 2
+
+
 def test_ordinary_composer_send_advances_draft(answer_route):
     """MESSAGE-DELIVERY-340: only an ordinary composer send advances its draft."""
     from storage import message_deliveries as deliveries

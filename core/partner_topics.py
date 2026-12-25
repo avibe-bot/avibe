@@ -65,10 +65,11 @@ def send(engine, sid, context, payload, reader, author, language):
     except (ValueError, TypeError, AttributeError):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
+    from storage import message_quotes
     # A resend names one owner action across local and remote pages. Preserve
     # the actual sender below for attribution and push routing.
     actor = 'owner' if isinstance(client_id, str) and client_id.startswith('resend:') else reader
-    key = deliveries.composer_delivery_key(sid, actor, client_id, text=text, content=media,
+    key = deliveries.composer_delivery_key(sid, actor, client_id, text=text, content=media, quote=payload.get('quote'),
         answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=voice)
     with engine.begin() as conn:
         reserve_write_lock(conn)
@@ -83,10 +84,11 @@ def send(engine, sid, context, payload, reader, author, language):
         mid = 'rmsg_' + key.rsplit(':', 1)[-1] if key else topics.room_message_id()
         native = deliveries.native_dedupe_key('avibe', mid, scope_id=room)
         if key and (old := deliveries.get_delivery_by_dedupe(conn, deliveries.native_dedupe_key('avibe', native))):
-            row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid)
+            row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid,
+                                                      authorization_context=context)
             if not row or row['session_id'] != sid:
                 raise Refused('message_unavailable')
-            return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid)), old
+            return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid, context)), old
         if attachments:
             from core.workbench_media import upload_cards
 
@@ -116,9 +118,12 @@ def send(engine, sid, context, payload, reader, author, language):
             facts['input'] = 'voice'
         if record := web_push_authorization_context_record(reader, context):
             facts[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [record]
+        display = {'attachments': cards} if attachments else {}
+        if payload.get('quote') is not None:
+            display[message_quotes.KEY] = message_quotes.capture(conn, sid, payload['quote'])
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
-                                      text=text, content={'attachments': cards} if attachments else None,
-                                      author_id=author, metadata=facts, native_message_id=mid)
+                                      text=text, content=display,
+                                      author_id=author, metadata=facts, native_message_id=mid, authorization_context=context)
         invite = not session['title'] and not session['metadata'].get('title_source')
         delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
                                             attachments=attachments, voice=voice)
@@ -143,7 +148,7 @@ def send(engine, sid, context, payload, reader, author, language):
         if not answer and payload.get('keep_draft') is not True:
             deliveries.set_draft(conn, sid, None)
             row['_draft_advanced'] = True
-        row['_draft'] = deliveries.get_draft_state(conn, sid)
+        row['_draft'] = deliveries.get_draft_state(conn, sid, context)
         return row, delivery
 
 
