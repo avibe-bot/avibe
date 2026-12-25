@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { IN_USE_MS, isWindowInUse, onSignOfLife } from './signsOfLife';
+import { chatOpened, IN_USE_MS, isWindowInUse, onSignOfLife } from './signsOfLife';
 
 const at = (x: number, y: number, moved = 0) => {
   const event = new Event('pointermove');
@@ -52,6 +52,22 @@ describe('signs of life in this window', () => {
     window.dispatchEvent(new Event('blur'));
     expect(isWindowInUse()).toBe(false);
     back();
+    expect(isWindowInUse()).toBe(true);
+  });
+
+  it('takes a page out of the browser’s memory for one, and an ordinary load for none', () => {
+    later(IN_USE_MS + 1);
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }));
+    expect(isWindowInUse()).toBe(false);
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    expect(isWindowInUse()).toBe(true);
+  });
+
+  it('takes opening a chat for one, but not the chat the page came up with', () => {
+    later(IN_USE_MS + 1);
+    chatOpened();
+    expect(isWindowInUse()).toBe(false);
+    chatOpened();
     expect(isWindowInUse()).toBe(true);
   });
 });

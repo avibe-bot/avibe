@@ -32,10 +32,21 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pointermove', moved, options);
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'touchmove'] as const) window.addEventListener(type, sign, options);
   window.addEventListener('focus', sign);
+  // Back, out of the browser's memory: no load, and not always a focus.
+  window.addEventListener('pageshow', (event) => { if (event.persisted) sign(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sign(); });
   // Somebody has just opened this page, unless it loaded itself again (after an update, say).
   const [navigation] = (performance.getEntriesByType?.('navigation') ?? []) as PerformanceNavigationTiming[];
   if (navigation?.type !== 'reload') lastSignAt = Date.now();
+}
+
+let aChatWasOpen = false;
+
+/** A chat opens in this window. Somebody did that, also from a notification with nothing moving in the
+ *  window itself; but the first one after a load may have come with it, and the load has spoken for it. */
+export function chatOpened(): void {
+  if (aChatWasOpen) sign();
+  aChatWasOpen = true;
 }
 
 export function isWindowInUse(): boolean {

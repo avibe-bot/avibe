@@ -426,6 +426,12 @@ describe('ChatPage transcript hydration', () => {
       await arrives('while-away', 1);
       await waitFor(() => expect(calls()).toEqual(['read', ['while-away']]));
 
+      // An older row that a read fills in is no news.
+      await act(async () => {
+        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', created_at: '2026-08-14T00:00:00Z' });
+      });
+      expect(calls()).toEqual(['read', ['while-away']]);
+
       // He is back at the mouse.
       act(() => { window.dispatchEvent(new Event('pointerdown')); });
       await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));

@@ -36,7 +36,7 @@ import { editorPath, type ShowPageLinkInfo } from '../../lib/showPageLinks';
 import { showPageHeaderAccess, showPageRestoreAccessDecision, type ShowPageAccessProbe } from '../../lib/showPageAccess';
 import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
 import { canMarkConversationRead, usePageActive, usePagePresented } from '../../lib/pageActivity';
-import { isWindowInUse, onSignOfLife } from '../../lib/signsOfLife';
+import { chatOpened, isWindowInUse, onSignOfLife } from '../../lib/signsOfLife';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
@@ -4188,16 +4188,21 @@ export const ChatPage: React.FC = () => {
   });
   // A message that comes while the window stands in front and nobody uses it: the server is told, so
   // that its push waits a little longer for a sign of life (30 s there) instead of being lost.
-  const arrivedRef = useRef<{ sessionId: string | undefined; ids: Set<string> } | null>(null);
+  useEffect(() => { if (sessionId) chatOpened(); }, [sessionId]);
+  const arrivedRef = useRef<{ sessionId: string | undefined; ids: Set<string>; newest: string } | null>(null);
   useEffect(() => {
     const held = arrivedRef.current;
     if (!canChat || !sessionId || !conversationInFront || held?.sessionId !== sessionId) {
-      arrivedRef.current = conversationInFront ? { sessionId, ids: new Set(messages.map((row) => row.id)) } : null;
+      arrivedRef.current = conversationInFront
+        ? { sessionId, ids: new Set(messages.map((row) => row.id)), newest: messages.at(-1)?.created_at ?? '' }
+        : null;
       return;
     }
     const fresh = messages.filter((row) => !held.ids.has(row.id));
     for (const row of fresh) held.ids.add(row.id);
-    const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at);
+    // Only what has just come: not an older page, nor what a read fills in. Which of them would ring, the server knows.
+    const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at && row.created_at > held.newest);
+    held.newest = messages.at(-1)?.created_at ?? held.newest;
     if (unseen.length === 0 || isWindowInUse()) return;
     void api.markSessionRead(sessionId, undefined, {
       markRead: false, onScreen: unseen.slice(-20).map((row) => row.id), handleError: false,
