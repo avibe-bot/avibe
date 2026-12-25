@@ -214,6 +214,7 @@ class Release:
     # The release notes ask clients not to announce it (docs/release.md).
     silent: bool = False
     incomplete_signed_stable: bool = False
+    unverified_android: bool = False
 
     def key(self, asset: Asset) -> str:
         return f"{release_prefix(self.repository)}{self.tag}/{asset.name}"
@@ -352,7 +353,7 @@ def _latest_desktop_installers(releases: Sequence[Release]) -> dict[str, tuple[s
 
 
 def _latest_android_installers(releases: Sequence[Release]) -> dict[str, tuple[str, Asset]]:
-    """Map Android ``latest/`` keys to the highest Android release that ships APK + SHA-256.
+    """Map Android ``latest/`` keys to the highest Android release that ships APK + valid SHA-256.
 
     Orders by semantic versionName then integer versionCode; publication order never counts,
     and Android releases never mix with desktop ``vX.Y.Z`` releases.
@@ -360,7 +361,7 @@ def _latest_android_installers(releases: Sequence[Release]) -> dict[str, tuple[s
     android_releases = [
         (tuple(int(part) for part in match.groups()), release)
         for release in releases
-        if (match := _ANDROID_TAG_RE.fullmatch(release.tag))
+        if not release.unverified_android and (match := _ANDROID_TAG_RE.fullmatch(release.tag))
     ]
     for _, release in sorted(android_releases, key=lambda item: item[0], reverse=True):
         prefix = f"Avibe_{release.tag.removeprefix('android-v')}_"
@@ -369,8 +370,17 @@ def _latest_android_installers(releases: Sequence[Release]) -> dict[str, tuple[s
             for asset in release.assets
             if asset.name.startswith(prefix) and asset.name.removeprefix(prefix) in _LATEST_ANDROID_TARGETS
         }
-        if len(assets) == len(_LATEST_ANDROID_TARGETS):
-            return assets
+        if len(assets) != len(_LATEST_ANDROID_TARGETS):
+            continue
+        _, apk_asset = assets[f"{LATEST_PREFIX}Avibe_android.apk"]
+        _, sha_asset = assets[f"{LATEST_PREFIX}Avibe_android.apk.sha256"]
+        expected_sidecar = f"{apk_asset.sha256}  {apk_asset.name}\n".encode("ascii")
+        if (
+            sha_asset.size != len(expected_sidecar)
+            or sha_asset.sha256 != hashlib.sha256(expected_sidecar).hexdigest()
+        ):
+            continue
+        return assets
     return {}
 
 
@@ -789,6 +799,66 @@ def _admit_desktop_releases(
     return admitted
 
 
+@cache
+def _android_admission_policy():
+    return run_path(str(Path(__file__).with_name("release_mirror_android.py")))["admitted_android_names"]
+
+
+def admit_android(release: Release, pinned_keys: set[str]) -> Release:
+    if not _ANDROID_TAG_RE.fullmatch(release.tag):
+        return release
+    assets = {a.name: a for a in release.assets}
+    pinned = {a.name for a in release.assets if release.key(a) in pinned_keys}
+
+    def fetch_to_path(name: str, dest: Path, limit: int) -> None:
+        asset = assets[name]
+        if not 0 < asset.size <= limit:
+            raise ValueError(f"invalid Android asset size for {name}")
+        try:
+            download(asset, dest)
+        except MirrorError as exc:
+            raise ValueError(f"Android asset download failed for {name}") from exc
+
+    admitted, unverified = _android_admission_policy()(
+        release.tag,
+        {n: (a.size, a.sha256) for n, a in assets.items()},
+        pinned,
+        fetch_to_path,
+    )
+    return replace(
+        release,
+        assets=tuple(a for a in release.assets if a.name in admitted),
+        unverified_android=unverified,
+    )
+
+
+def _admit_android_releases(
+    releases: Sequence[Release],
+    pinned_keys: set[str],
+    *,
+    workers: int,
+    semaphore: threading.BoundedSemaphore | None,
+) -> list[Release]:
+    if any(_ANDROID_TAG_RE.fullmatch(r.tag) for r in releases):
+        _android_admission_policy()
+    admitted = list(releases)
+    unpinned_indices: list[int] = []
+    for idx, release in enumerate(releases):
+        if _ANDROID_TAG_RE.fullmatch(release.tag):
+            if any(release.key(asset) not in pinned_keys for asset in release.assets):
+                unpinned_indices.append(idx)
+            else:
+                admitted[idx] = admit_android(release, pinned_keys)
+
+    def _admit_one(idx: int) -> Release:
+        with _slot(semaphore):
+            return admit_android(releases[idx], pinned_keys)
+
+    for idx, updated in zip(unpinned_indices, _run_parallel(unpinned_indices, _admit_one, workers=workers)):
+        admitted[idx] = updated
+    return admitted
+
+
 def reconcile(
     repository: str,
     bucket: Bucket,
@@ -885,6 +955,7 @@ def reconcile(
         # and metadata checks below. Rejected new names never reach any sink.
         pinned_keys = resolved_objects.keys() | retired.keys() | _indexed_digests(repository, previous_index).keys()
         releases = _admit_desktop_releases(releases, pinned_keys, workers=workers, semaphore=semaphore)
+        releases = _admit_android_releases(releases, pinned_keys, workers=workers, semaphore=semaphore)
     result = plan(repository, releases, resolved_objects, previous_index, latest, retired, ignored_only=ignored_only)
     if result.changed:
         raise AssetIntegrityError(repository, *result.changed)
@@ -1034,7 +1105,10 @@ def reconcile(
     incomplete = [r.tag for r in releases if r.incomplete_signed_stable]
     for tag in incomplete:
         _print(f"error: {repository}: withheld stable {tag}: incomplete signed Desktop set", file=sys.stderr)
-    return int(bool(incomplete))
+    unverified_android = [r.tag for r in releases if r.unverified_android]
+    for tag in unverified_android:
+        _print(f"error: {repository}: withheld Android release {tag}: missing or invalid signed APK/sidecar", file=sys.stderr)
+    return int(bool(incomplete or unverified_android))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -220,7 +220,10 @@ def test_only_android_sign_can_use_android_release_credentials():
     assert android["sign"]["needs"] == "build"
     assert android["publish"]["needs"] == "sign"
     assert android["sign"].get("permissions") == {"contents": "read"}
-    assert android["publish"].get("permissions") == {"contents": "write"}
+    assert android["publish"].get("permissions") == {"actions": "read", "contents": "write"}
+    mirror_steps = workflows["release-mirror.yml"]["jobs"]["mirror"]["steps"]
+    tools_step = next(s for s in mirror_steps if s.get("name") == "Ensure Android APK verification tools")
+    assert "secrets." not in json.dumps(tools_step)
     references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')ANDROID_RELEASE_", re.IGNORECASE)
     for name, workflow in workflows.items():
         jobs = workflow.pop("jobs")

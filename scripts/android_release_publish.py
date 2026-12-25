@@ -3,19 +3,20 @@
 
 Signing runs in the protected ``android-release`` environment with keystore
 secrets and read-only repository permissions. This script runs in a separate
-downstream job with ``contents: write`` and no signing or R2 credentials: it
-independently verifies the signed APK, publishes an immutable GitHub Release
+downstream job with ``contents: write`` (and ``actions: read`` for the exact
+master CI backstop) and no signing or R2 credentials: it independently verifies
+the signed APK against the pinned production release certificate and the exact
+digest emitted by ``sign``, publishes an immutable GitHub Release
 (``android-v<versionName>-<versionCode>``, marked prerelease, non-latest, and
-update-notification silent), and reads back the public bytes. ``release-mirror``
-then mirrors those immutable bytes onto ``dl.avibe.bot`` and updates
+update-notification silent) by exact release ID, and reads back the public
+bytes. ``release-mirror`` independently verifies first publication against the
+same pinned certificate before mirroring onto ``dl.avibe.bot`` and updating
 ``latest/Avibe_android.apk`` (+ ``.sha256``).
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,133 +31,30 @@ import urllib.request
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.android_apk_verify import (  # noqa: E402
+    ANDROID_DEBUG_CERT_SHA256,
+    ANDROID_PACKAGE_ID,
+    ANDROID_RELEASE_CERT_SHA256,
+    AndroidPackageMetadata,
+    canonical_sha256_sidecar,
+    file_hash,
+    inspect_unsigned_apk,
+    parse_apksigner_report,
+    parse_badging,
+    require,
+    verify_signed_apk,
+)
 from scripts.release_asset_download import retry_urlopen  # noqa: E402
 
 REPO = "avibe-bot/avibe"
-PACKAGE_ID = "bot.avibe.android"
+PACKAGE_ID = ANDROID_PACKAGE_ID
+RELEASE_CERT_SHA256 = ANDROID_RELEASE_CERT_SHA256
+DEBUG_CERT_SHA256 = ANDROID_DEBUG_CERT_SHA256
 MIRROR_BASE_URL = "https://dl.avibe.bot"
-DEBUG_CERT_SHA256 = "9bbfdcf530c500d2c3043415c67b025371d8bb102f1cc1ae79fb355efe26cc6c"
-MAX_APK_BYTES = 256 * 1024 * 1024
 
-_VERSION_NAME_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-_VERSION_CODE_RE = re.compile(r"[1-9][0-9]*")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _STABLE_TAG_RE = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-
-
-@dataclass(frozen=True)
-class AndroidPackageMetadata:
-    package_id: str
-    version_name: str
-    version_code: str
-
-    @property
-    def tag(self) -> str:
-        return f"android-v{self.version_name}-{self.version_code}"
-
-    @property
-    def apk_name(self) -> str:
-        return f"Avibe_{self.version_name}-{self.version_code}_android.apk"
-
-    @property
-    def sha256_name(self) -> str:
-        return f"{self.apk_name}.sha256"
-
-    @property
-    def release_title(self) -> str:
-        return f"Avibe Android {self.version_name} ({self.version_code})"
-
-
-def require(condition: object, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
-
-
-def file_hash(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def parse_badging(output: str) -> AndroidPackageMetadata:
-    """Parse and validate ``aapt dump badging`` output for a release APK."""
-    lines = output.splitlines()
-    require(lines and lines[0].startswith("package: "), "Cannot read Android release package metadata.")
-    require("application-debuggable" not in lines, "The release APK is debuggable.")
-    header = lines[0]
-
-    def attr(name: str) -> str:
-        matches = re.findall(rf"(?:^|\s){name}='([^']*)'", header)
-        require(len(matches) == 1, f"Android APK metadata is missing unique {name}.")
-        return matches[0]
-
-    package_id = attr("name")
-    version_code = attr("versionCode")
-    version_name = attr("versionName")
-    require(package_id == PACKAGE_ID, f"Unexpected Android release package ID: {package_id!r}.")
-    require(
-        _VERSION_NAME_RE.fullmatch(version_name) is not None,
-        f"Android versionName must be canonical X.Y.Z SemVer: {version_name!r}.",
-    )
-    require(
-        _VERSION_CODE_RE.fullmatch(version_code) is not None,
-        f"Android versionCode must be a positive integer without leading zeros: {version_code!r}.",
-    )
-    return AndroidPackageMetadata(
-        package_id=package_id,
-        version_name=version_name,
-        version_code=version_code,
-    )
-
-
-def parse_apksigner_report(output: str) -> str:
-    """Validate ``apksigner verify --verbose --print-certs`` output and return cert SHA-256."""
-    lines = output.splitlines()
-    require("Number of signers: 1" in lines, "The release APK must have exactly one signer.")
-    require(
-        "Verified using v2 scheme (APK Signature Scheme v2): true" in lines,
-        "The release APK did not verify with APK Signature Scheme v2.",
-    )
-    fingerprints = [
-        match.group(1)
-        for line in lines
-        if (match := re.fullmatch(r"Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})", line))
-    ]
-    require(len(fingerprints) == 1, "Could not read one Android release certificate fingerprint.")
-    fingerprint = fingerprints[0]
-    require(
-        not re.search(r"(?im)^Signer #[0-9]+ certificate DN:.*CN=Android Debug(?:,|$)", output)
-        and fingerprint != DEBUG_CERT_SHA256,
-        "An Android debug certificate cannot sign this release.",
-    )
-    return fingerprint
-
-
-def _run_tool(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
-    if check and result.returncode != 0:
-        raise ValueError(f"{Path(command[0]).name} failed with exit code {result.returncode}.")
-    return result
-
-
-def inspect_unsigned_apk(build_tools: Path, apk: Path) -> AndroidPackageMetadata:
-    require(apk.is_file() and not apk.is_symlink() and 0 < apk.stat().st_size <= MAX_APK_BYTES, "Invalid unsigned APK.")
-    badging = _run_tool([str(build_tools / "aapt"), "dump", "badging", str(apk)])
-    meta = parse_badging(badging.stdout)
-    verify = _run_tool([str(build_tools / "apksigner"), "verify", str(apk)], check=False)
-    require(verify.returncode != 0, "Expected an unsigned APK during preflight.")
-    return meta
-
-
-def verify_signed_apk(build_tools: Path, apk: Path) -> tuple[AndroidPackageMetadata, str, str]:
-    require(apk.is_file() and not apk.is_symlink() and 0 < apk.stat().st_size <= MAX_APK_BYTES, "Invalid signed APK.")
-    badging = _run_tool([str(build_tools / "aapt"), "dump", "badging", str(apk)])
-    meta = parse_badging(badging.stdout)
-    _run_tool([str(build_tools / "zipalign"), "-c", "-P", "16", "4", str(apk)])
-    report = _run_tool([str(build_tools / "apksigner"), "verify", "--verbose", "--print-certs", str(apk)])
-    cert_sha256 = parse_apksigner_report(report.stdout)
-    apk_sha256 = file_hash(apk)
-    return meta, apk_sha256, cert_sha256
 
 
 def release_notes(
@@ -220,6 +118,19 @@ def find_release(repo: str, tag: str) -> dict[str, Any] | None:
     raise ValueError("GitHub release pagination exceeded 100 pages.")
 
 
+def _list_release_assets(repo: str, release_id: int) -> list[dict[str, Any]]:
+    assets: list[dict[str, Any]] = []
+    for page in range(1, 101):
+        rows = api(repo, f"releases/{release_id}/assets?per_page=100&page={page}")
+        require(isinstance(rows, list), "Invalid release asset listing.")
+        assets.extend(rows)
+        if len(rows) < 100:
+            break
+    else:
+        raise ValueError("Release asset listing exceeded 100 pages.")
+    return assets
+
+
 def resolve_tag_commit(repo: str, tag: str) -> str | None:
     refs = api(repo, f"git/matching-refs/tags/{urllib.parse.quote(tag, safe='')}")
     require(isinstance(refs, list), "GitHub returned an invalid tag ref listing.")
@@ -273,14 +184,89 @@ def public_download(url: str, destination: Path, size: int) -> None:
     require(total == size, "Public asset size mismatch.")
 
 
-def _upload_asset(repo: str, tag: str, path: Path) -> None:
+def _asset_upload_content_type(name: str) -> str:
+    if name.endswith(".apk"):
+        return "application/vnd.android.package-archive"
+    if name.endswith(".sha256"):
+        return "text/plain"
+    return "application/octet-stream"
+
+
+def _upload_asset(repo: str, release_id: int, path: Path) -> dict[str, Any]:
+    """Upload one release asset to the exact release ID via GitHub's uploads API."""
+    query_name = urllib.parse.quote(path.name, safe="")
+    url = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={query_name}"
     result = subprocess.run(
-        ["gh", "release", "upload", tag, "--repo", repo, str(path)],
+        [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            url,
+            "--header",
+            f"Content-Type: {_asset_upload_content_type(path.name)}",
+            "--input",
+            str(path),
+        ],
         capture_output=True,
         text=True,
         timeout=180,
     )
-    require(result.returncode == 0, f"Failed to upload release asset {path.name}.")
+    require(result.returncode == 0, f"Failed to upload release asset {path.name} to release {release_id}.")
+    uploaded = json.loads(result.stdout) if result.stdout.strip() else None
+    require(
+        isinstance(uploaded, dict)
+        and uploaded.get("name") == path.name
+        and uploaded.get("size") == path.stat().st_size
+        and uploaded.get("state") == "uploaded"
+        and uploaded.get("digest") == f"sha256:{file_hash(path)}",
+        f"Uploaded asset metadata mismatch for {path.name}.",
+    )
+    return uploaded
+
+
+def _validate_draft(
+    repo: str,
+    draft: Any,
+    *,
+    meta: AndroidPackageMetadata,
+    source_sha: str,
+    notes: str,
+    staged: dict[str, Path],
+    expected_release_id: int | None = None,
+    require_complete: bool = False,
+) -> dict[str, dict[str, Any]]:
+    require(isinstance(draft, dict) and isinstance(draft.get("id"), int), f"Invalid draft release payload for {meta.tag}.")
+    release_id = draft["id"]
+    if expected_release_id is not None:
+        require(release_id == expected_release_id, f"Draft release ID changed unexpectedly for {meta.tag}.")
+    require(
+        draft.get("draft") is True
+        and draft.get("tag_name") == meta.tag
+        and draft.get("target_commitish") == source_sha
+        and draft.get("prerelease") is True
+        and draft.get("body") == notes,
+        f"Draft release {meta.tag} does not match the verified Android build.",
+    )
+    assets = _list_release_assets(repo, release_id)
+    by_name: dict[str, dict[str, Any]] = {}
+    for asset in assets:
+        require(isinstance(asset, dict) and isinstance(asset.get("name"), str), f"Invalid asset entry on draft {meta.tag}.")
+        name = asset["name"]
+        require(name not in by_name, f"Duplicate asset {name} on draft {meta.tag}.")
+        by_name[name] = asset
+    require(by_name.keys() <= staged.keys(), f"Draft release {meta.tag} contains unexpected assets.")
+    if require_complete:
+        require(by_name.keys() == staged.keys(), f"Draft release {meta.tag} is missing required assets before finalization.")
+    for name, asset in by_name.items():
+        local = staged[name]
+        require(
+            asset.get("state") == "uploaded"
+            and asset.get("size") == local.stat().st_size
+            and asset.get("digest") == f"sha256:{file_hash(local)}",
+            f"Draft release asset {meta.tag}/{name} differs from verified bytes; refusing to clobber.",
+        )
+    return by_name
 
 
 def verify_published(
@@ -290,26 +276,23 @@ def verify_published(
     notes: str,
     staged: dict[str, Path],
     before_latest: dict[str, Any],
+    *,
+    expected_release_id: int | None = None,
 ) -> dict[str, Any]:
     state = find_release(repo, meta.tag)
     require(
         state is not None
+        and isinstance(state.get("id"), int)
+        and (expected_release_id is None or state["id"] == expected_release_id)
         and state.get("tag_name") == meta.tag
+        and state.get("target_commitish") == source_sha
         and state.get("draft") is False
         and state.get("prerelease") is True
         and state.get("body") == notes,
         f"Published release {meta.tag} does not match the verified Android build.",
     )
     require(resolve_tag_commit(repo, meta.tag) == source_sha, f"Published tag {meta.tag} points to another commit.")
-    assets: list[dict[str, Any]] = []
-    for page in range(1, 101):
-        rows = api(repo, f"releases/{state['id']}/assets?per_page=100&page={page}")
-        require(isinstance(rows, list), "Invalid release asset listing.")
-        assets.extend(rows)
-        if len(rows) < 100:
-            break
-    else:
-        raise ValueError("Release asset listing exceeded 100 pages.")
+    assets = _list_release_assets(repo, state["id"])
     require(
         len(assets) == len(staged) and {asset.get("name") for asset in assets} == staged.keys(),
         f"Published release {meta.tag} asset set mismatch.",
@@ -382,7 +365,10 @@ def preflight(
                 f"Published release {meta.tag} already exists and is immutable; bump versionCode/versionName "
                 "in android/app/build.gradle.kts or dispatch with publish=false."
             )
-        require(existing_release.get("prerelease") is True, f"Existing draft {meta.tag} must be marked prerelease.")
+        require(
+            existing_release.get("prerelease") is True and existing_release.get("target_commitish") == source_sha,
+            f"Existing draft {meta.tag} does not match this commit; inspect or delete it before retrying.",
+        )
     return {
         "tag": meta.tag,
         "version_name": meta.version_name,
@@ -397,12 +383,23 @@ def publish(
     signed_apk: Path,
     source_sha: str,
     *,
+    expected_apk_sha256: str,
     repo: str = REPO,
     ref: str = "refs/heads/master",
+    expected_cert_sha256: str = RELEASE_CERT_SHA256,
 ) -> dict[str, Any]:
     require(repo == REPO and ref == "refs/heads/master", f"Publish Android releases only from {REPO} master.")
     require(_COMMIT_RE.fullmatch(source_sha) is not None, "source_sha must be a 40-hex lowercase commit SHA.")
-    meta, apk_sha256, cert_sha256 = verify_signed_apk(build_tools, signed_apk)
+    require(
+        _SHA256_RE.fullmatch(expected_apk_sha256) is not None,
+        "expected_apk_sha256 must be a 64-hex lowercase SHA-256 digest from the sign job.",
+    )
+    meta, apk_sha256, cert_sha256 = verify_signed_apk(
+        signed_apk,
+        build_tools=build_tools,
+        expected_cert_sha256=expected_cert_sha256,
+        expected_apk_sha256=expected_apk_sha256,
+    )
     notes = release_notes(meta, source_sha=source_sha, apk_sha256=apk_sha256, cert_sha256=cert_sha256)
     before_latest = latest_official(repo)
 
@@ -411,13 +408,28 @@ def publish(
         apk_path = stage_dir / meta.apk_name
         sha_path = stage_dir / meta.sha256_name
         shutil.copyfile(signed_apk, apk_path)
-        sha_path.write_text(f"{apk_sha256}  {meta.apk_name}\n", encoding="utf-8")
+        sha_path.write_bytes(canonical_sha256_sidecar(apk_sha256, meta.apk_name))
         staged = {meta.apk_name: apk_path, meta.sha256_name: sha_path}
 
         state = find_release(repo, meta.tag)
         if state is not None and state.get("draft") is False:
             # Published releases are strictly immutable; only an identical retry passes.
             return verify_published(repo, meta, source_sha, notes, staged, before_latest)
+
+        # Validate any pre-existing draft BEFORE creating or mutating any Git ref/tag.
+        existing_assets: dict[str, dict[str, Any]] = {}
+        if state is not None:
+            require(isinstance(state.get("id"), int), f"Existing draft {meta.tag} has no numeric release ID.")
+            state = api(repo, f"releases/{state['id']}")
+            existing_assets = _validate_draft(
+                repo,
+                state,
+                meta=meta,
+                source_sha=source_sha,
+                notes=notes,
+                staged=staged,
+                require_complete=False,
+            )
 
         existing_commit = resolve_tag_commit(repo, meta.tag)
         if existing_commit is not None:
@@ -443,35 +455,38 @@ def publish(
                     "make_latest": "false",
                 },
             )
-        require(
-            isinstance(state, dict)
-            and state.get("draft") is True
-            and state.get("tag_name") == meta.tag
-            and state.get("prerelease") is True
-            and state.get("body") == notes,
-            f"Existing draft release {meta.tag} does not match the verified Android build.",
-        )
+            existing_assets = _validate_draft(
+                repo,
+                state,
+                meta=meta,
+                source_sha=source_sha,
+                notes=notes,
+                staged=staged,
+                require_complete=False,
+            )
 
-        existing_assets = {
-            str(asset["name"]): asset
-            for asset in (state.get("assets") or [])
-            if isinstance(asset, dict) and asset.get("name")
-        }
-        require(existing_assets.keys() <= staged.keys(), f"Draft release {meta.tag} contains unexpected assets.")
+        release_id = int(state["id"])
         for name, path in sorted(staged.items()):
-            if name in existing_assets:
-                asset = existing_assets[name]
-                require(
-                    asset.get("digest") == f"sha256:{file_hash(path)}" and asset.get("size") == path.stat().st_size,
-                    f"Draft release asset {meta.tag}/{name} differs from verified bytes; refusing to clobber.",
-                )
-            else:
-                _upload_asset(repo, meta.tag, path)
+            if name not in existing_assets:
+                _upload_asset(repo, release_id, path)
 
+        # Re-fetch the exact draft by ID and prove its metadata + complete asset set
+        # immediately before finalizing (guards against concurrent edits or stray assets).
+        fresh_draft = api(repo, f"releases/{release_id}")
+        _validate_draft(
+            repo,
+            fresh_draft,
+            meta=meta,
+            source_sha=source_sha,
+            notes=notes,
+            staged=staged,
+            expected_release_id=release_id,
+            require_complete=True,
+        )
         require(resolve_tag_commit(repo, meta.tag) == source_sha, f"Tag {meta.tag} moved during upload.")
         api(
             repo,
-            f"releases/{state['id']}",
+            f"releases/{release_id}",
             {"draft": False, "prerelease": True, "make_latest": "false"},
             method="PATCH",
         )
@@ -481,7 +496,15 @@ def publish(
                 break
             if attempt < 9:
                 time.sleep(1)
-        return verify_published(repo, meta, source_sha, notes, staged, before_latest)
+        return verify_published(
+            repo,
+            meta,
+            source_sha,
+            notes,
+            staged,
+            before_latest,
+            expected_release_id=release_id,
+        )
 
 
 def _write_step_summary(receipt: dict[str, Any]) -> None:
@@ -519,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     pub.add_argument("--build-tools", type=Path, required=True)
     pub.add_argument("--signed-apk", type=Path, required=True)
     pub.add_argument("--source-sha", required=True)
+    pub.add_argument("--expected-apk-sha256", required=True)
     pub.add_argument("--repo", default=REPO)
     pub.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""))
 
@@ -532,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.build_tools,
                 args.signed_apk,
                 args.source_sha,
+                expected_apk_sha256=args.expected_apk_sha256,
                 repo=args.repo,
                 ref=args.ref,
             )
@@ -543,6 +568,34 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::error::{exc}", file=sys.stderr)
         return 1
     return 0
+
+
+__all__ = [
+    "ANDROID_DEBUG_CERT_SHA256",
+    "ANDROID_PACKAGE_ID",
+    "ANDROID_RELEASE_CERT_SHA256",
+    "AndroidPackageMetadata",
+    "DEBUG_CERT_SHA256",
+    "PACKAGE_ID",
+    "RELEASE_CERT_SHA256",
+    "REPO",
+    "api",
+    "file_hash",
+    "find_release",
+    "inspect_unsigned_apk",
+    "latest_official",
+    "main",
+    "parse_apksigner_report",
+    "parse_badging",
+    "preflight",
+    "public_download",
+    "publish",
+    "release_notes",
+    "require",
+    "resolve_tag_commit",
+    "verify_published",
+    "verify_signed_apk",
+]
 
 
 if __name__ == "__main__":

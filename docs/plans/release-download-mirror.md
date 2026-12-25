@@ -223,6 +223,26 @@ remain eligible; a newly attached installer is withheld. Existing mirror pins
 still enforce the original SHA-256 and fail the root on replacement. The
 mirror neither authenticates non-Desktop names nor frees a name on GitHub.
 
+### First publication of Android release APKs
+
+Before mirroring or promoting an unpinned `android-v<versionName>-<versionCode>`
+release, the mirror authenticates the downloaded APK and sidecar bytes without
+holding any signing secrets (`scripts/release_mirror_android.py`):
+
+- The `.apk.sha256` sidecar's size, GitHub digest, and downloaded bytes must
+  equal the exact canonical line `<apk_sha256>  Avibe_<versionName>-<versionCode>_android.apk\n`.
+- The APK must pass `aapt dump badging` as non-debuggable `bot.avibe.android`
+  with exact `(versionName, versionCode)` matching the tag, pass `zipalign -c -P 16 4`,
+  and pass `apksigner verify --verbose --print-certs` with a single signer,
+  APK Signature Scheme v2 verified, and certificate SHA-256 matching the
+  committed public production release certificate pin
+  (`scripts/android_apk_verify.py`).
+
+Unverified, forged, or incomplete Android releases are withheld without
+uploading, pinning, or changing `latest/Avibe_android.apk`, and the run exits
+nonzero after normal writes for other releases. Extra unpinned filenames on
+`android-v*` tags are withheld with a warning.
+
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.
 
