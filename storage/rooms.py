@@ -77,8 +77,9 @@ def topics_of(conn: Connection, person: str) -> list[str]:
 def topics_of_turn(conn: Connection, turn_id: str) -> list[str]:
     """Every topic whose words this Turn took, or was about to take."""
     d = message_deliveries.c
-    return list(dict.fromkeys(conn.scalars(
-        select(d.room_id).where(d.turn_id == turn_id, d.room_id.is_not(None)).order_by(d.turn_position)).all()))
+    rows = conn.execute(select(d.id, d.room_id, d.dedupe_key).where(
+        d.turn_id == turn_id, d.id.like(TOPIC_INPUT + "%")).order_by(d.turn_position)).mappings()
+    return list(dict.fromkeys(topic for row in rows if (topic := topic_of(row))))
 
 
 def turns_of_topic(conn: Connection, topic: str, limit: int = 100) -> list[str]:

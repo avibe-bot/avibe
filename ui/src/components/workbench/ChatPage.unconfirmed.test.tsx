@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, render, screen, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
@@ -200,8 +200,11 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const SESSION = 'sesunc0000001'; // an ordinary chat: `ses_<handle>` ids are a Bot's conversation
+// An ordinary chat, a partner's main chat, and a topic with it: a message that did not go through is the same in each.
+let room = testRoom('ordinary', 'ses_cso');
+let SESSION = room.id;
 const idle: SessionRuntimeState = {
   in_flight: false,
   foreground: 'idle',
@@ -222,7 +225,7 @@ const files = [{ token: 'tok1', name: 'limits.png', mime: 'image/png', size: 12,
 
 const mount = (queue: WorkbenchMessage[]) => {
   mocks.api.getSessionBootstrap.mockResolvedValue({
-    session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey' } as WorkbenchSession,
+    session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey', ...room.fields } as WorkbenchSession,
     capabilities: { can_chat: true },
     agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
     default_agent_name: 'vibey',
@@ -281,7 +284,10 @@ afterEach(async () => {
 
 const sendsAgain = () => screen.getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ });
 
-describe('a steer without a receipt yet', () => {
+describeInRooms('a steer without a receipt yet', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('is drawn as sending, with nothing to press and no queue strip', async () => {
     mount([row('s1', { state: 'reconciling_steer' })]);
 
@@ -301,7 +307,10 @@ describe('a steer without a receipt yet', () => {
   });
 });
 
-describe('a message the server refused for certain', () => {
+describeInRooms('a message the server refused for certain', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('says that it was not sent, with the reason if there is one, and offers the same two actions', async () => {
     mount([unconfirmed({ unsent: true }), unconfirmed({ id: 'u2', text: 'and the prices', unsent: true, error: { message: 'Sign in again.' } })]);
 
@@ -313,7 +322,10 @@ describe('a message the server refused for certain', () => {
   });
 });
 
-describe('removing a row the server no longer gives up', () => {
+describeInRooms('removing a row the server no longer gives up', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('asks the queue again and shows what the server holds', async () => {
     mount([unconfirmed()]);
     await screen.findByText('also add the concurrency limits');
@@ -323,7 +335,10 @@ describe('removing a row the server no longer gives up', () => {
   });
 });
 
-describe('after the old row was dismissed', () => {
+describeInRooms('after the old row was dismissed', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('a queue read that still lists it, landing late, does not bring it back', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) });
     mount([unconfirmed()]);
@@ -334,18 +349,21 @@ describe('after the old row was dismissed', () => {
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
 
     // An older read, begun before the DELETE, answers after it: it still lists the row.
-    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: room.person }));
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
     // A later read without it ends the hiding; the row never shows again.
     mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
-    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: room.person }));
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 });
 
-describe('when the server holds the new message but could not confirm its dispatch', () => {
+describeInRooms('when the server holds the new message but could not confirm its dispatch', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('counts it as accepted: the old row goes and is not offered for a second send', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: false, status: 504, json: async () => ({ dispatch_error: 'dispatch_pending', error: 'timeout' }) });
     mount([unconfirmed()]);
@@ -359,7 +377,10 @@ describe('when the server holds the new message but could not confirm its dispat
   });
 });
 
-describe('when the old row cannot be dismissed after the resend was accepted', () => {
+describeInRooms('when the old row cannot be dismissed after the resend was accepted', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('stays hidden, never offered for a second send', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -380,7 +401,11 @@ describe('when the old row cannot be dismissed after the resend was accepted', (
   });
 });
 
-describe('the steer rows and the rest of the page', () => {
+// With a partner, Hide details keeps what no person sent out of the strip (ChatPage.botQueue.test).
+describeInRooms('what another source sent', ['ordinary'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it("draws another source's steer in the strip, not as the person's sending row", async () => {
     mount([row('h1', { state: 'reconciling_steer', source: 'harness', author: 'harness', type: 'harness', text: 'watch result' })]);
 
@@ -388,11 +413,16 @@ describe('the steer rows and the rest of the page', () => {
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
     expect(screen.queryByText('chat.pendingSend.sending')).toBeNull();
   });
+});
 
+describeInRooms('the steer rows and the rest of the page', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('draws a sending row once when the transcript already shows the same message', async () => {
     const meta = { client_message_id: 'c1' };
     mocks.api.getSessionBootstrap.mockResolvedValue({
-      session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey' } as WorkbenchSession,
+      session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey', ...room.fields } as WorkbenchSession,
       capabilities: { can_chat: true },
       agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
       default_agent_name: 'vibey',
@@ -417,7 +447,10 @@ describe('the steer rows and the rest of the page', () => {
   });
 });
 
-describe('an unconfirmed typed message', () => {
+describeInRooms('an unconfirmed typed message', ['ordinary', 'main', 'topic'], 'ses_cso', (entered) => {
+  room = entered;
+  SESSION = entered.id;
+}, () => {
   it('is one row with its words, the status and two actions, apart from the queue', async () => {
     mount([unconfirmed({ content: { attachments: files } })]);
 
@@ -474,7 +507,7 @@ describe('an unconfirmed typed message', () => {
     ]);
 
     // A queue read that lands while the send is out (the server still lists the row) does not bring it back.
-    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: room.person }));
     expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
