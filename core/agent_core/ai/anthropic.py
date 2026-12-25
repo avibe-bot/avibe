@@ -1097,6 +1097,10 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
+                            if event.refusal is not None and event.refusal.kind == "image":
+                                # A plain replay would send the same refused picture. Let the loop change it.
+                                yield event
+                                return
                             if recovering_thread and event.kind != "aborted":
                                 # No retries at the Agent layer, even if this
                                 # failure ordinarily permits them. Never store

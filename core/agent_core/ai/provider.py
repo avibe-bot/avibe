@@ -8,7 +8,10 @@ given, converts canonical messages with the cross-provider rules, and yields
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
+
+if TYPE_CHECKING:
+    from core.agent_core.ai.image_recovery import ImageTrial
 
 from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
@@ -122,6 +125,8 @@ class ModelEndpoint:
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     # Only declared Sources accept clear reasoning content, as one typed part or an array.
     responses_reasoning: Literal["part", "parts"] | None = None
+    # One render only; never part of route equality or a replay_refusal transcript entry.
+    image_trial: ImageTrial | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -140,6 +145,10 @@ class ModelCapabilities:
     context_price_steps: tuple[int, ...] = ()
     #: Saved efforts outside the current hop's menu may map to a declared level.
     effort_aliases: Mapping[str, str] = field(default_factory=dict)
+
+
+class MediaUnavailable(RuntimeError):
+    """A context image's snapshot is missing, revoked, or no longer matches its digest."""
 
 
 class MediaLoader(Protocol):
@@ -272,14 +281,16 @@ class Refusal:
     request's hop. ``search_history`` is a narrower Anthropic compatibility recovery: only completed historical
     web searches become portable; in-flight content and native tool declarations stay intact. It is a run-local
     replay decision, not a claim that the Source cannot execute searches or that a relay account changed.
+    ``image`` names original picture digests to omit on a trial; only a successful replacement can persist them.
     """
 
-    kind: Literal["pin_unavailable", "opaque_refused", "search_history"]
+    kind: Literal["pin_unavailable", "opaque_refused", "search_history", "image"]
     source_id: Optional[str] = None
     source_identity: Optional[str] = None
     tool: Optional[str] = None
     aspect: Optional[str] = None
     payloads: tuple["OpaquePayload", ...] = ()
+    images: frozenset[str] = frozenset()
 
 
 #: The kinds of opaque payload a response carries for its own account: ``hosted``, a hosted call's native payload

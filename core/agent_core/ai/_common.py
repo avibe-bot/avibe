@@ -27,6 +27,7 @@ from core.agent_core.ai.errors import (
 )
 from core.agent_core.ai.hosted import MAX_HOSTED_COUNTERS
 from core.agent_core.ai.image_limits import LoadedImage, fit_image
+from core.agent_core.ai.image_recovery import unreadable
 from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
@@ -62,6 +63,7 @@ from core.agent_core.ai.provider import (
     Done,
     HostedToolRoute,
     MediaLoader,
+    MediaUnavailable,
     MalformedToolCall,
     ModelEndpoint,
     ModelRequest,
@@ -2123,6 +2125,16 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
+                            trial = endpoint.image_trial
+                            if (trial and trial.sent and not assembler.streamed and 400 <= response.status_code < 500
+                                    and candidate.kind in ("invalid_request", "overflow")):
+                                error = (json_object(body or "") or {}).get("error")
+                                images = await asyncio.to_thread(
+                                    trial.refused, candidate.message, error if isinstance(error, dict) else {}, request.content
+                                )
+                                if images:
+                                    refusal = Refusal("image", endpoint.source_id, endpoint.source_identity, images=images)
+                                    candidate = replace(candidate, retryable=False, continuable=False, refusal=refusal)
                             refused_payloads = opaque_refusal(body or "") if response.status_code == 400 else ()
                             if refused_payloads:
                                 # A replayed opaque payload this account cannot read, refused before any output: the
@@ -2457,7 +2469,7 @@ async def prepare_messages(
             endpoint=endpoint,
             speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel)
+        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2471,7 +2483,16 @@ async def prepare_messages(
             retryable=False,
             continuable=False,
         )
-    return PreparedMessages(transformed.messages, loaded_images, transformed.hosted_render_omitted)
+    # Project before protocol-specific rendering: some tool formats separate text from images.
+    messages = transformed.messages
+    missing = {token: TextBlock(image.note) for token, image in loaded_images.items() if image.data is None and image.note}
+    if missing:
+        def project(message):
+            content = tuple(missing.get(b.media_token, b) if isinstance(b, ImageBlock) else b for b in message.content)
+            return message if content == message.content else replace(message, content=content)
+
+        messages = tuple(project(message) for message in messages)
+    return PreparedMessages(messages, loaded_images, transformed.hosted_render_omitted)
 
 
 def json_object(data: str) -> dict[str, Any] | None:
@@ -2513,22 +2534,38 @@ async def load_images(
     messages: tuple[Any, ...],
     media_loader: MediaLoader | None,
     cancel: CancelToken,
+    endpoint: ModelEndpoint | None = None,
 ) -> dict[str, LoadedImage]:
     """Load every image token once for a request, fitted to the providers' per-image size limit (``image_limits``)."""
 
     if media_loader is None:
         return {}
-    tokens: list[str] = []
+    tokens = {}
+    recent = set()
     for message in messages:
-        content = getattr(message, "content", ())
-        for block in content:
-            if isinstance(block, ImageBlock) and block.media_token not in tokens:
-                tokens.append(block.media_token)
+        if isinstance(message, AssistantMessage):
+            recent.clear()
+        for block in getattr(message, "content", ()):
+            if isinstance(block, ImageBlock):
+                tokens[block.media_token] = block
+                recent.add(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    trial = endpoint.image_trial if endpoint else None
+    known = set()
+    if tokens and trial and endpoint.source_identity:
+        trial.records = getattr(media_loader, "refused_images", None)
+        if trial.records:
+            known = await _await_injected(asyncio.to_thread(trial.remember, endpoint.source_identity), cancel)
     jpeg_deadline = time.monotonic() + 4.0 if tokens else None
-    for token in tokens:
-        raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
+    for token, block in tokens.items():
+        try:
+            raw, mime_type = await _await_injected(media_loader.load(token), cancel)
+        except MediaUnavailable:
+            loaded[token] = unreadable(block)
+            continue
+        task = (asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent)
+                if trial else asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline))
+        loaded[token] = await _await_injected(task, cancel)
     return loaded
 
 
