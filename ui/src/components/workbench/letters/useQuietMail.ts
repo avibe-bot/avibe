@@ -1,4 +1,4 @@
-// Quiet mail hook (`GET /api/mail/quiet`, `GET /api/mail/quiet/letter`, `POST /api/mail/quiet/hand_over`)
+// One of the owner's two boxes (`GET /api/mail/quiet` or `/api/mail/strangers`, one letter of it, `POST /api/mail/quiet/hand_over`)
 // and lightweight open-mailbox check (`useHasOpenMailbox`), built on `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` when no server answer arrived).
 import { useCallback } from 'react';
@@ -8,6 +8,7 @@ import { defaultPartnerMailboxClient, hasAnyOpenMailbox, type MailboxRefusal, ty
 import {
   defaultQuietMailClient,
   QuietMailApiError,
+  type QuietBoxKind,
   type QuietLetter,
   type QuietRefusal,
   type QuietSender,
@@ -29,9 +30,9 @@ const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
 ]);
 const letterMark = (id: string) => `letter:${id}`;
 
-export function useQuietMail() {
+export function useQuietMail(box: QuietBoxKind = 'quiet') {
   const resource = useLettersResource<QuietSnapshot, QuietRefusal>({
-    read: defaultQuietMailClient.getQuiet,
+    read: box === 'quiet' ? defaultQuietMailClient.getQuiet : defaultQuietMailClient.getStrangers,
     // `mail.friends.updated` fires on block, unblock, hand_over, expiry, and silent letter arrival.
     event: 'friends',
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
@@ -42,7 +43,7 @@ export function useQuietMail() {
     async (id: string, signal?: AbortSignal): Promise<QuietLetterResult> => {
       if (!enabled) return { ok: false, refusal: { error: 'forbidden' } };
       try {
-        const data = await defaultQuietMailClient.getLetter(id, signal);
+        const data = await defaultQuietMailClient.getLetter(id, signal, box);
         return { ok: true, data };
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -52,7 +53,7 @@ export function useQuietMail() {
         return { ok: false, refusal: { error: 'later' }, timedOut: true };
       }
     },
-    [enabled],
+    [box, enabled],
   );
 
   const handOver = useCallback(
@@ -116,7 +117,7 @@ export type UseQuietMailState = ReturnType<typeof useQuietMail>;
 
 /**
  * Lightweight check for whether any partner on this Avibe has an open mailbox
- * (scene `book` #11: hide 「不提醒的信」 when no partner has a mailbox and 0 quiet letters exist).
+ * (scene `book` #11: hide 「垃圾箱」 when no partner has a mailbox and 0 quiet letters exist).
  * Short-circuits with zero requests when `letters` is off or reader is non-owner.
  */
 export function useHasOpenMailbox() {

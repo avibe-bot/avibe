@@ -1,6 +1,6 @@
 """The sealed reset retires exchange state while retaining the local mailbox."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from sqlalchemy import select
@@ -12,7 +12,7 @@ from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_letters, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_known, mail_letters, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_mail import _history, _read_letters, _unread
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
@@ -61,6 +61,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         mail_names.edit(conn, "add", {"bot": "main", "name": "side"})
         mail_names.edit(conn, "close", {"bot": "main", "name": "side"})
         _friend(conn, OTHER)
+        conn.execute(mail_known.insert().values(**asdict(BINDING), bot="main", who="three", key_id="k", since="now"))
         main = next(bot for bot in list_bots_in(conn) if bot.handle == "main")
         ensure_bot_session(conn, session_id=main.session_id, agent={"id": main.agent.id, "name": main.agent.name},
                            workdir=str(directory), title="Main")

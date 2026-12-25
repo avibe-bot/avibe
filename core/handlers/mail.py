@@ -108,6 +108,8 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, *, queued
         reply = {}
         if result.answers_quiet:
             reply["answers_quiet"] = True
+        if result.stranger:
+            reply["stranger"] = True
         if code == "waiting":
             reply["attempted_at"] = result.attempted_at
     address = address.removesuffix(mail._SUFFIX)
@@ -133,13 +135,13 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, *, queued
     if code not in ("accepted", "taken", "waiting", "not_confirmed", "unknown"):
         if answer and code == "unread_answer":
             return dict(ok=False, code=code, address=address, number=answer)
-        for key in ("hops", "max_hops", "retry_after", "name"):
+        for key in ("hops", "max_hops", "retry_after", "name", "stranger"):
             if key in reply:
                 fields[key] = reply[key]
         return dict(ok=False, code=code, avibe=target.label, **fields)
     if answer:
         fields["answers"] = answer
-    for key in ("attempted_at", "answers_quiet"):
+    for key in ("attempted_at", "answers_quiet", "stranger"):
         if key in reply:
             fields[key] = reply[key]
     return dict(ok=True, outcome=code, **fields)

@@ -421,6 +421,8 @@ mail_letters = Table(
     Column("peer_message_id", String),
     Column("claimed_date", String),
     Column("quiet", String),
+    # Why nobody is woken for it: written by somebody this Bot does not know. Null for everybody else.
+    Column("stranger", String),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -500,11 +502,24 @@ mail_outbox = Table(
     Column("wire_thread", String),
     Column("request", String),
     Column("receipt", String),
+    # To an Avibe that is no friend. Its end is that the relay has it.
+    Column("stranger", Boolean),
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
+mail_known = Table(
+    "mail_known", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("bot", String, primary_key=True),
+    Column("who", String, primary_key=True),
+    Column("key_id", String, nullable=False),
+    Column("since", String, nullable=False),
 )
 
 mail_held = Table(

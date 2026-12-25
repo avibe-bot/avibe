@@ -42,6 +42,7 @@ PLAIN_NOTICE_CODES = frozenset({
     "database_migrating",
     "database_migration_timeout",
     "external_service_unavailable",
+    "interrupted_first_start",
     "invalid_origin",
     "launcher_exited",
     "preparing",

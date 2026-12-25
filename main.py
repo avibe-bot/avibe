@@ -148,14 +148,17 @@ def _shipping_preparation():
 
 
 def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> None:
-    """Leave the user-facing reason behind when the database update ran out of disk."""
+    """Leave the user-facing reason behind when database startup could not finish."""
 
     try:
+        from storage.interrupted_first_start import InterruptedFirstStartError
         from storage.migration_space import InsufficientMigrationSpaceError
         from storage.migrations import DatabaseDiskFullError
 
         if isinstance(exc, InsufficientMigrationSpaceError):
             record_service_start_failure(exc.startup_refusal["kind"], startup_refusal=exc.startup_refusal)
+        elif isinstance(exc, InterruptedFirstStartError):
+            record_service_start_failure(exc.code, path=str(exc.path))
         elif isinstance(exc, DatabaseDiskFullError):
             record_service_start_failure(
                 SERVICE_START_FAILURE_DATABASE_DISK_FULL,
@@ -167,7 +170,7 @@ def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> No
         if failure:
             logger.error(failure["detail"])
     except Exception:
-        logger.warning("Could not record the database disk-full startup failure", exc_info=True)
+        logger.warning("Could not record the database startup failure", exc_info=True)
 
 
 def _log_shutdown_signal(logger: logging.Logger, signum: int) -> None:
