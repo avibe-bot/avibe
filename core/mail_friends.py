@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_lines, mail_names, mail_pins, mail_quiet
+from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
@@ -114,10 +114,12 @@ def observed(conn: Connection, binding: Binding, peer: Peer, friend, now: dateti
     if friend.state == "friend" and not matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="stopped", key_changed=now.date().isoformat()))
+        mail_key_notices.owe(conn, asdict(binding), friend, now)
         changed(conn)
     elif friend.state == "stopped" and matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="friend", key_changed=None))
+        mail_key_notices.settle(conn, asdict(binding), peer.instance_id)
         changed(conn)
     return matches
 
@@ -144,6 +146,7 @@ def _active(scope):
 
 
 def _withdraw(conn, scope, instance):
+    mail_key_notices.settle(conn, scope, instance)
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
