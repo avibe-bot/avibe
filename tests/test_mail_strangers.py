@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import func, select
 
 from core import mail
 from core.mail import Address, MailError
@@ -361,3 +362,117 @@ def test_only_a_number_goes_ahead_of_a_strangers_letter(homes):  # noqa: F811
     with engine.begin() as conn:
         conn.execute(models.state_meta.delete().filter_by(key="letters.strangers"))
     assert mail.strangers_at_start(engine, "ses_bob", "t", "a") == 0
+
+
+def _boxes(homes, name="Two"):
+    from tests.test_mail_friend_settings import _api
+
+    return _api(homes, name, "strangers"), _api(homes, name, "quiet")
+
+
+def test_the_owner_sees_two_boxes_and_blocks_and_unblocks_a_stranger(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    for body in ("one", "two"):
+        _send(homes, body)
+        homes.relay.advance(1)
+    _pull(homes)
+    _send(homes, "nobody has that name", to="hr")
+    _pull(homes)
+    strangers, junk = _boxes(homes)
+    sender, = strangers["senders"]
+    assert strangers["count"] == sender["letters"] == 2 and sender["reason"] == "avibe"
+    assert (sender["address"], sender["avibe"], sender["name"], sender["to"]) == ("alice@one", "one", None, [dict(bot="bob", name="bob")])
+    lost, = junk["senders"]
+    assert (lost["reason"], lost["to"], lost["id"]) == ("no_name", [dict(bot=None, name="hr@two")], lost["newest"])
+    assert _api(homes, "Two", "hand_over", 409, id=lost["newest"]) == {"error": "no_partner"}
+    view = _api(homes, "Two", "stranger", id=sender["newest"])
+    assert (view["reason"], view["friend"], view["first"], view["more"]) == ("avibe", False, False, 1) and view["gone_at"]
+    assert _api(homes, "Two", "letter", 409, id=sender["newest"]) == {"error": "changed"}
+    assert _unread_line(homes) == 2
+
+    assert _api(homes, "Two", "block", id=sender["newest"]) == {}
+    strangers, junk = _boxes(homes)
+    blocked = next(s for s in junk["senders"] if s["reason"] == "blocked")
+    assert strangers["count"] == 0 and blocked["letters"] == 2 and _unread_line(homes) == 0
+    entry, = _api(homes, "Two")["blocked"]
+    assert (entry["id"], entry["quiet"], entry["address"], entry["was"]) == (blocked["id"], 2, "alice@one", "request")
+    _send(homes, "three")
+    _pull(homes)
+    assert _boxes(homes)[1]["count"] == 4 and _boxes(homes)[0]["count"] == 0
+    # The way back brings its letters, still a stranger's and still to end one day.
+    assert _api(homes, "Two", "unblock", id=blocked["id"]) == {}
+    assert _boxes(homes)[0]["count"] == 3 and _wakes(homes, "Two") == [] and not _api(homes, "Two")["blocked"]
+    homes.relay.advance(31 * 86400)
+    homes.tick("Two")
+    assert _rows(homes, "Two") == []
+
+
+def _unread_line(homes):
+    with homes.services["Two"].engine.connect() as conn:
+        return conn.scalar(mail.numbered("bob", True).where(mail._unread()).with_only_columns(func.count()))
+
+
+def test_the_owner_hands_a_strangers_letter_on_and_a_friendship_makes_the_rest_known(homes):  # noqa: F811
+    from core import mail_quiet
+    from core.mail_pins import Binding
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    for body in ("one", "two", "three"):
+        _send(homes, body)
+        homes.relay.advance(1)
+    _pull(homes)
+    first = _boxes(homes)[0]["senders"][0]
+    _api(homes, "Two", "block", id=first["newest"])
+    _api(homes, "Two", "hand_over", id=first["newest"])
+    assert _wakes(homes, "Two") == ["bob"] and _boxes(homes)[1]["count"] == 2
+    _api(homes, "Two", "unblock", id=_boxes(homes)[1]["senders"][0]["id"])
+    assert _boxes(homes)[0]["count"] == 2
+    store = homes.store("Two")
+    peer = _peer(homes, "One")
+    with store.store.engine.begin() as conn:
+        scope = vars(Binding("https://backend.test", "Two"))
+        mail_quiet.befriended(conn, scope, replace(peer, **_pair()), mail._now())  # The name is the same, the key is not.
+        assert mail._unread_count(conn, "bob") == 1
+        mail_quiet.befriended(conn, scope, peer, mail._now())
+        assert mail._unread_count(conn, "bob") == 3
+    assert _boxes(homes)[0]["count"] == 0
+    homes.relay.advance(31 * 86400)
+    homes.tick("Two")
+    assert len(_rows(homes, "Two")) == 3
+
+
+def test_a_friendship_made_by_both_takes_the_letters_along(homes):  # noqa: F811
+    from core.mail_friends import Friends
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _send(homes, "before we were friends")
+    _pull(homes)
+    assert _boxes(homes)[0]["count"] == 1 and _wakes(homes, "Two") == []
+    Friends(homes.store("One")).add(_peer(homes, "Two"), "bob", note="hello", proposer="alice")
+    for name in ("One", "Two"):
+        homes.relay.advance(300)
+        homes.tick(name)
+    request, = _api(homes, "Two")["requests"]
+    _api(homes, "Two", "answer", id=request["id"], answer="agree")
+    assert _boxes(homes)[0]["count"] == 0 and _wakes(homes, "Two") == ["bob"]
+
+
+def test_what_strangers_fill_has_an_end(homes, monkeypatch):  # noqa: F811
+    from core import mail_quiet
+
+    _open(homes)
+    for n in range(6):
+        _send(homes, f"letter {n}", to="bob" if n % 2 else "nobody-here")
+        homes.relay.advance(1)
+        _pull(homes)
+    with homes.services["Two"].engine.begin() as conn:
+        mail_quiet.trim(conn)
+        assert conn.scalar(select(func.count(models.mail_letters.c.id))) == 6
+        conn.execute(models.mail_letters.update().values(size_bytes=40 << 20))
+        mail_quiet.trim(conn)
+    # 100 MB of junk hold two of them, 500 MB of strangers' letters all three. The oldest goes.
+    assert sorted(r.body for r in _rows(homes, "Two")) == ["letter 1", "letter 2", "letter 3", "letter 4", "letter 5"]

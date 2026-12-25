@@ -297,6 +297,7 @@ class PeerMailStore:
                 limits.c.expires_at <= now.isoformat()))
             # Hourly local cleanup also runs on failed/paused exchange rounds.
             mail_quiet.expire(conn, now)
+            mail_quiet.trim(conn)
             return mail_holds.expire(conn, self.binding, now)
 
     def has_held(self, recipient_key_id: str) -> bool:

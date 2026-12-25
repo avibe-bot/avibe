@@ -219,7 +219,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
     history = _history(conn, book, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}
-    quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) else {}
+    pending = conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))).all()
+    quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) or any(r.kind == "blocked" for r in pending) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
     for row in rows:
         if row.blocked_at:
@@ -230,7 +231,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         group = "sent" if row.state in ("asked", "no_answer") else "friends"
         result[group].append(_entry(row, names, dates, history))
     result["friends"].sort(key=lambda r: (r["last"] or "", r["since"] or ""), reverse=True)
-    for row in conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))):
+    for row in pending:
         if row.due_at and row.due_at <= now:
             continue
         data = json.loads(row.payload_json)
@@ -239,7 +240,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         elif row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(id=row.id, at=row.created_at, was="request", quiet=0,
+            result["blocked"].append(dict(id=row.id, at=row.created_at, was="request", quiet=quiet.get(row.slot, 0),
                                           avibe=data["label"], name=data["name"] or None,
                                           address=f"{data['address']}@{data['label']}"))
     return result

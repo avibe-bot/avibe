@@ -436,7 +436,7 @@ class MailStore:
                 mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(
                     expired, letters.c.route == "outgoing"))
                 from core import mail_quiet
-                mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None)))
+                mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None) | letters.c.stranger.is_not(None)))
                 conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))

@@ -190,9 +190,10 @@ def promote(conn, binding, instance, now, *, sender=None, display_name=None):
     scope = asdict(binding)
     row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
         state="friend", since=now.isoformat(), display_name=display_name or None).returning(
-            friends.c.added_by, friends.c.proposal_bot, friends.c.name, friends.c.label)).first()
+            friends.c.added_by, friends.c.proposal_bot, friends.c.name, *(friends.c[k] for k in Peer.__dataclass_fields__))).first()
     if row:
         changed(conn)
+        mail_quiet.befriended(conn, scope, _peer(row), now)
         _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED,
                        f"{sender or row.name}@{row.label}", instance=instance)
     conn.execute(work.delete().filter_by(**scope, kind="request", slot=instance))
@@ -277,6 +278,7 @@ class Friends:
         bot = _schedule(conn, self.scope, peer, request, name, now, proposer=proposer, note=note,
                         addressed=incoming and incoming["to"])
         if incoming:
+            mail_quiet.befriended(conn, self.scope, peer, now)
             if bot != proposal_bot:
                 mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"),
                                    slot=f"friend:{peer.instance_id}")

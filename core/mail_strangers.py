@@ -142,9 +142,9 @@ class StrangerStore:
                                              peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
-        if quiet:
+        if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
-        elif wakes:
+        if wakes:
             mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
         return Taken(stored=True, wakes=wakes), uid
