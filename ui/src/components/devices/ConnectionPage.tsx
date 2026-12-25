@@ -650,15 +650,41 @@ export function ConnectionPage() {
     if (!rebind) return undefined;
     if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
+    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused };
     return rebind;
   }, [flowBusy, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);
 
   // Binding as a new computer deletes the binding at avibe.bot first, as unbinding does; after
   // avibe.bot refused that because this computer's key no longer works, a separate question clears
-  // this computer only. The older local-only reset is not used.
-  const resetAction = useRef<ResetAction>('unbind');
+  // this computer only. When sealed binding credentials are damaged (`needs_reentry`), the local-only
+  // damaged-reset route clears this computer directly with no claim attempt.
+  const resetAction = useRef<ResetAction | 'damaged'>('unbind');
   const offerAsNew = useCallback(() => {
+    const currentRebind = rebindStateRef.current;
+    if (currentRebind?.state === 'damaged') {
+      setRebindBusy(true);
+      setRebindRefused(undefined);
+      void (async () => {
+        try {
+          const answer = await api.previewDamagedReset();
+          if (!alive.current) return;
+          resetAction.current = 'damaged';
+          resetConfirmation.current = answer.confirmationId;
+          setRebindDialog({
+            kind: 'asNewLocal',
+            healthConnected: answer.hasSyncedHealthData,
+            damaged: true,
+          });
+        } catch (error) {
+          if (alive.current) setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+          await readRebind();
+        } finally {
+          if (alive.current) setRebindBusy(false);
+        }
+      })();
+      return;
+    }
     const id = flowRef.current.claimId;
     if (!id || asNewAbort.current) return;
     setRebindBusy(true);
@@ -696,19 +722,22 @@ export function ConnectionPage() {
         }
       }
     })();
-  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, unbindReportRef]);
+  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
-    const id = flowRef.current.claimId;
     const confirmation = resetConfirmation.current;
-    if (!id || !confirmation) return;
+    const action = resetAction.current;
+    const id = flowRef.current.claimId;
+    if (!confirmation || (action !== 'damaged' && !id)) return;
     const oldHost = addressRef.current?.hostname;
     const currentRebind = rebindStateRef.current;
     const otherAccount = currentRebind?.state === 'asNewOffered' && currentRebind.reason === 'other_account';
     setRebindBusy(true);
     void (async () => {
       try {
-        const result = await api.reset(id, confirmation, resetAction.current);
+        const result = action === 'damaged'
+          ? await api.damagedReset(confirmation)
+          : await api.reset(id!, confirmation, action);
         resetConfirmation.current = null;
         // Deleting at avibe.bot first: the claim stays this tab's, for a refusal to be asked about.
         if (result === 'unbinding') {
@@ -728,7 +757,7 @@ export function ConnectionPage() {
           // followed as an unbinding this page started: a read that reports none ends it, and one
           // reported unbound goes on to the Devices page.
           if (error instanceof LostAnswer) {
-            if (resetAction.current === 'unbind') {
+            if (action === 'unbind') {
               otherAccountsName.current = otherAccount;
               markUnbindPressed();
             }

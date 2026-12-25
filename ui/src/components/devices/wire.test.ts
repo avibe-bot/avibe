@@ -509,6 +509,8 @@ describe('rebindFromWire', () => {
     expect(rebindFromWire({ binding_state: 'bound', unavailable_reason: 'operation_in_progress' })).toEqual({ state: 'busy' });
     expect(rebindFromWire({ binding_state: 'resetting' })).toEqual({ state: 'resetting' });
     expect(rebindFromWire({ binding_state: 'reset_repair_required' })).toEqual({ state: 'needsTerminal' });
+    expect(rebindFromWire({ binding_state: 'needs_reentry', next_action: 'confirm_as_new' })).toEqual({ state: 'damaged' });
+    expect(rebindFromWire({ binding_state: 'needs_reentry', next_action: null })).toEqual({ state: 'unknown' });
     expect(rebindFromWire({ binding_state: 'unpaired' })).toEqual({ state: 'unpaired' });
     // A damaged record is not a state the overview answers with: it refuses, and that refusal is
     // the terminal command's to handle, not "try again later".

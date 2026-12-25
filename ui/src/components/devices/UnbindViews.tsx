@@ -39,15 +39,25 @@ export function UnbindLine({ state }: { state: UnbindState }) {
  *  cleared (unbinding, binding as a new computer). `computer`: named from another device.
  *  `nameLine`: how long the name stays, and with whom. */
 export function UnbindConsequences({
-  healthConnected, hasOpenMailbox, computer, nameLine,
+  healthConnected,
+  hasOpenMailbox,
+  computer,
+  nameLine,
+  lostHealthText,
 }: {
-  healthConnected: boolean; hasOpenMailbox?: boolean; computer?: string; nameLine?: string;
+  healthConnected: boolean;
+  hasOpenMailbox?: boolean;
+  computer?: string;
+  nameLine?: string;
+  lostHealthText?: string;
 }) {
   const { t } = useTranslation();
+  const healthLine = lostHealthText
+    ?? (computer ? withComputer(t, 'devices.unbind.lostHealthNamed', { computer }) : t('devices.unbind.lostHealth'));
   const lost = [
     t('devices.unbind.lostRemote'),
     t('devices.unbind.lostAccess'),
-    ...(healthConnected ? [computer ? withComputer(t, 'devices.unbind.lostHealthNamed', { computer }) : t('devices.unbind.lostHealth')] : []),
+    ...(healthConnected ? [healthLine] : []),
     ...(hasOpenMailbox ? [computer ? withComputer(t, 'devices.unbind.lostLettersNamed', { computer }) : t('devices.unbind.lostLetters')] : []),
   ];
   return (

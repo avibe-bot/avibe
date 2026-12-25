@@ -5,10 +5,27 @@ import { FileText, Stethoscope } from 'lucide-react';
 import clsx from 'clsx';
 
 import { DoctorPanel } from '@/components/steps/DoctorPanel';
+import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { segmentedItemClass, segmentedTrackClass } from '@/components/ui/segmented-classes';
+import { useSystemCredentialsHealth } from '@/lib/useSystemCredentialsHealth';
 import { LocalStoreDiagnostics } from './LocalStoreDiagnostics';
 import { SettingsPageShell } from './SettingsPageShell';
 import { StorageSlimmingCard } from './StorageSlimmingCard';
+
+export const RemoteAccessStorageDiagnostics: React.FC = () => {
+  const { t } = useTranslation();
+  const { health } = useSystemCredentialsHealth();
+  if (health?.remote_access_storage !== 'plain_headless') return null;
+
+  return (
+    <Card className="mt-6">
+      <CardHeader>
+        <CardTitle>{t('settings.remoteAccessStorage.title')}</CardTitle>
+        <CardDescription>{t('settings.remoteAccessStorage.description')}</CardDescription>
+      </CardHeader>
+    </Card>
+  );
+};
 
 export const DiagnosticsSectionTabs: React.FC = () => {
   const { t } = useTranslation();
@@ -51,6 +68,7 @@ export const SettingsDiagnosticsPage: React.FC = () => {
       <DoctorPanel isPage logsPath="/settings/diagnostics/logs" titleKey="settings.diagnosticsDoctorTitle" />
       <StorageSlimmingCard />
       <LocalStoreDiagnostics />
+      <RemoteAccessStorageDiagnostics />
     </SettingsPageShell>
   );
 };

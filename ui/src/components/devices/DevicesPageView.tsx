@@ -5,8 +5,8 @@
 // A view: props only. `DevicesPage` reads the APIs, maps them onto `./types`, and passes handlers.
 import { Fragment, type ReactNode } from 'react';
 import {
-  AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, Laptop, LoaderCircle,
-  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone,
+  AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, KeyRound, Laptop, LoaderCircle,
+  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone, TriangleAlert,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Trans, useTranslation } from 'react-i18next';
@@ -36,7 +36,7 @@ import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
   AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
-  ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
+  ReachHeldState, ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
 const functionKeys = {
@@ -62,6 +62,8 @@ export type DevicesPageActions = {
   onMeasureRoute?: () => void;
   /** To the bind-again row of the connection page. */
   onOpenRebind?: () => void;
+  /** Unlock macOS Keychain to resume remote access (`POST /api/vault/avault-authorization`). */
+  onUnlockKeychain?: () => void;
   /** 「只允许这台电脑」 under the computer's row: asked first when pressed from another device. */
   onThisComputerOnly?: () => void;
   onOpenDevice?: (id: string) => void;
@@ -187,6 +189,154 @@ const healthSyncedKeys = {
   other: 'devices.capability.healthSyncedDated',
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
+const heldStatusKeys = {
+  locked: 'devices.reach.held.statusLocked',
+  outside: 'devices.reach.held.statusOutside',
+  stale: 'devices.reach.held.statusStale',
+  damaged: 'devices.reach.held.statusDamaged',
+} as const satisfies Record<ReachHeldState, TranslationKey>;
+
+// ui/design: remote-access/avault-recovery/card-*
+function HeldStatus({ why }: { why: ReachHeldState }) {
+  const { t } = useTranslation();
+  return <span className={why === 'damaged' ? 'text-destructive-ink' : 'text-gold-ink'}>{t(heldStatusKeys[why])}</span>;
+}
+
+function HeldRow({
+  tone = 'paused',
+  icon,
+  lead,
+  children,
+  action,
+}: {
+  tone?: 'paused' | 'stopped';
+  icon: ReactNode;
+  lead: ReactNode;
+  children: ReactNode;
+  action?: ReactNode;
+}) {
+  const stopped = tone === 'stopped';
+  return (
+    <div
+      role="alert"
+      className={`flex flex-col gap-3 border-t px-5 py-3.5 md:flex-row md:items-center md:gap-4 ${stopped ? 'border-destructive/25 bg-destructive/[0.07]' : 'border-gold/25 bg-gold/[0.08]'}`}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-3.5">
+        <span className={`flex w-9 shrink-0 justify-center pt-0.5 [&_svg]:size-4 ${stopped ? 'text-destructive-ink' : 'text-gold-ink'}`}>{icon}</span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-foreground">{lead}</div>
+          <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">{children}</p>
+        </div>
+      </div>
+      {action && <div className="shrink-0 max-md:pl-[50px]">{action}</div>}
+    </div>
+  );
+}
+
+function joinSentences(...parts: string[]): string {
+  return parts.reduce((acc, part) => {
+    if (!acc) return part;
+    if (!part) return acc;
+    return `${acc}${/[。！？]$/.test(acc) ? '' : ' '}${part}`;
+  }, '');
+}
+
+function HeldRows({ reach, actions }: { reach: Extract<Reach, { state: 'on' }>; actions: DevicesPageActions }) {
+  const { t } = useTranslation();
+  const held = reach.held;
+  if (!held) return null;
+
+  if (held === 'locked') {
+    if (reach.unlocking) {
+      return (
+        <HeldRow
+          icon={<KeyRound />}
+          lead={t('devices.reach.held.unlockingLead')}
+          action={(
+            <Button type="button" size="sm" disabled>
+              <LoaderCircle className="motion-safe:animate-spin" />
+              {t('devices.reach.held.unlockAction')}
+            </Button>
+          )}
+        >
+          {t('devices.reach.held.unlockingBody')}
+        </HeldRow>
+      );
+    }
+    if (reach.unlockFailure) {
+      return (
+        <HeldRow
+          icon={<KeyRound />}
+          lead={t('devices.reach.held.failedLead')}
+          action={(
+            <Button type="button" size="sm" onClick={actions.onUnlockKeychain}>
+              <KeyRound />
+              {t('devices.reach.held.tryAgain')}
+            </Button>
+          )}
+        >
+          {joinSentences(
+            t(`devices.reach.held.failureReason.${reach.unlockFailure}`),
+            t('devices.reach.held.failedStillBound'),
+          )}
+        </HeldRow>
+      );
+    }
+    return (
+      <HeldRow
+        icon={<KeyRound />}
+        lead={t('devices.reach.held.lockedLead')}
+        action={(
+          <Button type="button" size="sm" onClick={actions.onUnlockKeychain}>
+            <KeyRound />
+            {t('devices.reach.held.unlockAction')}
+          </Button>
+        )}
+      >
+        {t('devices.reach.held.lockedBody')}
+      </HeldRow>
+    );
+  }
+
+  if (held === 'outside' || held === 'stale') {
+    const desktopManaged = reach.runtimeManager === 'desktop';
+    return (
+      <HeldRow
+        icon={<Monitor />}
+        lead={desktopManaged ? (
+          t('devices.reach.held.outsideLeadDesktop')
+        ) : (
+          <Trans
+            i18nKey="devices.reach.held.outsideLeadCli"
+            components={{ code: <span className="whitespace-nowrap font-mono text-[0.92em] text-foreground" /> }}
+          />
+        )}
+      >
+        {joinSentences(
+          t(held === 'stale' ? 'devices.reach.held.staleCause' : 'devices.reach.held.outsideCause'),
+          t(desktopManaged ? 'devices.reach.held.outsideAfterDesktop' : 'devices.reach.held.outsideAfterCli'),
+          t('devices.reach.held.outsideStillBound'),
+        )}
+      </HeldRow>
+    );
+  }
+
+  return (
+    <HeldRow
+      tone="stopped"
+      icon={<TriangleAlert />}
+      lead={t('devices.reach.held.damagedLead')}
+      action={(
+        <Button type="button" variant="secondary" size="sm" onClick={actions.onOpenRebind ?? actions.onOpenConnection}>
+          {t('devices.reach.held.damagedAction')}
+        </Button>
+      )}
+    >
+      {t('devices.reach.held.damagedBody')}
+    </HeldRow>
+  );
+}
+
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
 function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, actions }: {
   reach: Reach;
@@ -279,6 +429,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
     );
   }
   const on = reach.state === 'on';
+  const held = on ? reach.held : undefined;
   const down = on && reach.tunnel === 'down';
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
@@ -305,7 +456,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       {/* On a narrow screen the whole domain comes first; its buttons and the switch take the next line. */}
       <div className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:gap-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
-          <IconTile tone={on && !down ? 'on' : 'plain'}><Globe size={18} /></IconTile>
+          <IconTile tone={on && !down && !held ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
             <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
@@ -315,7 +466,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
             >
               {reach.account && <span className="truncate">{reach.account}</span>}
               {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
-              <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>
+              {held ? <HeldStatus why={held} /> : <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
             </div>
           </div>
         </div>
@@ -326,7 +477,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.openAddress')} onClick={actions.onOpenAddress}><ExternalLink /></Button>
             </>
           )}
-          {down && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
+          {down && !held && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on}
@@ -340,6 +491,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
+      {on && held && <HeldRows reach={reach} actions={actions} />}
       {operate ? on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       ) : (

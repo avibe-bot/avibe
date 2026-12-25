@@ -204,7 +204,9 @@
       "busyTitle": "Avibe Is Busy",
       "busyMessage": "The Runtime is starting or another lifecycle action is in progress. Please try again when it finishes.",
       "failureTitle": "Action Could Not Be Completed",
-      "loginFailure": "The login setting could not be read or changed. Check your operating system's login settings and try again."
+      "loginFailure": "The login setting could not be read or changed. Check your operating system's login settings and try again.",
+      "remoteAccessPaused": "Remote access: paused",
+      "remoteAccessUnlock": "Unlock Keychain & Resume…"
     },
     "computerUse": {
       "off": "Computer Use",
@@ -258,6 +260,10 @@
       "answerRequested": {
         "title": "New reply",
         "body": "An Agent is waiting for your answer."
+      },
+      "remoteAccessPaused": {
+        "title": "Remote access is paused",
+        "body": "Click to unlock this Mac's Keychain; remote access then reconnects by itself. Avibe on this Mac works as usual."
       },
       "answer": {
         "reply": "Reply…",
@@ -1704,6 +1710,10 @@
     "diagnosticsTitle": "Diagnostics",
     "diagnosticsSubtitle": "Run health checks, inspect warnings, and jump into live logs when something is off.",
     "diagnosticsDoctorTitle": "Health checks",
+    "remoteAccessStorage": {
+      "title": "Remote access",
+      "description": "This Mac has served remote access with nobody signed in to its desktop. The Keychain can't be opened then, so the binding stays in Avibe's config file."
+    },
     "offlineHistory": {
       "title": "Offline history",
       "description": "Conversations this device has opened are kept here, so they open at once and can be read without a connection.",
@@ -4532,7 +4542,23 @@
     "body": "Avibe is running, but it does not open at this address.",
     "hint": "Open it on the computer that runs Avibe. If this Avibe is bound to an account, you can also sign in at avibe.bot and open it from your list.",
     "code": "Reason: {{code}}",
-    "retry": "Retry"
+    "retry": "Retry",
+    "remoteCredentialsLocked": {
+      "title": "Remote access is paused",
+      "body": "The Keychain on the Mac that runs Avibe is locked, so this address cannot open for now.",
+      "hint": "On that Mac, open Avibe and choose Unlock Keychain & resume; this page then opens by itself. The computer is still bound; no need to bind it again."
+    },
+    "remoteOutsideGuiSession": {
+      "title": "Remote access is paused",
+      "body": "Avibe on that Mac cannot reach the Keychain right now, so this address cannot open for now.",
+      "hintCli": "In Terminal on that Mac's desktop, run vibe restart; this page then opens by itself. The computer is still bound; no need to bind it again.",
+      "hintDesktop": "On that Mac, quit the Avibe desktop app and open it again; this page then opens by itself. The computer is still bound; no need to bind it again."
+    },
+    "remoteCredentialsCorrupt": {
+      "title": "Remote access has stopped",
+      "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
+      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+    }
   },
   "errors": {
     "sandbox_integrity_failed": "Protected Vault was not opened because its security code could not be verified. Check your connection and update Avibe, then retry. Do not bypass verification or recreate your passkey.",
@@ -4553,8 +4579,14 @@
     "vault_secret_access_denied": "Only the instance owner can perform this Vault action.",
     "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
+    "stale_login_session_desktop": "Avibe is still running in a macOS login session that has ended. Quit the Avibe desktop app and open it again. Do not retry this operation.",
     "restart_to_link_phone": "Restart Avibe once to use phone features.",
     "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+    "outside_gui_session_desktop": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Quit the Avibe desktop app and open it again.",
+    "with_remote_access_paused": "{{message}} Remote access is paused for the same reason.",
+    "remote_access_credentials_locked": "The Keychain on the Mac that runs Avibe is locked, so this address cannot open for now.",
+    "remote_access_outside_gui_session": "Avibe on that Mac cannot reach the Keychain right now, so this address cannot open for now.",
+    "remote_access_credentials_corrupt": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
     "invalid_field_name": "Use 1–64 lowercase letters, digits or underscores for field names, starting with a letter.",
     "cache_ttl_unsupported": "That cache lifetime is not supported by this route. Use the built-in estimate or a provider-compatible value.",
     "field_exists": "A field with this name already exists. Choose a different name.",
@@ -9947,6 +9979,41 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "held": {
+        "unlockAction": "Unlock Keychain & resume",
+        "tryAgain": "Try again",
+        "restoredToast": "Remote access is back",
+        "bannerTitle": "Remote access is paused",
+        "bannerBody": "This Mac's Keychain is locked. Once unlocked, remote access reconnects by itself. Avibe on this Mac works as usual.",
+        "bannerUnlockingBody": "A macOS dialog is open: enter this Mac's login password and choose Always Allow.",
+        "statusLocked": "Paused until this Mac's Keychain is unlocked",
+        "statusOutside": "Paused: Avibe is running outside the desktop session",
+        "statusStale": "Paused: Avibe is still in a login session that has ended",
+        "statusDamaged": "Stopped: this computer's binding can't be read",
+        "lockedLead": "This computer is still bound; no need to bind it again",
+        "lockedBody": "Avibe on this Mac works as usual. Once the Keychain is unlocked, remote access reconnects by itself; Avibe does not need a restart.",
+        "unlockingLead": "Finish unlocking on this Mac's screen",
+        "unlockingBody": "A macOS dialog is open: enter this Mac's login password and choose Always Allow. This page updates by itself.",
+        "failedLead": "The Keychain is not unlocked yet",
+        "failedStillBound": "This computer is still bound.",
+        "failureReason": {
+          "not_completed": "If you chose Deny or closed the dialog, macOS will not show it again for about 2 minutes. Try again after that.",
+          "timed_out": "Nobody answered the dialog within 10 minutes. Try again when you can reach this Mac.",
+          "avault_missing": "avault is not installed. Install it under Settings → Dependencies, then try again.",
+          "avault_upgrade_required": "This avault version cannot unlock. Update it under Settings → Dependencies, then try again.",
+          "failed": "It did not work this time. Try again."
+        },
+        "outsideLeadCli": "In Terminal on this Mac's desktop, run <code>vibe restart</code>",
+        "outsideLeadDesktop": "Quit the Avibe desktop app and open it again",
+        "outsideCause": "Avibe is running outside the desktop session (started over SSH, for example), so it cannot reach the Keychain or show the unlock dialog.",
+        "staleCause": "Avibe is still running in a macOS login session that has ended, so it cannot reach the Keychain.",
+        "outsideAfterCli": "After that, remote access reconnects by itself.",
+        "outsideAfterDesktop": "Once the app is open again, remote access reconnects by itself.",
+        "outsideStillBound": "This computer is still bound; no need to bind it again.",
+        "damagedLead": "This computer needs to be bound again",
+        "damagedBody": "The saved binding is damaged or missing, so unlocking won't help. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again"
+      },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
       "notMeasured": "Couldn't measure"
@@ -10438,8 +10505,11 @@
         "whose": "The Avibe this computer is bound to belongs to another account ({{hint}}).",
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
+        "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
         "localAction": "Clear this computer's binding only"
       },
+      "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
+      "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "nameBack": {
@@ -10483,6 +10553,7 @@
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
       "lostLetters": "All mailboxes close, and friends have to be added again. The letters stay on this computer.",
+      "lostHealthDamaged": "Health data synced from your phone to this computer will be cleared.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",

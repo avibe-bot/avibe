@@ -23,11 +23,15 @@ import type { SessionInfo } from '../../sessionInfo';
 import { getExistingWebPushSubscription, getWebPushDeviceId } from '../../webPushIdentity';
 import { ApiError, CONFIG_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
+  AvaultAuthorizationStatus,
   BackendConnectionState,
   DockResponse,
   MacOSLoginSessionStatus,
   PendingDeviceRequest,
   RemoteAccessStatus,
+  RemoteAccessStorageMode,
+  SystemCredentialState,
+  SystemCredentialsHealth,
   VaultRequest,
   VersionInfo,
   VibeAgentBrief,
@@ -212,9 +216,75 @@ export function createInitialModelsApi(transport: ApiTransport) {
 
 export type InitialModelsApi = ReturnType<typeof createInitialModelsApi>;
 
+const SYSTEM_CREDENTIAL_STATES = new Set<SystemCredentialState>([
+  'ok',
+  'needs_mac_approval',
+  'outside_gui_session',
+  'needs_reentry',
+]);
+
+function parseSystemCredentialState(value: unknown): SystemCredentialState | null {
+  return typeof value === 'string' && SYSTEM_CREDENTIAL_STATES.has(value as SystemCredentialState)
+    ? (value as SystemCredentialState)
+    : null;
+}
+
+function parseRemoteAccessStorageMode(value: unknown): RemoteAccessStorageMode | undefined {
+  return value === 'sealed' || value === 'plain' || value === 'plain_headless' ? value : undefined;
+}
+
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((id: unknown): id is string => typeof id === 'string');
+}
+
 export function createInitialVaultApi(transport: ApiTransport) {
-  const { getCachedJson } = transport;
+  const { getCachedJson, postJson } = transport;
   return {
+    getAvaultAuthorization: async (): Promise<AvaultAuthorizationStatus> => {
+      // Polled while an attempt runs: a failed read rejects quietly, so the caller keeps
+      // its last status and keeps polling instead of taking an error body for a status.
+      const path = '/api/vault/avault-authorization';
+      const res = await apiFetch(path);
+      if (!res.ok) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
+      return res.json();
+    },
+    authorizeAvault: (): Promise<AvaultAuthorizationStatus> =>
+      postJson<AvaultAuthorizationStatus>('/api/vault/avault-authorization', {}),
+    getSystemCredentialsHealth: async (): Promise<SystemCredentialsHealth | null> => {
+      const path = '/api/health';
+      const res = await apiFetch(path);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const health = data?.system_credentials;
+      const state = parseSystemCredentialState(health?.state);
+      const affected = stringArray(health?.affected_platforms);
+      if (!data?.ok || !health || !state || !affected) {
+        return null;
+      }
+      const platformState = parseSystemCredentialState(health.platform_state) ?? undefined;
+      const platformAffected = stringArray(health.platform_affected);
+      const outsideGuiSession = stringArray(health.outside_gui_session);
+      const remoteAccess = parseSystemCredentialState(health.remote_access) ?? undefined;
+      const remoteAccessSince = typeof health.remote_access_since === 'string'
+        ? health.remote_access_since
+        : health.remote_access_since === null
+          ? null
+          : undefined;
+      const remoteAccessStorage = parseRemoteAccessStorageMode(health.remote_access_storage);
+      const desktopManaged = typeof health.desktop_managed === 'boolean' ? health.desktop_managed : undefined;
+      return {
+        state,
+        affected_platforms: affected,
+        ...(platformState !== undefined ? { platform_state: platformState } : {}),
+        ...(platformAffected !== undefined ? { platform_affected: platformAffected } : {}),
+        ...(outsideGuiSession !== undefined ? { outside_gui_session: outsideGuiSession } : {}),
+        ...(remoteAccess !== undefined ? { remote_access: remoteAccess } : {}),
+        ...(remoteAccessSince !== undefined ? { remote_access_since: remoteAccessSince } : {}),
+        ...(remoteAccessStorage !== undefined ? { remote_access_storage: remoteAccessStorage } : {}),
+        ...(desktopManaged !== undefined ? { desktop_managed: desktopManaged } : {}),
+      };
+    },
     getVaultRequests: (
       params?: { status?: string; type?: string; limit?: number; session?: string },
       opts?: { handleError?: boolean },

@@ -1,4 +1,3 @@
-import { apiFetch } from '../../apiFetch';
 import type { BlindBox } from '../../vaultCrypto';
 import type { PolicyDowngradeContext } from '../../vaultPolicyWire';
 import type { StandardRevealContext } from '../../vaultStandardRevealWire';
@@ -11,12 +10,10 @@ import type {
   StandardUpgradeSealedEnvelope,
   StandardUpgradeSealedItem,
 } from '../../vaultStandardUpgradeWire';
-import { ApiError, type ApiTransport } from '../transport';
+import type { ApiTransport } from '../transport';
 import { createInitialVaultApi } from './initialCoreApi';
 import type {
-  AvaultAuthorizationStatus,
   SigningAddresses,
-  SystemCredentialsHealth,
   VaultAccessFulfillmentPayload,
   VaultAgentBindingsBatchResult,
   VaultAuditEvent,
@@ -70,35 +67,6 @@ export function createVaultApi(transport: ApiTransport) {
       getCachedJson('/api/vault/pubkey', 1500),
     getVaultAgentPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
       getCachedJson('/api/vault/agent/pubkey', 1500),
-    getAvaultAuthorization: async (): Promise<AvaultAuthorizationStatus> => {
-      // Polled while an attempt runs: a failed read rejects quietly, so the caller keeps
-      // its last status and keeps polling instead of taking an error body for a status.
-      const path = '/api/vault/avault-authorization';
-      const res = await apiFetch(path);
-      if (!res.ok) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
-      return res.json();
-    },
-    authorizeAvault: (): Promise<AvaultAuthorizationStatus> =>
-      postJson<AvaultAuthorizationStatus>('/api/vault/avault-authorization', {}),
-    getSystemCredentialsHealth: async (): Promise<SystemCredentialsHealth | null> => {
-      const path = '/api/health';
-      const res = await apiFetch(path);
-      if (!res.ok) return null;
-      const data = await res.json();
-      const health = data?.system_credentials;
-      if (
-        !data?.ok ||
-        !health ||
-        (health.state !== 'ok' && health.state !== 'needs_mac_approval' && health.state !== 'needs_reentry') ||
-        !Array.isArray(health.affected_platforms)
-      ) {
-        return null;
-      }
-      return {
-        state: health.state,
-        affected_platforms: health.affected_platforms.filter((id: unknown): id is string => typeof id === 'string'),
-      };
-    },
     getVaultSandboxRootMetadata: (): Promise<VaultSandboxRootMetadataResult> =>
       getCachedJson<VaultSandboxRootMetadataResult>(
         '/api/vault/sandbox/root-metadata',

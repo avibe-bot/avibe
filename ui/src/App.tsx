@@ -281,16 +281,28 @@ const ACCESS_BLOCKED_CODES = new Set<string>([
     'remote_access_public_url_invalid',
     'remote_access_disabled',
     'remote_access_session_secret_missing',
+    'remote_access_credentials_locked',
+    'remote_access_outside_gui_session',
+    'remote_access_credentials_corrupt',
 ]);
 
-// Return the blocking code when a failed config/session fetch is a recognized
-// remote-access policy block, else null. A 401/403 also counts: the session
-// probe said we were fine, yet the config endpoint still refused us — that is
-// "no permission", not "needs setup".
-const accessBlockedCode = (error: unknown): string | null => {
+type AccessBlockedInfo = {
+    code: string;
+    runtimeManager?: 'cli' | 'desktop';
+};
+
+// Return the blocking code (and optional runtime_manager) when a failed
+// config/session fetch is a recognized remote-access policy block, else null.
+// A 401/403 also counts: the session probe said we were fine, yet the config
+// endpoint still refused us — that is "no permission", not "needs setup".
+const accessBlockedInfo = (error: unknown): AccessBlockedInfo | null => {
     if (error instanceof ApiError) {
-        if (error.code && ACCESS_BLOCKED_CODES.has(error.code)) return error.code;
-        if (error.status === 401 || error.status === 403) return error.code ?? 'forbidden';
+        if (error.code && ACCESS_BLOCKED_CODES.has(error.code)) {
+            const rawManager = error.body?.runtime_manager;
+            const runtimeManager = rawManager === 'desktop' || rawManager === 'cli' ? rawManager : undefined;
+            return { code: error.code, runtimeManager };
+        }
+        if (error.status === 401 || error.status === 403) return { code: error.code ?? 'forbidden' };
     }
     return null;
 };
@@ -432,7 +444,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // replace the gate the signal put up, nor record the reader again.
     const terminalSignalRef = useRef(0);
     const [guardStatus, setGuardStatus] = useState<GuardStatus>(() => (bootSession ? 'ready' : 'loading'));
-    const [blockedCode, setBlockedCode] = useState<string | null>(null);
+    const [blockedInfo, setBlockedInfo] = useState<AccessBlockedInfo | null>(null);
     const [authCheckVersion, setAuthCheckVersion] = useState(0);
     const [authorizationSession, setAuthorizationSession] = useState<SessionInfo | null>(bootSession);
     const [authorizationUnavailable, setAuthorizationUnavailable] = useState(false);
@@ -713,6 +725,21 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             });
         }).catch(async (error) => {
             if (superseded()) return;
+            // A recognized remote-access policy block from /api/session (e.g.
+            // 503 remote_access_credentials_locked) is a definitive answer from
+            // the instance, not an unreachable server or an unconfigured install.
+            const directBlocked = error instanceof ApiError && error.code && ACCESS_BLOCKED_CODES.has(error.code)
+                ? accessBlockedInfo(error)
+                : null;
+            if (directBlocked) {
+                provisionalRef.current = false;
+                setProvisional(false);
+                forgetBootSession();
+                console.warn('[AuthGuard] access blocked', error);
+                setBlockedInfo(directBlocked);
+                setGuardStatus('access-blocked');
+                return;
+            }
             // In the App the shell may be the instance's last page from the
             // App's cache. While it is the replayed (provisional) shell, a
             // check that could not reach the instance (no network, a timeout,
@@ -824,14 +851,14 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
-            const blocked = accessBlockedCode(error);
+            const blocked = accessBlockedInfo(error) ?? accessBlockedInfo(retryFailure);
             if (blocked) {
                 // Server is up and the session probe was fine, but it refused
                 // the config read on policy grounds (e.g. the entry host isn't
                 // allowed while remote access is on). Say so explicitly instead
                 // of bouncing the visitor to /setup as if nothing is configured.
                 console.warn('[AuthGuard] config access blocked', error);
-                setBlockedCode(blocked);
+                setBlockedInfo(blocked);
                 setGuardStatus('access-blocked');
                 return;
             }
@@ -987,7 +1014,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         return (
             <ErrorBoundary variant="page" onError={LazyAccessBlocked.reset}>
                 <Suspense fallback={guardLoading}>
-                    <LazyAccessBlocked code={blockedCode} />
+                    <LazyAccessBlocked code={blockedInfo?.code ?? null} runtimeManager={blockedInfo?.runtimeManager} />
                 </Suspense>
             </ErrorBoundary>
         );

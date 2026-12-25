@@ -4,7 +4,7 @@
 // The containers map the APIs onto these shapes (`./wire.ts`); the views fetch nothing.
 // Whatever an older or newer instance answers that this page does not know is carried as
 // `unknown`, and said as unknown: never as success.
-import type { RemoteAccessSettings, TunnelNetworkInterface } from '@/context/ApiContext';
+import type { RemoteAccessSettings, RuntimeManager, TunnelNetworkInterface } from '@/context/ApiContext';
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import type { DeviceDirectPath, DeviceUsing } from '@/lib/remoteAccessDirect';
 
@@ -115,6 +115,17 @@ export type ClaimProblem =
   | { code: 'rate_limited'; seconds?: number }
   | { code: 'unknown'; raw: string };
 
+/** Why remote access is held while switched on (ui/design: remote-access/avault-recovery/*). */
+export type ReachHeldState = 'locked' | 'outside' | 'stale' | 'damaged';
+
+/** Attempt reasons from `GET /api/vault/avault-authorization` that leave the card on the locked row. */
+export type ReachUnlockFailure =
+  | 'not_completed'
+  | 'timed_out'
+  | 'avault_missing'
+  | 'avault_upgrade_required'
+  | 'failed';
+
 /** How this Avibe is reached. */
 export type Reach =
   /** Not bound, in a browser: one action, the name is chosen at avibe.bot. */
@@ -129,7 +140,19 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean }
+  | {
+    state: 'on';
+    host: string;
+    account?: string;
+    tunnel: TunnelStatus['state'];
+    ms?: number;
+    direct?: boolean;
+    busy?: boolean;
+    held?: ReachHeldState;
+    runtimeManager?: RuntimeManager;
+    unlocking?: boolean;
+    unlockFailure?: ReachUnlockFailure;
+  }
   /** Bound, switched off: the domain is kept. */
   | { state: 'paused'; host: string; account?: string; busy?: boolean }
   /** The state is being read for the first time. */
@@ -349,6 +372,9 @@ export type RebindState =
   /** avibe.bot refused in one of the two ways that allow binding as a new computer.
    *  `hint`: whose Avibe it is, masked, when it is another account's. */
   | { state: 'asNewOffered'; reason: 'predecessor_unrecoverable' | 'other_account'; hint?: string; busy?: boolean; refusal?: RebindRefusal }
+  /** Sealed binding credentials are damaged or missing (`needs_reentry`): only binding as a new
+   *  computer from this page can recover it (ui/design: remote-access/avault-recovery/connection-damaged*). */
+  | { state: 'damaged'; busy?: boolean; refusal?: RebindRefusal }
   /** A reset was started and has not finished: Avibe continues it. */
   | { state: 'resetting' }
   /** Something this page cannot handle: the terminal command can. */
@@ -359,8 +385,9 @@ export type RebindState =
 export type RebindDialog =
   | { kind: 'confirm' }
   /** After avibe.bot did not accept deleting the old binding (this computer's key no longer
-   *  works): clear this computer only, then bind as a new computer. */
-  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean }
+   *  works), or when the saved link on this computer is damaged/missing (`damaged: true`): clear
+   *  this computer only, then bind as a new computer. */
+  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean }
   /** Binding as a new computer by first deleting the old binding at avibe.bot (the instance's new
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
   | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }

@@ -38,6 +38,8 @@ export const LEGACY_SETTINGS_REDIRECTS: LegacySettingsRedirect[] = [
   { from: '/settings/messaging', to: '/settings/messages' },
   { from: '/settings/replies', to: '/settings/messages' },
   { from: '/settings/logs', to: '/settings/diagnostics/logs' },
+  { from: '/settings/devices', to: '/settings/remote-access' },
+  { from: '/settings/devices/connection', to: '/settings/remote-access/connection' },
   { from: '/remote-access', to: '/settings/remote-access' },
   { from: '/doctor', to: '/settings/diagnostics' },
   { from: '/doctor/logs', to: '/settings/diagnostics/logs' },

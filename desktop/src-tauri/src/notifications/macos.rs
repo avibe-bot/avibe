@@ -39,6 +39,9 @@ use super::{AnswerCatalog, NotificationCopy};
 const OPENS_KEY: &str = "avibe_opens";
 /// The `userInfo` key holding the question an answer action answers.
 const QUESTION_KEY: &str = "avibe_question";
+/// The `userInfo` key naming a shell action on click (e.g. triggering Keychain unlock).
+const ACTION_KEY: &str = "avibe_action";
+pub(super) const ACTION_UNLOCK_REMOTE_ACCESS: &str = "unlock_remote_access";
 const CHOICE_ACTION: &str = "avibe.choice.";
 const REPLY_ACTION: &str = "avibe.reply";
 /// Categories are registered as one set; only the recent option sets stay.
@@ -194,6 +197,7 @@ struct Extra {
     opens: Option<String>,
     category: Option<String>,
     question: Option<String>,
+    action: Option<String>,
 }
 
 fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotificationContent> {
@@ -209,7 +213,11 @@ fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotifica
     if let Some(category) = &extra.category {
         content.setCategoryIdentifier(&NSString::from_str(category));
     }
-    let entries = [(OPENS_KEY, &extra.opens), (QUESTION_KEY, &extra.question)]
+    let entries = [
+        (OPENS_KEY, &extra.opens),
+        (QUESTION_KEY, &extra.question),
+        (ACTION_KEY, &extra.action),
+    ]
         .into_iter()
         .filter_map(|(key, value)| {
             value
@@ -523,6 +531,55 @@ pub(super) fn notice(
     );
 }
 
+/// Posts a shell notice under an explicit identifier so recovery can withdraw
+/// it cleanly, even across Desktop relaunches. Calls `on_refused` if macOS
+/// refuses submission so the caller can roll back any persisted dedup state.
+pub(super) fn post_removable_notice(
+    identifier: String,
+    copy: NotificationCopy,
+    opens: Option<String>,
+    action: Option<String>,
+    decision_log: NotificationDecisionLog,
+    observation: Arc<NotificationObservation>,
+    on_refused: Box<dyn Fn() + Send + Sync>,
+) {
+    let extra = Extra {
+        opens,
+        action,
+        ..Extra::default()
+    };
+    post(
+        identifier,
+        copy,
+        extra,
+        Outcome {
+            still_wanted: Box::new(|| true),
+            posted: Box::new({
+                let decision_log = decision_log.clone();
+                let observation = observation.clone();
+                move || {
+                    decision_log.record(&observation, NotificationDecision::Delivered, "system_accepted");
+                }
+            }),
+            refused: Box::new(move |failure| {
+                on_refused();
+                decision_log.record(&observation, NotificationDecision::Suppressed, failure.reason());
+            }),
+        },
+    );
+}
+
+/// Withdraws one explicit shell notice by its stable identifier.
+pub(super) fn withdraw_identifier(identifier: String) {
+    if !available() {
+        return;
+    }
+    let key = NSString::from_str(&identifier);
+    let keys = NSArray::from_retained_slice(&[key]);
+    center().removeDeliveredNotificationsWithIdentifiers(&keys);
+    center().removePendingNotificationRequestsWithIdentifiers(&keys);
+}
+
 /// Reconciles the snapshot with what macOS still shows: retired posts are
 /// removed, and posts confirmed absent are forgotten after their grace.
 pub(super) fn withdraw(receipts: NotificationSnapshot, registry: Arc<Mutex<NotificationRegistry>>) {
@@ -677,9 +734,13 @@ define_class!(
             let action = response.actionIdentifier();
             // SAFETY: a framework constant string.
             if action.isEqualToString(unsafe { UNNotificationDefaultActionIdentifier }) {
-                match carried(response, OPENS_KEY) {
-                    Some(link) => crate::receive_native_deep_link(app, [link]),
-                    None => crate::focus_or_restore_main_window(app),
+                if carried(response, ACTION_KEY).as_deref() == Some(ACTION_UNLOCK_REMOTE_ACCESS) {
+                    crate::open_remote_access_devices_and_unlock(app);
+                } else {
+                    match carried(response, OPENS_KEY) {
+                        Some(link) => crate::receive_native_deep_link(app, [link]),
+                        None => crate::focus_or_restore_main_window(app),
+                    }
                 }
             } else if let Some(question) =
                 carried(response, QUESTION_KEY).and_then(|question| serde_json::from_str::<Question>(&question).ok())
