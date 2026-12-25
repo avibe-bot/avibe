@@ -1,0 +1,49 @@
+/**
+ * Whether somebody uses this window, as against it merely standing open in front of an empty chair
+ * (the owner, 2026-12-25: a message counts as read by a sign of life, not by an open window).
+ *
+ * A sign of life is a real move of the mouse, a key, a wheel, a touch, or the window coming back to
+ * the front or into sight. Scrolling is none: the page scrolls itself when a message comes. Nor is a pointer event
+ * that did not move the pointer: browsers send one when the page changes under a mouse at rest.
+ */
+
+/** This long after its last sign of life a window still counts as in use. The one place for the number. */
+export const IN_USE_MS = 20_000;
+
+const listeners = new Set<() => void>();
+let lastSignAt: number | null = null;
+let pointerAt: { x: number; y: number } | null = null;
+
+const sign = () => {
+  lastSignAt = Date.now();
+  for (const listener of [...listeners]) listener();
+};
+
+const moved = (event: PointerEvent) => {
+  const from = pointerAt;
+  pointerAt = { x: event.screenX, y: event.screenY };
+  // Where the mouse rests is learned from its first event; only a move from there is a sign.
+  const travelled = from ? from.x !== event.screenX || from.y !== event.screenY : Boolean(event.movementX || event.movementY);
+  if (travelled) sign();
+};
+
+if (typeof window !== 'undefined') {
+  const options = { capture: true, passive: true } as const;
+  window.addEventListener('pointermove', moved, options);
+  for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'touchmove'] as const) window.addEventListener(type, sign, options);
+  window.addEventListener('focus', sign);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sign(); });
+  // Somebody has just opened this page, unless it loaded itself again (after an update, say).
+  const [navigation] = (performance.getEntriesByType?.('navigation') ?? []) as PerformanceNavigationTiming[];
+  if (navigation?.type !== 'reload') lastSignAt = Date.now();
+}
+
+export function isWindowInUse(): boolean {
+  return lastSignAt !== null && Date.now() - lastSignAt <= IN_USE_MS;
+}
+
+/** Calls back at every sign of life; subscribe only while waiting for one. */
+export function onSignOfLife(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}

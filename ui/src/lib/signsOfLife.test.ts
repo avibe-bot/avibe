@@ -1,0 +1,57 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { IN_USE_MS, isWindowInUse, onSignOfLife } from './signsOfLife';
+
+const at = (x: number, y: number, moved = 0) => {
+  const event = new Event('pointermove');
+  Object.assign(event, { screenX: x, screenY: y, movementX: moved, movementY: 0 });
+  window.dispatchEvent(event);
+};
+
+describe('signs of life in this window', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    window.dispatchEvent(new Event('keydown'));
+  });
+  afterEach(() => vi.useRealTimers());
+  const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+  it('counts as in use for a while after the last one, and no longer', () => {
+    later(IN_USE_MS);
+    expect(isWindowInUse()).toBe(true);
+    later(1);
+    expect(isWindowInUse()).toBe(false);
+  });
+
+  it.each(['pointerdown', 'keydown', 'wheel', 'touchstart', 'touchmove'])('takes a %s for one', (type) => {
+    later(IN_USE_MS + 1);
+    window.dispatchEvent(new Event(type));
+    expect(isWindowInUse()).toBe(true);
+  });
+
+  it('takes a move of the mouse for one, and neither the page moving under it nor its own scrolling', () => {
+    at(100, 100);
+    later(IN_USE_MS + 1);
+    const heard = vi.fn();
+    const stop = onSignOfLife(heard);
+    at(100, 100);
+    window.dispatchEvent(new Event('scroll'));
+    expect(isWindowInUse()).toBe(false);
+    expect(heard).not.toHaveBeenCalled();
+    at(101, 100);
+    expect(isWindowInUse()).toBe(true);
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+    at(140, 100);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['focus', () => window.dispatchEvent(new Event('focus'))], ['into sight', () => document.dispatchEvent(new Event('visibilitychange'))]])('takes the window coming back (%s) for one', (_name, back) => {
+    later(IN_USE_MS + 1);
+    window.dispatchEvent(new Event('blur'));
+    expect(isWindowInUse()).toBe(false);
+    back();
+    expect(isWindowInUse()).toBe(true);
+  });
+});

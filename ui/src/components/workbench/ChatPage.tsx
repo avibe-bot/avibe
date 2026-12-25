@@ -36,6 +36,7 @@ import { editorPath, type ShowPageLinkInfo } from '../../lib/showPageLinks';
 import { showPageHeaderAccess, showPageRestoreAccessDecision, type ShowPageAccessProbe } from '../../lib/showPageAccess';
 import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
 import { canMarkConversationRead, usePageActive, usePagePresented } from '../../lib/pageActivity';
+import { isWindowInUse, onSignOfLife } from '../../lib/signsOfLife';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
@@ -4138,19 +4139,39 @@ export const ChatPage: React.FC = () => {
       }
     };
   }, [scheduleSeenRevisionsFlush, cancelSeenRevisionsTimer, flushSeenRevisions, sessionId, visitRevisions]);
+  const conversationInFront = canMarkConversationRead({
+    pageActive: pagePresented,
+    routeSurfaceActive,
+    sessionReady: !loading && session?.id === sessionId && hydratedTranscriptSessionId === sessionId,
+    viewResolved: showPageViewResolved,
+    historicalWindow,
+    showPageActive,
+    foregroundAppWindow: isDesktop && foregroundAppWindowId !== null,
+  });
+  // A message that comes while the window stands in front and nobody uses it: the server is told, so
+  // that its push waits a little longer for a sign of life (30 s there) instead of being lost.
+  const arrivedRef = useRef<{ sessionId: string | undefined; ids: Set<string> } | null>(null);
+  useEffect(() => {
+    const held = arrivedRef.current;
+    if (!canChat || !sessionId || !conversationInFront || held?.sessionId !== sessionId) {
+      arrivedRef.current = conversationInFront ? { sessionId, ids: new Set(messages.map((row) => row.id)) } : null;
+      return;
+    }
+    const fresh = messages.filter((row) => !held.ids.has(row.id));
+    for (const row of fresh) held.ids.add(row.id);
+    const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at);
+    if (unseen.length === 0 || isWindowInUse()) return;
+    void api.markSessionRead(sessionId, undefined, {
+      markRead: false, onScreen: unseen.slice(-20).map((row) => row.id), handleError: false,
+    }).catch(() => undefined);
+  }, [api, canChat, conversationInFront, messages, sessionId]);
+  // Counts the signs of life that something unread was waiting for.
+  const [signSeq, setSignSeq] = useState(0);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
     if (!canChat) return;
-    if (!canMarkConversationRead({
-      pageActive: pagePresented,
-      routeSurfaceActive,
-      sessionReady: !loading && session?.id === sessionId && hydratedTranscriptSessionId === sessionId,
-      viewResolved: showPageViewResolved,
-      historicalWindow,
-      showPageActive,
-      foregroundAppWindow: isDesktop && foregroundAppWindowId !== null,
-    })) {
+    if (!conversationInFront) {
       refusedReadRef.current = null;
       return;
     }
@@ -4161,6 +4182,8 @@ export const ChatPage: React.FC = () => {
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
+    // Read by a sign of life, not by an open window (lib/signsOfLife).
+    if (!isWindowInUse()) return onSignOfLife(() => setSignSeq((n) => n + 1));
     const seenRows = messagesRef.current;
     const seenBatch = reviseLatestEnabled
       ? visitRevisions.takeUnsentSeenRevisions(seenRows)
@@ -4189,16 +4212,8 @@ export const ChatPage: React.FC = () => {
     currentSessionInboxUnread,
     bootstrapUnreadPendingClear,
     markInboxRead,
-    loading,
-    session?.id,
-    hydratedTranscriptSessionId,
-    showPageViewResolved,
-    historicalWindow,
-    pagePresented,
-    routeSurfaceActive,
-    showPageActive,
-    isDesktop,
-    foregroundAppWindowId,
+    conversationInFront,
+    signSeq,
     canChat,
     reviseLatestEnabled,
     visitRevisions,
