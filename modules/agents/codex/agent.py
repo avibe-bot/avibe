@@ -83,6 +83,9 @@ from modules.agents import native_quota
 from vibe.codex_config import (
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
+    _load_auth,
+    _load_toml,
+    codex_credential_identity,
 )
 from vibe.codex_launch_environment import codex_interpreter_path_fallback
 from vibe.codex_launch_failure import CodexLaunchError
@@ -159,6 +162,7 @@ class _LaunchInputs:
     env: Mapping[str, str] = field(repr=False)
     # Renewal epoch, binary and credential identity, and the cwd's inode.
     identity: Mapping[str, Any] = field(repr=False)
+    subscription: bool | None = None
 
 
 @dataclass(eq=False)
@@ -2204,14 +2208,15 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
+        home = Path(codex_home).expanduser()
+        auth, config = _load_auth(home / "auth.json"), _load_toml(home / "config.toml")
+        credential = codex_credential_identity(home, auth=auth, config=config)
         try:
-            credential, subscribed = native_quota.codex_identity(Path(codex_home).expanduser(), env, codex_config.extra_args)
+            subscribed = native_quota.codex_subscription(auth, config, env, codex_config.extra_args)
         except Exception:
-            # An unknown credential must not select a previous account's generation.
-            import secrets
-
-            credential, subscribed = secrets.token_hex(32), None
+            subscribed = None
         return _LaunchInputs(
+            subscription=subscribed,
             hub_config=hub_config,
             binary=binary,
             extra_args=tuple(codex_config.extra_args),
@@ -2219,7 +2224,7 @@ class CodexAgent(BaseAgent):
             identity={
                 "epoch": self._runtime_epoch,
                 "binary": self._binary_identity(binary, env),
-                "credential": credential, "subscription": subscribed,
+                "credential": credential,
                 # A directory deleted and re-created under the same path leaves
                 # a running app-server in a dead inode (#561).
                 "cwd": [cwd, self._cwd_inode(cwd)],

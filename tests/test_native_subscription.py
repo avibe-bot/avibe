@@ -48,7 +48,11 @@ async def test_own_claude_account_does_not_override_a_custom_launch(name, tmp_pa
     monkeypatch.setattr("vibe.claude_config.get_claude_settings_path", lambda: path)
     client = _client(CLAUDE)
     client.options = SimpleNamespace(env={name: "fixture"})
-    assert await native_quota.claude_account(client) is None
+    with monkeypatch.context() as patch:
+        reader = Mock(side_effect=AssertionError("launch already disqualified"))
+        patch.setattr("core.handlers.direct_inventory_identity.claude_picker_environment", reader)
+        assert await native_quota.claude_account(client) is None
+        reader.assert_not_called()
     path.write_text(json.dumps({"env": {name: "fixture"}}))
     client.options.env = {}
     assert await native_quota.claude_account(client) is None
@@ -57,16 +61,26 @@ async def test_own_claude_account_does_not_override_a_custom_launch(name, tmp_pa
 
 
 def test_codex_admission_uses_launch_account_not_token_or_inherited_key(tmp_path):
+    from tests.test_codex_runtime_generations import _agent
+
+    agent, cwd = _agent(tmp_path)
+    env = {"CODEX_HOME": str(tmp_path)}
+    agent._codex_runtime_environment = lambda: env
+
     def account(name, token, **overrides):
         data = dict(auth_mode="chatgpt", tokens=dict(account_id=name, access_token=token))
         (tmp_path / "auth.json").write_text(json.dumps({**data, **overrides}))
-        return native_quota.codex_identity(tmp_path, {}, ())
+        inputs = agent._launch_inputs(cwd)
+        assert "subscription" not in inputs.identity
+        return inputs.identity["credential"], inputs.subscription
 
     # openai/codex rust-v0.169.0, codex-rs/config/src/types.rs:138: File is the default.
     original, eligible = account("first", "fixture-1")
     assert eligible and account("first", "fixture-2") == (original, True)
     assert account("other", "fixture-2")[0] != original
-    assert not native_quota.codex_identity(tmp_path, {"OPENAI_API_KEY": "fixture"}, ())[1]
+    env["OPENAI_API_KEY"] = "fixture"
+    assert not agent._launch_inputs(cwd).subscription
+    del env["OPENAI_API_KEY"]
     assert not account("first", "fixture-2", auth_mode="apikey")[1]
     assert not account("", "fixture-2")[1]
     for mode in ("file", "auto", "ephemeral", "keyring", "other"):
@@ -79,20 +93,26 @@ def test_codex_admission_uses_launch_account_not_token_or_inherited_key(tmp_path
 
 
 @pytest.mark.parametrize("fault", ["admit", "claude", "codex"])
-async def test_optional_sign_in_failure_is_private_and_only_blocks_automatic_work(tmp_path, monkeypatch, caplog, fault):
+async def test_optional_sign_in_failure_only_blocks_attempts_requiring_that_sign_in(tmp_path, monkeypatch, caplog, fault):
     from core.native_dispatch_phase import set_dispatch_phase
     from tests.test_codex_runtime_generations import _agent
 
     agent, cwd = _agent(tmp_path)
     agent._codex_runtime_environment = lambda: {"CODEX_HOME": str(tmp_path)}
     broken = RuntimeError("fixture-private")
-    for retry in (False, True):
+    backend = "claude" if fault == "claude" else "codex"
+    for previous, channel, allowed in ((None, "direct", True), ("hub", "hub", True), ("hub", "native_cli", True),
+                                       ("native_cli", "hub", True), ("direct", "direct", False),
+                                       ("native_cli", "native_cli", False)):
         context = SimpleNamespace(platform_specific={"turn_token": "work"}, _native_quota_account=("work", "previous"))
         set_dispatch_phase(context, "prewrite")
-        _bind(context, "claude" if fault == "claude" else "codex", "hub")
-        if retry:
+        _bind(context, backend, channel)
+        if previous:
             context.platform_specific["task_trigger_kind"] = "quota_continuation"
-            context._native_quota_trial = {}
+            context._native_quota_trial = {} if previous == "hub" else {
+                "native_channel": previous, "native_sign_in": "salt:" + "a" * 64,
+                "original_route": [backend, "fixture-model"],
+            }
         caplog.clear()
         identity = inputs = None
         if fault == "claude":
@@ -100,13 +120,39 @@ async def test_optional_sign_in_failure_is_private_and_only_blocks_automatic_wor
             client.get_server_info.side_effect = broken
             identity = await native_quota.claude_account(client)
         elif fault == "codex":
-            monkeypatch.setattr(native_quota, "codex_identity", Mock(side_effect=broken))
+            monkeypatch.setattr(native_quota, "codex_subscription", Mock(side_effect=broken))
             inputs = agent._launch_inputs(cwd)
         else:
             identity = object()  # cannot be serialized
-        assert native_quota.admit(context, identity, codex_inputs=inputs) is not retry
+        assert native_quota.admit(context, identity, codex_inputs=inputs) is allowed
         assert not context._native_quota_account[1]
         assert len(caplog.records) == 1 and "fixture-private" not in caplog.text and not caplog.records[0].exc_info
+
+
+async def test_standing_eligibility_fault_does_not_replace_the_codex_process(tmp_path, monkeypatch, fake_app_servers):
+    from tests.test_codex_runtime_generations import _agent, _request, _server_for
+
+    agent, cwd = _agent(tmp_path)
+    agent._codex_runtime_environment = lambda: {"CODEX_HOME": str(tmp_path)}
+    (tmp_path / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+        "access_token": "fixture", "account_id": "first",
+    }}))
+    broken = Mock(side_effect=ValueError("fixture-private"))
+    with monkeypatch.context() as patch:
+        patch.setattr(native_quota, "codex_subscription", broken)
+        for i in range(3):
+            request = _request(cwd, "s1")
+            request.context.platform_specific.update(turn_token=f"ordinary-{i}")
+            await agent.handle_message(request)
+            server = _server_for(agent, "s1")
+            assert server.alive and server.active and not getattr(request.context, "_native_quota_account", None)
+            await server.complete(agent._session_mgr.get_thread_id("s1"))
+        assert broken.call_count >= 3 and fake_app_servers.started == [server]
+    request = _request(cwd, "s1")
+    request.context.platform_specific.update(turn_token="recovered")
+    await agent.handle_message(request)
+    assert request.context._native_quota_account[1] and fake_app_servers.started == [server]
+    assert len([1 for method, _ in server.requests if method == "turn/start"]) == 4
 
 
 def _snapshot(seconds, key="codex", **changes):
@@ -451,7 +497,7 @@ async def test_rejected_launch_releases_without_writing_and_only_retires_a_chang
     else:
         agent = SimpleNamespace(controller=controller, name="codex", _shutting_down=False, _session_mgr=Mock(),
                                 ensure_agent_session_id=Mock(), _bind_runtime_agent_session_id=Mock(),
-                                _launch_inputs=Mock(return_value=SimpleNamespace(identity={"credential": "other", "subscription": True})),
+                                _launch_inputs=Mock(return_value=SimpleNamespace(identity={"credential": "other"}, subscription=True)),
                                 _acquire_generation=AsyncMock(), _remove_ack_reaction=AsyncMock())
         agent._event_handler = CodexEventHandler(agent)
         monkeypatch.setattr("modules.agents.codex.agent.emit_backend_failure", failure)

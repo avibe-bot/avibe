@@ -8,7 +8,6 @@ import json
 import logging
 import secrets
 from datetime import datetime, timezone
-from pathlib import Path
 
 from core.handlers.model_hub.retry import provider_quota_reset
 from core.native_dispatch_phase import backend_dispatch_attempted, mark_prewrite_input_retired, set_dispatch_phase
@@ -17,12 +16,10 @@ from modules.agents.model_hub import launch_for_context
 from modules.agents.native_failure import native_failure_for_context
 
 
-def codex_identity(home: Path, env, args) -> tuple[str, bool]:
-    """Use the very same snapshots as app-server generation selection."""
+def codex_subscription(auth, config, env, args) -> bool:
+    """Optional eligibility on the process selector's snapshots, never part of its key."""
     from vibe import codex_config as cli
 
-    auth, config = cli._load_auth(home / "auth.json"), cli._load_toml(home / "config.toml")
-    identity = cli.codex_credential_identity(home, auth=auth, config=config)
     tokens = auth.get("tokens")
     eligible = (auth.get("auth_mode") == "chatgpt" and cli._tokens_bag_is_usable(tokens)
                 and isinstance(tokens.get("account_id"), str) and tokens["account_id"].strip()
@@ -33,7 +30,7 @@ def codex_identity(home: Path, env, args) -> tuple[str, bool]:
                 and isinstance(config.get("model_providers", {}), dict) and not config.get("model_providers", {}).get("openai")
                 and not any(env.get(k) for k in ("CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN",
                                                  "CODEX_PROFILE", "OPENAI_BASE_URL", "OPENAI_API_BASE", "CHATGPT_BASE_URL")))
-    return identity, bool(eligible)
+    return bool(eligible)
 
 
 def _digest(identity, salt: str) -> str:
@@ -49,6 +46,8 @@ async def claude_account(client):
         if (account.get("apiProvider") == "firstParty" and all(isinstance(v, str) and v.strip() for v in (email, org, plan))
                 and plan.strip() != "Claude API" and "tokenSource" not in account and "apiKeySource" not in account):
             launch = getattr(getattr(client, "options", None), "env", None) or {}
+            if launch.get("ANTHROPIC_API_KEY") or claude_auth_overridden({}, launch):
+                return None
             file, env = await asyncio.to_thread(claude_picker_environment, None, launch_env=launch)
             if not claude_auth_overridden(file, env) and not env.get("ANTHROPIC_API_KEY"):
                 return email, org
@@ -66,26 +65,27 @@ def admit(context, identity=None, *, codex_inputs=None) -> bool:
     spec = getattr(context, "platform_specific", None) or {}
     ordinary = wait is None and (not isinstance(spec, dict) or spec.get("task_trigger_kind") != "quota_continuation")
     try:
-        if wait == {} and not launch_for_context(context):
-            return _admit_trial(context, wait, None)
         if codex_inputs is not None:
-            launch = codex_inputs.identity
-            if launch.get("subscription", False) is None:
+            subscribed = getattr(codex_inputs, "subscription", False)
+            if subscribed is None:
                 raise ValueError
-            identity = launch.get("credential") if launch.get("subscription") else None
+            identity = codex_inputs.identity["credential"] if subscribed else None
         if identity is UNAVAILABLE:
             raise ValueError
         subject = hashlib.sha256(json.dumps(identity).encode()).hexdigest() if identity else None
         if spec.get("turn_token"):
             context._native_quota_account = (spec["turn_token"], subject)
-        return ordinary or _admit_trial(context, wait, subject)
     except Exception:
         logging.getLogger(__name__).warning("Native quota identity unavailable")
+        subject = None
         if getattr(context, "_native_quota_account", None):
             context._native_quota_account = (None, None)
-        if not ordinary:
-            mark_prewrite_input_retired(context, "native_binding_changed")
-        return ordinary
+    try:
+        return ordinary or _admit_trial(context, wait, subject)
+    except Exception:
+        logging.getLogger(__name__).warning("Native quota attempt unavailable")
+        mark_prewrite_input_retired(context, "native_binding_changed")
+        return False
 
 
 def _admit_trial(context, wait, subject) -> bool:
