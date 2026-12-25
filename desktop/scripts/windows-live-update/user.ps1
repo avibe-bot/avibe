@@ -594,7 +594,7 @@ try {
             }
             Start-Sleep -Milliseconds 250
         } while ((Get-Date) -lt $deadline)
-        if (!$report.observations.ContainsKey('rollback_obstacle_applied') -or !$report.observations['rollback_obstacle_applied']) {
+        if (!$report.observations.Contains('rollback_obstacle_applied') -or !$report.observations['rollback_obstacle_applied']) {
             throw 'rollback_obstacle_never_applied'
         }
         if (!$restored) { throw 'native_rollback_restored_not_running' }
