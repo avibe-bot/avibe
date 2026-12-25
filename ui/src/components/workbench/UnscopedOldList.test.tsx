@@ -151,17 +151,17 @@ function makeMockApi(options?: {
   const unscopedPages = options?.unscopedPages ?? [
     {
       sessions: [
-        makeSession('ses_free_1', '散落的置顶会话', { pinned: true, unread: 3 }),
-        makeSession('ses_free_2', '散落的普通会话'),
+        makeSession('sesfree0001', '散落的置顶会话', { pinned: true, unread: 3 }),
+        makeSession('sesfree0002', '散落的普通会话'),
       ],
-      next_before_id: 'ses_free_2',
+      next_before_id: 'sesfree0002',
     },
     {
-      sessions: [makeSession('ses_free_3', '更早的散落会话')],
+      sessions: [makeSession('sesfree0003', '更早的散落会话')],
       next_before_id: null,
     },
   ];
-  let unreadMap: Record<string, number> = { ...(options?.unreadBySession ?? { ses_free_1: 3, ses_proj_1: 2 }) };
+  let unreadMap: Record<string, number> = { ...(options?.unreadBySession ?? { sesfree0001: 3, sesproj0001: 2 }) };
 
   const listSessions = vi.fn(
     async (params?: {
@@ -382,13 +382,13 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     expect(screen.getByText('散落的普通会话')).toBeTruthy();
     expect(within(group).getByText('3')).toBeTruthy();
 
-    // Load more pages with before_id='ses_free_2' and appends page 2.
+    // Load more pages with before_id='sesfree0002' and appends page 2.
     fireEvent.click(within(group).getByRole('button', { name: '加载更多' }));
     await waitFor(() => {
       expect(mock.listSessions).toHaveBeenCalledWith({
         unscoped: true,
         limit: 8,
-        beforeId: 'ses_free_2',
+        beforeId: 'sesfree0002',
         cache: false,
       });
     });
@@ -409,7 +409,7 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     fireEvent.change(renameInput, { target: { value: '改名后的散落会话' } });
     fireEvent.keyDown(renameInput, { key: 'Enter' });
     await waitFor(() => {
-      expect(mock.updateSession).toHaveBeenCalledWith('ses_free_2', { title: '改名后的散落会话' });
+      expect(mock.updateSession).toHaveBeenCalledWith('sesfree0002', { title: '改名后的散落会话' });
     });
     await screen.findByText('改名后的散落会话');
 
@@ -419,7 +419,7 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
     fireEvent.click(await screen.findByText(/归档/));
     const confirmArchive = await screen.findByRole('button', { name: /永久归档|归档/ });
     fireEvent.click(confirmArchive);
-    await waitFor(() => expect(mock.archiveSession).toHaveBeenCalledWith('ses_free_2'));
+    await waitFor(() => expect(mock.archiveSession).toHaveBeenCalledWith('sesfree0002'));
     await waitFor(() => expect(screen.queryByText('改名后的散落会话')).toBeNull());
   });
 
@@ -880,14 +880,14 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
       if (!params?.unscoped) return { sessions: [], next_before_id: null };
       calls += 1;
       if (calls === 1) {
-        return { sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'running' })], next_before_id: null };
+        return { sessions: [makeSession('sesdot0001', '状态测试', { agent_status: 'running' })], next_before_id: null };
       }
       if (calls === 2) {
         return new Promise((resolve) => {
           resolveInFlight = resolve;
         });
       }
-      return { sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'idle' })], next_before_id: null };
+      return { sessions: [makeSession('sesdot0001', '状态测试', { agent_status: 'idle' })], next_before_id: null };
     });
 
     renderWithProviders(<WorkbenchSidebar />, mock.api);
@@ -909,14 +909,14 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
 
     // Newer SSE status='idle' arrives while read #2 is still in flight.
     act(() => {
-      mock.handlers.forEach((h) => h.onSessionStatus?.({ session_id: 'ses_dot', agent_status: 'idle' }));
+      mock.handlers.forEach((h) => h.onSessionStatus?.({ session_id: 'sesdot0001', agent_status: 'idle' }));
     });
     await waitFor(() => expect(within(group).getByTitle('空闲')).toBeTruthy());
 
     // Now stale read #2 answers with agent_status: 'running' -> MUST NOT overwrite 'idle', AND triggers read #3!
     await act(async () => {
       resolveInFlight({
-        sessions: [makeSession('ses_dot', '状态测试', { agent_status: 'running' })],
+        sessions: [makeSession('sesdot0001', '状态测试', { agent_status: 'running' })],
         next_before_id: null,
       });
       await Promise.resolve();
@@ -987,6 +987,117 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
       });
     });
     await screen.findByText('第二页补上来的');
+  });
+
+  it('Point 1 (reverse order): a re-read starting while Load more is in flight carries the Load more wish so page 2 still arrives', async () => {
+    let resolveFirstLoadMore!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    let resolveReread!: (val: { sessions: WorkbenchSession[]; next_before_id: string | null }) => void;
+    let refreshCalls = 0;
+    let loadMoreCalls = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (!params?.unscoped) return { sessions: [], next_before_id: null };
+      if (params.beforeId) {
+        loadMoreCalls += 1;
+        if (loadMoreCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstLoadMore = resolve;
+          });
+        }
+        return { sessions: [makeSession('ses_p2_after', '重读后补上的第二页')], next_before_id: null };
+      }
+      refreshCalls += 1;
+      if (refreshCalls === 1) {
+        return { sessions: [makeSession('ses_p1_rev', '首页条目')], next_before_id: 'ses_p1_rev' };
+      }
+      return new Promise((resolve) => {
+        resolveReread = resolve;
+      });
+    });
+
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '不在项目里的会话' }));
+    await screen.findByText('首页条目');
+
+    // User presses Load more first -> page 2 request #1 is in flight.
+    fireEvent.click(within(group).getByRole('button', { name: '加载更多' }));
+    await waitFor(() => expect(loadMoreCalls).toBe(1));
+
+    // While page 2 request #1 is still out, an SSE event starts a re-read!
+    await act(async () => {
+      mock.handlers.forEach((h) => h.onConnected?.());
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(refreshCalls).toBe(2);
+
+    // Both settle (old superseded page 2 resolves first, then re-read resolves).
+    await act(async () => {
+      resolveFirstLoadMore({ sessions: [makeSession('ses_stale_p2', '过期第二页')], next_before_id: null });
+      resolveReread({
+        sessions: [makeSession('ses_p1_rev', '首页条目')],
+        next_before_id: 'ses_p1_rev_fresh',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Follow-up Load more runs on the fresh cursor and renders page 2 cleanly!
+    await waitFor(() => expect(loadMoreCalls).toBe(2));
+    await screen.findByText('重读后补上的第二页');
+    expect(screen.queryByText('过期第二页')).toBeNull();
+  });
+
+  it('Point 4 (status for unseen chat while read is out): marks the in-flight read for one more pass', async () => {
+    let resolveInitial!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    let calls = 0;
+    const mock = makeMockApi();
+    mock.listSessions.mockImplementation(async (params) => {
+      if (!params?.unscoped) return { sessions: [], next_before_id: null };
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveInitial = resolve;
+        });
+      }
+      return {
+        sessions: [makeSession('sesnew0001', '刚出现的会话', { agent_status: 'idle' })],
+        next_before_id: null,
+      };
+    });
+
+    renderWithProviders(<WorkbenchSidebar />, mock.api);
+    await waitFor(() => expect(calls).toBe(1));
+
+    // Status arrives for a chat NOT YET in the rows while read #1 is in flight!
+    act(() => {
+      mock.handlers.forEach((h) => h.onSessionStatus?.({ session_id: 'sesnew0001', agent_status: 'idle' }));
+    });
+
+    // Stale read #1 answers with older 'running' -> skipped, triggers read #2 with 'idle'.
+    await act(async () => {
+      resolveInitial({
+        sessions: [makeSession('sesnew0001', '刚出现的会话', { agent_status: 'running' })],
+        next_before_id: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(calls).toBe(2));
+    const group = await waitFor(() => {
+      const el = document.querySelector('[data-unscoped-sessions-group]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '不在项目里的会话' }));
+    await screen.findByText('刚出现的会话');
+    expect(within(group).getByTitle('空闲')).toBeTruthy();
+    expect(within(group).queryByTitle('运行中')).toBeNull();
   });
 });
 

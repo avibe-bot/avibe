@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ApiContextType, WorkbenchEventHandlers, WorkbenchSession } from './ApiContext';
 import type { ProjectSessionsState } from './WorkbenchProjectsContext';
-import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { isBotSessionId } from '@/lib/bots';
+import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { orderProjectSessions } from '@/lib/sessionPinning';
 import { isTopicListOn } from '@/lib/topicList/switchStore';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
@@ -92,7 +92,7 @@ export interface UnscopedSessionsActions {
  * member, never a viewer) activates it via ``actions.activate``, it reads
  * ``GET /api/sessions?unscoped=1`` on every activation, guards against older
  * servers that ignore ``unscoped=1``, supports cursor pagination (including
- * pressing Load more while a re-read is in flight), fences in-flight reads
+ * either overlap order between Load more and a re-read), fences in-flight reads
  * against newer local patches/removals, keeps prior rows on failed refreshes,
  * and gathers SSE/reconnect/experiments triggers into coalesced refreshes.
  */
@@ -112,6 +112,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
   const mutatedDuringFlightRef = useRef(false);
   const refreshTimerRef = useRef<{ timer: ReturnType<typeof setTimeout>; firstAt: number } | null>(null);
 
+  // Single state-write path: always starts from `stateRef.current` so ref and
+  // React state never diverge and identical answers cause zero re-renders.
   const commitState = useCallback((next: ProjectSessionsState) => {
     if (sameUnscopedState(stateRef.current, next)) return;
     stateRef.current = next;
@@ -142,6 +144,13 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
         return;
       }
       clearRefreshTimer();
+      // If a Load more request was already in flight when this re-read started,
+      // supersede it (generation bump below drops its answer) and remember the
+      // Load more wish so paging continues cleanly on the fresh cursor after us.
+      if (loadingMoreRef.current) {
+        pendingLoadMoreRef.current = true;
+        loadingMoreRef.current = false;
+      }
       inFlightRef.current = true;
       pendingRefreshRef.current = false;
       mutatedDuringFlightRef.current = false;
@@ -186,38 +195,33 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
       } catch {
         if (gen !== generationRef.current || isTopicListOn()) return;
         // Failed read keeps whatever rows it already had (or stays null/hidden if unread).
-        setState((prev) => {
-          const next = {
-            ...prev,
-            loading: false,
-            loadingMore: pendingLoadMoreRef.current && prev.cursor !== null ? prev.loadingMore : false,
-            error: true,
-          };
-          if (sameUnscopedState(prev, next)) return prev;
-          stateRef.current = next;
-          return next;
+        const cur = stateRef.current;
+        commitState({
+          ...cur,
+          loading: false,
+          loadingMore: pendingLoadMoreRef.current && cur.cursor !== null ? cur.loadingMore : false,
+          error: true,
         });
       } finally {
-        inFlightRef.current = false;
-        if (gen === generationRef.current && isActive() && !isTopicListOn()) {
-          if (pendingRefreshRef.current) {
-            pendingRefreshRef.current = false;
-            queueMicrotask(() => {
-              void runRefresh();
-            });
-          } else if (pendingLoadMoreRef.current) {
-            pendingLoadMoreRef.current = false;
-            if (stateRef.current.cursor) {
+        // Only clear inFlightRef and schedule follow-up work for our own generation
+        // so an older superseded read never clobbers a newer read's in-flight flag.
+        if (gen === generationRef.current) {
+          inFlightRef.current = false;
+          if (isActive() && !isTopicListOn()) {
+            if (pendingRefreshRef.current) {
+              pendingRefreshRef.current = false;
               queueMicrotask(() => {
-                runLoadMoreRef.current();
+                void runRefresh();
               });
-            } else {
-              setState((prev) => {
-                if (!prev.loadingMore) return prev;
-                const next = { ...prev, loadingMore: false };
-                stateRef.current = next;
-                return next;
-              });
+            } else if (pendingLoadMoreRef.current) {
+              pendingLoadMoreRef.current = false;
+              if (stateRef.current.cursor) {
+                queueMicrotask(() => {
+                  runLoadMoreRef.current();
+                });
+              } else {
+                commitState({ ...stateRef.current, loadingMore: false });
+              }
             }
           }
         }
@@ -259,24 +263,14 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
       // Remember a Load more click made while a re-read is in flight so paging
       // continues automatically once the re-read finishes.
       pendingLoadMoreRef.current = true;
-      setState((prev) => {
-        if (prev.loadingMore) return prev;
-        const next = { ...prev, loadingMore: true };
-        stateRef.current = next;
-        return next;
-      });
+      commitState({ ...stateRef.current, loadingMore: true });
       return;
     }
     const cursor = stateRef.current.cursor;
     if (!cursor || loadingMoreRef.current) return;
     loadingMoreRef.current = true;
     const gen = generationRef.current;
-    setState((prev) => {
-      if (prev.loadingMore) return prev;
-      const next = { ...prev, loadingMore: true };
-      stateRef.current = next;
-      return next;
-    });
+    commitState({ ...stateRef.current, loadingMore: true });
     void api
       .listSessions({
         unscoped: true,
@@ -288,44 +282,35 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
         if (gen !== generationRef.current || isTopicListOn()) return;
         const rawRows = Array.isArray(res?.sessions) ? res.sessions : [];
         if (!isSupportedUnscopedPage(rawRows)) {
-          setState((prev) => {
-            const next = { ...prev, cursor: null, loadingMore: false };
-            stateRef.current = next;
-            return next;
-          });
+          commitState({ ...stateRef.current, cursor: null, loadingMore: false });
           return;
         }
         const unscopedOnly = rawRows.filter((row) => row.scope_id === null);
         const hadScopedRow = unscopedOnly.length !== rawRows.length;
-        setState((prev) => {
-          const existing = prev.sessions ?? [];
-          const seen = new Set(existing.map((s) => s.id));
-          const merged = [...existing, ...unscopedOnly.filter((s) => !seen.has(s.id))];
-          const next: ProjectSessionsState = {
-            sessions: merged,
-            cursor: hadScopedRow ? null : (res.next_before_id ?? null),
-            loading: false,
-            loadingMore: false,
-            error: false,
-          };
-          if (sameUnscopedState(prev, next)) return prev;
-          stateRef.current = next;
-          return next;
+        const cur = stateRef.current;
+        const existing = cur.sessions ?? [];
+        const seen = new Set(existing.map((s) => s.id));
+        const merged = [...existing, ...unscopedOnly.filter((s) => !seen.has(s.id))];
+        commitState({
+          sessions: merged,
+          cursor: hadScopedRow ? null : (res.next_before_id ?? null),
+          loading: false,
+          loadingMore: false,
+          error: false,
         });
       })
       .catch(() => {
         if (gen !== generationRef.current || isTopicListOn()) return;
-        setState((prev) => {
-          if (!prev.loadingMore) return prev;
-          const next = { ...prev, loadingMore: false };
-          stateRef.current = next;
-          return next;
-        });
+        commitState({ ...stateRef.current, loadingMore: false });
       })
       .finally(() => {
-        loadingMoreRef.current = false;
+        // Only clear loadingMoreRef for our own generation so a superseded page
+        // settling late cannot clear a newer Load more's in-flight flag.
+        if (gen === generationRef.current) {
+          loadingMoreRef.current = false;
+        }
       });
-  }, [api, isActive]);
+  }, [api, commitState, isActive]);
 
   useEffect(() => {
     runLoadMoreRef.current = loadMore;
@@ -344,7 +329,14 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
 
   const patchRow = useCallback(
     (sessionId: string, patch: (session: WorkbenchSession) => WorkbenchSession, reorder = false) => {
-      if (isTopicListOn()) return;
+      if (isTopicListOn() || isBotSessionId(sessionId)) return;
+      // Even if `sessionId` is not yet in `stateRef.current.sessions`, an active
+      // read may be about to land that exact chat with an older status; mark the
+      // read for one more pass so the newer status is never overwritten.
+      if (inFlightRef.current || loadingMoreRef.current) {
+        mutatedDuringFlightRef.current = true;
+        pendingRefreshRef.current = true;
+      }
       const cur = stateRef.current;
       if (!cur.sessions) return;
       let changed = false;
@@ -356,29 +348,24 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
       });
       if (!changed) return;
       const sessions = reorder ? orderProjectSessions(mapped) : mapped;
-      const nextState = { ...cur, sessions };
-      stateRef.current = nextState;
-      setState(nextState);
+      commitState({ ...cur, sessions });
+    },
+    [commitState],
+  );
+
+  const removeRow = useCallback(
+    (sessionId: string) => {
+      if (isTopicListOn() || isBotSessionId(sessionId)) return;
       if (inFlightRef.current || loadingMoreRef.current) {
         mutatedDuringFlightRef.current = true;
         pendingRefreshRef.current = true;
       }
+      const cur = stateRef.current;
+      if (!cur.sessions || !cur.sessions.some((s) => s.id === sessionId)) return;
+      commitState({ ...cur, sessions: cur.sessions.filter((s) => s.id !== sessionId) });
     },
-    [],
+    [commitState],
   );
-
-  const removeRow = useCallback((sessionId: string) => {
-    if (isTopicListOn()) return;
-    const cur = stateRef.current;
-    if (!cur.sessions || !cur.sessions.some((s) => s.id === sessionId)) return;
-    const nextState = { ...cur, sessions: cur.sessions.filter((s) => s.id !== sessionId) };
-    stateRef.current = nextState;
-    setState(nextState);
-    if (inFlightRef.current || loadingMoreRef.current) {
-      mutatedDuringFlightRef.current = true;
-      pendingRefreshRef.current = true;
-    }
-  }, []);
 
   const onActivity = useCallback(
     (data: SessionActivityPayload) => {
