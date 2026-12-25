@@ -5,6 +5,8 @@
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
 import { NewTopicPage } from '@/components/workbench/topics/NewTopicPage';
+import type { TopicList } from '@/lib/topicList/types';
+import { NO_TOPIC_LIST, TopicListContext } from '@/lib/topicList/useTopicList';
 
 import { frames } from '../../frame';
 import { demoBots, demoProjects, type WorkbenchFixtures } from '../../shell/fixtures';
@@ -55,15 +57,15 @@ const chat = () => chatFixtures({
   api: {
     ...api,
     [`/api/sessions/${CHAT_ID}/browser-handovers`]: { handovers: [] },
-    '/api/topic-list': {
-      root: { rows: [], next: null, total: 0, unread: 0, unread_rest: 0 },
-      projects: demoProjects.map((project) => ({ ...project, total: 0, unread: 0 })),
-      open: {},
-      unread_projects: {},
-    },
   },
   extra: shell,
 });
+// The canvas has no list of its own behind a chat: this one names the places.
+const chatWithPlaces = () => (
+  <TopicListContext.Provider value={{ ...NO_TOPIC_LIST, projects: demoProjects.map((project) => ({ ...project, total: 0, unread: 0 })) as unknown as TopicList['projects'], projectsLoaded: true }}>
+    {chatPhone()}
+  </TopicListContext.Provider>
+);
 const openMenu = 'role=button[name="{t:workbench.sessionActions}"]';
 
 const newTopic = phoneShell('/topics/new', <NewTopicPage />);
@@ -76,7 +78,7 @@ const designFrames = frames([
   { name: 'phone-partner-topic', title: '手机 · 和伙伴的话题：标题下面是伙伴的名字，回答带按钮', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(false), render: chatPhone },
   { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
   { name: 'phone-chat-menu', title: '手机 · 临时 Agent 的话题里：⋯ 里有「移到…」', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu], render: chatPhone },
-  { name: 'phone-chat-move', title: '手机 · 从话题里移到别处：先是「不放进项目」，然后是项目', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu, 'text="{t:topics.menu.move}"'], wait: 1200, render: chatPhone },
+  { name: 'phone-chat-move', title: '手机 · 从话题里移到别处：先是「不放进项目」，然后是项目', ...phone, route: chatRoute(CHAT_ID), fixtures: chat(), click: [openMenu, 'text="{t:topics.menu.move}"'], wait: 600, render: chatWithPlaces },
   {
     name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'shipped', route: '/',
     fixtures: workbenchFixtures(api, shell),
