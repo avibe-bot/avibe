@@ -2488,11 +2488,13 @@ class VibeyAgent(BaseAgent):
         await self._emit_non_final(run, row_id, reply=False)
 
     async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
-        """An answer that broke off is part of the chat only if the Turn ended on it.
+        """An answer that broke off is part of the chat only if the Turn ended on it, and nobody stopped it.
 
-        An automatic new try writes the answer again. The beginning it replaces stays process log.
+        An automatic new try writes the answer again. The beginning it replaces stays process log, and so
+        does whatever a Stop cut, long or short.
         """
         row_id, run.half = run.half, None
+        ended = ended and not run.stop_requested
         if row_id:
             await self._emit_non_final(run, row_id, reply=False, process_only=not ended, unfinished=ended)
 

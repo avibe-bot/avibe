@@ -1510,6 +1510,8 @@ class AntigravityAgent(AcpRuntimeBase):
         except Exception as exc:
             if turn.prompt_accepted:
                 await _mark_fork_handoff_delivered()
+            if turn.cancelled:  # Asked before the reclaim, which sets it too: a stopped answer leaves no half.
+                turn.reply_chunks.clear()
             await self._reclaim_orphaned_prompts(session, turn)
             await self._settle_turn_failure(session, turn, request, exc)
         finally:

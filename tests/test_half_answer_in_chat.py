@@ -1,4 +1,7 @@
-"""An answer that broke off stands in the chat once, however short, and only if its Turn ended on it."""
+"""An answer that broke off stands in the chat once, however short, and only if its Turn ended on it.
+
+Nothing half stands there after a Stop.
+"""
 
 import asyncio
 import time
@@ -92,11 +95,32 @@ def test_no_cut_shows_a_word_from_inside_a_control():
     assert strip_cut_controls(whole + "<envelope x") == whole.rstrip() and time.monotonic() - started < 10
 
 
-async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
-    engine, session, tmp_path, published, continuation_policy,  # noqa: F811
+@pytest.mark.parametrize("half", ["Half.", LONG], ids=["short", "long"])
+async def test_a_stop_in_the_middle_of_an_answer_leaves_no_half(
+    engine, session, tmp_path, published, half,  # noqa: F811
+):
+    writing = asyncio.Event()
+
+    async def until_stopped(request, cancel):
+        writing.set()
+        await cancel.wait()
+        yield ProviderError("aborted", "stopped", False, partial=AssistantMessage((text(half),), ORIGIN, "aborted"))
+
+    harness = _Harness(engine, tmp_path, "avibe", [until_stopped])
+    request = harness.request("write")
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(writing.wait(), 5)
+    assert await harness.agent.handle_stop(request)
+    await asyncio.wait_for(running, 5)
+    assert _shown(harness) == ([], [half]) and harness.controller.terminals[0]["settled_by"] == "stopped"
+
+
+@pytest.mark.parametrize("half", ["Half.", LONG], ids=["short", "long"])
+async def test_a_stop_while_waiting_to_try_again_leaves_no_half(
+    engine, session, tmp_path, published, continuation_policy, half,  # noqa: F811
 ):
     continuation_policy(initial_delay_s=60, max_delay_s=60, max_elapsed_s=120)
-    harness = _Harness(engine, tmp_path, "avibe", [_cut("Half.")])
+    harness = _Harness(engine, tmp_path, "avibe", [_cut(half)])
     request = harness.request("write")
     running = asyncio.create_task(harness.agent.handle_message(request))
     run = None
@@ -105,7 +129,7 @@ async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
         run = getattr(harness.agent._runtimes.get(SESSION), "run", None)
     assert await harness.agent.handle_stop(request)
     await asyncio.wait_for(running, 5)
-    assert _shown(harness) == (["Half."], []) and harness.controller.terminals[0]["settled_by"] == "stopped"
+    assert _shown(harness) == ([], [half]) and harness.controller.terminals[0]["settled_by"] == "stopped"
 
 
 async def test_a_clean_end_without_an_answer_leaves_the_half_in_activity(

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -474,6 +475,31 @@ async def test_strict_stop_reason_settlement_preserves_partial_text_and_fails(tm
         if language == "zh":
             assert "这次回复没有完成" in h.controller.events("notify")[0][1]
             assert opts["terminal_error"] == "Antigravity turn stopped incomplete (max_tokens)."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Half.", "\n".join(f"Point {n}." for n in range(1, 8))], ids=["short", "long"])
+@pytest.mark.parametrize("raises", [False, True], ids=["cancelled", "fails_while_stopping"])
+async def test_a_stopped_answer_leaves_no_half(tmp_path: Path, monkeypatch, said, raises) -> None:
+    async with make_agent_harness(tmp_path) as h:
+        if raises:
+            wait = h.agent._wait_prompt_chain
+
+            async def fail_after(turn):
+                await wait(turn)
+                raise RuntimeError("late failure")
+
+            monkeypatch.setattr(h.agent, "_wait_prompt_chain", fail_after)
+            # The Stop must not settle the Turn first: the late failure does.
+            monkeypatch.setattr(h.agent, "_settle_turn_stopped", AsyncMock())
+        request = make_request(message=f"say_then_wait:{said}", workdir=h.workdir)
+        running = h.start_turn(request)
+        await h.wait_for_signal(h.controller.token_noted, running)
+        assert "".join(h.agent._sessions[request.composite_session_id].active_turn.reply_chunks) == said
+        assert await h.agent.handle_stop(request) is True
+        await asyncio.wait_for(running, 15)
+        assert not h.controller.events("assistant")
+        assert bool(h.controller.events("result")[0][2].get("is_error")) is raises
 
 
 @pytest.mark.asyncio

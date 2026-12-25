@@ -123,6 +123,25 @@ async def test_only_the_visible_half_of_a_broken_answer_is_sent(tmp_path, said, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Half.", "\n".join(f"Point {n}." for n in range(1, 8))], ids=["short", "long"])
+async def test_a_stopped_answer_leaves_no_half(tmp_path, said):
+    agent, ctl, _ = adapter(tmp_path)
+    try:
+        await agent.handle_message(make_request(message="first", workdir=tmp_path))
+        ctl.emitted.clear()
+        ctl.token_noted.clear()
+        request = make_request(message=f"say_then_wait:{said}", workdir=tmp_path)
+        running = asyncio.create_task(agent.handle_message(request))
+        await asyncio.wait_for(ctl.token_noted.wait(), 15)
+        assert "".join(agent._sessions[agent.runtime_turn_key(request)].active_turn.reply_chunks) == said
+        assert await agent.handle_stop(request)
+        await asyncio.wait_for(running, 15)
+        assert not ctl.events("assistant") and [opts["level"] for _, _, opts in ctl.events("result")] == ["silent"]
+    finally:
+        await agent.shutdown_runtime()
+
+
+@pytest.mark.asyncio
 async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_RUN_ID", "inherited-run")
     agent, ctl, _ = adapter(tmp_path)
