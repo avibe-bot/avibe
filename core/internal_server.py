@@ -1749,7 +1749,7 @@ def create_app(
             dict[str, Any] | None,
             list[dict[str, Any]],
         ]:
-            from core.workbench_media import resolve_attachment_specs
+            from core.workbench_media import resolve_delivery_attachments
             from storage.agent_session_rows import reserve_write_lock
 
             def _extract_payload(
@@ -1764,13 +1764,8 @@ def create_app(
                 )
                 loaded_attachments: list[dict[str, Any]] = []
                 if not is_archived and loaded_payload is not None:
-                    loaded_attachments = resolve_attachment_specs(
-                        conn,
-                        session_id=session_id,
-                        attachments=(loaded_payload.get("content") or {}).get(
-                            "attachments"
-                        )
-                        or [],
+                    loaded_attachments = resolve_delivery_attachments(
+                        conn, loaded_delivery, (loaded_payload.get("content") or {}).get("attachments")
                     )
                 return loaded_delivery, is_archived, loaded_payload, loaded_attachments
 

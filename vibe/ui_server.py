@@ -3524,7 +3524,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -14888,21 +14888,10 @@ async def _workbench_attachment_error(code: str, status: int):
 
 
 def _workbench_attachment_response(result: Any):
-    return (
-        jsonify(
-            {
-                "token": result.token,
-                "name": result.name,
-                "mime": result.mime,
-                "size": result.size,
-                "kind": result.kind,
-                "url": f"/api/media/{result.token}",
-                "width": result.width,
-                "height": result.height,
-            }
-        ),
-        201 if result.created else 200,
-    )
+    from core.workbench_media import upload_card
+
+    card = upload_card(result.token, result.name, result.mime, result.size, result.kind, result.width, result.height)
+    return jsonify(card), 201 if result.created else 200
 
 
 @app.post("/api/sessions/{session_id}/attachments", include_in_schema=False)

@@ -2578,6 +2578,16 @@ def terminalize_turn(
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
     facts = evidence.pop("quota_cut", None)
+    if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
+        from storage.agent_session_rows import is_bot_session_id
+
+        # A topic can also join a direct Bot Turn by steer. Never retain a
+        # second copy of an ordinary answer, or rely on dispatcher routing.
+        if not is_bot_session_id(turn['session_id']) or not any(
+            row['id'].startswith(TOPIC_INPUT) for row in deliveries_for_turn(conn, turn_id)
+        ):
+            del evidence['topic_media_text']
+            evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
         outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"

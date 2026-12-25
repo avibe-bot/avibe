@@ -137,7 +137,7 @@ def admit_bot_im_input(
 def admit_room_input(
     conn: Connection, session_id: str, origin: dict, native_id: str, text: str, delivery_id: str,
     attachments: list[dict[str, Any]] | None = None,
-    *, owner_topic: bool = False,
+    *, owner_topic: bool = False, voice: bool = False,
 ) -> AdmittedInput:
     """The adapter and Web edge supply trusted facts, never an execution route."""
     if origin["platform"] not in ROOM_PLATFORMS:
@@ -152,7 +152,8 @@ def admit_room_input(
         text=text,
         dispatch_text=im_dispatch_text(origin, text),
         content={"attachments": attachments} if attachments else None,
-        metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}}},
+        metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}},
+                  **({"input": "voice"} if voice else {})},
         to_bot=True,
     )
     return admit_input(

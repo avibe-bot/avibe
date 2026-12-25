@@ -3331,6 +3331,12 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.files and context.platform == 'avibe':
+                from storage.agent_session_rows import is_bot_session_id
+
+                # A topic may also have joined a direct Bot Turn by steer.
+                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
+                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
             if enhanced and enhanced.buttons:
                 quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
