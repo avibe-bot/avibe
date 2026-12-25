@@ -157,6 +157,10 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
         return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box
+    if path[0] == 'topic':
+        from core.handlers.topic_directory import arguments as topic_arguments
+
+        return topic_arguments(operation, arguments)
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
@@ -514,6 +518,10 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
                     from core.handlers.agent_mailbox import execute_box
 
                     return result(execute_box(request.operation, args, invocation)), None
+                if path[0] == 'topic':
+                    from core.handlers.topic_directory import topic_operation
+
+                    return result(topic_operation(request.operation, args, invocation)), None
                 outcome = cli._SERVICE_COMMANDS[request.operation](args, invocation)
                 if callable(outcome):
                     return None, (authority, outcome)

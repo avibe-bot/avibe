@@ -395,10 +395,10 @@ class VibeArgumentParser(argparse.ArgumentParser):
             self.plain_error = "{message}. See `vibe inbox read --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
             self.plain_error = "{message}. See `vibe inbox --help`."
-        elif self.prog == "vibe" and parsed_args[:2] == ["outbox", "withdraw"]:
-            self.plain_error = "Not withdrawn: {message}. See `vibe outbox withdraw --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["outbox"]:
             self.plain_error = "{message}. See `vibe outbox --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["topic"]:
+            self.plain_error = "{message}. See `vibe topic --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:
@@ -1437,21 +1437,6 @@ class _ServiceInvocation(NamedTuple):
 def _control_arguments(operation: str, args) -> dict[str, Any]:
     """Parsed arguments plus the inputs only this process can read."""
 
-    if operation == "room.rewrite":
-        from vibe.room_cli import prepare_rewrite_text
-
-        return {
-            "command": "room",
-            "room_command": "rewrite",
-            "ref": args.ref,
-            "text": prepare_rewrite_text(args.text_file, ref=args.ref),
-        }
-    if operation == "room.withdraw":
-        return {
-            "command": "room",
-            "room_command": "withdraw",
-            "ref": args.ref,
-        }
     arguments = {
         key: (repr(value) if isinstance(value, float) and not math.isfinite(value) else value)
         for key, value in vars(args).items()
@@ -1494,14 +1479,6 @@ def _control_command(operation: str, args) -> int:
     except TaskCliError as exc:
         _print_task_error(exc, help_command=f"vibe {operation.replace('.', ' ')} --help")
         return 1
-    except Exception as exc:
-        if operation == "room.rewrite":
-            from vibe.room_cli import RoomRefusalError
-
-            if isinstance(exc, RoomRefusalError):
-                print(_json_text(exc.payload, stream=sys.stderr), file=sys.stderr)
-                return 1
-        raise
     request = new_request(operation, arguments)
     wait = OPERATION_WAIT_SECONDS.get(operation, 0.0)
     # No response read bound where only the service knows how long its answer
@@ -1517,18 +1494,6 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
-    if operation.startswith("room."):
-        from vibe.room_cli import format_response
-
-        payload, exit_code = format_response(args.room_command, response, ref=args.ref)
-        stream = sys.stdout if exit_code == 0 else sys.stderr
-        print(_json_text(payload, stream=stream), file=stream)
-        return exit_code
-    if operation.startswith("topic."):
-        from vibe.topic_cli import render_response
-
-        if render_response(args, response["payload"]):
-            return response["exit_code"]
     if operation.startswith("mail."):
         from vibe.mail_cli import render_response
 
@@ -16457,9 +16422,8 @@ def build_parser(*, account_browser: bool = False):
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
-    from vibe.cli_send import add_send_parser
+    from vibe.cli_send import add_retired_room_parser, add_send_parser
     from vibe.mail_cli import add_mail_parser
-    from vibe.room_cli import add_room_parser
     from vibe.topic_cli import add_topic_parser
 
     add_send_parser(subparsers)
@@ -16467,7 +16431,7 @@ def build_parser(*, account_browser: bool = False):
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
-    add_room_parser(subparsers)
+    add_retired_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -19405,18 +19369,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "import"): "member",
     ("agent", "default"): "member",
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
-    ("topic", "list"): "owner",
-    ("topic", "show"): "owner",
-    ("topic", "new"): "owner",
-    ("topic", "send"): "owner",
-    ("topic", "rename"): "owner",
-    ("topic", "archive"): "owner",
-    ("topic", "unarchive"): "owner",
-    ("topic", "read"): "owner",
+    # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
+    ("topic",): None,
+    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
-    ("room", "rewrite"): "owner",
-    ("room", "withdraw"): "owner",
+    ("room",): None,
     ("bot", "list"): "owner",
     ("bot", "show"): "owner",
     ("bot", "create"): "owner",
@@ -19613,8 +19571,7 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
         require_instance_role(None, floor)
     except InstanceAuthorizationError as exc:
         if path and path[0] == 'room':
-            from core.room_texts import REFUSED
-            raise TaskCliError(REFUSED['not_owner'], code='not_owner') from exc
+            raise TaskCliError(str(exc), code='not_owner') from exc
         command = " ".join(("vibe", *path)).strip()
         raise TaskCliError(
             str(exc), code=exc.code,
@@ -19630,12 +19587,6 @@ def _require_internal_activation_admission(command: str) -> None:
     except InstanceAuthorizationError as exc:
         print(f"{command}: {exc}", file=sys.stderr)
         sys.exit(1)
-
-
-def _topic_operation(args, invocation: _ServiceInvocation):
-    from core.handlers.topics import topic_operation
-
-    return topic_operation(args, invocation)
 
 
 def _mail_operation(args, invocation: _ServiceInvocation):
@@ -19709,7 +19660,6 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "bot.speaking": _bot_speaking_operation,
-    **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
     "mail.propose": _mail_operation,
@@ -19909,11 +19859,15 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
 
         sys.exit(cmd_box(args))
     if args.command == "topic":
-        sys.exit(_control_command(f"topic.{args.topic_command}", args))
+        from vibe.topic_cli import cmd_topic
+
+        sys.exit(cmd_topic(args))
     if args.command == "mail":
         sys.exit(_control_command(f"mail.{args.mail_command}", args))
     if args.command == "room":
-        sys.exit(_control_command(f"room.{args.room_command}", args))
+        from vibe.cli_send import cmd_retired_room
+
+        sys.exit(cmd_retired_room(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))

@@ -587,7 +587,7 @@ def test_model_and_state_are_the_partners_in_every_room(talk, monkeypatch):  # n
     assert asked == [PERSON] * 3
 
 
-def test_first_words_name_an_untitled_topic_and_ask_for_a_better_name_once(talk):  # noqa: F811
+def test_the_partner_is_asked_for_a_title_until_somebody_gave_one(talk):  # noqa: F811
     from core.agent_input import AgentInputMetadata, resolve_room_input
 
     engine, owner, wakes = talk
@@ -602,9 +602,11 @@ def test_first_words_name_an_untitled_topic_and_ask_for_a_better_name_once(talk)
     sid = create(owner, 'main')
     send(owner, sid, 'How does it work?\nMore', 'one')
     send(owner, sid, 'Second', 'two')
-    hint = f"[Once the subject is clear, title this topic: vibe session update --session-id {sid} --title 'short title' --if-untitled]"
-    assert header(sid, wakes[0]) == [f'[Topic {sid} "How does it work?"]', hint, 'words']
-    assert header(sid, wakes[1]) == [f'[Topic {sid} "How does it work?"]', 'words']
+    # The list shows its first words meanwhile. They are not offered as a title.
+    assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == 'How does it work?'
+    hint = f"[No title yet. Once the subject is clear: vibe topic title {sid} 'short title']"
+    for wake in wakes[:2]:
+        assert header(sid, wake) == [f'[Topic {sid}]', hint, 'words']
     chosen = create(owner, 'main')
     assert owner('PATCH', f'/api/sessions/{chosen}', payload={'title': 'Mine'}).status_code == 200
     send(owner, chosen)

@@ -42,6 +42,7 @@ import {
   type TimedBotCard,
 } from './contactsModel';
 import { ContactsPageView } from './ContactsPageView';
+import { ExchangedLetterView } from './ExchangedLetterView';
 import { FriendCardView } from './FriendCardView';
 import { FriendRequestsView } from './FriendRequestsView';
 import {
@@ -61,6 +62,7 @@ type FriendsDetailSelection =
   | { kind: 'requests' }
   | { kind: 'quiet'; senderId: string | null }
   | { kind: 'letter'; id: string; senderId: string | null; fromOlder?: boolean }
+  | { kind: 'exchanged'; id: string; bot: string; at: string | null }
   | { kind: 'friend'; id: string }
   | { kind: 'sent'; id: string }
   | { kind: 'blocked'; id: string };
@@ -79,6 +81,8 @@ function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | n
     return { kind: 'letter', id: letterId, senderId: sender || null, fromOlder: params.get('fromOlder') === '1' };
   }
   const friendId = params.get('friend');
+  const bot = params.get('with');
+  if (friendId && bot) return { kind: 'exchanged', id: friendId, bot, at: params.get('at') || null };
   if (friendId) return { kind: 'friend', id: friendId };
   const sentId = params.get('sent');
   if (sentId) return { kind: 'sent', id: sentId };
@@ -107,6 +111,11 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
     const qs = new URLSearchParams({ letter: selection.id });
     if (selection.senderId) qs.set('sender', selection.senderId);
     if (selection.fromOlder) qs.set('fromOlder', '1');
+    return `/contacts?${qs.toString()}`;
+  }
+  if (selection.kind === 'exchanged') {
+    const qs = new URLSearchParams({ friend: selection.id, with: selection.bot });
+    if (selection.at) qs.set('at', selection.at);
     return `/contacts?${qs.toString()}`;
   }
   return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
@@ -653,7 +662,7 @@ export function ContactsPage({
   const resolveBotName = useCallback(
     (handle: string): string => {
       const found = botForHandle(handle);
-      return found ? displayName(found) : handle;
+      return found ? displayName(found) : '';
     },
     [botForHandle, displayName],
   );
@@ -933,7 +942,9 @@ export function ContactsPage({
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
         dealings={partnerDealings}
-        onSelectDealingFriend={(friendId) => openFriendsDetail({ kind: 'friend', id: friendId })}
+        onSelectDealingFriend={(friendId) =>
+          openFriendsDetail({ kind: 'exchanged', id: friendId, bot: effectiveHandle, at: null })
+        }
       />
     );
   } else if (activeFriendsDetail?.kind === 'requests') {
@@ -1031,6 +1042,29 @@ export function ContactsPage({
         onBack={handleBackFromLetter}
       />
     );
+  } else if (activeFriendsDetail?.kind === 'exchanged') {
+    const { id, bot, at } = activeFriendsDetail;
+    const listState = currentListDepth > 0 ? { state: { contactsListDepth: currentListDepth } } : {};
+    detail = (
+      <ExchangedLetterView
+        key={`${id}:${bot}:${at ?? ''}`}
+        friendId={id}
+        bot={bot}
+        at={at}
+        now={now}
+        resolveBotName={resolveBotName}
+        onOpenFriend={() => openFriendsDetail({ kind: 'friend', id })}
+        onOpenPartner={botForHandle(bot) ? () => handleSelectPartner(bot) : undefined}
+        // In place, so that Back leaves the letters, not one letter after the other.
+        onOpenOlder={(older) =>
+          navigate(friendsDetailPath({ kind: 'exchanged', id, bot, at: older }), { replace: true, ...listState })
+        }
+        onBack={() => {
+          if (currentListDepth > 1) navigate(-1);
+          else navigate(friendsDetailPath({ kind: 'friend', id }), { replace: true, ...listState });
+        }}
+      />
+    );
   } else if (
     activeFriendsDetail?.kind === 'friend' ||
     activeFriendsDetail?.kind === 'sent' ||
@@ -1067,7 +1101,7 @@ export function ContactsPage({
           now={now}
           resolveBotName={resolveBotName}
           botForHandle={botForHandle}
-          onSelectPartner={handleSelectPartner}
+          onOpenLetters={(bot) => openFriendsDetail({ kind: 'exchanged', id: targetId, bot, at: null })}
           onEditFriend={friendsState.editFriend}
           onRemoveFriend={handleRemoveFriend}
           onBlockFriend={friendsState.blockFriend}
@@ -1128,7 +1162,9 @@ export function ContactsPage({
       activeFriendsDetail.kind === 'blocked') &&
     resolvedOutsideKind
       ? `${resolvedOutsideKind}:${activeFriendsDetail.id}`
-      : null;
+      : isDesktop && activeFriendsDetail?.kind === 'exchanged'
+        ? `friend:${activeFriendsDetail.id}`
+        : null;
 
   return (
     <div ref={rootRef}>

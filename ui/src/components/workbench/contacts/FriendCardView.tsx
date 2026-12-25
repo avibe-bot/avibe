@@ -45,7 +45,8 @@ export interface FriendCardViewProps {
   now: number;
   resolveBotName: (handle: string) => string;
   botForHandle?: (handle: string) => Bot | undefined;
-  onSelectPartner?: (handle: string) => void;
+  /** Opens the letters between this friend and that partner. */
+  onOpenLetters?: (bot: string) => void;
   onEditFriend?: (input: {
     id: string;
     name?: string;
@@ -64,7 +65,7 @@ export function FriendCardView({
   now,
   resolveBotName,
   botForHandle,
-  onSelectPartner,
+  onOpenLetters,
   onEditFriend,
   onRemoveFriend,
   onBlockFriend,
@@ -291,10 +292,8 @@ export function FriendCardView({
                   }
                   title={partnerLabel}
                   line={line}
-                  onSelect={
-                    localBot && onSelectPartner ? () => onSelectPartner(localBot.handle) : undefined
-                  }
-                  hideChevron={!localBot || !onSelectPartner}
+                  onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
+                  hideChevron={!onOpenLetters}
                 />
               );
             })}

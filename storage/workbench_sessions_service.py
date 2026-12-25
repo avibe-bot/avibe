@@ -813,7 +813,7 @@ TOPIC_AGENT_NAME = "/"
 
 
 def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project_id: str | None,
-                         opened_from: dict | None) -> str:
+                         opened_from: dict | None, title_source: str | None = None) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
     from storage import topic_list
 
@@ -827,7 +827,8 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     scope = project_access_service.project_scope_id(project_id) if project_id is not None else None
     sid = "top" + "".join(secrets.choice(TOPIC_ALPHABET) for _ in range(10))
     now = _utc_now_iso()
-    metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from}
+    metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
+                **({"title_source": title_source} if title_source else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",

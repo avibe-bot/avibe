@@ -7349,6 +7349,7 @@
       "waiting": "Waiting to retry…",
       "attempting": "Trying again…"
     },
+    "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
     "notifyLabel": "Notify",
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
@@ -11073,6 +11074,24 @@
         "failedGeneric": "Could not complete this. Try again."
       },
       "listLoadFailed": "Cannot read friends right now; try again in a moment.",
+      "exchanged": {
+        "fromFriend": "Your friend · Address verified.",
+        "waiting": "Not sent yet.",
+        "uncertain": "Not known yet whether it arrived.",
+        "accepted": "Waiting at avibe.bot for the other side.",
+        "taken": "The other Avibe has it.",
+        "noMailbox": "Not sent: the other side has no mailbox.",
+        "full": "Not sent: too many letters already wait for the other side.",
+        "refused": "Not delivered: the other side does not take it.",
+        "unreadable": "Not delivered: the other side could not open it.",
+        "keyReplaced": "Not delivered: the other side changed its key.",
+        "keyChanged": "Not sent: the other side changed its key.",
+        "expired": "Not confirmed within 14 days.",
+        "notSent": "Not sent.",
+        "unknown": "Not known whether it arrived.",
+        "more_one": "{{count}} earlier letter.",
+        "more_other": "{{count}} earlier letters."
+      },
       "quiet": {
         "rowLabel": "Quiet mail",
         "title": "Quiet mail",

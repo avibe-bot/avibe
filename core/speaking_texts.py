@@ -16,7 +16,7 @@ T02_IM_REPLY_RULE = (
     "(visible to everyone in that room)."
 )
 
-#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` (v6 ``PURE-PLAIN`` + room rewrite/withdraw).
+#: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
     "You speak only with `vibe send`, in any room, whenever you have something to say. "
@@ -25,43 +25,26 @@ T03_SPEAKING_SECTION = (
     "your words\n"
     "MSG_END\n"
     "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there.\n"
-    "Nobody sees your final message; keep it to a few words.\n"
-    "Until a person writes after it, change your latest message in a room by its sent number: "
-    "`vibe room rewrite {handle}/50434` (new text on stdin) or `vibe room withdraw {handle}/50434`. "
-    "A rewrite notifies nobody."
+    "Nobody sees your final message; keep it to a few words."
 )
 
-#: Row 8 — ``vibe room rewrite`` / ``withdraw`` receipts under the mark (final-message sentence omitted).
-T08_ROOM_DONE = {
-    "rewritten": (
-        "Rewritten ({ref}). The user's chat shows the new text in its place; "
-        "no notification was sent."
-    ),
-    "withdrawn": (
-        "Withdrawn ({ref}). Its text is off the user's chat; "
-        "a notification already shown keeps the old words."
-    ),
-}
-T08_ROOM_REPLAYED = {
-    "rewritten": "Already made ({ref}); this run changed nothing.",
-    "withdrawn": "Already withdrawn ({ref}); this run changed nothing.",
-}
-#: Row 8 (refusals) — ``vibe room`` refusal messages under the mark ("write" -> "send").
-T08_ROOM_REFUSED = {
-    "frozen": (
-        "Not changed. A person has written in that room since, so that message can no longer be changed. "
-        "What you send next is a new message."
-    ),
-    "superseded": "Not changed. {ref} cannot be changed. What you send next is a new message.",
-    "im_not_editable": (
-        "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed in it (topics still can). "
-        "What you send next is a new message."
-    ),
-    "service_unavailable": (
-        "This call changed nothing: a fault inside Avibe. The same command may work on a second try; "
-        "if it fails again, what you send next is a new message."
-    ),
-}
+#: The same section where topics are on: what a room is, and the commands a partner lives in them by.
+T03_TOPICS_SECTION = (
+    "## Topics\n"
+    "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
+    "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
+    "You speak only with `vibe send`, in any topic, whenever you have something to say. "
+    "The first line of an input names its topic; to write there:\n"
+    "vibe send {handle}/50433 <<'MSG_END'\n"
+    "your words\n"
+    "MSG_END\n"
+    "An input without a topic: speak in the one it concerns, else in `{handle}`.\n"
+    "The command prints your message's number. `vibe send --edit {handle}/50434` changes it until the user writes below it "
+    "and notifies nobody, so a result is a new message.\n"
+    "`vibe topic new --title 'short title'` opens a topic with its first words (on stdin), `vibe topic` lists yours, "
+    "`vibe topic read ADDRESS` reads one back.\n"
+    "Nobody sees your final message; keep it to a few words."
+)
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
@@ -81,9 +64,9 @@ T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
 T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![caption]({uri}) in the words you send."
 
 
-def speaking_section(handle: str) -> str:
-    """Render Row 3 (``## Speaking``) with the partner's own handle in the example."""
-    return T03_SPEAKING_SECTION.format(handle=str(handle or "").strip())
+def speaking_section(handle: str, *, topics: bool = False) -> str:
+    """Render Row 3 with the partner's own handle in the example."""
+    return (T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION).format(handle=str(handle or "").strip())
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:

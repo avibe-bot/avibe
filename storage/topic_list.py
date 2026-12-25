@@ -50,10 +50,17 @@ def create(conn: Connection, context, handle: str, project_id: str | None) -> di
 _UNTELLING_FILE = re.compile(r"(?i)(?:image|img|photo|file|screenshot|screen shot|dsc)?[0-9_. ()-]*")
 
 
-def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> dict:
-    """Name an untitled topic once, by its first words or a telling file. The partner is asked for a better name."""
+def given_title(conn: Connection, topic: str) -> str | None:
+    """The title somebody gave it, the owner or the partner. Not the first words that stand for one until then."""
+    title, source = conn.exec_driver_sql("SELECT title, json_extract(metadata_json,'$.title_source') FROM agent_sessions WHERE id=?",
+                                         (topic,)).first() or (None, None)
+    return title if source in sessions.DELIBERATE_TITLE_SOURCES else None
+
+
+def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> bool:
+    """Show its first words, or a telling file, for an untitled topic. The partner is asked for a name until it has one."""
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
-        return {}
+        return False
     from core.mention_resolution import (
         extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
 
@@ -69,7 +76,7 @@ def title_from_first_words(conn: Connection, session: dict, text: str, files: li
     c = agent_sessions.c
     conn.execute(agent_sessions.update().where(c.id == session["id"]).values(
         {"title": title} if title else {"metadata_json": func.json_set(c.metadata_json, "$.title_source", "derived_first_prompt")}))
-    return {"untitled_topic": True}
+    return bool(title)
 
 
 def _limit(raw: str) -> int:
@@ -354,31 +361,36 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     return {"row": _rows(conn, [sid], counts, context)[sid]}
 
 
-def shared(conn: Connection, pid: str, binding) -> bool:
+def readers(conn: Connection, pid: str, binding) -> int | None:
+    """How many people besides the owner can read this Project. None: there may be some, but their number is not known here."""
     import time
     from vibe.network_position import BindingState
 
     config, state = binding
     if state is BindingState.UNBOUND:
-        return False
+        return 0
     if state is not BindingState.BOUND:
         raise ListError(503, "unavailable")
     cloud = config.remote_access.vibe_cloud
     if cloud.instance_kind == "organization" or (access.get_project_policy(conn, pid) or {}).get("bindings"):
-        return True
+        return None
     # The instance has no upstream roster. Count only current local grants,
     # not a second login by the actual owner or an expired invitation.
     auth = remote_access_authorizations.c
-    reader = conn.execute(select(auth.subject).where(
+    return conn.scalar(select(func.count(auth.subject.distinct())).where(
         auth.instance_id == cloud.instance_id, auth.authorization_state == "current", auth.scope_kind == "instance",
         or_(auth.expires_at.is_(None), auth.expires_at > int(time.time())),
         func.coalesce(func.json_extract(auth.claims_json, "$.vibe_instance_access_source"),
                       func.json_extract(auth.claims_json, "$.instance_access_source")).is_not("owner"),
-    ).limit(1)).first()
-    return reader is not None
+    ))
 
 
-def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding) -> tuple[dict, dict | None]:
+def shared(conn: Connection, pid: str, binding) -> bool:
+    return readers(conn, pid, binding) != 0
+
+
+def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding,
+         *, actor: str = "person") -> tuple[dict, dict | None]:
     reserve_write_lock(conn)
     require_enabled(conn)
     if not context or not context.has_role("member"):
@@ -418,7 +430,7 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
         anchor = select(c.session_anchor).where(c.id == sid).scalar_subquery()
         if conn.scalar(select(c.id).where(c.scope_id == target, c.session_anchor == anchor)):
             raise ListError(409, "anchor_conflict")
-    sessions.update_session(conn, sid, scope_id=target, authorization_context=context)
+    sessions.update_session(conn, sid, scope_id=target, move_actor=actor, authorization_context=context)
     return read_row(conn, context, sid), {
         "event": "moved", "session_id": sid, "previous_project_id": old.native_id, "project_id": pid,
     }

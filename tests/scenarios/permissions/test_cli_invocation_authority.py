@@ -487,7 +487,7 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}
 
 
 @pytest.mark.parametrize("role", ["member", "viewer"])

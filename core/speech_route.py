@@ -63,14 +63,24 @@ def _denial(conn, sid, handle, *, stale=False):
     return None
 
 
+def _whose(engine, topic) -> str | None:
+    """The partner who speaks in this topic, told to the owner's Agents alone."""
+    from core.bots import bot_handle_for_session_id
+    from storage import project_access_service as access, rooms
+    from vibe.authorization import default_authorization_context
+
+    with engine.connect() as conn:
+        if access.can_read_partner_topic(conn, default_authorization_context()):
+            return bot_handle_for_session_id(rooms.person_of(conn, topic))
+    return None
+
+
 def send_room(controller, request) -> dict | None:
     """Return None only for ordinary Agent Run admission. No room failure falls through."""
     from core.bots import bot_handle_for_session_id
     from core.caller_context import caller_context_from_env
-    from core.im_reply import Refused
     from core.send_address import AddressError, room_address
-    from storage.agent_session_rows import is_partner_topic, reserve_write_lock
-    from storage.background import run_update_event_transaction
+    from storage.agent_session_rows import is_partner_topic
     from storage.db import get_cached_sqlite_engine
 
     args = request.arguments
@@ -83,9 +93,11 @@ def send_room(controller, request) -> dict | None:
     call = _identity(token) if token else None
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
+    engine = get_cached_sqlite_engine()
+    if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
+        return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
     if not handle or not (name == handle or is_partner_topic(name)):
         return None
-    engine = get_cached_sqlite_engine()
     if not token:
         with engine.connect() as conn:
             return _denial(conn, sid, handle)
@@ -97,26 +109,47 @@ def send_room(controller, request) -> dict | None:
         return {'ok': False, 'code': 'room_wrong_answer', 'address': name, 'number': suffix}
     if args.get('queue') or args.get('later'):
         return {'ok': False, 'code': 'room_when', 'address': name}
-    from core import speech
-    from core.workbench_media import prepare_reply_media
-
     params = (call, name, address.answers, args['message'], args['operation_key'])
+    return _spoken(engine, handle, token, call, args['message'],
+                   lambda speech, conn, prepared: speech.speak(
+                       conn, *params, prepared=prepared,
+                       quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
+                   lambda speech, conn: speech.prior(conn, *params))
+
+
+def _spoken(engine, handle, token, call, text, say, found) -> dict:
+    """Words of a foreground command: ``say`` while its call lives, later only ``found``, what it said already."""
+    from core import speech
+    from core.im_reply import Refused
+    from core.workbench_media import prepare_reply_media
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background import run_update_event_transaction
+
     try:
-        prepared = prepare_reply_media(args['message']) if token in _shells else None
+        prepared = prepare_reply_media(text) if token in _shells else None
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             binding = live_shell(token)
             if binding and binding[1] == call:
-                saved = speech.speak(conn, *params, prepared=prepared,
-                                     quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True))
-            else:
-                saved = speech.prior(conn, *params)
-                if not saved:
-                    return _denial(conn, sid, handle, stale=True)
-        return {'ok': True, 'kind': 'room', 'address': name, 'number': saved.number}
+                word = say(speech, conn, prepared)
+            elif not (word := found(speech, conn)):
+                return _denial(conn, call.session_id, handle, stale=True)
+        return {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
-    except Refused as exc:
-        if str(exc) == 'not_bound':
-            return {'ok': False, 'code': 'room_not_found', 'address': name}
+    except Refused:
         return {'ok': False, 'code': 'room_unavailable'}
+
+
+def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
+    """``vibe topic new``: the topic and its first words, or neither."""
+    token = args.speech_call
+    call = _identity(token) if token else None
+    if not call or call.session_id != sid:
+        with engine.connect() as conn:
+            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    return _spoken(engine, handle, token, call, args.message,
+                   lambda speech, conn, prepared: speech.open_topic(
+                       conn, call, args.title, project_id, args.message, args.operation_key,
+                       language=language, prepared=prepared, quick_replies=quick_replies),
+                   lambda speech, conn: speech.opened(conn, call, args.message, args.operation_key))
