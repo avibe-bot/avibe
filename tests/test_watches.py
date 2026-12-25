@@ -6534,3 +6534,180 @@ async def test_stateless_poll_wait_bounds_sleep_by_lifetime_and_rejects_malforme
     assert len(delays) == 2
     assert delays[0] == 12.0
     assert 0.0 < delays[1] <= 45.0
+
+
+@pytest.mark.asyncio
+async def test_stateless_poll_wait_skips_db_writes_between_heartbeats_and_guards_activation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Steady-state quiet poll-wait looks issue 0 SQLite commits until the 15-min heartbeat."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from core.watch_protocol import POLL_WAIT_PREFIX
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    store = ManagedWatchStore()
+    request_store = TaskExecutionStore()
+    watch = store.add_watch(
+        name="zero-wal-stateless",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait_pr.py"],
+        shell_command=None,
+        prefix="PR update",
+        cwd=None,
+        mode="forever",
+        timeout_seconds=0,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=30,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="en")),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    clock = [datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)]
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0] if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(watches_module, "datetime", _FakeDatetime)
+    monkeypatch.setattr(watches_module, "_utc_now_iso", lambda: clock[0].isoformat())
+
+    commits = 0
+
+    def _on_commit(_conn):
+        nonlocal commits
+        commits += 1
+
+    event.listen(Engine, "commit", _on_commit)
+    try:
+        commit_snapshots: list[int] = []
+        cycle_idx = 0
+
+        async def fake_sleep(seconds: float) -> None:
+            commit_snapshots.append(commits)
+            # Advance 60s for quiet ticks 1..5, then jump +16m so heartbeat fires on cycle 7,
+            # then 60s again so cycle 8 is back to 0 commits, then pause before cycle 9.
+            if cycle_idx == 6:
+                clock[0] += timedelta(minutes=16)
+            else:
+                clock[0] += timedelta(seconds=60)
+            if cycle_idx == 8:
+                store.set_enabled(watch.id, False)
+
+        async def fake_run_cycle(_watch, *, timeout_seconds: float):
+            nonlocal cycle_idx
+            cycle_idx += 1
+            assert cycle_idx <= 10, "unexpected infinite watch loop"
+            return _CycleResult(75, "", f"{POLL_WAIT_PREFIX}60.000", False)
+
+        monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+        monkeypatch.setattr(watches_module.asyncio, "sleep", fake_sleep)
+        service._running = True
+        service._requires_service_lease = False
+
+        await service._run_watch(watch.id)
+    finally:
+        event.remove(Engine, "commit", _on_commit)
+
+    # Cycle 1 establishes steady state (mark_cycle_start + mark_cycle_result = 2 commits).
+    # Cycles 2..6 are quiet steady-state: 0 commits!
+    # Cycle 7 crosses the 15-min heartbeat: exactly 1 commit (no mark_cycle_start!).
+    # Cycle 8 is back within 15 min: 0 commits!
+    # Then pause stops cycle 9 cleanly before _run_cycle runs.
+    assert cycle_idx == 8
+    assert commit_snapshots[0] == 2
+    assert commit_snapshots[1:6] == [2, 2, 2, 2, 2]
+    assert commit_snapshots[6] == 3
+    assert commit_snapshots[7] == 3
+    saved = store.get_watch(watch.id)
+    assert saved is not None
+    assert saved.last_started_at == datetime(2026, 12, 25, 10, 21, 0, tzinfo=timezone.utc).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_stateless_poll_wait_github_outage_over_one_hour_sends_no_notice_then_delivers_once(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Over >1 hour of stateless poll-wait retries (e.g. GitHub 503), send 0 notices then deliver once."""
+    from core.watch_protocol import POLL_WAIT_PREFIX
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    store = ManagedWatchStore()
+    request_store = TaskExecutionStore()
+    watch = store.add_watch(
+        name="outage-stateless",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait_pr.py"],
+        shell_command=None,
+        prefix="PR update",
+        cwd=None,
+        mode="forever",
+        timeout_seconds=0,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=30,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="en")),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    clock = [datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)]
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0] if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(watches_module, "datetime", _FakeDatetime)
+    monkeypatch.setattr(watches_module, "_utc_now_iso", lambda: clock[0].isoformat())
+
+    ticks = 0
+
+    async def fake_sleep(seconds: float) -> None:
+        assert seconds == 60.0
+        # Advance 20 minutes per simulated 503 cycle -> 5 cycles = 100 minutes (> 3600s).
+        clock[0] += timedelta(minutes=20)
+
+    async def fake_run_cycle(_watch, *, timeout_seconds: float):
+        nonlocal ticks
+        ticks += 1
+        assert ticks <= 8, "unexpected infinite watch loop"
+        if ticks <= 5:
+            return _CycleResult(
+                75,
+                "",
+                f"Failed to fetch initial PR state: GitHub HTTP 503 Service Unavailable\n{POLL_WAIT_PREFIX}60.000",
+                False,
+            )
+        service._running = False
+        return _CycleResult(0, "PR comment #99 after recovery", "", False)
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    monkeypatch.setattr(watches_module.asyncio, "sleep", fake_sleep)
+    service._running = True
+    service._requires_service_lease = False
+
+    await service._run_watch(watch.id)
+
+    assert ticks == 6
+    pending = request_store.list_pending()
+    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #99 after recovery"]
+    saved = store.get_watch(watch.id)
+    assert saved is not None
+    assert saved.metadata.get("watch_retrying_since") is None
+    assert saved.metadata.get("watch_retrying_notice_activation") is None

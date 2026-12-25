@@ -554,7 +554,10 @@ def github_graphql(query: str, variables: dict[str, Any], token: str) -> dict[st
         # GraphQL can throttle a query inside HTTP 200. Do not accept partial
         # data or turn unrelated permission/schema errors into infinite retries.
         if isinstance(errors, list) and all(
-            isinstance(e, dict) and (e.get("type") == "RATE_LIMITED" or "secondary rate limit" in str(e.get("message", "")).lower())
+            isinstance(e, dict) and (
+                e.get("type") in {"RATE_LIMIT", "RATE_LIMITED"}
+                or "secondary rate limit" in str(e.get("message", "")).lower()
+            )
             for e in errors
         ):
             limited = _quota_error(200, response.headers, secondary=any(

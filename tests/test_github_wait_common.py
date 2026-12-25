@@ -533,3 +533,22 @@ def test_github_get_evicts_stale_etag_when_response_omits_etag() -> None:
 
     assert payload == [{"id": 2}]
     assert cache.etag_for(url) is None
+
+
+@pytest.mark.parametrize("error_type", ["RATE_LIMIT", "RATE_LIMITED"])
+def test_github_graphql_classifies_rate_limit_types_as_rate_limit(error_type: str) -> None:
+    module = _load_module()
+    payload = {"errors": [{"type": error_type, "code": "graphql_rate_limit", "message": "API rate limit exceeded"}]}
+
+    with patch.object(
+        module.urllib.request,
+        "urlopen",
+        side_effect=lambda request, timeout=None: _FakeResponse(payload),
+    ):
+        try:
+            module.github_graphql("query { viewer { login } }", {}, "token")
+        except module.GitHubRateLimit as err:
+            assert err.retryable is True
+            assert err.secondary >= module.DEFAULT_QUOTA_WAIT
+        else:  # pragma: no cover - rate limit must raise GitHubRateLimit
+            raise AssertionError("expected GitHubRateLimit")

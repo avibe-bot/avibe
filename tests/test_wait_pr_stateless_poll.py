@@ -557,3 +557,78 @@ async def test_preexisting_watch_row_runs_stateless_under_real_supervisor_with_z
         service._running = False
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_stateless_poll_503_and_rate_limit_emit_poll_wait_preserve_cache_and_recover_once(tmp_path: Path) -> None:
+    """In stateless mode, GitHub 503 / rate-limit emit poll-wait (preserving ETag cache), while 404 stays fatal."""
+    import io
+    import urllib.error
+
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    state_file = tmp_path / "pr-77-outage.json"
+    cache_file = Path(f"{state_file}.http-cache.json.gz")
+    common_args = [
+        "--repo", "avibe-bot/avibe",
+        "--pr", "77",
+        "--state-file", str(state_file),
+        "--interval", "60",
+        "--timeout", "0",
+    ]
+    seed_env = {"GH_TOKEN": "test-token", "AVIBE_WATCH_ID": "", POLL_WAIT_ENV: ""}
+    code, _, err = _run_wait_pr(module, server, [*common_args, "--seed-state"], seed_env)
+    assert code == 0, err
+
+    managed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "woutage12345",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        POLL_WAIT_ENV: "1",
+    }
+    # Establish ETag cache on one quiet stateless look.
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 75 and out == ""
+    assert f"{POLL_WAIT_PREFIX}60.000" in err.splitlines()
+    assert cache_file.exists()
+    cached_bytes = cache_file.read_bytes()
+
+    # 1. Transient HTTP 503 outage: must emit poll-wait 60.000, exit 75, NOT sleep, and preserve ETag cache.
+    def _fail_503(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"down"))
+
+    outage_server = SimpleNamespace(urlopen=_fail_503)
+    with patch.object(module.time, "sleep", side_effect=AssertionError("must not sleep in-process")):
+        code, out, err = _run_wait_pr(module, outage_server, common_args, managed_env)
+    assert code == 75 and out == "", err
+    assert f"{POLL_WAIT_PREFIX}60.000" in err.splitlines()
+    assert cache_file.read_bytes() == cached_bytes
+
+    # 2. HTTP 429 rate limit with Retry-After: must emit poll-wait >= Retry-After and exit 75 immediately.
+    def _fail_429(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "Too Many Requests", {"Retry-After": "180"}, io.BytesIO(b"rate limit")
+        )
+
+    rate_limit_server = SimpleNamespace(urlopen=_fail_429)
+    with patch.object(module.time, "sleep", side_effect=AssertionError("must not sleep in-process")):
+        code, out, err = _run_wait_pr(module, rate_limit_server, common_args, managed_env)
+    assert code == 75 and out == "", err
+    assert f"{POLL_WAIT_PREFIX}180.000" in err.splitlines()
+    assert cache_file.read_bytes() == cached_bytes
+
+    # 3. Terminal HTTP 404: must NOT emit poll-wait and must exit 1.
+    def _fail_404(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b"missing"))
+
+    not_found_server = SimpleNamespace(urlopen=_fail_404)
+    code, out, err = _run_wait_pr(module, not_found_server, common_args, managed_env)
+    assert code == 1 and out == "", err
+    assert POLL_WAIT_PREFIX not in err
+
+    # 4. Recovery: server comes back with a new comment -> delivers once, using preserved ETag cache.
+    server.rest_200 = server.rest_304 = 0
+    server.add_issue_comment(5001, "reviewer", "Back online with feedback")
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 0, err
+    assert "issue_comment #5001" in out
+    assert server.rest_304 >= 3  # untouched endpoints still revalidated via preserved cache!
