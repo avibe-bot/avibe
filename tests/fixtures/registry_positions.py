@@ -148,14 +148,11 @@ def _parent_metadata():
 
 def parent_model_for_fault_graph(monkeypatch):
     """Match validation and the empty-import query to the historical graph under test."""
-    from storage import message_deliveries, models, rooms, vault_service
+    from storage import models, vault_service
 
     parent = _parent_metadata()
     monkeypatch.setattr(models, 'metadata', parent)
     monkeypatch.setattr(vault_service, 'vault_requests', parent.tables['vault_requests'])
-    # A Delivery of that time had no room, and there was no topic to ask for.
-    monkeypatch.setattr(message_deliveries, 'message_deliveries', parent.tables['message_deliveries'])
-    monkeypatch.setattr(rooms, 'topics_of_turn', lambda conn, turn_id: [])
 
 
 def install_parent_writer(monkeypatch, root, *, through_cut=False):

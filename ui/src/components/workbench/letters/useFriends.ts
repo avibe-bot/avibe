@@ -1,6 +1,6 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 
 import { LettersApiError } from './lettersWire';
 
@@ -69,13 +69,6 @@ export function useFriends() {
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
-  // Remember the exact blocked-entry object (not its id) while restoring a blocked friend:
-  // holds only while `blocked` still contains that exact object reference, so a fresh snapshot
-  // (including another device re-blocking the friend) immediately clears the restoring state.
-  const [restoringBlockedEntries, setRestoringBlockedEntries] = useState<readonly LetterBlockedEntry[]>([]);
-
-  const live = snapshot?.available === true ? snapshot : null;
-  const blockedList = live ? live.blocked : EMPTY_BLOCKED;
 
   const actWithTimeout = useCallback(
     async <TData,>(
@@ -90,9 +83,8 @@ export function useFriends() {
           try {
             return await task();
           } catch (err) {
-            // Any failure without a structured server refusal (timeout, network drop, 502 HTML,
-            // bare 503, 200 broken body) leaves outcome unknown.
-            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
+            // Any failure without a server refusal (timeout, network drop, offline) leaves outcome unknown.
+            if (!(err instanceof LettersApiError)) noServerAnswer = true;
             throw err;
           }
         },
@@ -114,9 +106,7 @@ export function useFriends() {
         return { ok: true, data };
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (err instanceof FriendsApiError && !err.noServerAnswer) {
-          return { ok: false, refusal: err.refusal };
-        }
+        if (err instanceof FriendsApiError) return { ok: false, refusal: err.refusal };
         return { ok: false, refusal: { error: 'later' }, timedOut: true };
       }
     },
@@ -238,69 +228,18 @@ export function useFriends() {
       ),
     [actWithTimeout],
   );
-  const blockFriend = useCallback(
+  const unblockFriend = useCallback(
     (id: string) =>
       actWithTimeout(
-        { dedupeKey: `block:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
-        () => defaultFriendsClient.blockFriend(id),
-        (prev) => {
-          const target = prev.friends.find((f) => f.id === id);
-          if (!target) return prev;
-          const blockedEntry: LetterBlockedEntry = {
-            id: target.id,
-            avibe: target.avibe,
-            address: target.address,
-            name: target.name,
-            at: new Date().toISOString(),
-            was: 'friend',
-            quiet: 0,
-          };
-          return {
-            ...prev,
-            friends: removeById(prev.friends, id),
-            blocked: upsertById(prev.blocked, blockedEntry),
-          };
-        },
+        { dedupeKey: `unblock:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
+        () => defaultFriendsClient.unblockFriend(id),
+        (prev) => ({ ...prev, blocked: removeById(prev.blocked, id) }),
       ),
     [actWithTimeout],
   );
-  const unblockFriend = useCallback(
-    async (id: string) => {
-      const currentEntry = blockedList.find((b) => b.id === id) ?? null;
-      const restoringEntry = currentEntry?.was === 'friend' ? currentEntry : null;
-      const res = await actWithTimeout(
-        { dedupeKey: `unblock:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
-        () => defaultFriendsClient.unblockFriend(id),
-        (prev) => {
-          if (restoringEntry && prev.blocked.includes(restoringEntry)) {
-            // Keep that exact blocked-friend object in place until the next snapshot replaces it.
-            return prev;
-          }
-          return { ...prev, blocked: removeById(prev.blocked, id) };
-        },
-      );
-      if (res.ok && restoringEntry) {
-        setRestoringBlockedEntries((prev) =>
-          prev.includes(restoringEntry) ? prev : [...prev.slice(-19), restoringEntry],
-        );
-      }
-      return res;
-    },
-    [actWithTimeout, blockedList],
-  );
-  const isRestoringBlocked = useCallback(
-    (id: string): boolean => {
-      if (!enabled || restoringBlockedEntries.length === 0) return false;
-      const entry = blockedList.find((b) => b.id === id);
-      return entry !== undefined && restoringBlockedEntries.includes(entry);
-    },
-    [blockedList, enabled, restoringBlockedEntries],
-  );
-  const isPending = useCallback(
-    (id: string): boolean => pendingMarks.has(idMark(id)) || isRestoringBlocked(id),
-    [isRestoringBlocked, pendingMarks],
-  );
+  const isPending = useCallback((id: string): boolean => pendingMarks.has(idMark(id)), [pendingMarks]);
 
+  const live = snapshot?.available === true ? snapshot : null;
   return {
     enabled,
     available: resource.available,
@@ -310,14 +249,12 @@ export function useFriends() {
     requests: live ? live.requests : EMPTY_REQUESTS,
     proposals: live ? live.proposals : EMPTY_PROPOSALS,
     sent: live ? live.sent : EMPTY_SENT,
-    blocked: blockedList,
+    blocked: live ? live.blocked : EMPTY_BLOCKED,
     loaded: resource.loaded,
     loading: resource.loading,
     loadError: resource.loadError,
-    refreshError: resource.refreshError,
     adding: enabled && pendingMarks.has(ADD_MARK),
     isPending,
-    isRestoringBlocked,
     refresh: resource.refresh,
     findFriend,
     addFriend,
@@ -327,7 +264,6 @@ export function useFriends() {
     withdrawSent,
     againSent,
     removeFriend,
-    blockFriend,
     unblockFriend,
   };
 }

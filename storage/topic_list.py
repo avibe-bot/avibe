@@ -4,18 +4,13 @@ from __future__ import annotations
 import base64
 from collections import defaultdict
 import json
-from pathlib import Path
-import re
 
 from sqlalchemy import bindparam, case, func, literal_column, or_, select
 from sqlalchemy.engine import Connection
 
-from core.first_prompt import first_prompt_title
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import (
-    WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
-)
+from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
@@ -31,36 +26,6 @@ class ListError(Exception):
 def require_enabled(conn: Connection) -> None:
     if not topic_list_setting.enabled(conn):
         raise ListError(409, "topic_list_disabled")
-
-
-def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
-    """An empty topic with a partner. The owner's first words name it."""
-    from core.topics import _bot
-
-    if not access.partner_topic_owner(context):
-        raise ListError(403, "forbidden")
-    reserve_write_lock(conn)
-    require_enabled(conn)
-    sid = sessions.create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, _bot(handle, conn)),
-                                        title="", project_id=project_id, opened_from=None)
-    return sessions.get_session(conn, sid, authorization_context=context)
-
-
-#: A file named by a camera, a scanner or a screenshot says nothing about the subject.
-_UNTELLING_FILE = re.compile(r"(?i)(?:image|img|photo|file|screenshot|screen shot|dsc)?[0-9_. ()-]*")
-
-
-def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> dict:
-    """Name an untitled topic once, by its first words or a telling file. The partner is asked for a better name."""
-    if session["title"] or (session.get("metadata") or {}).get("title_source"):
-        return {}
-    lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
-                             and not _UNTELLING_FILE.fullmatch(stem))]
-    title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")
-    c = agent_sessions.c
-    conn.execute(agent_sessions.update().where(c.id == session["id"]).values(
-        {"title": title} if title else {"metadata_json": func.json_set(c.metadata_json, "$.title_source", "derived_first_prompt")}))
-    return {"untitled_topic": True}
 
 
 def _limit(raw: str) -> int:

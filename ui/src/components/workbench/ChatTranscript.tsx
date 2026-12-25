@@ -222,6 +222,8 @@ interface TranscriptProps {
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   /** His message in a partner's topic that never went out: send it again, or take it away. */
+  onSendUnsentAgain?: (message: WorkbenchMessage) => void;
+  onRemoveUnsent?: (message: WorkbenchMessage) => void;
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
@@ -343,6 +345,8 @@ export const Transcript = memo(function Transcript({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onSendUnsentAgain,
+  onRemoveUnsent,
   onQuotaContinuationSettled,
   onResetConversation,
   provisionRequestsByMessage,
@@ -380,8 +384,7 @@ export const Transcript = memo(function Transcript({
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
-  // Who answers here: the Bot whose main chat this is, or whose topic.
-  const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
+  const conversationBot = botForSession(session.id);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
   const fileViewer = useFileViewer();
@@ -428,7 +431,8 @@ export const Transcript = memo(function Transcript({
     [messages],
   );
   const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
-  const replyBot = conversationBot;
+  // Who answers here: the Bot whose conversation this is, or the partner a topic is with.
+  const replyBot = conversationBot ?? (session.visibility === 'topic' ? botForHandle(session.partner) : undefined);
   const replyBotName = replyBot ? botDisplayName(replyBot) : null;
   const replyBotAvatar = replyBot?.avatar ?? null;
   const forkSourceSessionId =
@@ -991,6 +995,8 @@ export const Transcript = memo(function Transcript({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
+          onSendUnsentAgain={onSendUnsentAgain}
+          onRemoveUnsent={onRemoveUnsent}
           onQuotaContinuationSettled={onQuotaContinuationSettled}
           onResetConversation={
             onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
@@ -1938,6 +1944,7 @@ export const Transcript = memo(function Transcript({
   // leave the column untouched and skip forced-sync layout reads & motion passes.
   const hasResetConversation = Boolean(onResetConversation);
   const hasFailureRetry = Boolean(onFailureRetry);
+  const hasUnsentActions = Boolean(onSendUnsentAgain || onRemoveUnsent);
   const hasQuotaContinuationSettled = Boolean(onQuotaContinuationSettled);
   const hasQuickReply = Boolean(onQuickReply);
   const contentCommitToken = useMemo(
@@ -1985,6 +1992,7 @@ export const Transcript = memo(function Transcript({
       forkSourceSessionTitle,
       hasResetConversation,
       hasFailureRetry,
+      hasUnsentActions,
       hasQuotaContinuationSettled,
       hasQuickReply,
       instanceKind,
@@ -2110,7 +2118,6 @@ export const Transcript = memo(function Transcript({
           onQuote={selectionActions.quote ? onQuoteSelection : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).
           onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
-          newTopic={Boolean(conversationBot)}
         />
       )}
       <div

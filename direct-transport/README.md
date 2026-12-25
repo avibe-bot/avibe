@@ -72,7 +72,7 @@ All direct dependencies are exact pins; `Cargo.lock` pins their transitive graph
 | Direct dependency | Purpose |
 | --- | --- |
 | `iroh = 1.4.1`, defaults off, `tls-ring` only | Endpoint identity, authenticated QUIC streams, address watcher; same core/noq pins as `packaging/iroh-apple/versions.env` |
-| `tokio = 1.55.0` | Runtime, TCP/stdin/stdout I/O, bounded copies, timers, synchronization; process support only for tests |
+| `tokio = 1.54.2` | Runtime, TCP/stdin/stdout I/O, bounded copies, timers, synchronization; process support only for tests |
 | `netdev = 0.46.3` (Unix), `0.45.1` (Windows) | Local interface prefixes and flags for path reports; matches the target-specific pins already resolved through netwatch |
 | `serde = 1.0.230` | Typed strict control-message encoding/decoding |
 | `serde_json = 1.0.157` | NDJSON serialization |

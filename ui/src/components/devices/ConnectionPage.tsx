@@ -688,7 +688,7 @@ export function ConnectionPage() {
         if (alive.current && asNewAbort.current === controller) {
           setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
         }
-        void readRebind();
+        await readRebind();
       } finally {
         if (asNewAbort.current === controller) {
           asNewAbort.current = null;
@@ -839,7 +839,7 @@ export function ConnectionPage() {
     void (async () => {
       try {
         const [confirmation, hasOpenMailbox] = await Promise.all([
-          api.unbindPreview(controller.signal).catch((err) => {
+          api.unbindPreview().catch((err) => {
             controller.abort();
             throw err;
           }),
@@ -860,7 +860,7 @@ export function ConnectionPage() {
       } catch {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
         if (alive.current && unbindAbort.current === controller) setUnbindFailed(true);
-        void readDevices();
+        await readDevices();
       } finally {
         if (unbindAbort.current === controller) {
           unbindAbort.current = null;

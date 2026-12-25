@@ -23,23 +23,12 @@ export const MAILBOX_NOTE_MAX_LENGTH = 40;
 export const RENAME_AVIBE_HREF = '/settings/remote-access/connection/address';
 export const PAIR_AVIBE_HREF = '/settings/remote-access';
 
-const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
-  'abuse',
-  'donotreply',
-  'hostmaster',
-  'mailer',
-  'mailerdaemon',
-  'noreply',
+export const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
   'postmaster',
-  'root',
-  'webmaster',
+  'abuse',
+  'mailer-daemon',
+  'noreply',
 ]);
-
-/** Same rule as `core/mail_names.py`: hyphens make another name, not another meaning. */
-export function isReservedMailboxName(name: string): boolean {
-  const bare = name.replaceAll('-', '');
-  return RESERVED_MAILBOX_NAMES.has(bare) || bare.includes('avibe');
-}
 
 export type MailboxNameInvalidRule = 'chars' | 'length' | 'hyphen';
 export type MailboxUnavailableReason = LettersUnavailableReason;
@@ -218,7 +207,7 @@ export function validateMailboxName(
   if (rawName.length < MAILBOX_NAME_MIN_LENGTH || rawName.length > MAILBOX_NAME_MAX_LENGTH) {
     return { error: 'name_invalid', rule: 'length' };
   }
-  if (isReservedMailboxName(rawName)) return { error: 'name_reserved' };
+  if (RESERVED_MAILBOX_NAMES.has(rawName)) return { error: 'name_reserved' };
 
   for (const botEntry of snapshot?.bots ?? []) {
     for (const entry of botEntry.names) {
@@ -256,7 +245,7 @@ export const recoverableMailboxNames = (
 ): PartnerMailboxName[] =>
   entry?.open
     ? entry.names.filter((item) => {
-        if (item.closed_at === null || isReservedMailboxName(item.name)) return false;
+        if (item.closed_at === null) return false;
         if (!item.back_until) return true;
         const untilMs = Date.parse(item.back_until);
         return !Number.isFinite(untilMs) || untilMs > nowMs;

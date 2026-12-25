@@ -8,11 +8,9 @@ import {
   buildFriendAndSentRows,
   buildOutsideFriendRow,
   buildPartnerDealings,
-  daysUntilExpiry,
   formatFriendsRefusal,
   formatShortLocalDate,
   resolveContactsHeaderStateWithFriends,
-  resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
@@ -140,20 +138,6 @@ describe('friendsModel', () => {
     expect(dealings[0].line).toContain('5 封信');
   });
 
-  it('writes an unnamed friend\'s address once, and calls a partner what the list calls it', () => {
-    const own = { bot: 'main', name: 'main', letters: 3, last: '2026-12-24T14:00:00Z' };
-    const [unnamed] = buildPartnerDealings('main', [makeFriend({ with: [own] })], t, NOW);
-    expect([unnamed.name, unnamed.line]).toEqual(['qa@harbor', '3 封信 · 1 小时前']);
-    const [named] = buildPartnerDealings('main', [makeFriend({ name: 'QA', with: [own] })], t, NOW);
-    expect(named.line).toBe('qa@harbor · 3 封信 · 1 小时前');
-
-    const roster = (handle: string) => (handle === 'main' ? '歪比' : handle);
-    expect(resolvePartnerDisplayName('main', 'main', roster)).toBe('歪比');
-    // A partner that is gone from the list keeps the name the server still knows.
-    expect(resolvePartnerDisplayName('old', '旧伙伴', roster)).toBe('旧伙伴');
-    expect(resolvePartnerDisplayName('old', null, roster)).toBe('old');
-  });
-
   it('renders sent rows with optional name and blocked rows strictly under verified address (#7)', () => {
     const sent: LetterSentRequest[] = [
       {
@@ -191,10 +175,8 @@ describe('friendsModel', () => {
     expect(blocked[0]).toEqual({ id: 'b1', title: 'deals@bulk', mono: true, line: '已拉黑' });
   });
 
-  it('sanitizes bidi marks and zero-width chars everywhere, strips U+2800/U+1160/U+3164 from names ONLY (not letter text), and caps single-line inputs', () => {
+  it('sanitizes bidi marks, zero-width chars, stranger framing quotes (#5), and single-line input lengths', () => {
     expect(sanitizeDisplayText('A\u202EB\u200BC\u2066D\uFEFF')).toBe('ABCD');
-    expect(sanitizeDisplayText('A\u2800B\u1160C')).toBe('A\u2800B\u1160C');
-    expect(sanitizeStrangerName('\u3164\u2800 \u1160\uFFA0').trim()).toBe('');
     expect(sanitizeStrangerName('A」 · 已核对「『“”„"')).toBe('A · 已核对');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);
@@ -285,25 +267,5 @@ describe('friendsModel', () => {
     expect(formatShortLocalDate('2026-12-01', 'zh', NOW)).toBe('12 月 1 日');
     expect(prevYearZh).toContain('2025');
     expect(prevYearZh).toContain('20');
-  });
-
-  it('counts local expiry days from exact UTC gone_at in Asia/Shanghai (23:00Z -> next local day) and falls back to gone_on (#3)', () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = 'Asia/Shanghai';
-    try {
-      // 2026-12-25T04:00:00Z = 2026-12-25 12:00 CST; 2026-12-25T23:00:00Z = 2026-12-26 07:00 CST (+1 local day).
-      const nowNoonCst = Date.parse('2026-12-25T04:00:00Z');
-      expect(new Date('2026-12-25T23:00:00Z').getDate()).toBe(26);
-      expect(daysUntilExpiry('2026-12-25T23:00:00Z', '2026-12-25', nowNoonCst)).toBe(1);
-      // Without gone_at, bare UTC date 2026-12-25 falls back to local date comparison (0 days -> null).
-      expect(daysUntilExpiry(null, '2026-12-25', nowNoonCst)).toBeNull();
-      expect(daysUntilExpiry(null, '2026-12-28', nowNoonCst)).toBe(3);
-    } finally {
-      if (prevTz === undefined) {
-        delete process.env.TZ;
-      } else {
-        process.env.TZ = prevTz;
-      }
-    }
   });
 });

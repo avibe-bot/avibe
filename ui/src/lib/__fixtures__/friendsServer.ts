@@ -23,14 +23,6 @@ import {
   type LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
 import type { LettersUnavailableReason } from '@/components/workbench/letters/lettersWire';
-import {
-  QuietMailApiError,
-  type QuietLetter,
-  type QuietPartnerRef,
-  type QuietRefusal,
-  type QuietSender,
-  type QuietSnapshot,
-} from '@/components/workbench/letters/quietMailApi';
 
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
@@ -44,27 +36,7 @@ export type FakeFriendsAction =
   | 'withdraw'
   | 'again'
   | 'remove'
-  | 'block'
-  | 'unblock'
-  | 'quiet'
-  | 'letter'
-  | 'hand_over';
-
-export interface FakeQuietLetter {
-  id: string;
-  senderId: string;
-  avibe: string;
-  address: string;
-  name: string | null;
-  to: QuietPartnerRef;
-  at: string;
-  verified?: boolean;
-  first?: boolean;
-  subject: string;
-  text: string;
-  gone_at?: string;
-  gone_on: string;
-}
+  | 'unblock';
 
 export interface FakeFriendsServerState {
   available: boolean;
@@ -75,7 +47,6 @@ export interface FakeFriendsServerState {
   proposals: LetterFriendProposal[];
   sent: LetterSentRequest[];
   blocked: LetterBlockedEntry[];
-  quietLetters?: FakeQuietLetter[];
 }
 
 export interface FakeFriendsServerOptions {
@@ -85,7 +56,6 @@ export interface FakeFriendsServerOptions {
   unknownAvibes?: readonly string[];
   sameOwnerByAvibe?: Record<string, boolean | null>;
   keyChangedByTarget?: Record<string, string>;
-  removedPartners?: readonly string[];
   now?: () => number;
   onMutated?: () => void;
 }
@@ -113,11 +83,6 @@ const cloneFriend = (f: LetterFriend): LetterFriend => ({
   with: f.with ? f.with.map((d) => ({ ...d })) : [],
 });
 
-const cloneQuietLetter = (l: FakeQuietLetter): FakeQuietLetter => ({
-  ...l,
-  to: { ...l.to },
-});
-
 const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   available: s.available,
   ...(s.reason !== undefined ? { reason: s.reason } : {}),
@@ -130,82 +95,22 @@ const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   })),
   sent: s.sent.map((e) => ({ ...e, by: { ...e.by } })),
   blocked: s.blocked.map((b) => ({ ...b })),
-  ...(s.quietLetters !== undefined ? { quietLetters: s.quietLetters.map(cloneQuietLetter) } : {}),
 });
 
 const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
   const copy = cloneState(s);
-  if (!copy.available) {
-    return {
-      available: false,
-      ...(copy.reason !== undefined ? { reason: copy.reason } : {}),
-      cannot_check: false,
-      friends: [],
-      requests: [],
-      proposals: [],
-      sent: [],
-      blocked: [],
-    };
-  }
-  const letters = copy.quietLetters ?? [];
-  const blocked = copy.blocked.map((b) => {
-    const qCount = letters.filter((l) => l.senderId === b.id).length;
-    return {
-      ...b,
-      ...(b.was !== undefined ? { was: b.was } : {}),
-      ...(b.quiet !== undefined || qCount > 0 ? { quiet: qCount > 0 ? qCount : b.quiet } : {}),
-    };
-  });
-  return {
-    available: true,
-    cannot_check: copy.cannot_check,
-    friends: copy.friends,
-    requests: copy.requests,
-    proposals: copy.proposals,
-    sent: copy.sent,
-    blocked,
-  };
-};
-
-const toQuietSnapshot = (s: FakeFriendsServerState): QuietSnapshot => {
-  if (!s.available) {
-    return {
-      available: false,
-      ...(s.reason !== undefined ? { reason: s.reason } : {}),
-      count: 0,
-      senders: [],
-    };
-  }
-  const letters = [...(s.quietLetters ?? [])].sort((a, b) =>
-    a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1,
-  );
-  const bySender = new Map<string, QuietSender>();
-  for (const letter of letters) {
-    const existing = bySender.get(letter.senderId);
-    if (!existing) {
-      bySender.set(letter.senderId, {
-        id: letter.senderId,
-        avibe: letter.avibe,
-        address: letter.address,
-        name: letter.name,
-        to: [{ ...letter.to }],
-        letters: 1,
-        last: letter.at,
-        reason: 'blocked',
-        newest: letter.id,
-      });
-    } else {
-      existing.letters += 1;
-      if (!existing.to.some((p) => p.bot === letter.to.bot)) {
-        existing.to.push({ ...letter.to });
-      }
-    }
-  }
-  return {
-    available: true,
-    count: letters.length,
-    senders: Array.from(bySender.values()),
-  };
+  return copy.available
+    ? copy
+    : {
+        available: false,
+        ...(copy.reason !== undefined ? { reason: copy.reason } : {}),
+        cannot_check: false,
+        friends: [],
+        requests: [],
+        proposals: [],
+        sent: [],
+        blocked: [],
+      };
 };
 
 const toCountSnapshot = (s: FakeFriendsServerState): FriendsCountSnapshot =>
@@ -228,28 +133,20 @@ const hasControlChar = (text: string): boolean =>
     return code <= 0x1f || code === 0x7f;
   });
 
-const makeError = (status: number, refusal: FriendsRefusal | QuietRefusal) =>
-  new FriendsApiError(status, refusal as FriendsRefusal);
-const makeQuietError = (status: number, refusal: FriendsRefusal | QuietRefusal) =>
-  new QuietMailApiError(status, refusal as QuietRefusal);
+const makeError = (status: number, refusal: FriendsRefusal) => new FriendsApiError(status, refusal);
 
 export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) {
   const nowFn = options.now ?? (() => Date.parse('2026-12-24T15:00:00Z'));
-  const rt = createLettersFakeRuntime<FakeFriendsAction, FriendsRefusal | QuietRefusal>(
-    (r) => statusForRefusal(r as FriendsRefusal),
-    options.onMutated,
-  );
+  const rt = createLettersFakeRuntime<FakeFriendsAction, FriendsRefusal>(statusForRefusal, options.onMutated);
   let selfAvibe = options.selfAvibe ?? 'studio';
   let hasOwnMailbox = options.hasOwnMailbox ?? true;
   let seq = 1;
 
   const unknownAvibes = new Set<string>(options.unknownAvibes ?? []);
-  const removedPartners = new Set<string>(options.removedPartners ?? []);
   const sameOwnerByAvibe = new Map<string, boolean | null>(Object.entries(options.sameOwnerByAvibe ?? {}));
   const keyChangedByTarget = new Map<string, string>(Object.entries(options.keyChangedByTarget ?? {}));
   const rememberedEdits = new Map<string, { name: string | null; remark: string | null }>();
   const selfNameByFriendId = new Map<string, string | null>();
-  const blockedFriendsById = new Map<string, LetterFriend>();
 
   let state: FakeFriendsServerState = cloneState({
     available: options.initial?.available ?? (options.initial?.reason === undefined),
@@ -260,7 +157,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     proposals: options.initial?.proposals ?? [],
     sent: options.initial?.sent ?? [],
     blocked: options.initial?.blocked ?? [],
-    quietLetters: options.initial?.quietLetters ?? [],
   });
 
   for (const f of state.friends) {
@@ -430,8 +326,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
           address: req.address,
           name: req.name,
           at: new Date(nowFn()).toISOString(),
-          was: 'request',
-          quiet: 0,
         };
         state.blocked = [blocked, ...state.blocked];
         rt.emitMutated();
@@ -530,134 +424,24 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       state.friends = state.friends.filter((f) => f.id !== id);
       rt.emitMutated();
     },
-    blockFriend: async (id) => {
-      rt.checkRefusal('block', makeError);
-      const existing = state.friends.find((f) => f.id === id);
-      if (!existing || (existing.state !== 'friend' && existing.state !== 'stopped')) {
-        throw makeError(409, { error: 'changed' });
-      }
-      blockedFriendsById.set(id, cloneFriend(existing));
-      state.friends = state.friends.filter((f) => f.id !== id);
-      const quietCount = (state.quietLetters ?? []).filter((l) => l.senderId === id).length;
-      const blocked: LetterBlockedEntry = {
-        id: existing.id,
-        avibe: existing.avibe,
-        address: existing.address,
-        name: existing.name,
-        at: new Date(nowFn()).toISOString(),
-        was: 'friend',
-        quiet: quietCount,
-      };
-      state.blocked = [blocked, ...state.blocked.filter((b) => b.id !== id)];
-      rt.emitMutated();
-    },
     unblockFriend: async (id) => {
       rt.checkRefusal('unblock', makeError);
-      const entry = state.blocked.find((b) => b.id === id);
-      if (!entry) throw makeError(409, { error: 'changed' });
+      if (!state.blocked.some((b) => b.id === id)) throw makeError(409, { error: 'changed' });
       state.blocked = state.blocked.filter((b) => b.id !== id);
-      if (entry.was === 'friend') {
-        const restored = blockedFriendsById.get(id) ?? {
-          id: entry.id,
-          avibe: entry.avibe,
-          address: entry.address,
-          name: entry.name,
-          named: Boolean(entry.name),
-          remark: null,
-          since: entry.at || new Date(nowFn()).toISOString(),
-          key_since: (entry.at || new Date(nowFn()).toISOString()).slice(0, 10),
-          added_by: { kind: 'owner', bot: null },
-          state: 'friend',
-          key_changed: null,
-          same_owner: false,
-          same_owner_claim: false,
-          with: [],
-          last: null,
-        };
-        blockedFriendsById.delete(id);
-        state.friends = [restored, ...state.friends.filter((f) => f.id !== id)];
-        state.quietLetters = (state.quietLetters ?? []).filter((l) => l.senderId !== id);
-      }
       rt.emitMutated();
     },
-  };
-
-  const getQuiet = async (): Promise<QuietSnapshot> => {
-    rt.checkRefusal('quiet', makeQuietError);
-    return toQuietSnapshot(state);
-  };
-
-  const getQuietLetter = async (id: string): Promise<QuietLetter> => {
-    rt.checkRefusal('letter', makeQuietError);
-    if (!state.available) {
-      const reason = state.reason ?? 'not_paired';
-      throw makeQuietError(statusForRefusal({ error: reason }), { error: reason });
-    }
-    const letters = state.quietLetters ?? [];
-    const target = letters.find((l) => l.id === id);
-    if (!target) throw makeQuietError(409, { error: 'changed' });
-    const senderSorted = letters
-      .filter((l) => l.senderId === target.senderId)
-      .sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1));
-    const idx = senderSorted.findIndex((l) => l.id === id);
-    const olderLetters = idx === -1 ? [] : senderSorted.slice(idx + 1);
-    return {
-      id: target.id,
-      address: target.address,
-      name: target.name,
-      to: { ...target.to },
-      at: target.at,
-      verified: target.verified !== false,
-      first: target.first === true,
-      subject: target.subject,
-      text: target.text,
-      more: olderLetters.length,
-      older: olderLetters[0]?.id ?? null,
-      gone_at: target.gone_at ?? `${target.gone_on}T00:00:00Z`,
-      gone_on: target.gone_on,
-    };
-  };
-
-  const handOverQuietLetter = async (id: string): Promise<void> => {
-    rt.checkRefusal('hand_over', makeQuietError);
-    const letters = state.quietLetters ?? [];
-    const target = letters.find((l) => l.id === id);
-    if (!target) throw makeQuietError(409, { error: 'changed' });
-    if (removedPartners.has(target.to.bot)) throw makeQuietError(409, { error: 'no_partner' });
-    state.quietLetters = letters.filter((l) => l.id !== id);
-    rt.emitMutated();
   };
 
   const handleRequest = async (path: string, init?: RequestInit): Promise<Response | null> => {
     const url = new URL(path, 'http://localhost');
     const method = (init?.method ?? 'GET').toUpperCase();
-    // Reads use `holdAfterCompute` so `pauseNext('list'|'count'|'quiet')` captures the snapshot
+    // Reads use `holdAfterCompute` so `pauseNext('list'|'count')` captures the snapshot
     // at entry and delivers a genuinely stale response when released after later mutations.
     if (method === 'GET' && url.pathname === '/api/mail/friends/count') {
       return rt.execute('count', () => client.getCount(), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/friends') {
       return rt.execute('list', () => client.getFriends(), { holdAfterCompute: true });
-    }
-    if (method === 'GET' && url.pathname === '/api/mail/quiet') {
-      if (Array.from(url.searchParams.keys()).length > 0) {
-        return new Response(JSON.stringify({ error: 'forbidden' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return rt.execute('quiet', () => getQuiet(), { holdAfterCompute: true });
-    }
-    if (method === 'GET' && url.pathname === '/api/mail/quiet/letter') {
-      const id = url.searchParams.get('id') ?? '';
-      return rt.execute('letter', () => getQuietLetter(id), { holdAfterCompute: true });
-    }
-    if (method === 'POST' && url.pathname === '/api/mail/quiet/hand_over') {
-      const body = parseRequestJsonBody(init);
-      return rt.execute('hand_over', async () => {
-        await handOverQuietLetter(String(body.id ?? ''));
-        return {};
-      });
     }
     if (method === 'POST' && url.pathname.startsWith('/api/mail/friends/')) {
       const action = url.pathname.slice('/api/mail/friends/'.length);
@@ -697,7 +481,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       if (action === 'withdraw') return rt.execute('withdraw', async () => { await client.withdrawSent(String(body.id ?? '')); return {}; });
       if (action === 'again') return rt.execute('again', () => client.againSent({ id: String(body.id ?? ''), ...(body.confirmed === true ? { confirmed: true } : {}) }));
       if (action === 'remove') return rt.execute('remove', async () => { await client.removeFriend(String(body.id ?? '')); return {}; });
-      if (action === 'block') return rt.execute('block', async () => { await client.blockFriend(String(body.id ?? '')); return {}; });
       if (action === 'unblock') return rt.execute('unblock', async () => { await client.unblockFriend(String(body.id ?? '')); return {}; });
     }
     return null;
@@ -732,10 +515,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       if (unknown) unknownAvibes.add(avibe);
       else unknownAvibes.delete(avibe);
     },
-    setPartnerRemoved: (handle: string, removed: boolean) => {
-      if (removed) removedPartners.add(handle);
-      else removedPartners.delete(handle);
-    },
     setRefusal: rt.setRefusal,
     queueRefusal: rt.queueRefusal,
     queueBroken200: rt.queueBroken200,
@@ -745,7 +524,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     toDesignApiFixtures: (): Record<string, unknown> => ({
       '/api/mail/friends': toFriendsSnapshot(state),
       '/api/mail/friends/count': toCountSnapshot(state),
-      '/api/mail/quiet': toQuietSnapshot(state),
     }),
   };
 }

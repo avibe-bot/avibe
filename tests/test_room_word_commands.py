@@ -14,17 +14,20 @@ import pytest
 
 from core.caller_context import CallerContext
 from core.handlers.cli_requests import handle_control_request
+from core.im_reply import room_message_id
+from core.message_mirror import persist_agent_message_async
 from core.speech_route import ENV, shell_call
+from modules.im.base import MessageContext
 from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+from tests.test_avibe_rooms import reply
 from tests.test_partner_speech import _call
 from tests.test_partner_topic_revisions import _answers, _messages
 from tests.test_partner_topic_talk import consume_topic, create, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_revision_owner import _post, queue  # noqa: F401
 from tests.test_room_cli import _run_cli
-from tests.test_room_revisions import _reserve_show, _row
+from tests.test_room_revisions import _reserve_show, _row, _start
 from tests.test_vibey_agent import published  # noqa: F401
-from tests.two_rooms import begin, step
 from vibe import internal_client
 
 
@@ -66,17 +69,27 @@ def command(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['send-topic', 'send-main', 'topic-to-main'])
+@pytest.mark.parametrize('mode', ['reply', 'send-topic', 'send-main', 'final', 'topic-to-main'])
 async def test_change_own_word_from_birth_until_next_person(talk, command, monkeypatch, published, request, mode):
     engine, owner, _ = talk
-    main = mode in ('send-main', 'topic-to-main')
-    tid, topic, _, call = await _call(talk, main=mode == 'send-main')
+    marked = mode not in ('reply', 'final')
+    main = mode in ('send-main', 'final', 'topic-to-main')
+    tid, topic, _, call = await _call(talk, marked=marked, main=main and mode != 'topic-to-main')
     sid, address = ('ses_main', 'main') if main else (topic, topic)
 
     async def say(text):
-        with shell_call({}, tid, call) as env:
-            monkeypatch.setenv(ENV, env[ENV])
-            return await command(address, text, sending=True)
+        if marked:
+            with shell_call({}, tid, call) as env:
+                monkeypatch.setenv(ENV, env[ENV])
+                return await command(address, text, sending=True)
+        if not main:
+            receipt = await reply(engine, 'avibe::channel::' + sid, text, turn=tid)
+            return receipt['message_id']  # The tool helper also repeats the call and compares its receipt.
+        context = MessageContext(user_id='owner', channel_id=sid, platform='avibe',
+                                 platform_specific={'agent_session_id': sid, 'turn_token': tid})
+        await persist_agent_message_async(context, 'result', text, final_reply=True,
+                                          metadata={'turn_id': tid}, native_message_id=room_message_id())
+        return f"main/{_messages(owner, sid)[-1]['number']}"
 
     ref = await say('one')
     original = _messages(owner, sid)[-1]
@@ -84,7 +97,7 @@ async def test_change_own_word_from_birth_until_next_person(talk, command, monke
     for n, text in enumerate(('two', 'three', 'two', 'two\n\n---\n[yes]'), 2):
         result = await command(ref, text)
         assert result['changed'] and result['ref'] == ref, result
-        assert '<silent>' not in result['message']
+        assert ('<silent>' in result['message']) is not marked
         again = await command(ref, text)
         assert not again['changed'] and again['replayed']
         current = _messages(owner, sid)[-1]
@@ -115,9 +128,8 @@ async def test_number_and_person_serialize_with_replacement(talk, command, publi
     assert (await command(ref, 'two', race='duplicate'))['changed']
     assert _messages(owner, sid)[-1]['revision'] == 2
     result = await command(ref, 'three', race=lambda: send(owner, sid, 'stop', key='stop'))
-    _, word = _messages(owner, sid)
-    waiting, = owner('GET', f'/api/sessions/{sid}/queue').get_json()['queued']
-    assert waiting['text'] == 'stop'
+    _, word, person = _messages(owner, sid)
+    assert person['text'] == 'stop'
     if result['changed']:
         assert (word['revision'], word['text']) == (3, 'three')
     else:
@@ -128,12 +140,12 @@ async def test_number_and_person_serialize_with_replacement(talk, command, publi
 @pytest.mark.asyncio
 async def test_number_is_neither_authority_nor_a_foreign_row_oracle(talk, command, monkeypatch):
     engine, owner, _ = talk
-    (other, _), = await _answers(talk, 'research')
-    wakes = talk[2]
+    (other, _), = _answers(talk, 'research')
+    turn = _start(engine)
+    await consume_topic(engine, 'wake')
     sid = create(owner, 'main')
     send(owner, sid)
-    turn = await begin(engine, wakes[0], 'turn_main')
-    await step(engine, turn, 'answer', address=sid, words='original')
+    assert (await reply(engine, 'avibe::channel::' + sid, 'original', turn=turn))['ok']
     question, word = _messages(owner, sid)
     foreign = _messages(owner, other)[-1]
     ref = f"{sid}/{word['number']}"

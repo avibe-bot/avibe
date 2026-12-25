@@ -27,8 +27,7 @@ from tests.test_agent_steering import (
     _primary_request,
 )
 from tests.test_internal_server import _build_controller_double, _reserve_submission
-from tests.test_ui_session_stream import _make_session, conversation, isolated_state  # noqa: F401
-from tests.two_rooms import hearer, heard_id, in_every_room
+from tests.test_ui_session_stream import _make_session, isolated_state  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 
@@ -37,13 +36,11 @@ PNG = base64.b64decode(
 )
 
 
-@in_every_room
 def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_state, tmp_path):
     """The wider UI read must not change claimable queue semantics or ordering."""
     from vibe.ui_server import app
 
     scope_id, session_id = _make_session(tmp_path)
-    person = hearer(session_id)
     states = ["queued", "pending_steer", "steering", "reconciling_steer", "reserved", "retired"]
     attachment = {"token": "projection-image", "name": "队列图片.png", "mime": "image/png"}
     turn_id = message_deliveries.new_turn_id()
@@ -52,12 +49,11 @@ def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_sta
         for index, state in reversed(list(enumerate(states))):
             steering = state in {"pending_steer", "steering", "reconciling_steer"}
             message_deliveries.insert_delivery(
-                conn, delivery_id=heard_id(session_id, f"msg_projection_{index}"), session_id=person,
+                conn, delivery_id=f"msg_projection_{index}", session_id=session_id,
                 priority="p3" if state == "queued" else "p1", state=state,
                 snapshot=message_deliveries.message_snapshot(
-                    scope_id=scope_id, session_id=person, platform="avibe",
+                    scope_id=scope_id, session_id=session_id, platform="avibe",
                     author="user", source="user", content={"attachments": [attachment]},
-                    room_id=session_id if session_id != person else None,
                 ),
                 dispatch_text="", now="2026-09-20T00:00:00Z",
                 current_attempt_id=message_deliveries.new_attempt_id() if steering else None,
@@ -66,10 +62,10 @@ def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_sta
                 current_expected_native_turn_id="native-turn" if state in {"steering", "reconciling_steer"} else None,
                 current_receipt_outcome="unknown" if state == "reconciling_steer" else None,
             )
-        assert [row["state"] for row in message_deliveries.list_queued(conn, person)] == ["queued"]
-        initial = _reserve_submission(conn, scope_id=scope_id, session_id=person, text="claimed input")
+        assert [row["state"] for row in message_deliveries.list_queued(conn, session_id)] == ["queued"]
+        initial = _reserve_submission(conn, scope_id=scope_id, session_id=session_id, text="claimed input")
         message_deliveries.insert_turn(
-            conn, turn_id=turn_id, session_id=person,
+            conn, turn_id=turn_id, session_id=session_id,
             initial_delivery_id=initial["id"], state="starting", backend="claude",
         )
         assert message_deliveries.open_start_attempt(

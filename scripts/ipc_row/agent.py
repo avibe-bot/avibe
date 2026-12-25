@@ -10,7 +10,6 @@ import secrets
 import shlex
 import threading
 import time
-from urllib.parse import urlsplit
 import uuid
 
 MODEL = "ipc-row-local"
@@ -45,11 +44,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.matches() or not 0 < length <= 16 * 1024**2:
             return self.reply({}, 403)
         data = json.loads(self.rfile.read(length))
-        # The engine adds ?beta=true to both message endpoints.
-        path = urlsplit(self.path).path
-        if path == "/v1/messages/count_tokens":
+        if self.path == "/v1/messages/count_tokens":
             return self.reply(dict(input_tokens=128))
-        if path != "/v1/messages" or data == {"max_tokens": 0, "messages": []}:
+        if self.path != "/v1/messages" or data == {"max_tokens": 0, "messages": []}:
             return self.reply(dict(type="error", error=dict(type="invalid_request_error", message="model is required")), 400)
         if data.get("model") != MODEL or not data.get("stream") or self.server.marker not in json.dumps(data["messages"]):
             return self.reply({}, 400)

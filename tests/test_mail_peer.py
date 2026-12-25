@@ -414,7 +414,7 @@ def test_invalid_content_or_recipient_never_even_reads_pins(client, monkeypatch)
     sql = []
     event.listen(client.store.engine, "before_cursor_execute", lambda c, cur, stmt, *args: sql.append(stmt))
     for field, values in {
-        "v": [True, 2.0, 1, "2"], "to": [False, "Bad"], "from": [[], "bob-", "Bad"],
+        "v": [True, 2.0, 1, "2"], "to": [False, "Bad"], "from": [[], "bob-", "abuse"],
         "request": [1, "x", REQUEST.upper()], "receipt": [None, "a" * 43], "type": ["other", []],
         "head": [False, {}], "letter": [REQUEST], "from_avibe": [False, "Bad"],
         "subject": [None, "\x00", "a\n", "\x9f", "\ud800", "界" * 201],

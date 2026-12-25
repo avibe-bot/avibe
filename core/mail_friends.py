@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
+from core import mail, mail_holds, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
@@ -68,13 +68,6 @@ def _owner(conn, scope, label):
     return conn.scalar(select(addresses.c.instance_id).filter_by(**scope, label=label))
 
 
-def another(conn, scope, label, instance) -> bool:
-    """The name meant another Avibe when it was last a friend here, or asked to
-    be one. That memory outlives the friendship: a name can go to somebody else."""
-    known = _owner(conn, scope, label)
-    return known is not None and known != instance
-
-
 def display_peer(conn: Connection, binding: Binding, label: str, peer: Peer, friend) -> Peer:
     """A directory rename must not redirect another friend's address or alias."""
     if peer.label == friend.label:
@@ -114,12 +107,10 @@ def observed(conn: Connection, binding: Binding, peer: Peer, friend, now: dateti
     if friend.state == "friend" and not matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="stopped", key_changed=now.date().isoformat()))
-        mail_key_notices.owe(conn, asdict(binding), friend, now)
         changed(conn)
     elif friend.state == "stopped" and matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="friend", key_changed=None))
-        mail_key_notices.settle(conn, asdict(binding), peer.instance_id)
         changed(conn)
     return matches
 
@@ -146,7 +137,6 @@ def _active(scope):
 
 
 def _withdraw(conn, scope, instance):
-    mail_key_notices.settle(conn, scope, instance)
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
@@ -238,16 +228,8 @@ class Friends:
         if conn.scalar(select(func.count()).select_from(_active(self.scope).subquery())) >= 5000:
             raise MailError("limit", retry_after=60)
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
-        if not incoming and not confirmed:
-            # An incoming request carries both warnings itself. One yes answers
-            # both here, so say both when both hold.
-            warnings = {}
-            if claim and another(conn, self.scope, peer.label, peer.instance_id):
-                warnings["other_avibe"] = peer.label
-            if pin and pin.keys() != peer.keys():
-                warnings["key_changed_on"] = now.date().isoformat()
-            if warnings:
-                raise MailError("confirm", **warnings)
+        if not incoming and not confirmed and pin and pin.keys() != peer.keys():
+            raise MailError("confirm", key_changed_on=now.date().isoformat())
         request = incoming["request"] if incoming else str(uuid4())
         peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
@@ -299,10 +281,7 @@ class Friends:
             raise MailError("changed")
         data = json.loads(row.payload_json)
         if answer == "agree":
-            peer = Peer(**data["peer"])
-            # The yes gives the name to this one, unless an active friend has it.
-            return self._grant(conn, peer, data["from"], now, incoming=data,
-                               claim=resolve(conn, self.binding, peer.label) is None)
+            return self._grant(conn, Peer(**data["peer"]), data["from"], now, incoming=data)
         if answer == "block":
             _put(conn, self.scope, "blocked", row.slot, dict(label=data["peer"]["label"], address=data["from"],
                                                           name=data["subject"]), now)
@@ -366,8 +345,6 @@ class Friends:
         friend = _friend(conn, self.scope, instance)
         if _current(friend, now):
             return friend.state in ("asked", "friend") and peer.keys() == _peer(friend).keys()
-        if mail_names.reserved(value.from_name):
-            return False  # A changed client. No Avibe lets a partner claim such a name.
         prior = _entry(conn, self.scope, "incoming", instance)
         pending = select(func.count()).select_from(work).filter_by(**self.scope, kind="incoming")
         return (not prior or prior.due_at <= now.isoformat()) and conn.scalar(pending.where(work.c.due_at > now.isoformat())) < 100

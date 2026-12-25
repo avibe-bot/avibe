@@ -1737,9 +1737,6 @@ message_deliveries = Table(
     Column("turn_id", String, nullable=True),
     Column("turn_role", String, nullable=True),
     Column("turn_position", Integer, nullable=True),
-    # Where the words were said, when that is a partner's topic. ``session_id`` is
-    # always whose Turn takes them; NULL means they were said in its main chat.
-    Column("room_id", String, nullable=True),
     Column("current_attempt_id", String, nullable=True),
     Column("current_attempt_kind", String, nullable=True),
     Column("current_target_turn_id", String, nullable=True),

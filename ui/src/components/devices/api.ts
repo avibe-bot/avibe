@@ -1,7 +1,7 @@
 // The Devices pages' HTTP client: one function per route, answering with the views' own shapes
 // (`./wire.ts` maps them). A refusal is thrown as `DevicesApiError` with the instance's code; a
 // response that never arrived is thrown as `LostAnswer`, which is not a failure of the change.
-import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
+import { apiFetch } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
@@ -37,41 +37,9 @@ export class LostAnswer extends Error {
   }
 }
 
-const PREVIEW_DEADLINE_MS = 10_000;
-
-async function postWithDeadline(path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-  try {
-    return await withApiDeadline(PREVIEW_DEADLINE_MS, signal, (reqSignal) => post(path, {}, reqSignal));
-  } catch (error) {
-    if (error instanceof DevicesApiError) throw error;
-    throw new LostAnswer();
-  }
-}
-
-function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function call<T = Record<string, unknown>>(
   path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  init: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
 ): Promise<{ status: number; body: T }> {
   const headers: Record<string, string> = {
     ...(init.headers ?? {}),
@@ -79,29 +47,25 @@ async function call<T = Record<string, unknown>>(
   };
   let response: Response;
   try {
-    response = await raceWithSignal(
-      apiFetch(path, {
-        method: init.method ?? 'GET',
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
-        body: init.body === undefined ? undefined : JSON.stringify(init.body),
-        cache: 'no-store',
-        ...(init.signal ? { signal: init.signal } : {}),
-      }),
-      init.signal,
-    );
+    response = await apiFetch(path, {
+      method: init.method ?? 'GET',
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      cache: 'no-store',
+    });
   } catch {
     throw new LostAnswer();
   }
   let body: Record<string, unknown> = {};
   try {
-    const parsed: unknown = await raceWithSignal(response.json(), init.signal);
+    const parsed: unknown = await response.json();
     if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
   } catch {
     // A truncated or non-JSON answer to a successful status is a lost answer. So is a gateway's own
     // error page: Cloudflare answers 502–504 or 520–530 in HTML when the instance's answer did not
     // reach it (a tunnel that was just stopped, by this very request or otherwise). The instance's
     // own refusals are JSON, and stay refusals.
-    if (init.signal?.aborted || response.ok || GATEWAY_STATUS(response.status)) throw new LostAnswer();
+    if (response.ok || GATEWAY_STATUS(response.status)) throw new LostAnswer();
   }
   if (!response.ok) {
     // A gateway's own JSON (Cloudflare's problem details when the request asked for JSON: a numeric
@@ -117,8 +81,7 @@ async function call<T = Record<string, unknown>>(
 
 const get = async <T = Record<string, unknown>>(path: string, headers?: Record<string, string>) =>
   (await call<T>(path, { headers })).body;
-const post = async <T = Record<string, unknown>>(path: string, body: unknown = {}, signal?: AbortSignal) =>
-  (await call<T>(path, { method: 'POST', body, signal })).body;
+const post = async <T = Record<string, unknown>>(path: string, body: unknown = {}) => (await call<T>(path, { method: 'POST', body })).body;
 
 export type SignOutAnswer = { signedOut: SignedOutDevice[]; healthCleanupPending: boolean };
 const signOutAnswer = (body: Record<string, unknown>): SignOutAnswer => ({
@@ -280,8 +243,8 @@ export const devicesApi = {
    * `localAfterRefusal`: after avibe.bot refused that because this computer's key no longer works,
    * clear this computer only. (The older local-only reset answers `reload_required` now.)
    */
-  previewReset: async (id: string, action: ResetAction, signal?: AbortSignal): Promise<{ confirmationId: string; healthConnected: boolean }> => {
-    const body = await postWithDeadline(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}/preview`, signal);
+  previewReset: async (id: string, action: ResetAction): Promise<{ confirmationId: string; healthConnected: boolean }> => {
+    const body = await post(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}/preview`);
     if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
     return { confirmationId: body.confirmation_id, healthConnected: body.health_connected === true };
   },
@@ -293,8 +256,8 @@ export const devicesApi = {
   },
 
   /** 「解除绑定」: a single-use confirmation, then the instance takes it over (202). */
-  unbindPreview: async (signal?: AbortSignal): Promise<string> => {
-    const body = await postWithDeadline('/api/remote-access/unbind/preview', signal);
+  unbindPreview: async (): Promise<string> => {
+    const body = await post('/api/remote-access/unbind/preview');
     if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
     return body.confirmation_id;
   },

@@ -81,14 +81,6 @@ export function isConversationResetNotice(message: {
   return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
 }
 
-/** In a partner's topic: it went back to a restore point and no longer remembers what was said here after it. */
-export function isContextReturnedNotice(message: {
-  type: string;
-  metadata?: Record<string, unknown> | null;
-}): boolean {
-  return isNotifyMessageType(message.type) && message.metadata?.event === 'context_returned';
-}
-
 export function isBotProfileChangedNotice(message: {
   type: string;
   author?: string | null;

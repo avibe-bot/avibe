@@ -15,7 +15,6 @@ from vibe.model_hub_runtime.api_key_vendors import (
     is_opencode_go_endpoint,
     official_api_key_base_url,
     openai_compatible_endpoint,
-    responses_reasoning_shape,
     validate_api_key_auth_scheme,
 )
 from vibe.backend_model_catalog import image_key_route, native_google_image
@@ -293,7 +292,7 @@ def _append_source(
         if native and credential["kind"] == "api_key":
             # The same registration; no second principal/alias. Ordinary HTTP still selects CPA's HTTP executor.
             entry["websockets"] = True
-        if models and (source.vendor == "xai" or responses_reasoning_shape(source.vendor, base_url)):
+        if models and source.vendor == "xai":
             # CPA (MIT) v8.0.23, internal/runtime/executor/openai_responses_signature.go: a replayed
             # reasoning item keeps an encrypted_content without OpenAI's Fernet envelope, and its id,
             # only for an is-compat model. xAI's ciphertext has no envelope, so without the flag the

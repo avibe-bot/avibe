@@ -139,8 +139,10 @@ def has_bound_room(engine: Engine, session_id: str, *, include_topics: bool = Tr
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
-        if include_topics and topics_enabled(conn):
-            return True  # A first topic may steer this Turn. The offer is not authority to send.
+        if include_topics:
+            from storage import topic_list_setting
+            if topics_enabled(conn) or topic_list_setting.enabled(conn):
+                return True  # A first topic may steer this Turn. The offer is not authority to send.
         return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
 
@@ -231,8 +233,18 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")
     previous = func.json_extract(meta, path)
-    topic_message = None
-    with engine.begin() as conn:
+    from storage.background_turn_runs import run_update_event_transaction
+
+    topic_message = prepared = None
+    partner_send = False
+    from storage.agent_session_rows import is_partner_topic
+    if room_text and receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::'):
+        if is_partner_topic(parse_room(receipt['room']).scope_id):
+            from core.workbench_media import prepare_reply_media
+
+            partner_send = True
+            prepared = prepare_reply_media(room_text)
+    with (run_update_event_transaction(engine) if partner_send else engine.begin()) as conn:
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
         topic_id = None
@@ -240,21 +252,29 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
             # The receipt IS the send. Serialize it with route changes.
             reserve_write_lock(conn)
             room = parse_room(receipt['room'])
-            if room.platform == 'avibe' and room.scope_id.startswith('top_'):
+            if room.platform == 'avibe' and (room.scope_id.startswith('top_') or is_partner_topic(room.scope_id)):
                 topic_id = room.scope_id
                 # A repeated completion must return the original id, not mint
                 # a second receipt with no matching room message.
                 saved = conn.scalar(select(previous).where(*owner))
                 if saved and json.loads(saved).get('ok'):
                     return _public_receipt(saved)
-            destination(engine, call.session_id, room, reply_to, transaction=conn)
+            if not is_partner_topic(topic_id):
+                destination(engine, call.session_id, room, reply_to, transaction=conn)
             receipt['message_id'] = room_message_id(call.response_seq)
         value = json.dumps(evidence)
         write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
         if receipt is None:
             write = write.where(previous.is_(None))
         if conn.execute(write).rowcount == 1:
-            if topic_id and receipt.get('message_id'):
+            if is_partner_topic(topic_id):
+                from core import partner_topics
+                word = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to, prepared=prepared)
+                if word:
+                    # Keep the native id on the room row, but replay the same public number after recovery.
+                    receipt['message_id'] = word.ref
+                    conn.execute(write.values(metadata_json=func.json_set(meta, path, json.dumps(receipt))))
+            elif topic_id and receipt.get('message_id'):
                 from core.topics import record_bot_reply
 
                 topic_message = record_bot_reply(

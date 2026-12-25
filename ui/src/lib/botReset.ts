@@ -67,11 +67,11 @@ export function latestResettableFailureIndex(
  * (either statically via non-Vibey backend or dynamically after a 409 refusal).
  */
 export function isBotResetSupported(
-  session: { id: string; person_id?: string | null; agent_backend?: string | null; agent_name?: string | null } | null | undefined,
+  session: { id: string; agent_backend?: string | null; agent_name?: string | null } | null | undefined,
   agents: ReadonlyArray<{ name: string; backend: string }>,
   unsupportedSessionIds?: ReadonlySet<string> | null,
 ): boolean {
-  if (!session || !isBotSessionId(session.person_id ?? session.id)) return false;
+  if (!session || !isBotSessionId(session.id)) return false;
   if (unsupportedSessionIds?.has(session.id)) return false;
   const resolvedBackend =
     session.agent_backend

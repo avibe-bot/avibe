@@ -12,7 +12,7 @@ futures-core = { version = "=0.3.34", default-features = false }
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-tokio = { version = "=1.55.0", features = ["io-util", "io-std", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.54.2", features = ["io-util", "io-std", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 # Match netwatch's target-specific versions already in the iroh graph.
 [target.'cfg(unix)'.dependencies]
@@ -22,7 +22,7 @@ netdev = "=0.46.3"
 netdev = "=0.45.1"
 
 [dev-dependencies]
-tokio = { version = "=1.55.0", features = ["io-util", "io-std", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.54.2", features = ["io-util", "io-std", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [profile.release]
 codegen-units = 1

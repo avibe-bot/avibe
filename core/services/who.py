@@ -19,7 +19,6 @@ from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
-from storage.rooms import TOPIC_INPUT
 from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
@@ -399,7 +398,7 @@ class Roster:
         order = "ASC" if first else "DESC"
         arm = (
             "SELECT * FROM (SELECT session_id,author,type,id,coalesce(delivered_at,created_at) at "
-            f"FROM messages WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' "
+            "FROM messages WHERE session_id=? AND type=? AND author=? "
         )
         sub_null = arm + f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
         sub_not_null = arm + f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"

@@ -41,7 +41,6 @@ from storage.compatibility import (
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
-from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
@@ -749,17 +748,12 @@ def run_migrations(
                     require_upgrade_space(target_db, decision)
                     return decision
                 cfg = alembic_config(original, binding=binding)
-            try:
-                return _run_migrations_locked(
-                    target_db,
-                    revision=revision,
-                    prune_backups_after_upgrade=prune_backups_after_upgrade,
-                    **({'cfg': cfg} if cfg is not None else {}),
-                )
-            except Exception as exc:
-                if bootstrap and binding is not None and interrupted_first_start(binding, exc, cfg):
-                    raise InterruptedFirstStartError(target_db, exc) from exc
-                raise
+            return _run_migrations_locked(
+                target_db,
+                revision=revision,
+                prune_backups_after_upgrade=prune_backups_after_upgrade,
+                **({'cfg': cfg} if cfg is not None else {}),
+            )
 
 
 _DB_FILES = ('', '-wal', '-shm', '-journal')
@@ -896,8 +890,6 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
-        # Each legacy step owns both its transaction and connection. Leaving
-        # handles for GC can keep our own WAL/SHM alive past a failed upgrade.
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
@@ -1581,7 +1573,7 @@ def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None 
     if not path.exists():
         return
 
-    with closing(_open_existing_for_write(path, binding)) as conn, conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -1606,7 +1598,7 @@ def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = 
     if not path.exists():
         return
 
-    with closing(_open_existing_for_write(path, binding)) as conn, conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -1633,7 +1625,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
     if not path.exists():
         return
 
-    with closing(_open_existing_for_write(path, binding)) as conn, conn:
+    with _open_existing_for_write(path, binding) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)

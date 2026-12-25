@@ -13,9 +13,6 @@ import {
   FriendCardScene,
   FriendsBookScene,
   FriendsRequestsScene,
-  PartnerReadOnlyAddressesScene,
-  QuietBoxScene,
-  QuietLetterScene,
   SentRequestCardScene,
 } from './contactsFriendsFixtures';
 
@@ -56,12 +53,7 @@ const designFrames = frames([
   phoneFrame('friend-card-own', '通讯录 · 我的另一台 Avibe 名片', <FriendCardScene variant="own" />),
   phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的好友名片', <FriendCardScene variant="stopped" />),
   phoneFrame('sent-card', '通讯录 · 发出的好友申请', <SentRequestCardScene />),
-  phoneFrame('blocked-card', '通讯录 · 已拉黑的好友', <BlockedCardScene variant="friend" />),
-  phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的申请方', <BlockedCardScene variant="request" />),
-  phoneFrame('quiet-box', '通讯录 · 不提醒的信', <QuietBoxScene />),
-  phoneFrame('quiet-letter', '通讯录 · 不提醒的信（其中一封）', <QuietLetterScene />),
-  phoneFrame('quiet-letter-no-subject', '通讯录 · 不提醒的信（无标题）', <QuietLetterScene withSubject={false} />),
-  phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),
+  phoneFrame('blocked-card', '通讯录 · 已拉黑的一位', <BlockedCardScene />),
   {
     name: 'desktop-friends',
     title: '通讯录 · 桌面双栏（好友与名片）',

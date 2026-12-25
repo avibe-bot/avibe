@@ -154,22 +154,17 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
         agents.c.id.in_(ids))).all())
 
 
-def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
-    """What a topic says about the partner who answers in it, read from its permanent Session."""
-    sid = f"ses_{handle}"
-    c = agent_sessions.c
-    row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if handle else None
-    if not row or visible_bot_session_agent_id(conn, sid) != agent_id:
-        return {"person_id": None, "agent_status": "idle"}
-    metadata = _load_metadata(row["metadata_json"])
-    facts = {key: row[key] for key in ("agent_id", "agent_name", "agent_backend", "agent_variant", "model",
-                                       "reasoning_effort", "agent_status", "native_session_id")}
-    facts.update(assistant_history.session_label(row, metadata, assistant_history.binding_names(conn, [row])))
-    speed = session_speed(metadata)
-    if metadata.get("context_edited") is True:
-        facts["context_edited"] = True
-    # What became of its last Turn is told in the main chat alone. Here it is at work, or it is not.
-    return {**facts, "speed": speed, "agent_status": "running" if facts["agent_status"] == "running" else "idle", "person_id": sid}
+def partner_working(conn, handle):
+    from storage import message_deliveries, turn_speech
+
+    if handle:
+        sid = 'ses_' + handle
+        turn = message_deliveries.active_turn(conn, sid)
+        if turn and _load_metadata(turn['terminal_evidence_json']).get('speaks_by_send'):
+            return True
+        if not turn and turn_speech.snapshot(conn, sid, 'vibey') != '{}':
+            return False
+    return None  # Legacy topic projection.
 
 
 def _session_payloads(conn, rows, *, include_local_details, context):
@@ -180,18 +175,16 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     topics = [(p, p["metadata"] or _load_metadata(row.get("metadata_json")))
               for p, row in zip(payloads, rows) if p["visibility"] == "topic"]
     handles = partner_handles(conn, {metadata.get("partner_agent_id") for _, metadata in topics})
-    people = {}
+    working = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
-        # A topic is a room: model, work and status are those of the partner who answers in it.
-        agent_id = metadata.get("partner_agent_id")
-        if agent_id not in people:
-            people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
-        facts = people[agent_id]
-        if project_access_service.partner_topic_owner(context):
-            topic.update(facts)
-        else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
-            topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
+        if handle := topic['partner']:
+            if handle not in working:
+                working[handle] = partner_working(conn, handle)
+            if working[handle] is not None:
+                topic['agent_status'] = 'running' if working[handle] else 'idle'
+        if not project_access_service.partner_topic_owner(context):
+            topic.update(metadata={}, workdir=None)
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):
@@ -213,7 +206,7 @@ def _row_to_payload(
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
     metadata.pop("archive_anchor", None)
-    metadata.pop("pending_inputs", None)  # Written by versions before the topic took the main chat's road.
+    metadata.pop("pending_inputs", None)
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
@@ -848,12 +841,6 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
             raise RestoreError("project_archived")
     conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid, agent_sessions.c.visibility == "topic").values(
         status="archived" if archived else "active", updated_at=_utc_now_iso()))
-    if archived:
-        from storage import message_deliveries
-        from storage.rooms import person_of
-
-        if person := person_of(conn, sid):
-            message_deliveries.retire_for_archive(conn, person, room_id=sid)
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
 

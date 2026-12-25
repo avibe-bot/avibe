@@ -189,11 +189,6 @@
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
     }
   },
-  "mail": {
-    "notice": {
-      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again."
-    }
-  },
   "mcp": {
     "configure_owned_only": "Configure applies only to Avibe-owned servers.",
     "discovery_failed": "MCP discovery failed; check the server configuration and retry."
@@ -2413,9 +2408,6 @@
     "compactRestartFailed": "Offline compaction restart failed.",
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
-  },
-  "contextReturned": {
-    "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
   },
   "partnerTopic": {
     "notSent": "A message in a topic was not sent.",
