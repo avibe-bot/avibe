@@ -41,7 +41,11 @@ def test_edit_publishes_only_topic_change_and_keeps_independent_heads(talk, monk
     push, emit = Mock(), Mock()
     monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
     monkeypatch.setattr(revision_events, '_emit', emit)
-    assert _call(engine, f'{mid}@1', 'fresh')['changed']
+    # A missing initial receipt can be swallowed by optional bookkeeping.
+    # Verify the command returns the new reference and persists its receipt.
+    receipt = _call(engine, f'{mid}@1', 'fresh')
+    assert receipt == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
+    assert _call(engine, f'{mid}@1', 'fresh') == {**receipt, 'changed': False, 'replayed': True}
     assert [(event, data['session_id']) for event, data in (call.args for call in emit.call_args_list)] == [
         ('message.updated', sid), ('inbox.session.updated', sid)]
     assert emit.call_args_list[1].args[1]['preview_text'] == 'fresh'
