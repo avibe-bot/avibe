@@ -2025,6 +2025,9 @@ def _insert_message(
             values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
+        from storage import room_numbers
+
+        room_numbers.record(conn, values)
         stamp_message(conn, snapshot["session_id"], message_id)
         if snapshot.get("source") == "harness":
             _record_run_route(conn, turn, members)
@@ -2744,6 +2747,11 @@ TURN_CARRY_LINES = {
         "Do not resume the stopped work unless one of them asks for it."
     ),
     "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
+    # An Agent canceled its Run, or nothing recorded who stopped it.
+    "stopped_unattributed": (
+        "The previous Turn was stopped. The messages below arrived during it. "
+        "Do not resume the stopped work unless one of them asks for it."
+    ),
     "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
@@ -2831,7 +2839,9 @@ def turn_carry_line(rows: Iterable[Mapping[str, Any]]) -> str | None:
 
 def _carry_reason(turn: dict[str, Any]) -> str | None:
     if turn.get("settled_by") in _STOP_SETTLEMENTS:
-        return "stopped"
+        ending = _json_object(turn.get("terminal_evidence_json")).get("ending")
+        by_person = {"cause": "person_stop", "at": turn.get("terminal_at"), "turn_id": turn["id"]}
+        return "stopped" if ending == by_person else "stopped_unattributed"
     if turn.get("settled_by") == "backend_refresh":
         return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
@@ -3515,7 +3525,7 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason in {"stopped", "refreshed"})
+            (not owns_outage_failure or reason in {"stopped", "stopped_unattributed", "refreshed"})
             and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing

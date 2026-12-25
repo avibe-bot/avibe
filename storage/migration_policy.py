@@ -528,6 +528,14 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
         # Only the exact, literal predicates below are proven safe.
+        # The predecessor cannot populate the new room id; its writes are outside
+        # this exact partial constraint. No other unique index is admitted.
+        if operation.unique is True:
+            predicate = operation.kw.get('sqlite_where')
+            return (operation.table_name == 'agent_messages' and operation.index_name == 'ix_agent_messages_room'
+                    and isinstance(predicate, sa.sql.elements.TextClause) and predicate.text == 'room_message_id IS NOT NULL'
+                    and all(type(key) is str for key in operation.columns)
+                    and operation.columns == ['room_message_id', 'receiver_session_id'])
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
@@ -550,6 +558,8 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             predicate = operation.kw["sqlite_where"]
             if operation.table_name == 'agent_messages':
                 return isinstance(predicate, sa.sql.elements.TextClause) and {
+                    'ix_agent_messages_turn': (['sender_turn_id', 'number'], 'sender_turn_id IS NOT NULL'),
+                    'ix_agent_messages_operation': (['operation_key', 'sender_session_id'], 'operation_key IS NOT NULL'),
                     'ix_agent_messages_answer': (['answers'], 'answers IS NOT NULL'),
                     'ix_agent_messages_expire': (['body_until'], 'body_until IS NOT NULL'),
                 }.get(operation.index_name) == (columns, predicate.text)

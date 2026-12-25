@@ -652,6 +652,87 @@ def test_shared_read_budget_never_commits_an_unreturned_body(db):
     assert read(db)['items'][0]['number'] == 2
 
 
+@pytest.mark.parametrize('senders', [1, 5, 30])
+def test_unread_count_limits_names_not_messages(db, tmp_path, senders):
+    # Limiting envelopes before grouping would drop repeated senders and undercount the rest.
+    from storage.message_deliveries import insert_turn
+
+    peers = [f'sespeer{k}' for k in range(senders)]
+    with db.begin() as conn:
+        for peer in peers:
+            create_agent_session_row(conn, session_id=peer, session_anchor=peer, scope_id=None,
+                                     agent_backend='vibey', workdir=str(tmp_path))
+            for _ in range(2):
+                assert store.keep_message(conn, peer, BOB, 'keep')['ok']
+        assert store.keep_message(conn, peers[0], BOB, 'most recent')['ok']
+        insert_delivery(conn, delivery_id='first', session_id=BOB, priority='p3', state='queued',
+                        snapshot={}, dispatch_text='go')
+        insert_turn(conn, turn_id='turn', session_id=BOB, initial_delivery_id='first', state='starting',
+                    backend='vibey', start_attempt_id='start')
+    named, others = store.unread_senders(db, BOB, 'turn', 'start')
+    assert named == ((peers[0], 3),) + tuple((p, 2) for p in reversed(peers[1:][-4:]))
+    assert others == max(0, senders-5)*2
+    assert sum(n for _, n in named) + others == senders*2+1
+
+
+def test_only_new_turns_recheck_unread_without_reading_the_body(db, clock):
+    # The steer path shares metadata preparation. A hook there would repeat the
+    # count on each steer; a cursor would make the second Turn lose the reminder.
+    import asyncio
+
+    from core.agent_input import AgentInputMetadata
+    from core.handlers.message_handler import MessageHandler
+    from storage.message_deliveries import insert_turn, terminalize_turn
+
+    keep(db, 'not in metadata')
+    keep(db, 'also private')
+    keep(db, sender=FORK)
+    keep(db, receiver=FORK)
+    with db.begin() as conn:
+        for n in ('one', 'two'):
+            insert_delivery(conn, delivery_id=n, session_id=BOB, priority='p3', state='queued',
+                            snapshot={}, dispatch_text='go')
+            insert_turn(conn, turn_id=n, session_id=BOB, initial_delivery_id=n, state='starting',
+                        backend='vibey', start_attempt_id=n)
+            if n == 'one':
+                assert terminalize_turn(conn, n, outcome='not_written', settled_by=None, evidence_kind='fixture')['changed']
+    plans = []
+
+    @event.listens_for(db, 'before_cursor_execute')
+    def capture(conn, _cursor, sql, params, *_):
+        if 'agent_messages' in sql and not sql.startswith('EXPLAIN'):
+            with conn.exec_driver_sql('EXPLAIN QUERY PLAN '+sql, params) as result:
+                plans.append((sql, '\n'.join(r[3] for r in result)))
+
+    owner = SimpleNamespace(controller=SimpleNamespace(session_turns=SimpleNamespace(_sqlite_engine=lambda: db)))
+    metadata = AgentInputMetadata(harness_source='test')
+
+    def project(turn, **kwargs):
+        spec = dict(agent_session_id=BOB, turn_token=turn, delivery_start_attempt_id=turn) | kwargs
+        request = SimpleNamespace(input_metadata=metadata)
+        asyncio.run(MessageHandler._attach_unread_count(owner, SimpleNamespace(platform_specific=spec), request))
+        return request.input_metadata
+
+    assert project('one', vibey_resume=True) is metadata
+    assert project('one', delivery_start_attempt_id=None) is metadata
+    assert not plans
+    for turn in ('one', 'two'):
+        result = project(turn)
+        assert dict(result.unread_senders) == {ALICE: 2, FORK: 1}
+        assert result.harness_source == 'test' and 'private' not in repr(result)
+    assert len(plans) == 2
+    for count_sql, plan in plans:
+        assert 'ix_agent_messages_in (receiver_session_id=? AND held_state=?)' in plan, plan
+        assert 'LIMIT 5' in count_sql and 'GROUP BY sender_session_id' in count_sql
+        assert 'SCAN agent_' not in plan and 'SCAN m ' not in plan and 'TEMP B-TREE FOR ORDER BY' not in plan, plan
+    assert project('two', agent_session_id=FORK) is metadata
+    assert box(db)['unread'] == 3
+    read(db, ALICE)
+    assert (project('two')).unread_senders == ((FORK, 1),)
+    clock(30)
+    assert project('two') is metadata
+
+
 def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
     statements, plans = [], []
 
