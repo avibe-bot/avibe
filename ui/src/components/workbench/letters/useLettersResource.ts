@@ -133,6 +133,7 @@ export function useLettersResource<
 
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
   const [rawLoadError, setRawLoadError] = useState(false);
+  const [rawRefreshError, setRawRefreshError] = useState(false);
   const [rawForbidden, setRawForbidden] = useState(false);
   const [pendingMarksStore] = useState(createPendingMarksStore);
   const pendingMarks = useSyncExternalStore(
@@ -165,6 +166,7 @@ export function useLettersResource<
 
   const snapshot = lettersEnabled ? rawSnapshot : null;
   const loadError = lettersEnabled ? rawLoadError : false;
+  const refreshError = lettersEnabled ? rawRefreshError : false;
   const forbidden = lettersEnabled ? rawForbidden : false;
   const loading = lettersEnabled && snapshot === null && !loadError && !forbidden;
   const activePendingMarks = lettersEnabled ? pendingMarks : EMPTY_MARKS;
@@ -206,12 +208,14 @@ export function useLettersResource<
       if (!isCurrent(ticket.lifecycle, ticket.gen)) return;
       if (isTransientUnavailable(next.available, next.reason)) {
         if (snapshotRef.current === null) setRawLoadError(true);
+        else setRawRefreshError(true);
         scheduleFailedRetry();
         return;
       }
       failedRetriesRef.current = 0;
       setRawSnapshot(next);
       setRawLoadError(false);
+      setRawRefreshError(false);
       setRawForbidden(false);
     },
     [isCurrent, scheduleFailedRetry],
@@ -226,9 +230,11 @@ export function useLettersResource<
         setRawForbidden(true);
         setRawSnapshot(null);
         setRawLoadError(false);
+        setRawRefreshError(false);
         return;
       }
       if (snapshotRef.current === null) setRawLoadError(true);
+      else setRawRefreshError(true);
       scheduleFailedRetry();
     },
     [isCurrent, scheduleFailedRetry],
@@ -416,6 +422,7 @@ export function useLettersResource<
     loaded: enabled && snapshot !== null,
     loading,
     loadError,
+    refreshError,
     pendingMarks: activePendingMarks,
     refresh,
     act,

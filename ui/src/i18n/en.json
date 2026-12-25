@@ -10951,7 +10951,10 @@
         "remove": "No longer friends",
         "removing": "Removing…",
         "notFound": "This friend is not in your contacts.",
-        "loadFailed": "Could not read this entry right now; try again in a moment."
+        "loadFailed": "Could not read this entry right now; try again in a moment.",
+        "block": "Block",
+        "blocking": "Blocking…",
+        "blockConfirmPrompt": "Block {{target}}? Letters from it will not notify anyone, and it will not be told."
       },
       "edit": {
         "title": "Edit name and note",
@@ -11007,7 +11010,9 @@
         "subtitlePlain": "Blocked · Blocked by you",
         "unblock": "Unblock",
         "unblocking": "Unblocking…",
-        "notFound": "This entry is no longer blocked."
+        "notFound": "This entry is no longer blocked.",
+        "quietRow": "Its letters in Quiet mail",
+        "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
       },
       "add": {
         "title": "Add friend",
@@ -11059,7 +11064,48 @@
         "failedUnblock": "Could not unblock. Try again.",
         "failedGeneric": "Could not complete this. Try again."
       },
-      "listLoadFailed": "Cannot read friends right now; try again in a moment."
+      "listLoadFailed": "Cannot read friends right now; try again in a moment.",
+      "quiet": {
+        "rowLabel": "Quiet mail",
+        "title": "Quiet mail",
+        "subtitle": "These letters did not notify anyone. Kept for 30 days, then deleted automatically.",
+        "empty": "No quiet letters.",
+        "filteredEmpty": "No kept letters from this sender.",
+        "showAll": "Show all",
+        "loadMore": "Load more",
+        "loadFailed": "Could not read quiet mail right now; try again in a moment.",
+        "retry": "Try again",
+        "reasonBlocked": "Blocked by you",
+        "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
+        "senderLineWithTime_other": "To {{partners}} · {{count}} letters · {{time}}",
+        "senderLine_one": "To {{partners}} · {{count}} letter",
+        "senderLine_other": "To {{partners}} · {{count}} letters",
+        "partnerJoin": "{{first}}, {{second}}",
+        "letter": {
+          "backToQuiet": "Quiet mail",
+          "writtenTo": "To {{partner}}",
+          "authorFrameLabel": "Written by {{address}}",
+          "factsBlockedVerified": "A friend you blocked · Address verified.",
+          "factsBlockedFirstVerified": "A friend you blocked · First letter · Address verified.",
+          "factsBlockedUnverified": "A friend you blocked · Address not verified.",
+          "factsBlockedFirstUnverified": "A friend you blocked · First letter · Address not verified.",
+          "more_one": "{{count}} more from this address.",
+          "more_other": "{{count}} more from this address.",
+          "handOver": "Hand over to {{partner}}",
+          "handingOver": "Handing over…",
+          "handedOver": "Handed over to {{partner}}; it will be notified as usual.",
+          "noPartner": "{{partner}} is no longer a Bot and cannot receive this letter.",
+          "handOverFailed": "Could not hand over to {{partner}}. Try again.",
+          "handOverUncertain": "No answer came back. It is not known whether this was handed over to {{partner}}.",
+          "notFound": "This letter is no longer here.",
+          "loadFailed": "This letter cannot be opened.",
+          "autoDeleteDays_one": "Do nothing: deleted automatically in {{count}} day.",
+          "autoDeleteDays_other": "Do nothing: deleted automatically in {{count}} days.",
+          "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
+          "notHandedOverYet": "Not handed over to {{partner}} yet.",
+          "goneFromQuiet": "This letter is no longer in Quiet mail."
+        }
+      }
     }
   }
 }
