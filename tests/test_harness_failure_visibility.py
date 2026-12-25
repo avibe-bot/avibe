@@ -13831,7 +13831,7 @@ def test_a_definition_with_no_captured_origin_gets_no_origin_line(tmp_path: Path
     assert i18n_t("harness.notice.origin", "en").split("{")[0].strip() not in body, (
         f"no captured origin means no origin line: {body}"
     )
-    assert i18n_t("harness.notice.originLink", "en").split("{")[0].strip() not in body
+    assert "http" not in body
 
     # And a definition with NO metadata whatsoever behaves identically.
     _task(sqlite, "task-bare", name="nightly report")
@@ -13841,68 +13841,40 @@ def test_a_definition_with_no_captured_origin_gets_no_origin_line(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    "caller,expects_link,why",
+    "caller",
     [
-        (
-            {
-                "platform": "lark",
-                "user_id": "ou_1",
-                "channel_id": "oc_abc",
-                "session_key": "lark::channel::oc_abc",
-                "message_id": "om_abc",
-            },
-            False,
-            "Feishu/Lark has no public message permalink, so the text stands alone",
-        ),
-        (
-            {
-                "platform": "avibe",
-                "session_key": "avibe::project::proj-1",
-                "channel_id": "proj-1",
-                "message_id": "msg-1",
-            },
-            False,
-            "a Workbench origin is addressable only as a localhost URL, which is not "
-            "reachable from wherever this notice is read",
-        ),
-        (
-            {
-                "platform": "discord",
-                "user_id": "111",
-                "channel_id": "555",
-                "session_key": "discord::user::111",
-                "message_id": "777",
-            },
-            False,
-            "a Discord DM has no guild, and ``@me`` would resolve for one user only",
-        ),
-        (
-            {
-                "platform": "telegram",
-                "user_id": "987654321",
-                "channel_id": "-1001234567890",
-                "session_key": "telegram::channel::-1001234567890::thread::7",
-                "message_id": "99",
-            },
-            False,
-            "a Telegram thread identifies a conversation, not the requesting person or message",
-        ),
+        {
+            "platform": "lark",
+            "user_id": "ou_1",
+            "channel_id": "oc_abc",
+            "session_key": "lark::channel::oc_abc",
+            "message_id": "om_abc",
+        },
+        {
+            "platform": "avibe",
+            "session_key": "avibe::project::proj-1",
+            "channel_id": "proj-1",
+            "message_id": "msg-1",
+        },
+        {
+            "platform": "discord",
+            "user_id": "111",
+            "channel_id": "555",
+            "session_key": "discord::user::111",
+            "message_id": "777",
+        },
+        {
+            "platform": "telegram",
+            "user_id": "987654321",
+            "channel_id": "-1001234567890",
+            "session_key": "telegram::channel::-1001234567890::thread::7",
+            "message_id": "99",
+        },
     ],
+    ids=lambda caller: caller["platform"],
 )
-def test_an_origin_that_cannot_be_linked_is_still_named(
-    tmp_path: Path,
-    caller: dict,
-    expects_link: bool,
-    why: str,
-) -> None:
-    """Two independent decisions, and the second failing must not suppress the first.
-
-    ``origin_link`` refuses for three different reasons (no permalink grammar exists; the
-    only URL is not reachable from where the notice is read; a required id was not
-    captured), and in all three the origin TEXT is still true and still narrows the
-    search. Collapsing them — dropping the whole origin because there is no link — would
-    make Feishu, WeChat and Workbench definitions permanently anonymous.
-    """
+def test_an_origin_that_cannot_be_linked_is_still_named(tmp_path: Path, caller: dict) -> None:
+    """HFR-094: name the conversation even when legacy metadata includes an unrelated message."""
 
     from vibe.i18n import t as i18n_t
 
@@ -13913,16 +13885,11 @@ def test_an_origin_that_cannot_be_linked_is_still_named(
     service = _real_translator(_drain_service(tmp_path, _StubShell(), sqlite, requests), "en")
     body = service._failure_notice_body(sqlite.get_run(run_id), {"failure_id": run_id})
 
-    assert i18n_t("harness.notice.origin", "en").split("{")[0].strip() in body, (
-        f"the origin is named regardless of linkability ({why}): {body}"
-    )
+    assert i18n_t("harness.notice.origin", "en").split("{")[0].strip() in body
     assert i18n_t(f"harness.notice.platform.{caller['platform']}", "en") in body
     if caller["platform"] == "telegram":
         assert caller["channel_id"] in body and caller["user_id"] not in body
-    link_line = i18n_t("harness.notice.originLink", "en").split("{")[0].strip()
-    assert (link_line in body) is expects_link, f"{why}: {body}"
-    if not expects_link:
-        assert "http" not in body, f"a refused link must not leak a partial URL: {body}"
+    assert "http" not in body and "harness.notice." not in body
 
 
 def test_an_unmappable_origin_platform_takes_no_line_rather_than_leaking_itself(

@@ -169,11 +169,8 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
     executing ``vibe task add``, so the ONLY channel between the conversation that asked
     for it and the ``created_by.caller`` row that records it is the subprocess env. The
     capture dropped every IM id on the floor: ``CallerContext`` carried session/run/
-    source/backend ids and nothing about where the request came from. Two consequences,
-    both closed here — the failure ladder's rungs (3) and (4) read
-    ``caller["session_key"]`` / ``caller["platform"]`` / ``caller["user_id"]``, fields
-    nothing had ever written, so the owner-DM rung was dead code; and the notice body
-    had no origin to name.
+    source/backend ids and nothing about the conversation. Definitions keep the
+    conversation but must not attribute the request to the Turn starter.
 
     RED at 3578f2b6 (round 11) as an overlay spelling the env vars as string literals
     rather than importing the new constants — an ``ImportError`` is not a red. There the
@@ -350,12 +347,7 @@ def test_the_captured_origin_session_key_matches_the_canonical_builder(
 
 
 def test_a_discord_dm_captures_no_workspace_id() -> None:
-    """``message.guild`` is ``None`` in a DM, and a missing tenant must stay missing.
-
-    Read defensively off whatever the adapter already put on the payload — no
-    ``modules/im`` change feeds this — and the absence is what makes
-    ``origin_link`` refuse rather than fall back to Discord's ``@me`` path.
-    """
+    """A Discord DM has no guild, so it must not acquire a workspace id."""
 
     from types import SimpleNamespace
 
