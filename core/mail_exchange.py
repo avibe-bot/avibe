@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_key_notices, mail_notice, mail_pins
+from core import mail, mail_files, mail_key_notices, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -804,6 +804,7 @@ class _Round:
         self.commit(self.store.expire_waiting)
         if not _future(self.exchange.cleanup_at):
             self.commit(self.store.expire_holds)
+            mail_files.sweep(self.engine)
             self.exchange.cleanup_at = _now() + 3600
 
     def verify_address(self) -> None:
@@ -910,7 +911,7 @@ class MailExchange:
         self.delays: dict[tuple, _Delay] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = 0.0
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False

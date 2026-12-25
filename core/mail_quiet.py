@@ -49,7 +49,8 @@ def trim(conn):
     """What people nobody here knows can fill of this disk. A blocked friend's letters are not counted."""
     c, f = letters.c, friends.c
     order = dict(order_by=(c.date.desc(), c.id.desc()))
-    kept = select(c.id, func.row_number().over(**order).label("place"), func.sum(c.size_bytes).over(**order).label("size")).join(
+    weight = c.size_bytes + func.coalesce(func.json_extract(c.outside, "$.disk"), 0)  # With the files that came along.
+    kept = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
         work, work.c.slot == c.id).filter_by(**_LOCAL)
     friend = select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.blocked_at.is_not(None)).exists()
     junk = c.quiet.is_not(None) & ~((c.quiet == "blocked") & c.stranger.is_(None) & friend)

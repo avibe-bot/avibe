@@ -251,6 +251,13 @@ def _unread_count(conn: Connection, bot: str) -> int:
     return conn.scalar(numbered(bot, True).where(_telling()).with_only_columns(func.count()))
 
 
+def _unread_outside(conn: Connection, bot: str) -> tuple[int, int]:
+    """How many of them came by ordinary mail, and how many of those from a domain that offers no proof."""
+    unproven = func.json_extract(letters.c.outside, "$.proof") == "no_rule"
+    query = numbered(bot, True).where(_telling(), letters.c.outside.is_not(None))
+    return tuple(conn.execute(query.with_only_columns(func.count(), func.count().filter(unproven))).one())
+
+
 def _has_unread(conn: Connection, bot: str) -> bool:
     return bool(conn.scalar(numbered(bot, True).where(_telling()).limit(1)))
 

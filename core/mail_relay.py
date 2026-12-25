@@ -95,6 +95,7 @@ class Stranger:
     lease_token: str
     key_id: str
     letter: dict[str, str] | None = field(repr=False)
+    outside: bool = False
 
 
 @dataclass(frozen=True)
@@ -200,12 +201,17 @@ def _row(value, key_id: str) -> Row:
                None if request else _mark(value["sender"]), value.get("same_owner"))
 
 
-def _stranger(value, key_id: str) -> Stranger:
+def _stranger(value, key_id: str, outside: bool) -> Stranger:
     outer, inner = {"id", "lease_token", "key_id"}, {"letter_id", "sealed"}
-    _require(isinstance(value, _Object) and outer <= value.keys() <= outer | inner and value.repeated <= inner)
+    _require(isinstance(value, _Object))
+    mail = "outside" in value
+    if mail:  # Ordinary mail. It comes only to whoever asked for it.
+        _require(outside and value["outside"] is True)
+        outer = outer | {"outside"}
+    _require(outer <= value.keys() <= outer | inner and value.repeated <= inner)
     _require(value["key_id"] == key_id)
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
-    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter)
+    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, mail)
 
 
 def _batch(obj, key):
@@ -568,15 +574,20 @@ class Relay:
         _exact(obj, "accepted")
         _require(obj["accepted"] is True)
 
-    def pull_strangers(self, key_id: str) -> tuple[tuple[Stranger, ...], int]:
-        """Asking is what lets strangers write here."""
-        _, obj = self._call("strangers/pull", {"key_id": key_id})
-        _exact(obj, "letters", "poll_after_seconds")
+    def pull_strangers(self, key_id: str, outside: bool | None = None) -> tuple[tuple[Stranger, ...], int, str | None]:
+        """Asking is what lets strangers write here, and with `outside` ordinary mail as well.
+
+        The last value is the relay's word on that: `open`, `closed`, or `taken` if the
+        ordinary mail of this name belongs to somebody who had it before."""
+        _, obj = self._call("strangers/pull", {"key_id": key_id} | ({} if outside is None else {"outside": outside}))
+        _exact(obj, "letters", "poll_after_seconds", *(() if outside is None else ("outside",)))
+        state = obj.get("outside")
+        _require(state in ((None,) if outside is None else ("open", "closed", "taken")))
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
-        rows = tuple(_stranger(value, key_id) for value in _batch(obj, "letters"))
+        rows = tuple(_stranger(value, key_id, state == "open") for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}))
-        return rows, delay
+        return rows, delay, state
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""

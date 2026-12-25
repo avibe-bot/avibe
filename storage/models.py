@@ -423,6 +423,8 @@ mail_letters = Table(
     Column("quiet", String),
     # Why nobody is woken for it: written by somebody this Bot does not know. Null for everybody else.
     Column("stranger", String),
+    # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
+    Column("outside", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
