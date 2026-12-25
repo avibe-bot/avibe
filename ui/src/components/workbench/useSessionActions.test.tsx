@@ -280,6 +280,17 @@ describe('a read-only session', () => {
 
     expect(mount(options()).canArchive).toBe(true);
   });
+
+  it('passes restorable=false to ArchiveSessionDialog for background sessions and true for foreground and partner topics', () => {
+    const bg = mount(options({ session: session({ id: 'sesbg000001', visibility: 'background', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
+    expect((bg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(false);
+
+    const fg = mount(options({ session: session({ id: 'sesfg000001', visibility: 'foreground', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
+    expect((fg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(true);
+
+    const topic = mount(options({ session: session({ id: 'top1234567890', visibility: 'topic', partner: 'product', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
+    expect((topic.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(true);
+  });
 });
 
 describe('a metadata-only session', () => {

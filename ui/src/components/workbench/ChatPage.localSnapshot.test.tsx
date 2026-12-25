@@ -1784,4 +1784,42 @@ describe('ChatPage live archive and restore transitions', () => {
     expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
     expect(screen.getByText('archived history')).toBeTruthy();
   });
+
+  it('shows Bring back for an archived partner topic and brings it back as a partner topic', async () => {
+    const PARTNER_TOPIC = 'top1234567890';
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], {
+        session: {
+          id: PARTNER_TOPIC,
+          status: 'archived',
+          visibility: 'topic',
+          partner: 'product',
+          scope_id: 'avibe::project::proj_a',
+          project_id: 'proj_a',
+        },
+      }),
+    );
+    mocks.api.restoreSession.mockResolvedValue({
+      session: bootstrap([], {
+        session: {
+          id: PARTNER_TOPIC,
+          status: 'active',
+          visibility: 'topic',
+          partner: 'product',
+          scope_id: 'avibe::project::proj_a',
+          project_id: 'proj_a',
+        },
+      }).session,
+    });
+    mount(null, `/chat/${PARTNER_TOPIC}`);
+    await screen.findByText('partner topic note');
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
+
+    fireEvent.click(screen.getByRole('button', { name: 'chat.archived.restore' }));
+    await waitFor(() => expect(mocks.api.restoreSession).toHaveBeenCalledWith(PARTNER_TOPIC));
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    expect(screen.queryByTestId('route-picker')).toBeNull();
+  });
 });

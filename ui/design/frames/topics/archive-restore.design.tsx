@@ -26,6 +26,17 @@ const archivedRows: ArchivedChatRow[] = [
     archived_at: at(45),
     restorable: true,
     code: null,
+    partner: null,
+  },
+  {
+    id: 'toparch0002',
+    title: '下周发布节奏',
+    project_id: 'proj_avibe',
+    project_name: 'Avibe',
+    archived_at: at(60 * 3),
+    restorable: true,
+    code: null,
+    partner: 'product',
   },
   {
     id: 'sesarch0002',
@@ -35,6 +46,17 @@ const archivedRows: ArchivedChatRow[] = [
     archived_at: at(60 * 5),
     restorable: true,
     code: null,
+    partner: null,
+  },
+  {
+    id: 'toparch0003',
+    title: '旧伙伴的周报',
+    project_id: null,
+    project_name: null,
+    archived_at: at(60 * 18),
+    restorable: true,
+    code: null,
+    partner: 'retired_bot',
   },
   {
     id: 'sesarch0003',
@@ -44,6 +66,7 @@ const archivedRows: ArchivedChatRow[] = [
     archived_at: at(60 * 26),
     restorable: true,
     code: null,
+    partner: null,
   },
   {
     id: 'sesarch0004',
@@ -53,6 +76,7 @@ const archivedRows: ArchivedChatRow[] = [
     archived_at: at(60 * 24 * 4),
     restorable: false,
     code: 'project_archived',
+    partner: null,
   },
 ];
 

@@ -5187,7 +5187,15 @@
       "reclaimRuns": "{{n}} 个进行中的任务",
       "reclaimQueued": "{{n}} 条排队中的消息",
       "noReclaim": "没有进行中的任务或排队中的消息。",
-      "confirm": "归档"
+      "confirm": "归档",
+      "permanent": {
+        "title": "永久归档此会话？",
+        "body": "会话「{{name}}」将被永久归档，且无法恢复。",
+        "previewError": "无法确认关联资源——它们仍会被永久删除。",
+        "reclaimIntro": "以下关联资源会被一并永久删除：",
+        "noReclaim": "此会话没有关联的定时任务或 Watch。",
+        "confirm": "永久归档"
+      }
     },
     "projectsEmpty": "添加项目，开始工作",
     "projectsLoading": "加载项目中…",
@@ -10700,7 +10708,8 @@
   "archived": {
     "title": "已归档",
     "entry": "已归档 · {{count}}",
-    "empty": "没有已归档的会话。"
+    "empty": "没有已归档的会话。",
+    "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "通讯录",

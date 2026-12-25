@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2 } from 'lucide-react';
+import { AlertTriangle, Loader2 } from 'lucide-react';
 
 import { useApi, type ArchivePreview } from '../../context/ApiContext';
 import { Button } from '../ui/button';
@@ -17,6 +17,10 @@ export interface ArchiveSessionDialogProps {
   /** The session to archive; ``null`` keeps the dialog inert (no preview fetch). */
   sessionId: string | null;
   sessionTitle?: string | null;
+  /** Whether the session can be brought back after archiving (same predicate as
+   *  the Bring back button: ``isSessionRestorableAfterArchive``). When false
+   *  (e.g. a ``background`` session), keeps the shipped irreversible wording. */
+  restorable?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Perform the archive (+ any caller-side state update / navigation). The
@@ -51,12 +55,14 @@ function archiveEndsDetailKey(preview: ArchivePreview | null): ArchiveEndsDetail
 function ArchiveSessionDialogContent({
   sessionId,
   sessionTitle,
+  restorable,
   busy,
   onCancel,
   onConfirm,
 }: {
   sessionId: string;
   sessionTitle?: string | null;
+  restorable: boolean;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => Promise<void>;
@@ -89,6 +95,66 @@ function ArchiveSessionDialogContent({
   const loadingPreview = previewState === null;
   const preview = previewState?.data ?? null;
   const previewError = previewState?.error ?? false;
+  const label = sessionTitle?.trim() || t('workbench.untitledSession');
+
+  if (!restorable) {
+    const reclaimItems = preview
+      ? ([
+          preview.tasks > 0 ? t('workbench.archiveSession.reclaimTasks', { n: preview.tasks }) : null,
+          preview.watches > 0 ? t('workbench.archiveSession.reclaimWatches', { n: preview.watches }) : null,
+          preview.runs > 0 ? t('workbench.archiveSession.reclaimRuns', { n: preview.runs }) : null,
+          preview.queued > 0 ? t('workbench.archiveSession.reclaimQueued', { n: preview.queued }) : null,
+        ].filter(Boolean) as string[])
+      : [];
+
+    return (
+      <DialogContent className="max-w-[420px]">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <span className="grid size-7 shrink-0 place-items-center rounded-full bg-destructive/12 text-destructive-ink">
+              <AlertTriangle className="size-4" />
+            </span>
+            {t('workbench.archiveSession.permanent.title')}
+          </DialogTitle>
+          <DialogDescription>
+            {t('workbench.archiveSession.permanent.body', { name: label })}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="rounded-lg border border-destructive/25 bg-destructive/[0.05] px-3.5 py-3 text-[13px] leading-relaxed text-foreground">
+          {loadingPreview ? (
+            <span className="flex items-center gap-2 text-muted">
+              <Loader2 className="size-3.5 animate-spin" />
+              {t('workbench.archiveSession.checking')}
+            </span>
+          ) : previewError ? (
+            <span className="text-pink-ink">{t('workbench.archiveSession.permanent.previewError')}</span>
+          ) : reclaimItems.length > 0 ? (
+            <>
+              <p className="mb-1.5 font-medium text-destructive-ink">{t('workbench.archiveSession.permanent.reclaimIntro')}</p>
+              <ul className="list-disc space-y-0.5 pl-4 text-muted">
+                {reclaimItems.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <span className="text-muted">{t('workbench.archiveSession.permanent.noReclaim')}</span>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="button" variant="destructive" onClick={() => void onConfirm()} disabled={busy || loadingPreview}>
+            {busy ? <Loader2 className="size-4 animate-spin" /> : null}
+            {t('workbench.archiveSession.permanent.confirm')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    );
+  }
 
   const detailKey = archiveEndsDetailKey(preview);
   const runningItems = preview
@@ -98,7 +164,6 @@ function ArchiveSessionDialogContent({
       ].filter(Boolean) as string[])
     : [];
 
-  const label = sessionTitle?.trim() || t('workbench.untitledSession');
   const description = detailKey
     ? t('workbench.archiveSession.bodyWithDetail', { detail: t(detailKey) })
     : t('workbench.archiveSession.body');
@@ -151,11 +216,12 @@ function ArchiveSessionDialogContent({
 }
 
 // Confirmation dialog for archiving a session. Archiving can be undone (the
-// transcript stays intact), while bound Tasks, Watches, running work, queued
-// messages, and any live Show Page are ended right away.
+// transcript stays intact) for restorable chats and partner topics, while
+// non-restorable sessions (e.g. background sessions) keep the permanent warning.
 export function ArchiveSessionDialog({
   sessionId,
   sessionTitle,
+  restorable = true,
   open,
   onOpenChange,
   onConfirm,
@@ -179,9 +245,10 @@ export function ArchiveSessionDialog({
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
       {open && sessionId ? (
         <ArchiveSessionDialogContent
-          key={sessionId}
+          key={`${sessionId}:${restorable ? 'r' : 'p'}`}
           sessionId={sessionId}
           sessionTitle={sessionTitle}
+          restorable={restorable}
           busy={busy}
           onCancel={() => onOpenChange(false)}
           onConfirm={confirm}

@@ -13,6 +13,7 @@ import zh from '../../i18n/zh.json';
 import topicEn from '../../i18n/topicList/en.json';
 import topicZh from '../../i18n/topicList/zh.json';
 import { ApiContext } from '../../context/apiContextInstance';
+import { BotsContext, type BotsState } from '../../context/BotsContext';
 import type {
   ApiContextType,
   ArchivedChatRow,
@@ -21,6 +22,7 @@ import type {
   WorkbenchMessage,
   WorkbenchSession,
 } from '../../context/ApiContext';
+import type { Bot } from '../../lib/bots';
 import { APPLICATION_ROUTE_PATHS } from '../../lib/applicationRoutes';
 import { sessionActivityInboxAction } from '../../lib/inboxActivity';
 import {
@@ -51,6 +53,7 @@ import { ArchivedChatBar } from './ArchivedChatBar';
 import { ArchivedChatsPage } from './ArchivedChatsPage';
 import { ArchivedChatsRow } from './ArchivedChatsRow';
 import {
+  isSessionRestorableAfterArchive,
   isSessionRestorableShape,
   markSessionArchived,
   markSessionRestored,
@@ -251,14 +254,16 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
     expect(screen.getByText('之后可以找回，内容都在。')).toBeTruthy();
   });
 
-  it('removes untrue permanent/unrecoverable/no-longer-changeable wording across ui and vibe catalogs', () => {
+  it('removes untrue permanent/unrecoverable/no-longer-changeable wording across reversible ui and vibe catalogs', () => {
     const forbiddenZh = /永久|无法恢复|无法再修改/;
     const forbiddenEn = /permanently|can't be restored|cannot be restored|can no longer be changed/i;
 
-    for (const val of Object.values(zh.workbench.archiveSession)) {
+    for (const [key, val] of Object.entries(zh.workbench.archiveSession)) {
+      if (key === 'permanent') continue;
       expect(val).not.toMatch(forbiddenZh);
     }
-    for (const val of Object.values(en.workbench.archiveSession)) {
+    for (const [key, val] of Object.entries(en.workbench.archiveSession)) {
+      if (key === 'permanent') continue;
       expect(val).not.toMatch(forbiddenEn);
     }
     expect(zh.chat.archived.editBlocked).not.toMatch(forbiddenZh);
@@ -274,21 +279,63 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
     expect(vibeEn.error.sessionArchived).not.toMatch(forbiddenEn);
     expect(vibeEn.topicList.error.sessionArchived).not.toMatch(forbiddenEn);
   });
+
+  it('keeps the shipped permanent archive wording for non-restorable sessions (e.g. background) using the same predicate', async () => {
+    const backgroundSession = makeSession({ status: 'active', visibility: 'background' });
+    const foregroundSession = makeSession({ status: 'active', visibility: 'foreground' });
+    const partnerTopic = makeSession({ id: 'top1234567890', status: 'active', visibility: 'topic', partner: 'product' });
+
+    expect(isSessionRestorableAfterArchive(backgroundSession)).toBe(false);
+    expect(isSessionRestorableAfterArchive(foregroundSession)).toBe(true);
+    expect(isSessionRestorableAfterArchive(partnerTopic)).toBe(true);
+
+    const api = {
+      getArchivePreview: vi.fn().mockResolvedValue({
+        tasks: 1,
+        watches: 0,
+        runs: 0,
+        queued: 0,
+        show_page_online: false,
+      }),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={api}>
+          <ArchiveSessionDialog
+            sessionId={backgroundSession.id}
+            sessionTitle="后台作业"
+            restorable={isSessionRestorableAfterArchive(backgroundSession)}
+            open
+            onOpenChange={() => undefined}
+            onConfirm={async () => undefined}
+          />
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 个定时任务')).toBeTruthy());
+    expect(screen.getByText('永久归档此会话？')).toBeTruthy();
+    expect(screen.getByText('会话「后台作业」将被永久归档，且无法恢复。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '永久归档' })).toBeTruthy();
+    expect(screen.queryByText(/之后可以找回/)).toBeNull();
+  });
 });
 
 // ── 2. Archived chat bar, restorable rules, archive_unfinished, project_archived ──
 
 describe('ArchivedChatBar, restorable gating, and useArchivedSessionRestore', () => {
-  it('excludes chat-app sessions, Bot main chats, system/background rows, and restorable=false', () => {
+  it('allows foreground chats and partner topics, and excludes chat-app, Bot main, background/system, and restorable=false', () => {
     expect(isSessionRestorableShape(makeSession())).toBe(true);
     expect(isSessionRestorableShape(makeSession({ scope_id: null, project_id: null }))).toBe(true);
+    expect(isSessionRestorableShape(makeSession({ id: 'top1234567890', visibility: 'topic', partner: 'product' }))).toBe(true);
+    expect(isSessionRestorableShape(makeSession({ id: 'top1234567891', scope_id: null, project_id: null, visibility: 'topic', partner: 'removed' }))).toBe(true);
     expect(isSessionRestorableShape(makeSession({ scope_id: 'slack::C12345', project_id: null }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ id: 'ses_main', scope_id: null, project_id: null }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ id: 'ses_product', scope_id: null, project_id: null }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ id: WORKSPACE_NOTICE_SESSION_ID }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ visibility: 'background' }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ visibility: 'system' }))).toBe(false);
-    expect(isSessionRestorableShape(makeSession({ id: 'top1234567890', visibility: 'topic', partner: 'main' }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ restorable: false }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ status: 'active' }))).toBe(false);
   });
@@ -570,6 +617,77 @@ describe('ArchivedChatsPage (/archived)', () => {
     expect((capturedState as { archivedChat?: ArchivedChatRow })?.archivedChat?.project_name).toBe('项目一');
   });
 
+  it('draws a partner topic with its face and partner name + Project, and renders title alone when the partner was removed', async () => {
+    const productBot: Bot = {
+      handle: 'product',
+      display_name: '产品伙伴',
+      role: 'Product',
+      avatar: { kind: 'preset', value: 'bot-a' },
+      is_main: false,
+      session_id: 'ses_product',
+      agent_name: 'vibey',
+      hide_details: false,
+    };
+    const botsState: BotsState = {
+      enabled: true,
+      canManage: true,
+      bots: [productBot],
+      loaded: true,
+      listed: true,
+      mainBot: null,
+      limit: null,
+      atLimit: false,
+      statusBySession: {},
+      botForSession: () => undefined,
+      botForAgent: () => undefined,
+      botForHandle: (h) => (h === 'product' ? productBot : undefined),
+      displayName: (b) => b.display_name || b.handle,
+      afterWrite: async () => undefined,
+      holdOrder: () => () => undefined,
+      setHideDetails: async () => false,
+      openProfile: () => undefined,
+      profileRequest: null,
+      closeProfile: () => undefined,
+    };
+
+    const api = {
+      listArchivedChats: vi.fn().mockResolvedValue({
+        total: 3,
+        rows: [
+          row({ id: 'top_with_proj', title: '产品评审', project_name: '项目一', partner: 'product' }),
+          row({ id: 'top_no_proj', title: '临时沟通', project_id: null, project_name: null, partner: 'product' }),
+          row({ id: 'top_removed', title: '旧伙伴的话题', project_name: '项目一', partner: 'gone_bot' }),
+        ],
+        next: null,
+      }),
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={api}>
+          <BotsContext.Provider value={botsState}>
+            <MemoryRouter initialEntries={['/archived']}>
+              <ArchivedChatsPage />
+            </MemoryRouter>
+          </BotsContext.Provider>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('产品评审')).toBeTruthy());
+    expect(screen.getByText('产品伙伴 · 项目一')).toBeTruthy();
+    expect(screen.getByText('临时沟通')).toBeTruthy();
+    expect(screen.getByText('产品伙伴')).toBeTruthy();
+
+    // Removed partner: title alone, nothing invented (no raw handle, no face).
+    const removedRow = document.querySelector('[data-archived-row="top_removed"]') as HTMLElement;
+    expect(removedRow).not.toBeNull();
+    expect(removedRow.textContent).toContain('旧伙伴的话题');
+    expect(removedRow.textContent).not.toContain('gone_bot');
+    expect(removedRow.querySelector('img, svg')).toBeNull();
+  });
+
   it('never draws an unreadable list as nothing archived and leaves the footer row out when count fails', async () => {
     const failingApi = {
       listArchivedChats: vi.fn().mockRejectedValue(new Error('network down')),
@@ -606,9 +724,10 @@ describe('ArchivedChatsPage (/archived)', () => {
   // ── 5. Arrival in topicList & Inbox + "archive is final" invariants ──────────
 
 describe('restored event as arrival, drafts, and routes', () => {
-  it('treats restored as reconcile in sessionActivityInboxAction', () => {
+  it('treats restored as reconcile in sessionActivityInboxAction (including partner topics)', () => {
     expect(sessionActivityInboxAction({ event: 'restored' })).toBe('reconcile');
     expect(sessionActivityInboxAction({ event: 'restored', visibility: 'foreground' })).toBe('reconcile');
+    expect(sessionActivityInboxAction({ event: 'restored', visibility: 'topic' })).toBe('reconcile');
     expect(sessionActivityInboxAction({ event: 'archived' })).toBe('drop');
   });
 

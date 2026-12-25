@@ -83,18 +83,34 @@ export const isSessionArchivedError = (err: unknown): boolean =>
  *  ``storage/project_access_service.py`` ``PROJECT_SCOPE_PREFIX``). */
 export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
 
-/** Whether an archived session is structurally eligible for restore on the Web
- *  UI (mirrors ``storage/workbench_sessions_service.py`` ``restore_session``):
- *  chat-app sessions (non-project scope_id), Bot main chats, background/system
- *  rows, and rows marked ``restorable: false`` never offer the Bring back button. */
-export const isSessionRestorableShape = (session: WorkbenchSession | null): boolean => {
-  if (!session || session.status !== 'archived') return false;
+/** Whether a session can be brought back after archiving (mirrors
+ *  ``storage/workbench_sessions_service.py`` ``restore_session``).
+ *
+ *  One predicate owns BOTH the archive-confirmation question (reversible vs
+ *  permanent wording) and the archived-chat Bring back button:
+ *  - ordinary foreground chats and partner topics (``visibility === 'topic'``)
+ *    in a Project or in no Project (``scope_id === null``) CAN come back;
+ *  - background sessions, runtime-owned ``system`` sessions, Bot main chats,
+ *    chat-app sessions (non-project ``scope_id``), and rows marked
+ *    ``restorable: false`` CANNOT come back. */
+export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null): boolean => {
+  if (!session) return false;
   if (session.restorable === false) return false;
   if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
-  if (session.visibility !== undefined && session.visibility !== 'foreground') return false;
+  if (
+    session.visibility !== undefined &&
+    session.visibility !== 'foreground' &&
+    session.visibility !== 'topic'
+  ) {
+    return false;
+  }
   if (session.scope_id !== null && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
   return true;
 };
+
+/** Whether an archived session is structurally eligible for restore on the Web UI. */
+export const isSessionRestorableShape = (session: WorkbenchSession | null): boolean =>
+  Boolean(session && session.status === 'archived' && isSessionRestorableAfterArchive(session));
 
 /** Apply a server-confirmed restore to the loaded row.
  *

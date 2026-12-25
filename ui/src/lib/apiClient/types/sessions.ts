@@ -107,6 +107,8 @@ export type ArchivedChatRow = {
   archived_at: string;
   restorable: boolean;
   code: string | null;
+  /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
+  partner?: string | null;
 };
 
 export type ArchivedChatsPage = {
@@ -219,7 +221,7 @@ export type WorkbenchEventHandlers = {
     scope_id: string | null;
     event: string;
     title?: string | null;
-    visibility?: 'foreground' | 'background';
+    visibility?: 'foreground' | 'background' | 'topic';
     pinned?: boolean;
     // Client-synthesized marker (never on a real backend event): a foreground
     // restore, so the projects tree grows its window to bring the row back.

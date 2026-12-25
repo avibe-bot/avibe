@@ -76,6 +76,12 @@
     "sessionFork": "Fork topic",
     "sessionForkUnavailable": "This topic has no agent history to fork yet.",
     "sessionArchive": "Archive topic",
+    "archiveSession": {
+      "permanent": {
+        "title": "Archive this topic permanently?",
+        "noReclaim": "No scheduled tasks or watches are linked to this topic."
+      }
+    },
     "sessionsLoading": "Loading topics…",
     "sessionsEmpty": "No topics in this project.",
     "untitledSession": "Untitled topic",

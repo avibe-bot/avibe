@@ -10,7 +10,7 @@ import { useWorkbenchProjectsActions } from '../../context/WorkbenchProjectsCont
 import { useToast } from '../../context/ToastContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
 import { changeSessionVisibility } from '../../lib/sessionVisibilityActions';
-import { archiveRequestIsLive, isSessionReadOnly } from './sessionArchived';
+import { archiveRequestIsLive, isSessionReadOnly, isSessionRestorableAfterArchive } from './sessionArchived';
 import { ArchiveSessionDialog } from './ArchiveSessionDialog';
 import type { SessionActionDescriptor } from './sessionActions';
 
@@ -304,6 +304,7 @@ export const useSessionActions = ({
     <ArchiveSessionDialog
       sessionId={archiveOpen ? archiveRequestId : null}
       sessionTitle={target.title}
+      restorable={isSessionRestorableAfterArchive(target)}
       open={archiveOpen}
       onOpenChange={(open) => setArchiveRequestId(open ? targetId : null)}
       onConfirm={async () => {

@@ -10,7 +10,7 @@
 
 export type InboxActivityEvent = {
   event: string;
-  visibility?: 'foreground' | 'background';
+  visibility?: 'foreground' | 'background' | 'topic';
 };
 
 export type InboxActivityAction = 'drop' | 'reconcile' | 'ignore';

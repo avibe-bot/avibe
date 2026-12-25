@@ -6,6 +6,7 @@ import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
 import { SkeletonShimmer } from '@/components/ui/skeleton';
 import { useApi, type ArchivedChatRow } from '@/context/ApiContext';
+import { useBots } from '@/context/BotsContext';
 import {
   appShellScrollElement,
   holdArchivedForChatReturn,
@@ -17,6 +18,7 @@ import {
 } from '@/lib/mobileProjectsListMemory';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
+import { BotFace } from './bots/BotFace';
 import { TextLine } from './mobileProjectCardsSkeleton';
 
 const PAGE_SIZE = 30;
@@ -65,6 +67,7 @@ function mergeArchivedRows(existing: ArchivedChatRow[], incoming: ArchivedChatRo
 export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
   const api = useApi();
+  const { botForHandle, displayName } = useBots();
   const navigate = useNavigate();
 
   const [rows, setRows] = useState<ArchivedChatRow[] | null>(null);
@@ -272,9 +275,24 @@ export function ArchivedChatsPage() {
           {listRows.map((row) => {
             const displayTitle = row.title?.trim() || t('workbench.untitledSession');
             const projectName = row.project_name?.trim() || null;
+            const partnerHandle = row.partner?.trim() || null;
+            const partnerBot = partnerHandle ? botForHandle(partnerHandle) : undefined;
+            const partnerName = partnerBot ? displayName(partnerBot) : null;
+            // For a partner's topic whose partner is still in the roster, show
+            // its face + partner name (with Project behind it). If the partner
+            // was removed meanwhile, invent nothing: no face and no handle, only
+            // the title (and Project if present on an ordinary chat; for a
+            // removed partner topic with no Project, literally the title alone).
+            const secondary = partnerName
+              ? (projectName ? t('archived.partnerInProject', { partner: partnerName, project: projectName }) : partnerName)
+              : partnerHandle
+                ? null
+                : projectName;
             const relativeTime = formatRelativeTime(row.archived_at, t);
             const ariaLabel = listFormatter.format(
-              [displayTitle, projectName, relativeTime].filter((part): part is string => Boolean(part)),
+              [displayTitle, secondary, relativeTime].filter(
+                (part): part is string => Boolean(part),
+              ),
             );
             return (
               <Link
@@ -284,21 +302,28 @@ export function ArchivedChatsPage() {
                 data-archived-row={row.id}
                 aria-label={ariaLabel}
                 onClick={captureForChatReturn}
-                className="press press-surface flex min-h-[3.375rem] min-w-0 flex-col justify-center gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash active:bg-wash-press"
+                className="press press-surface flex min-h-[3.375rem] min-w-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash active:bg-wash-press"
               >
-                <span className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
-                    {displayTitle}
-                  </span>
-                  <span className="shrink-0 text-scope-meta leading-4 text-muted">
-                    {relativeTime}
-                  </span>
-                </span>
-                {projectName ? (
-                  <span className="truncate text-scope-body leading-4 text-muted">
-                    {projectName}
+                {partnerBot && partnerName ? (
+                  <span aria-hidden="true" className="inline-grid size-6 shrink-0 place-items-center">
+                    <BotFace avatar={partnerBot.avatar} name={partnerName} size={24} inList />
                   </span>
                 ) : null}
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+                      {displayTitle}
+                    </span>
+                    <span className="shrink-0 text-scope-meta leading-4 text-muted">
+                      {relativeTime}
+                    </span>
+                  </span>
+                  {secondary ? (
+                    <span className="truncate text-scope-body leading-4 text-muted">
+                      {secondary}
+                    </span>
+                  ) : null}
+                </span>
               </Link>
             );
           })}
