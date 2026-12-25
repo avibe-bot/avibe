@@ -43,7 +43,7 @@ async def test_edit_publishes_only_topic_change_and_keeps_independent_heads(talk
     # A missing initial receipt can be swallowed by optional bookkeeping.
     # Verify the command returns the new reference and persists its receipt.
     receipt = _call(engine, f'{mid}@1', 'fresh')
-    assert receipt == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False, speaks_by_send=True)
+    assert receipt == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
     assert _call(engine, f'{mid}@1', 'fresh') == {**receipt, 'changed': False, 'replayed': True}
     assert [(event, data['session_id']) for event, data in (call.args for call in emit.call_args_list)] == [
         ('message.updated', sid), ('inbox.session.updated', sid)]

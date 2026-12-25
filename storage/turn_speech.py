@@ -89,6 +89,13 @@ def snapshot(conn: Connection, session_id: str, backend: str) -> str:
     return '{}'
 
 
+def chosen(conn: Connection, session_id: str) -> bool:
+    """Whether this partner is to speak by send: by its own switch, or because topics are on."""
+    from storage import topic_list_setting
+
+    return _saved(conn, session_id)[1] or topic_list_setting.enabled(conn)
+
+
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
     return snapshot(conn, session_id, 'vibey') != '{}'
