@@ -222,8 +222,6 @@ interface TranscriptProps {
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   /** His message in a partner's topic that never went out: send it again, or take it away. */
-  onSendUnsentAgain?: (message: WorkbenchMessage) => void;
-  onRemoveUnsent?: (message: WorkbenchMessage) => void;
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
@@ -345,8 +343,6 @@ export const Transcript = memo(function Transcript({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
-  onSendUnsentAgain,
-  onRemoveUnsent,
   onQuotaContinuationSettled,
   onResetConversation,
   provisionRequestsByMessage,
@@ -995,8 +991,6 @@ export const Transcript = memo(function Transcript({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
-          onSendUnsentAgain={onSendUnsentAgain}
-          onRemoveUnsent={onRemoveUnsent}
           onQuotaContinuationSettled={onQuotaContinuationSettled}
           onResetConversation={
             onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
@@ -1944,7 +1938,6 @@ export const Transcript = memo(function Transcript({
   // leave the column untouched and skip forced-sync layout reads & motion passes.
   const hasResetConversation = Boolean(onResetConversation);
   const hasFailureRetry = Boolean(onFailureRetry);
-  const hasUnsentActions = Boolean(onSendUnsentAgain || onRemoveUnsent);
   const hasQuotaContinuationSettled = Boolean(onQuotaContinuationSettled);
   const hasQuickReply = Boolean(onQuickReply);
   const contentCommitToken = useMemo(
@@ -1992,7 +1985,6 @@ export const Transcript = memo(function Transcript({
       forkSourceSessionTitle,
       hasResetConversation,
       hasFailureRetry,
-      hasUnsentActions,
       hasQuotaContinuationSettled,
       hasQuickReply,
       instanceKind,

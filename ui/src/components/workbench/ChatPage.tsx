@@ -119,7 +119,6 @@ import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
 import { UnconfirmedRows } from './ChatUnconfirmedRows';
 import { isSendingRow, isUnconfirmedRow, isWaitingRow, resendParts } from '../../lib/unconfirmedRow';
-import { isVoiceMessage, VOICE_MESSAGE_METADATA } from '../../lib/voiceMessage';
 import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from './ChatHeaderAndCompose';
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
@@ -255,7 +254,6 @@ const ARCHIVE_SHORTCUT_LABEL = archiveSessionShortcutLabel();
 // The client id of a message sent again: made from the old row's own id, so that it goes out once
 // however many pages press.
 const RESEND_ID_PREFIX = 'resend:';
-const NO_IDS: ReadonlySet<string> = new Set();
 
 // Drain unsent seen_revisions in <=20-item batches via standalone `mark_read: false` calls.
 // Kept at module scope so the recursive continuation never triggers a React Compiler bailout.
@@ -1460,7 +1458,7 @@ export const ChatPage: React.FC = () => {
   // What the reader sent and the server has not answered yet (usePendingSends),
   // drawn below the live rows; ``sentRowFollow`` brings it into view.
   const {
-    rows: loadedRows,
+    rows: transcriptRows,
     queueRows,
     stripRows,
     undecidedRows: undecidedSendRows,
@@ -1469,39 +1467,6 @@ export const ChatPage: React.FC = () => {
     move: movePendingSend,
     settle: settlePendingSend,
   } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting, waiting: waitingRows });
-  // What became of a message to a partner may be known before this page holds its row (the answer to
-  // the send, or the first load, came later): that row still says it waits, and does not.
-  const [settledEarly, setSettledEarly] = useState<ReadonlyMap<string, 'received' | 'unsent'>>(() => new Map());
-  const settledEarlyRef = useLatestRef(settledEarly);
-  // Taken away here or, for good, on the server: a read that was out meanwhile brings none of them back.
-  const [goneRows, setGoneRows] = useState<ReadonlySet<string>>(() => new Set());
-  const goneRowsRef = useRef(new Set<string>());
-  const removedRowsRef = useRef(new Set<string>());
-  const setRowGone = useCallback((id: string, gone: boolean) => {
-    if (gone) goneRowsRef.current.add(id);
-    else if (!removedRowsRef.current.has(id)) goneRowsRef.current.delete(id);
-    setGoneRows(new Set(goneRowsRef.current));
-  }, []);
-  const settledRows = useMemo(() => (
-    loadedRows.some((row) => row.delivery_pending && settledEarly.has(row.id))
-      ? loadedRows.map((row) => (row.delivery_pending && settledEarly.has(row.id)
-        ? { ...row, delivery_pending: undefined, ...(settledEarly.get(row.id) === 'unsent' ? { unsent: true } : {}) }
-        : row))
-      : loadedRows
-  ), [loadedRows, settledEarly]);
-  // Not on a saved copy: nothing reaches the instance from there.
-  const canSettleUnsent = partnerTopic && writable && offlineSessionId !== sessionId;
-  // Sent again already, from here or another page: the new row speaks for both, also when the answer
-  // to that send was lost.
-  const resentRows = useMemo(() => {
-    const sent = new Set(settledRows.map(clientMessageIdOf).filter((id) => id?.startsWith(RESEND_ID_PREFIX)));
-    return sent.size === 0 ? NO_IDS
-      : new Set(settledRows.filter((row) => row.unsent && sent.has(RESEND_ID_PREFIX + row.id)).map((row) => row.id));
-  }, [settledRows]);
-  const transcriptRows = useMemo(() => {
-    const away = (row: WorkbenchMessage) => goneRows.has(row.id) || resentRows.has(row.id);
-    return settledRows.some(away) ? settledRows.filter((row) => !away(row)) : settledRows;
-  }, [settledRows, goneRows, resentRows]);
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
@@ -2907,17 +2872,9 @@ export const ChatPage: React.FC = () => {
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
-        if (msg.removed) {
-          removedRowsRef.current.add(msg.id);
-          setRowGone(msg.id, true);
-          return;
-        }
         const held = messagesRef.current.find((row) => row.id === msg.id);
         if (!held) {
           recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
-          if (msg.author === 'user' && !msg.delivery_pending) {
-            setSettledEarly((known) => new Map(known).set(msg.id, msg.unsent ? 'unsent' : 'received'));
-          }
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
@@ -3319,9 +3276,7 @@ export const ChatPage: React.FC = () => {
       const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId
         || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && `\n${row.text ?? ''}\n`.includes(`\n${text}\n`))) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
-      const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId)
-        || messagesRef.current.some((row) => (row.unsent || settledEarlyRef.current.get(row.id) === 'unsent')
-          && clientMessageIdOf(row) === uncertain?.clientId);
+      const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId);
       const clientId = fixedClientId ?? (
         uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS
           ? uncertain.clientId
@@ -4021,52 +3976,6 @@ export const ChatPage: React.FC = () => {
       }
     },
     [dismissSentAgain, sessionId, sendMessage, setResending],
-  );
-
-  // The same two actions on his message in a partner's topic. There it is a row of the topic itself,
-  // so it leaves the transcript while the new one goes out, and comes back if that is refused.
-  const sendUnsentAgain = useCallback(
-    async (item: WorkbenchMessage) => {
-      const sid = sessionId;
-      if (!sid || goneRowsRef.current.has(item.id)) return;
-      const { text, attachments, references } = resendParts(item);
-      setRowGone(item.id, true);
-      let accepted = false;
-      try {
-        await sendMessage(text, attachments, isVoiceMessage(item.metadata) ? VOICE_MESSAGE_METADATA : undefined, references, {
-          keepDraft: true,
-          clientId: RESEND_ID_PREFIX + item.id,
-          onAccepted: () => { accepted = true; },
-        });
-        if (accepted) await dismissSentAgain(sid, item.id);
-      } finally {
-        if (!accepted) setRowGone(item.id, false);
-      }
-    },
-    [dismissSentAgain, sessionId, sendMessage, setRowGone],
-  );
-  // An old row whose new one stands here is only tidied away, once.
-  const tidiedRef = useRef(new Set<string>());
-  useEffect(() => {
-    if (!sessionId || !canSettleUnsent) return;
-    for (const id of resentRows) {
-      if (tidiedRef.current.has(id) || goneRowsRef.current.has(id)) continue;
-      tidiedRef.current.add(id);
-      void dismissSentAgain(sessionId, id);
-    }
-  }, [canSettleUnsent, dismissSentAgain, goneRows, resentRows, sessionId]);
-  const removeUnsent = useCallback(
-    async (item: WorkbenchMessage) => {
-      if (!sessionId || goneRowsRef.current.has(item.id)) return;
-      setRowGone(item.id, true);
-      try {
-        await api.removeQueuedMessage(sessionId, item.id);
-      } catch {
-        // Still there: the request layer has said why.
-        setRowGone(item.id, false);
-      }
-    },
-    [api, sessionId, setRowGone],
   );
 
   // Pull a queued message back into the composer (to edit / resend) and drop it
@@ -5427,8 +5336,6 @@ export const ChatPage: React.FC = () => {
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
           onFailureRetry={handleFailureRetry}
-          onSendUnsentAgain={canSettleUnsent ? sendUnsentAgain : undefined}
-          onRemoveUnsent={canSettleUnsent ? removeUnsent : undefined}
           onQuotaContinuationSettled={handleQuotaContinuationSettled}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}

@@ -3,7 +3,7 @@ import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info, RotateCcw, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
@@ -222,8 +222,6 @@ export type MessageRowProps = {
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   /** His message in a partner's topic that never went out: send it again, or take it away. */
-  onSendUnsentAgain?: (message: WorkbenchMessage) => void;
-  onRemoveUnsent?: (message: WorkbenchMessage) => void;
   /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
@@ -291,45 +289,14 @@ function UndeliveredMark() {
   return due ? <span data-undelivered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.undelivered')}</span> : null;
 }
 
-/** Under his message in a partner's topic that he stopped before the partner had it: it never goes by
- *  itself. The words and buttons of the main chat's row for the same thing (ChatUnconfirmedRows). */
-function UnsentMark({ message, onSendAgain, onRemove }: {
-  message: WorkbenchMessage;
-  onSendAgain?: (message: WorkbenchMessage) => void;
-  onRemove?: (message: WorkbenchMessage) => void;
-}) {
+/** Under a message an older version showed in a partner's topic before the partner had it, and that never went
+ *  out. Since then such a message waits in the queue, where it can be sent again (ChatUnconfirmedRows). */
+function UnsentMark() {
   const { t } = useTranslation();
   return (
-    <span data-unsent="" className="flex flex-wrap items-center justify-end gap-1.5">
-      <span role="status" className="flex items-center gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
-        <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
-        {t('chat.queue.unconfirmed.unsent')}
-      </span>
-      {onSendAgain && (
-        <Button
-          type="button"
-          variant="text"
-          size="sm"
-          onClick={() => onSendAgain(message)}
-          className="h-10 gap-1.5 border border-mint/40 bg-mint-soft/60 px-3 md:h-7 md:px-2.5 md:text-xs"
-        >
-          <RotateCcw className="size-3.5" aria-hidden="true" />
-          {t('chat.queue.unconfirmed.sendAgain')}
-        </Button>
-      )}
-      {onRemove && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          onClick={() => onRemove(message)}
-          aria-label={t('chat.queue.unconfirmed.remove')}
-          title={t('chat.queue.unconfirmed.remove')}
-          className="size-10 text-muted hover:bg-destructive/10 hover:text-destructive-ink md:size-7"
-        >
-          <Trash2 className="size-3.5" aria-hidden="true" />
-        </Button>
-      )}
+    <span data-unsent="" role="status" className="flex items-center justify-end gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+      {t('chat.queue.unconfirmed.unsent')}
     </span>
   );
 }
@@ -424,8 +391,6 @@ const MessageRowInner = memo(function MessageRowInner({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
-  onSendUnsentAgain,
-  onRemoveUnsent,
   onQuotaContinuationSettled,
   onResetConversation,
   retryDisabled,
@@ -932,7 +897,7 @@ const MessageRowInner = memo(function MessageRowInner({
             )}
           </div>
         ) : senderHead ? null : time}
-        {message.unsent ? <UnsentMark message={message} onSendAgain={onSendUnsentAgain} onRemove={onRemoveUnsent} />
+        {message.unsent ? <UnsentMark />
           : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
     );
