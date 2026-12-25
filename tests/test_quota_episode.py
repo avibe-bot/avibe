@@ -343,8 +343,8 @@ async def test_empty_attempts_keep_the_work_before_a_failed_question(episode, fa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["question", "twice", "empty_trial", "begun", "new_work"])
-async def test_an_unanswered_question_joins_the_last_work_without_permitting_silence(episode, case):
+@pytest.mark.parametrize("case", ["question", "twice", "empty_trial", "begun", "new_work", "answered", "answered_retry", "asked_again"])
+async def test_joined_question_and_work_after_a_quota_cut(episode, case):
     from tests.test_quota_episode_recovery import _consume
 
     engine, _ = episode
@@ -356,21 +356,42 @@ async def test_an_unanswered_question_joins_the_last_work_without_permitting_sil
     for step, question in enumerate(questions):
         context, tid = await _accept(gate, sid, question)
         await _consume(engine, sid, tid)
+        if step and case == "begun":
+            with engine.begin() as conn:
+                assert store.record_turn_reply(conn, tid, "let me look")
         await _fail(gate, context, step, wrote=not step or case == "begun")
-    if case in ("empty_trial", "new_work"):
+    if case in ("answered", "answered_retry", "asked_again"):
+        questions.append("how far?")
+        _, tid = await _accept(gate, sid, questions[-1])
+        await _consume(engine, sid, tid)
+        gate._terminalize_durable_turn(tid, "completed", settled_by="result", evidence_kind="terminal_result",
+                                       evidence={"result_text": "Halfway through the report."})
+        if case == "asked_again":
+            questions.append("which section?")
+            context, tid = await _accept(gate, sid, questions[-1])
+            await _consume(engine, sid, tid)
+            await _fail(gate, context, 2)
+    if case in ("empty_trial", "new_work", "answered_retry"):
         context, tid = await _accept(gate, sid)
         await _consume(engine, sid, tid)
+        if case == "new_work":
+            with engine.begin() as conn:
+                assert store.record_turn_reply(conn, tid, "drafted a section")
         await _fail(gate, context, 3, wrote=case == "new_work")
     _, tid = await _accept(_manager(engine), sid)
     transcript = await _consume(engine, sid, tid)
     inputs = [r.message.content[0].text for r in (await transcript.load_for_run(sid)).entries if r.kind == "input"]
     assert inputs[:-1] == questions
     note = inputs[-1]
-    if case in ("begun", "new_work"):
-        assert note.startswith("Your last Turn was cut at ") and "<silent>" in note
-        assert ("Fixture1" if case == "begun" else "Fixture3") in note
+    if case == "new_work":
+        assert note.startswith("Your last Turn was cut at ") and "Fixture3" in note
+        assert "Before the cut it had written output." in note
     else:
         assert note.startswith("Your earlier Turn was cut at ") and "Fixture0" in note
+    if case in ("new_work", "answered", "answered_retry"):
+        assert "If that work is done by now, output only `<silent>reason</silent>`.\nThe route" in note
+        assert "not answered yet" not in note
+    else:
         assert "Messages that came after it were cut too and are not answered yet.\nThe route" in note
         assert "<silent>" not in note
 

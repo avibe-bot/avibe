@@ -103,6 +103,34 @@ def test_only_the_waiting_sender_gets_the_quota_successor(callers):
     assert "other failure" not in receipt["prompt"]
 
 
+@pytest.mark.parametrize("kind", ["scheduled", "letter"])
+def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
+    from core.scheduled_tasks_models import TaskExecutionRequest
+    from tests.test_delegation_safety_net import _person_input, _start_turn
+
+    h = callers
+    for tid in ("work", "question"):
+        with h.engine.begin() as conn:
+            _start_turn(conn, tid, [_person_input(conn, platform="avibe", delivery_id="msg_" + tid)])
+        cut(h, tid, source_label=tid, model_output_possible=tid == "work")
+    if kind == "scheduled":
+        other = TaskExecutionRequest(id="fire", request_type="scheduled", session_key="avibe::project::sesB",
+                                     session_policy="existing", session_id="sesB", agent_backend="vibey",
+                                     source_kind="scheduler", prompt="scheduled report")
+        h.requests.enqueue(other)
+        provenance = {other.id: {"platform_specific": {"task_trigger_kind": "scheduled", "task_execution_id": other.id}}}
+    else:
+        other = dispatch(h)
+        provenance = None
+    finish(h, _accept(h, other, finish=False, provenance=provenance), reply="a different answer")
+    trial = claim(h)
+    with h.engine.connect() as conn:
+        note = store.get_turn(conn, trial)["dispatch_text"]
+        assert "the quota of work ran out" in note
+        assert "Messages that came after it were cut too and are not answered yet." in note
+        assert "<silent>" not in note
+
+
 def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
     h = callers
     run = dispatch(h)

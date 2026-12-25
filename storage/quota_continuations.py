@@ -196,15 +196,17 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         "input_ids": [row["id"] for row in accepted], "at": cut["at"],
         "episode_turn_id": previous[0]["episode_turn_id"] if previous else turn["id"],
     }
-    if (previous and cut["model_output_possible"] is False
-            and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])):
+    if previous and (owner or cut.get("model_output_possible") is False
+                     and not (cut["reply"] or cut["tool_calls"] or cut["tool_results"])):
         # An empty attempt retains the last work. A new input (including a
         # steer into a trial) also needs an answer, even after another retry.
         last = previous[-1]
         event["work_turn_id"] = last.get("work_turn_id") or last["cut_turn_id"]
-        if (owner or last.get("unanswered") or any(row["turn_role"] != "initial" for row in accepted)
+        if (owner or any(row["turn_role"] != "initial" for row in accepted)
                 or store.turn_has_unresolved_steer(conn, turn["id"])):
-            event["unanswered"] = True
+            event["unanswered"] = turn["id"]
+        elif last.get("unanswered"):
+            event["unanswered"] = last["unanswered"]
     # Do not turn a private reply into a cross-Session quote merely because
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
@@ -269,7 +271,7 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> Harnes
         noun = "more" if done else "tool call" if pending == 1 else "tool calls"
         unknown = "result is" if pending == 1 else "results are"
         parts.append(f"started {pending} {noun} whose {unknown} not known")
-    activity = "may have begun to write" if cut["model_output_possible"] else "had written nothing"
+    activity = "may have begun to write" if cut.get("model_output_possible", True) else "had written nothing"
     if parts:
         activity = "had " + (", ".join(parts[:-1]) + " and " if len(parts) > 1 else "") + parts[-1]
     position = "earlier" if cut.get("intervening_work") or cut.get("unanswered") else "last"
@@ -338,6 +340,20 @@ def current_cut(conn: Connection, owner: Row) -> Row | None:
     return ending[1] if ending else None
 
 
+def _still_unanswered(conn: Connection, cut_turn: str | None) -> bool:
+    """A finished Turn of the person saw the cut messages too. The note must not ask for them again."""
+    from storage.session_delegations import turn_took_person_input
+
+    if not cut_turn:
+        return False
+    later = conn.scalars(text("""SELECT later.id FROM session_turns AS cut
+        CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
+        WHERE cut.id=:tid AND later.session_id=cut.session_id AND later.terminal_outcome='completed'
+        AND later.rowid > cut.rowid AND later.initial_delivery_id NOT LIKE :topic
+    """), {"tid": cut_turn, "topic": store.TOPIC_INPUT + "%"}).all()
+    return not any(turn_took_person_input(conn, tid) for tid in later)
+
+
 def render(conn: Connection, owner: Row, language: str) -> Row | None:
     """Materialize only under the trial claim writer, never on a queue read."""
     cut = current_cut(conn, owner)
@@ -350,7 +366,7 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
         ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
         if (turn and turn["session_id"] == owner["session_id"] and isinstance(ending, dict)
                 and ending.get("cause") == "quota_cut" and ending.get("turn_id") == work):
-            cut = {**ending, "intervening_work": cut["intervening_work"], "unanswered": latest.get("unanswered")}
+            cut = {**ending, "intervening_work": cut["intervening_work"], "unanswered": _still_unanswered(conn, latest.get("unanswered"))}
     from storage.quota_callers import callers
 
     value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner))
