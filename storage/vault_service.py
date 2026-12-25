@@ -41,6 +41,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage import vault_crypto, vault_webauthn
 from storage import (
+    rooms,
     vault_bitcoin,
     vault_hd,
     vault_passkey_change as rotation,
@@ -69,7 +70,6 @@ from storage.models import (
     message_deliveries,
     session_turns,
 )
-from storage.rooms import shown_id
 from storage.vault_addresses import derive_addresses
 from storage.vault_crypto import Sealed
 from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
@@ -1791,8 +1791,10 @@ def _request_audience_from_requester(requester: Any) -> str:
     return REQUEST_AUDIENCE_UI
 
 
-def _requester_with_authorization(requester: Any, context: Any) -> Any:
+def _requester_with_authorization(conn: Connection, requester: Any, context: Any) -> Any:
     """Record the authority a request was actually made under, in the requester JSON.
+
+    Every request passes here before it is stored, so a card stands in a topic only for who may read that topic.
 
     A request outlives the call that created it: it is decided later, and its
     auto-resume turn is dispatched later still. The rest of the requester object
@@ -1811,6 +1813,8 @@ def _requester_with_authorization(requester: Any, context: Any) -> Any:
         if not bool(getattr(context, "is_remote", False)):
             return requester
         requester = {}
+    if "topic" in requester and rooms.card_topic(conn, context, requester.get("session_id"), requester["topic"]) is None:
+        raise InvalidRequestError("The request names no open topic of its Session.")
     return resource_access_service.metadata_with_resource_user_context(requester, context)
 
 
@@ -1875,7 +1879,7 @@ def _public_requester_payload(requester: Any) -> Any:
     # The card's place is told to who may read that topic, as ``session``.
     public.pop("topic", None)
     if isinstance(public.get("message_id"), str):  # The id a page knows the message by, in every room.
-        public["message_id"] = shown_id(public["message_id"])
+        public["message_id"] = rooms.shown_id(public["message_id"])
     return public
 
 
@@ -2144,11 +2148,7 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
 
     Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
     """
-    from storage import project_access_service, rooms
-
-    if not topic or not project_access_service.can_read_partner_topic(conn, resolve_resource_access_context(user_context)):
-        return session_id
-    return rooms.card_topic(conn, session_id, topic) or session_id
+    return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or session_id
 
 
 def _request_row_payload(
@@ -9687,7 +9687,7 @@ def create_provision_request(
         delivery_payload["reason"] = reason
     if normalized_spec:
         delivery_payload["spec"] = normalized_spec
-    stored_requester = _requester_with_authorization(requester_payload, context)
+    stored_requester = _requester_with_authorization(conn, requester_payload, context)
     try:
         conn.execute(
             vault_requests.insert().values(
@@ -10223,7 +10223,7 @@ def create_access_request(
     delivery_payload["card"] = card
     delivery_payload["source_selector"] = selector
     delivery_payload["purpose"] = purpose
-    stored_requester = _requester_with_authorization(requester, context)
+    stored_requester = _requester_with_authorization(conn, requester, context)
     conn.execute(
         vault_requests.insert().values(
             id=request_id,
@@ -10380,7 +10380,7 @@ def _create_sign_request(
         delivery_payload["message_hex"] = message_hex
     if signing_context is not None:
         delivery_payload["signing_context"] = signing_context
-    stored_requester = _requester_with_authorization(requester, context)
+    stored_requester = _requester_with_authorization(conn, requester, context)
     conn.execute(
         vault_requests.insert().values(
             id=request_id,
@@ -10466,7 +10466,7 @@ def create_delete_request(
         **_field_metadata(secret),
     }
     delivery = {"reason": reason, "card": card}
-    stored_requester = _requester_with_authorization(requester, context)
+    stored_requester = _requester_with_authorization(conn, requester, context)
     conn.execute(
         vault_requests.insert().values(
             id=request_id,

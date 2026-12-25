@@ -22,7 +22,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import agent_runs, agent_sessions, message_deliveries as deliveries, session_turns
 from storage.sessions_service import SQLiteSessionsService
 from tests.test_member_management_parity import management_http  # noqa: F401
-from vibe.authorization import instance_owner_context
+from vibe.authorization import AuthorizationContext, instance_owner_context
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_agent_run_task_watch_and_callback_cannot_resolve_a_pin(topic):
         _assert_inert(conn, sid)
 
 
-def test_no_fork_restore_mention(topic):
+def test_no_fork_and_no_restore(topic):
     sid, _ = topic
     owner = instance_owner_context()
     with pytest.raises(session_fork.SessionForkError) as refused:
@@ -96,7 +96,23 @@ def test_no_fork_restore_mention(topic):
         restore_points.set_enabled(conn, True)
         with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
             restore_points.target(conn, sid, writable=True)
-        assert sid not in resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=owner).sessions
+
+
+def test_a_mention_shows_a_topic_to_whom_may_read_it(topic):
+    sid, project = topic
+    owner = instance_owner_context()
+
+    def titles(context):
+        with get_cached_sqlite_engine().connect() as conn:
+            found = resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=context).sessions
+        return [item.title for item in found.values()]
+
+    viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="v")
+    # In a Project its readers read it. Without a known reader, as for a chat app, the marker stays a marker.
+    assert (titles(owner), titles(viewer), titles(None)) == (["Private research"], ["Private research"], [])
+    with get_cached_sqlite_engine().begin() as conn:
+        sessions.update_session(conn, sid, scope_id=None, authorization_context=owner)
+    assert (titles(owner), titles(viewer)) == (["Private research"], [])
 
 
 def test_no_binding_even_from_an_im_target_cache(topic):

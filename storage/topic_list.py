@@ -54,6 +54,11 @@ def title_from_first_words(conn: Connection, session: dict, text: str, files: li
     """Name an untitled topic once, by its first words or a telling file. The partner is asked for a better name."""
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
         return {}
+    from core.mention_resolution import omit_mention_markers, render_plain_mentions_in_conn
+
+    # ``@<bot:x>`` by its name. A topic's own name is read by its whole Project, so only what anybody there may know is filled in.
+    anybody = AuthorizationContext(instance_role="viewer", is_remote=True)
+    text = omit_mention_markers(render_plain_mentions_in_conn(conn, text, authorization_context=anybody))
     lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
                              and not _UNTELLING_FILE.fullmatch(stem))]
     title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")
@@ -110,27 +115,48 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _sentence(row, context: AuthorizationContext) -> dict | None:
-    if row["answer_id"] is None:
-        return None
-    body = messages_service._parse_json_dict(row["content_json"])
-    text = row["content_text"] or body.get("text")
-    if not isinstance(text, str):
-        return None
-    # Persisted labels may since have become private. Omit markers before
-    # truncation instead of exposing raw tokens or fetching a roster per row.
+def _says(line: str) -> bool:
+    return any(ch.isalnum() for ch in line)
+
+
+def _first_lines(row) -> list[str]:
+    """The words of the last answer up to the first line that says something beside a name."""
     from core.mention_resolution import omit_mention_markers
 
-    plain = messages_service.normalize_transcript_text(text, {**body, "references": []})
-    for line in plain.splitlines():
-        line = omit_mention_markers(line)
-        if any(ch.isalnum() for ch in line):
-            value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
-            from storage.revision_display import may_answer
-            if may_answer(context, row['id']) and type(body.get('revision')) is int and body['revision'] > 0:
-                value["revision"] = body["revision"]
-            return value
-    return None
+    if row["answer_id"] is None:
+        return []
+    body = messages_service._parse_json_dict(row["content_json"])
+    text = row["content_text"] or body.get("text")
+    lines = []
+    if isinstance(text, str):
+        for line in messages_service.normalize_transcript_text(text, {**body, "references": []}).splitlines():
+            lines.append(line)
+            if _says(omit_mention_markers(line)):
+                break
+    return lines
+
+
+def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
+    """Partners, Agents, Sessions and topics by their present name, looked up once for all rows and as this reader may
+    know them. Persisted labels may since have become private: a name he may not know is left out, never a raw mark."""
+    from core.mention_resolution import (
+        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
+    from storage.revision_display import may_answer
+
+    lines = {row["id"]: _first_lines(row) for row in rows}
+    found = [extract_mention_candidates(line, include_bare_sessions=True) for of_row in lines.values() for line in of_row]
+    sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
+    known = resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names, authorization_context=context)
+    sentences = {}
+    for row in rows:
+        line = next(filter(_says, (omit_mention_markers(render_mentions_as_text(one, known)) for one in lines[row["id"]])), None)
+        if line is None:
+            continue
+        sentences[row["id"]] = value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
+        revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
+        if may_answer(context, row["id"]) and type(revision) is int and revision > 0:
+            value["revision"] = revision
+    return sentences
 
 
 def _answer_columns():
@@ -148,9 +174,10 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
         agent_sessions.c.id.in_(ids)
     )).mappings().all()
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
+    sentences = _sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
         editable = access.partner_topic_owner(context) if is_partner_topic(row["id"]) else context.has_role("member")
-        payload.update(partner=payload.get("partner"), sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
                                      "can_move": editable, "can_edit": editable})
@@ -311,7 +338,7 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if is_partner_topic(sid):
         fields["partner"] = sessions.get_session(conn, sid, authorization_context=context)["partner"]
     if answer:
-        fields["sentence"] = _sentence(row._mapping, context)
+        fields["sentence"] = _sentences(conn, [row._mapping], context).get(sid)
     return fields
 
 

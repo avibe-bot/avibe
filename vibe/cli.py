@@ -6427,8 +6427,9 @@ def _add_vault_topic_arg(parser) -> None:
 def _own_topic(conn, session_id: str | None, topic: str) -> str:
     """Where the partner wants a card seen. A wrong topic is refused before anybody is asked."""
     from storage import rooms
+    from storage.resource_access_service import resolve_resource_access_context
 
-    if rooms.card_topic(conn, session_id, topic) is None:
+    if rooms.card_topic(conn, resolve_resource_access_context(), session_id, topic) is None:
         raise TaskCliError(f"{topic} is not an open topic of this Session", code="room_not_found")
     return topic
 
