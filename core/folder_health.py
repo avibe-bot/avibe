@@ -47,7 +47,10 @@ _Listener = Callable[[str, FolderSilence | None], None]
 _listener: _Listener | None = None
 _silent: dict[str, FolderSilence] = {}
 _reading: dict[str, _Access] = {}
-_hung: set[str] = set()
+# A Turn can itself work in a global Skill directory. Leaf reads must
+# never wait on an outer Turn slot: two such Turns could wait on each other.
+_shared: dict[str, _Access] = {}
+_hung: dict[_Access, str] = {}
 _lock = threading.RLock()
 
 
@@ -67,6 +70,10 @@ def report_folder(root: str | Path, reason: str | None) -> None:
     """None means a read succeeded. A changed reason does not restart the clock."""
     key = os.path.abspath(root)
     with _lock:
+        # A prompt and a leaf can independently own the same path. An
+        # answer in one role must not clear the other's outstanding hang.
+        if reason is None and key in _hung.values():
+            return
         previous = _silent.get(key)
         if (previous.reason if previous else None) == reason:
             return
@@ -91,7 +98,7 @@ def _silent_area(key: str) -> bool:
     for parent in Path(key).parents:
         if home.is_relative_to(parent) or parent == Path("/Volumes"):
             return False
-        if len({Path(hung).relative_to(parent).parts[:1] for hung in _hung if Path(hung).is_relative_to(parent)}) >= 4:
+        if len({Path(hung).relative_to(parent).parts[:1] for hung in _hung.values() if Path(hung).is_relative_to(parent)}) >= 4:
             return True
     return False
 
@@ -107,12 +114,12 @@ def shared_root(root: str | Path):
     the slot. Synchronous CLI callers outside a bounded read are unchanged.
     """
     owner = getattr(_worker, "access", None)
-    if owner is None or owner.key == os.path.abspath(root):
+    if owner is None or owner.nested is not None:
         yield
         return
     if not owner.remaining():
         raise FolderTimeout(owner.key, started=True, seconds=int(owner.timeout))
-    access = _Access(root, owner.timeout)
+    access = _Access(root, owner.timeout, shared=True)
     while previous := access.acquire():
         # A shared directory may serve a queue of healthy projects. None
         # of that queue time is a read of our own project.
@@ -136,7 +143,8 @@ def shared_root(root: str | Path):
 class _Access:
     """Wake ordinary overlaps without using a worker; only the syscall frees the slot."""
 
-    def __init__(self, root, timeout):
+    def __init__(self, root, timeout, *, shared=False):
+        self.slots = _shared if shared else _reading
         self.key = os.path.abspath(root)
         self.timeout = timeout
         self.slot = Future()
@@ -147,18 +155,20 @@ class _Access:
 
     def remaining(self):
         with _lock:
-            return max(0, self.began + self.timeout - (self.waiting_since or time.monotonic()))
+            if self.waiting_since is not None:
+                return max(0.05, self.began + self.timeout - self.waiting_since)
+            return max(0, self.began + self.timeout - time.monotonic())
 
     def acquire(self):
         with _lock:
-            previous = _reading.get(self.key)
+            previous = self.slots.get(self.key)
             # Only the active operation has a deadline. A queue of many
             # healthy readers is not evidence of an unresponsive disk.
             if previous is None:
                 if _hung and _silent_area(self.key):
                     raise FolderTimeout(self.key, started=False, seconds=int(self.timeout))
                 self.began = time.monotonic()
-                _reading[self.key] = self
+                self.slots[self.key] = self
             elif previous.slot.done() or not previous.remaining():
                 raise previous.refusal()
             return previous
@@ -168,8 +178,8 @@ class _Access:
 
     def release(self):
         with _lock:
-            del _reading[self.key]
-            _hung.discard(self.key)
+            del self.slots[self.key]
+            _hung.pop(self, None)
             if not self.slot.done():
                 self.slot.set_result(None)
 
@@ -184,11 +194,12 @@ class _Access:
             except BaseException as exc:
                 error = exc
             with _lock:
-                if isinstance(error, InterruptedError):
-                    report_folder(self.key, "eintr")
-                elif not isinstance(error, FolderTimeout) or self.slot.done():
-                    report_folder(self.silent_key, None)
+                hung = self in _hung
                 self.release()
+                if isinstance(error, InterruptedError):
+                    report_folder(self.silent_key, "eintr")
+                elif not isinstance(error, FolderTimeout) or hung:
+                    report_folder(self.silent_key, None)
             # Publish only after release. A recipient may immediately start
             # another access, including in the late-result cleanup callback.
             if error is None:
@@ -206,9 +217,9 @@ class _Access:
     def expired(self):
         with _lock:
             if not self.slot.done() and not self.result.done():
-                _hung.add(self.key)
                 if self.nested and not Path(self.nested.key).is_relative_to(self.key):
                     self.silent_key = self.nested.key
+                _hung[self] = self.silent_key
                 report_folder(self.silent_key, "hang")
                 self.slot.set_result(None)
 
