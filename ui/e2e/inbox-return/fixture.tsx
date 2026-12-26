@@ -20,7 +20,7 @@ const activateFeed = () => noop;
 const makeRow = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Conversation ${id}`, scope_id: null,
   project_id: 'fixture', project_name: 'Regression', last_activity_at: '2026-09-06T00:00:00Z',
-  last_message_author: 'agent', replied: false,
+  last_message_author: 'agent',
   preview_text: `Completed review ${id}.\nThe conversation is ready to read.`,
   preview_at: null, unread_count: 1, unread: true,
 });

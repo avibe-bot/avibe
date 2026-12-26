@@ -16,7 +16,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 
 const row = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Session ${id}`, scope_id: null, project_id: 'proj', project_name: 'avibe',
-  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent',
   preview_text: `Preview ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 const onItemClick = vi.fn();

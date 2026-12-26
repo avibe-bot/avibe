@@ -1,5 +1,4 @@
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { CheckCheck, ChevronDown, Filter, Inbox, RefreshCw, Search } from 'lucide-react';
@@ -10,9 +9,8 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
-import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/notificationPreferences';
+import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
-import type { Bot } from '../../lib/bots';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxCard } from './InboxCard';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
@@ -24,7 +22,6 @@ import { UnsavedChangesContext } from '../../context/unsavedChangesContext';
 import { Button } from '../ui/button';
 import { NotificationMenu } from './NotificationMenu';
 import { useNotificationMode } from './useNotificationMode';
-import { InboxSectionHeader } from './InboxSectionHeader';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
 import { useChatPrefetch } from './useChatPrefetch';
@@ -32,7 +29,6 @@ import { TextLine } from './listSkeletons';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
-import { Presence } from '../ui/presence';
 import { SegmentedRadio } from '../ui/segmented';
 import {
   readInboxFilter,
@@ -44,7 +40,6 @@ import {
 
 const EMPTY_VAULT_REQUESTS: ReturnType<typeof liveVaultRequests> = [];
 const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
-const EMPTY_STRING_LIST: readonly string[] = [];
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
 
@@ -77,108 +72,14 @@ const InboxNotificationPopover = memo(function InboxNotificationPopover() {
   );
 });
 
-interface InboxFeedSectionProps {
-  category?: InboxCategory;
-  rows: InboxSession[];
-  unreadBySession: Record<string, number>;
-  sectionUnread: number;
-  sectionUnreadIds: readonly string[];
-  quiet: boolean;
-  canChat: boolean;
-  minute: number;
-  t: TFunction;
-  botForSession: (sessionId: string) => Bot | undefined;
-  botName: (bot: Bot) => string;
-  onOpen: (session: InboxSession) => void;
-  onMarkRead: (sessionId: string) => Promise<boolean>;
-  onMarkSectionRead: (ids: readonly string[]) => void;
-}
-
-const InboxFeedSection = memo(function InboxFeedSection({
-  category,
-  rows,
-  unreadBySession,
-  sectionUnread,
-  sectionUnreadIds,
-  quiet,
-  canChat,
-  minute,
-  t,
-  botForSession,
-  botName,
-  onOpen,
-  onMarkRead,
-  onMarkSectionRead,
-}: InboxFeedSectionProps) {
-  const handleMarkSectionRead = useCallback(() => {
-    onMarkSectionRead(sectionUnreadIds);
-  }, [onMarkSectionRead, sectionUnreadIds]);
-
-  const inBotSection = category === 'bot';
-  return (
-    <section className="flex flex-col gap-3">
-      {category && (
-        <InboxSectionHeader
-          category={category}
-          unread={sectionUnread}
-          quiet={quiet}
-          className="px-1 pt-1"
-          flipId={`section:${category}`}
-          action={
-            category === 'session' && canChat ? (
-              <Presence show={sectionUnreadIds.length > 0} kind="fade">
-                {() => (
-                  <button
-                    type="button"
-                    onClick={handleMarkSectionRead}
-                    className="inline-flex items-center gap-1 rounded-md border border-edge px-2 py-0.5 text-[11px] font-medium text-foreground transition bg-field hover:bg-field-hover"
-                  >
-                    <CheckCheck className="size-3" />
-                    {t('workbench.inbox.sections.markRead')}
-                  </button>
-                )}
-              </Presence>
-            ) : null
-          }
-        />
-      )}
-      {rows.map((s) => {
-        const bot = botForSession(s.session_id);
-        return (
-          <InboxCard
-            key={s.session_id}
-            session={s}
-            unread={unreadBySession[s.session_id] ?? 0}
-            quiet={quiet}
-            inBotSection={inBotSection}
-            bot={bot}
-            botLabel={bot ? botName(bot) : ''}
-            canChat={canChat}
-            minute={minute}
-            t={t}
-            onOpen={onOpen}
-            onMarkRead={onMarkRead}
-          />
-        );
-      })}
-    </section>
-  );
-});
-
 /** One Inbox card (`InboxCard`), drawn at the most common real card: an unread one (its
  *  「Mark read」 row), whose preview runs two lines on a phone and one on a wider screen.
- *  A Bot's card leads with its 24px avatar, a Session's with its project tag. */
-const InboxCardSkeleton = memo(function InboxCardSkeleton({ kind, index }: { kind: 'bot' | 'session'; index: number }) {
+ *  Every card leads with the 24px face of who answers there. */
+const InboxCardSkeleton = memo(function InboxCardSkeleton({ index }: { index: number }) {
   return (
   <SkeletonShimmer className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-4 shadow-elevation-0">
-    <div className={clsx('flex items-center gap-2 text-[11px]', kind === 'bot' && 'h-6')}>
-      {kind === 'bot' ? (
-        <Skeleton className="size-6 rounded-full" />
-      ) : (
-        <Skeleton className="border border-transparent px-2 py-0.5">
-          <span className="block h-[1lh] w-12" />
-        </Skeleton>
-      )}
+    <div className="flex h-6 items-center gap-2 text-[11px]">
+      <Skeleton className="size-6 rounded-full" />
       <TextLine textClass="flex-1 text-[13px]" barClass="h-2.5" titleIndex={index} />
       <TextLine textClass="font-mono" barClass="h-2 w-10" />
     </div>
@@ -199,41 +100,13 @@ const InboxCardSkeleton = memo(function InboxCardSkeleton({ kind, index }: { kin
   );
 });
 
-/** Conversation cards on the Inbox page before the first page arrives. With Bots the
- *  page files them in two sections, Bots first, so the skeleton does too: their heads
- *  are known and drawn as themselves (the Sessions head with the room its "mark this
- *  group read" takes), one Bot card and two Session cards under them. */
-const InboxCardsSkeleton = memo(function InboxCardsSkeleton({ rows, sections = false }: { rows: number; sections?: boolean }) {
+/** Conversation cards on the Inbox page before the first page arrives. */
+const InboxCardsSkeleton = memo(function InboxCardsSkeleton({ rows }: { rows: number }) {
   const { t } = useTranslation();
   return (
     <div role="status" aria-busy="true" className="flex flex-col gap-3">
       <span className="sr-only">{t('common.loading')}</span>
-      {sections ? (
-        <>
-          <section className="flex flex-col gap-3">
-            <InboxSectionHeader category="bot" unread={0} quiet={false} className="px-1 pt-1" />
-            <InboxCardSkeleton kind="bot" index={0} />
-          </section>
-          <section className="flex flex-col gap-3">
-            <InboxSectionHeader
-              category="session"
-              unread={0}
-              quiet={false}
-              className="px-1 pt-1"
-              action={
-                <Skeleton className="border border-transparent px-2 py-0.5 text-[11px]">
-                  <span className="block h-[1lh] w-16" />
-                </Skeleton>
-              }
-            />
-            {Array.from({ length: Math.max(1, rows - 1) }, (_, index) => (
-              <InboxCardSkeleton key={index} kind="session" index={index + 1} />
-            ))}
-          </section>
-        </>
-      ) : (
-        Array.from({ length: rows }, (_, index) => <InboxCardSkeleton key={index} kind="session" index={index} />)
-      )}
+      {Array.from({ length: rows }, (_, index) => <InboxCardSkeleton key={index} index={index} />)}
     </div>
   );
 });
@@ -252,7 +125,6 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     unreadBySession,
     totalUnread,
     unreadSessions,
-    unreadByCategory,
     nextCursor,
     loading,
     loadingMore,
@@ -367,13 +239,6 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     await Promise.all(ids.map((id) => markRead(id)));
   }, [markRead, unreadBySessionRef]);
 
-  const onMarkSectionRead = useCallback(
-    (ids: readonly string[]) => {
-      void Promise.all(ids.map((id) => markRead(id)));
-    },
-    [markRead],
-  );
-
   // A card draws again only when what it shows changed (`InboxCard`); the minute is
   // what moves its "3 minutes ago" on, rather than any re-render of the page.
   const minute = useMinute();
@@ -409,34 +274,6 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     refreshPendingDeviceRequests();
   }, [forgetPendingDeviceRequest, refreshPendingDeviceRequests]);
 
-  // With Bots the feed splits into two sections, Bots first
-  // (docs/plans/workbench-refinements.md §1); each keeps the feed's activity order.
-  // A section with nothing to show is left out. Without Bots there is one list.
-  const sections = useMemo<{ category?: InboxCategory; rows: InboxSession[] }[]>(() => {
-    if (!hasBots) return [{ rows: visible }];
-    const botRows: InboxSession[] = [];
-    const sessionRows: InboxSession[] = [];
-    for (const row of visible) {
-      if (inboxCategory(row.session_id, roster.sessionIds) === 'bot') botRows.push(row);
-      else sessionRows.push(row);
-    }
-    const grouped: { category?: InboxCategory; rows: InboxSession[] }[] = [];
-    if (botRows.length > 0) grouped.push({ category: 'bot', rows: botRows });
-    if (sessionRows.length > 0) grouped.push({ category: 'session', rows: sessionRows });
-    return grouped;
-  }, [hasBots, roster.sessionIds, visible]);
-
-  const sectionUnreadIdsByCategory = useMemo(() => {
-    const grouped: Record<InboxCategory, string[]> = { bot: [], session: [] };
-    if (!hasBots) return grouped;
-    for (const [id, count] of Object.entries(unreadBySession)) {
-      if (count > 0) {
-        grouped[inboxCategory(id, roster.sessionIds)].push(id);
-      }
-    }
-    return grouped;
-  }, [hasBots, roster.sessionIds, unreadBySession]);
-
   // "Load more" belongs to the view: it is offered only when a further page could
   // bring a row this tab shows. On All that is any row. The Unread tab shows only
   // unread conversations, and the unread map covers every page, so it has more only
@@ -469,12 +306,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // the rows around it glide. Another tab is another list.
   const flipIds = useMemo(() => [
     ...(visible.length === 0 ? ['beyond'] : []),
-    ...sections.flatMap((section) => [
-      ...(section.category ? [`section:${section.category}`] : []),
-      ...section.rows.map((row) => row.session_id),
-    ]),
+    ...visible.map((row) => row.session_id),
     ...(hasMore ? ['more'] : []),
-  ], [hasMore, sections, visible.length]);
+  ], [hasMore, visible]);
   // Only declare "all clear" when nothing is visible AND nothing left to load
   // could match (``hasMore`` is already the view's). An unread conversation on a
   // later page keeps the list, its "further down" note and the button instead.
@@ -564,7 +398,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
       {/* Empty state */}
       {showSkeleton ? (
-        <InboxCardsSkeleton rows={3} sections={hasBots} />
+        <InboxCardsSkeleton rows={3} />
       ) : showFailed ? (
         <div
           role="alert"
@@ -595,27 +429,22 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
               {t('workbench.inbox.moreUnreadBeyond')}
             </div>
           )}
-          {sections.map((section) => {
-            const quiet = section.category ? !isCategoryLoud(preferences, section.category) : false;
-            const sectionUnreadIds = section.category ? sectionUnreadIdsByCategory[section.category] : EMPTY_STRING_LIST;
-            const sectionUnread = section.category ? unreadByCategory[section.category] : 0;
+          {visible.map((session) => {
+            const bot = botForSession(session.session_id);
             return (
-              <InboxFeedSection
-                key={section.category ?? 'all'}
-                category={section.category}
-                rows={section.rows}
-                unreadBySession={unreadBySession}
-                sectionUnread={sectionUnread}
-                sectionUnreadIds={sectionUnreadIds}
-                quiet={quiet}
+              <InboxCard
+                key={session.session_id}
+                session={session}
+                unread={unreadOf(session)}
+                // Muted in the notification switches, by its kind: marked unread all the same.
+                quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(session.session_id, roster.sessionIds))}
+                bot={bot}
+                botLabel={bot ? botName(bot) : ''}
                 canChat={capabilities.can_chat}
                 minute={minute}
                 t={t}
-                botForSession={botForSession}
-                botName={botName}
                 onOpen={openSession}
                 onMarkRead={markRead}
-                onMarkSectionRead={onMarkSectionRead}
               />
             );
           })}

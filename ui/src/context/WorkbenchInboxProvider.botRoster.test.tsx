@@ -28,7 +28,7 @@ const key = (row: InboxSession) => `${row.last_activity_at}|${row.session_id}`;
 const minute = (n: number) => new Date(Date.UTC(2026, 10, 1, 8, 0) - n * 60_000).toISOString();
 const row = (sessionId: string, minutesAgo: number, unread = 0): InboxSession => ({
   session_id: sessionId, scope_id: null, project_id: null, project_name: null, title: sessionId,
-  last_activity_at: minute(minutesAgo), last_message_author: 'agent', replied: false,
+  last_activity_at: minute(minutesAgo), last_message_author: 'agent',
   preview_text: `Reply in ${sessionId}`, preview_at: minute(minutesAgo), unread_count: unread, unread: unread > 0,
 });
 

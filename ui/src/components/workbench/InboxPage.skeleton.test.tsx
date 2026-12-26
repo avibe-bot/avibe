@@ -42,7 +42,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 
 const row = (id: string): InboxSession => ({
   session_id: id, title: id, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
-  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent',
   preview_text: `Reply in ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 
@@ -81,7 +81,7 @@ describe('the Inbox first load', () => {
     render(app());
     expect(screen.getByText('Reply in ses_a')).toBeTruthy();
     expect(cardsSkeleton()).toHaveLength(0);
-    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('section')!.parentElement!;
+    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('[data-flip-id]')!.parentElement!;
     expect(list.className).toContain('flex-col');
     expect(list.className).not.toContain('starting:opacity-0');
   });
@@ -94,7 +94,7 @@ describe('the Inbox first load', () => {
     feed.feedStatus = 'loaded';
     view.rerender(app());
     expect(cardsSkeleton()).toHaveLength(0);
-    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('section')!.parentElement!;
+    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('[data-flip-id]')!.parentElement!;
     expect(list.className).toContain(HANDOVER_CLASS);
   });
 
@@ -128,12 +128,12 @@ describe('the Inbox first load', () => {
     expect(spinning()).toHaveLength(0);
   });
 
-  it('with Bots, files the skeleton cards under the two section heads the page will show', () => {
+  it('with Bots, draws the same one list: three cards, each led by a face, and no head', () => {
     render(app(true));
     const region = screen.getAllByRole('status')[0];
-    const heads = [...region.querySelectorAll('section > div:first-child')].map((head) => head.textContent);
-    expect(heads).toEqual(['workbench.inbox.sections.bots', 'workbench.inbox.sections.sessions']);
+    expect(region.querySelector('section')).toBeNull();
     expect(cardsSkeleton()).toHaveLength(3);
+    expect(region.querySelectorAll('.size-6.rounded-full')).toHaveLength(3);
   });
 
   it('draws a skeleton card in the box of a real unread card: its rows, and its 「Mark read」 row', () => {

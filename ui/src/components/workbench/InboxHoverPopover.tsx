@@ -1,7 +1,7 @@
-import { Suspense, useMemo, useState } from 'react';
+import { Suspense, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Inbox, MessageSquareReply, RefreshCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Inbox, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { InboxSession } from '../../context/ApiContext';
@@ -12,7 +12,7 @@ import { useNotificationPreferences } from '../../context/NotificationPreference
 import { useBotRoster } from '../../context/BotRosterContext';
 import { writeInboxFilter } from '../../lib/inboxFilterMemory';
 import { inboxRowStale } from '../../lib/inboxPreview';
-import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/notificationPreferences';
+import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { Badge } from '../ui/badge';
 import { BotAvatar } from '../ui/bot-avatar';
@@ -20,8 +20,7 @@ import { PopoverContent } from '../ui/popover';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { NotificationMenu } from './NotificationMenu';
 import { useNotificationMode } from './useNotificationMode';
-import { BotTag } from './bots/BotTag';
-import { InboxSectionHeader } from './InboxSectionHeader';
+import { TopicFace } from './topics/TopicFace';
 import { chatHref, useCardOpen } from './useCardOpen';
 import { InboxPopoverRowsSkeleton } from './listSkeletons';
 import { FlipList } from '../ui/flip-list';
@@ -30,38 +29,8 @@ import { DeferredInboxPreview } from './deferredInboxPreview';
 
 export { DeferredInboxPreview };
 
-// How many rows the peek holds: five in one list, or three per section once the
-// caller has Bots. Named because two things depend on it: which rows are picked,
-// and whether the peek had room it could not fill.
+// How many rows the peek holds, the newest first, as on the page.
 const PEEK_ROWS = 5;
-const SECTION_ROWS = 3;
-
-/**
- * The rows a peek shows: unread first, then the rest. `sort` is stable, so within
- * each group the feed keeps the backend's activity order untouched.
- *
- * This decides *which* rows appear, not only how they are stacked, and that is the
- * point: the popover is a short peek at a feed that is usually longer, so a
- * strictly chronological slice hides the unread conversation the user opened it to
- * act on behind ones they have already read. The full Inbox page keeps the
- * chronological order on purpose: it has unread/all tabs and keyset pagination,
- * which a client-side reorder would fight.
- */
-const peek = (rows: InboxSession[], unreadBySession: Record<string, number>, limit: number) =>
-  [...rows]
-    .sort((a, b) => Number((unreadBySession[b.session_id] ?? 0) > 0) - Number((unreadBySession[a.session_id] ?? 0) > 0))
-    .slice(0, limit);
-
-type Section = {
-  /** Absent for the single list a caller without Bots sees. */
-  category?: InboxCategory;
-  rows: InboxSession[];
-  limit: number;
-  /** Unread conversations in the whole feed, including pages not loaded. */
-  unreadSessions: number;
-  /** Unread replies, for the section header. */
-  unread: number;
-};
 
 /**
  * One conversation in the peek, opened by a press on the row itself (`useCardOpen` has the rule): its
@@ -72,7 +41,6 @@ function InboxPeekRow({
   session: s,
   unread,
   quiet,
-  inBotSection,
   bot,
   botLabel,
   onOpen,
@@ -80,7 +48,6 @@ function InboxPeekRow({
   session: InboxSession;
   unread: number;
   quiet: boolean;
-  inBotSection: boolean;
   bot: Bot | undefined;
   botLabel: string;
   onOpen: (session: InboxSession) => void;
@@ -88,9 +55,6 @@ function InboxPeekRow({
   const { t } = useTranslation();
   const href = chatHref(s.session_id);
   const opens = useCardOpen(href, () => onOpen(s));
-  const replied = s.replied ? (
-    <MessageSquareReply className="size-3 shrink-0 text-cyan-ink" aria-label={t('workbench.inbox.replied')} />
-  ) : null;
   // A row read before its newest reply shows no older message in its place (``inboxRowStale``).
   const preview = inboxRowStale(s, unread) ? (
     <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-1 rounded-md">
@@ -114,50 +78,38 @@ function InboxPeekRow({
         : 'bg-mint/[0.06] hover:bg-mint/[0.10] active:bg-mint/[0.10]'
       : 'hover:bg-wash active:bg-wash-press',
   );
-  if (bot) {
-    // A Bot's conversation reads as the Bot: its avatar and name instead of "project · title"
-    // (docs/plans/bots.md D5). Inside the Bots section the header already says so, which is why the
-    // row carries no Bot tag there.
-    return (
-      <div data-flip-id={s.session_id} data-inbox-peek-id={s.session_id} {...opens.card} className={clsx('flex gap-2.5', shell)}>
-        <BotAvatar avatar={bot.avatar} name={botLabel} size={28} inList className="mt-0.5" />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex items-center gap-1.5 text-[11px]">
-            <Link to={href} {...opens.link} className="truncate font-bold text-foreground focus-visible:outline-none">{botLabel}</Link>
-            {!inBotSection && <BotTag />}
-            <span className="flex-1" />
-            {replied}
-            <span className="shrink-0 font-mono text-[10px] text-muted">{formatRelativeTime(s.last_activity_at, t)}</span>
-          </div>
-          {preview}
-        </div>
-      </div>
-    );
-  }
-  const projectLabel = s.project_name || s.project_id;
+  // A Bot's conversation reads as the Bot: its name instead of "project · title" (docs/plans/bots.md D5).
+  // Every row leads with the face of who answers there.
+  const projectLabel = bot ? null : s.project_name || s.project_id;
+  const face = bot ? (
+    <BotAvatar avatar={bot.avatar} name={botLabel} size={28} inList className="mt-0.5" />
+  ) : s.partner || s.agent_backend ? (
+    <TopicFace topic={{ partner: s.partner ?? null, agent_backend: s.agent_backend ?? null }} size={28} className="mt-0.5" />
+  ) : null;
   return (
-    <div data-flip-id={s.session_id} data-inbox-peek-id={s.session_id} {...opens.card} className={clsx('flex flex-col gap-1.5', shell)}>
-      <div className="flex items-center gap-1.5 text-[10px]">
-        {projectLabel && (
-          <span className="truncate font-semibold text-cyan-ink after:ml-1.5 after:font-normal after:text-muted after:content-['·']">
-            {projectLabel}
-          </span>
-        )}
-        <Link to={href} {...opens.link} className="flex-1 truncate font-semibold text-foreground focus-visible:outline-none">
-          {s.title?.trim() || s.session_id}
-        </Link>
-        {replied}
-        <span className="font-mono text-muted">{formatRelativeTime(s.last_activity_at, t)}</span>
+    <div data-flip-id={s.session_id} data-inbox-peek-id={s.session_id} {...opens.card} className={clsx('flex gap-2.5', shell)}>
+      {face}
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-center gap-1.5 text-[11px]">
+          {projectLabel && (
+            <span className="max-w-[40%] shrink-0 truncate font-semibold text-cyan-ink after:ml-1.5 after:font-normal after:text-muted after:content-['·']">
+              {projectLabel}
+            </span>
+          )}
+          <Link to={href} {...opens.link} className="min-w-0 flex-1 truncate font-bold text-foreground focus-visible:outline-none">
+            {bot ? botLabel : s.title?.trim() || s.session_id}
+          </Link>
+          <span className="shrink-0 font-mono text-[10px] text-muted">{formatRelativeTime(s.last_activity_at, t)}</span>
+        </div>
+        {preview}
       </div>
-      {preview}
     </div>
   );
 }
 
 // 360px floating popover that opens when the user hovers the Inbox icon
-// (ui/design: sidebar/inbox-popover/open): header, a few conversation cards, an "open full inbox" link,
-// split into Bots and Sessions for a caller with Bots
-// (docs/plans/workbench-refinements.md §1). The bell swaps the body for the
+// (ui/design: sidebar/inbox-popover/open): header, a few conversation cards, an "open full inbox" link.
+// The bell swaps the body for the
 // notification switches in place, so the hover popover never has to host a second
 // floating layer. Data comes from <WorkbenchInboxProvider>.
 export const InboxHoverPopover: React.FC<{
@@ -204,20 +156,7 @@ export const InboxHoverPopover: React.FC<{
   // (don't fall back to the card's stale unread_count — see InboxPage).
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
-  const sections = useMemo<Section[]>(() => {
-    if (!hasBots) {
-      return [{ rows: peek(sessions, unreadBySession, PEEK_ROWS), limit: PEEK_ROWS, unreadSessions, unread: totalUnread }];
-    }
-    return (['bot', 'session'] as const).flatMap((category) => {
-      const rows = sessions.filter((s) => inboxCategory(s.session_id, roster.sessionIds) === category);
-      const unreadIds = Object.entries(unreadBySession)
-        .filter(([id, n]) => n > 0 && inboxCategory(id, roster.sessionIds) === category);
-      const unread = unreadIds.reduce((sum, [, n]) => sum + n, 0);
-      // A section with nothing in it says nothing; Bots appear once one has spoken.
-      if (category === 'bot' && rows.length === 0 && unread === 0) return [];
-      return [{ category, rows: peek(rows, unreadBySession, SECTION_ROWS), limit: SECTION_ROWS, unreadSessions: unreadIds.length, unread }];
-    });
-  }, [hasBots, roster.sessionIds, sessions, unreadBySession, unreadSessions, totalUnread]);
+  const rows = sessions.slice(0, PEEK_ROWS);
 
   const openFullInbox = (filter?: 'unread') => {
     // The Inbox page resolves its tab from this store on entry, so writing it
@@ -226,15 +165,15 @@ export const InboxHoverPopover: React.FC<{
     navigate('/inbox');
   };
 
-  const renderRow = (s: InboxSession, quiet: boolean, inBotSection: boolean) => {
+  const renderRow = (s: InboxSession) => {
     const bot = botForSession(s.session_id);
     return (
       <InboxPeekRow
         key={s.session_id}
         session={s}
         unread={unreadOf(s)}
-        quiet={quiet}
-        inBotSection={inBotSection}
+        // Muted in the notification switches, by its kind: marked unread all the same.
+        quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(s.session_id, roster.sessionIds))}
         bot={bot}
         botLabel={bot ? botName(bot) : ''}
         onOpen={onItemClick}
@@ -242,18 +181,18 @@ export const InboxHoverPopover: React.FC<{
     );
   };
 
-  const anyRows = sections.some((section) => section.rows.length > 0);
+  const anyRows = rows.length > 0;
+  // `unreadSessions` counts the whole feed, the peek holds its newest five: say that more unread stands
+  // further down rather than letting a header that reads "3 unread" sit above read rows. Five unread
+  // rows hide nothing the header does not state.
+  const unreadShown = rows.filter((s) => unreadOf(s) > 0).length;
+  const unreadBeyondPeek = unreadShown < PEEK_ROWS && unreadSessions > unreadShown;
   // Nothing to show and the feed's first answer still owed, or failed (§6).
   const showSkeleton = !anyRows && feedStatus === 'pending';
   const showFailed = !anyRows && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
   // What the peek draws, in order, for its motion (M7): a reply moves its row up.
-  const flipIds = sections.flatMap((section, index) => [
-    ...(index > 0 ? [`divider:${section.category}`] : []),
-    ...(section.category ? [`section:${section.category}`] : []),
-    ...section.rows.map((row) => row.session_id),
-    `beyond:${section.category ?? 'all'}`,
-  ]);
+  const flipIds = [...rows.map((row) => row.session_id), 'beyond'];
 
   return (
     // Portaled (PopoverContent) so it escapes the sidebar's stacking context and
@@ -353,44 +292,18 @@ export const InboxHoverPopover: React.FC<{
               {t('workbench.inbox.empty')}
             </div>
           ) : (
-            <FlipList ids={flipIds} className={clsx('flex flex-col gap-2.5', rowsHandover)}>
-            {sections.map((section, index) => {
-              const quiet = section.category ? !isCategoryLoud(preferences, section.category) : false;
-              // `unreadSessions` counts the whole feed; the rows hold only the pages the
-              // provider has loaded, so an unread conversation older than the loaded
-              // window is in the count but not in the rows, and no ordering can
-              // surface it. Say so rather than letting a header that reads "3 unread"
-              // sit above read rows. The condition is deliberately "the peek had room
-              // and could not fill it": a peek already full of unread hides nothing
-              // the header does not state.
-              const unreadShown = section.rows.filter((s) => unreadOf(s) > 0).length;
-              const unreadBeyondPeek = unreadShown < section.limit && section.unreadSessions > unreadShown;
-              return (
-                <section key={section.category ?? 'all'} className="flex flex-col gap-1">
-                  {index > 0 && <div data-flip-id={`divider:${section.category}`} className="mx-1 mb-1 h-px bg-border" />}
-                  {section.category && (
-                    <InboxSectionHeader
-                      category={section.category}
-                      unread={section.unread}
-                      quiet={quiet}
-                      className="px-1"
-                      flipId={`section:${section.category}`}
-                    />
-                  )}
-                  {section.rows.map((s) => renderRow(s, quiet, section.category === 'bot'))}
-                  {unreadBeyondPeek && (
-                    <button
-                      type="button"
-                      data-flip-id={`beyond:${section.category ?? 'all'}`}
-                      onClick={() => openFullInbox('unread')}
-                      className="rounded-lg border border-dashed border-border px-3 py-2 text-left text-[11px] leading-relaxed text-muted transition hover:bg-wash hover:text-foreground"
-                    >
-                      {t('workbench.inbox.moreUnreadInFull')}
-                    </button>
-                  )}
-                </section>
-              );
-            })}
+            <FlipList ids={flipIds} className={clsx('flex flex-col gap-1', rowsHandover)}>
+              {rows.map(renderRow)}
+              {unreadBeyondPeek && (
+                <button
+                  type="button"
+                  data-flip-id="beyond"
+                  onClick={() => openFullInbox('unread')}
+                  className="rounded-lg border border-dashed border-border px-3 py-2 text-left text-[11px] leading-relaxed text-muted transition hover:bg-wash hover:text-foreground"
+                >
+                  {t('workbench.inbox.moreUnreadInFull')}
+                </button>
+              )}
             </FlipList>
           )}
 

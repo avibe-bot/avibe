@@ -276,6 +276,7 @@ export const inboxRow = (
   preview: string,
   minutesAgo: number,
   unread = 0,
+  who: Pick<InboxSession, 'partner' | 'agent_backend'> = {},
 ): InboxSession => ({
   session_id: sessionId,
   scope_id: null,
@@ -284,7 +285,7 @@ export const inboxRow = (
   title,
   last_activity_at: at(minutesAgo),
   last_message_author: 'agent',
-  replied: false,
+  ...who,
   preview_text: preview,
   preview_at: at(minutesAgo),
   unread_count: unread,

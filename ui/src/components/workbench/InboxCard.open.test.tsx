@@ -17,7 +17,7 @@ import { InboxCard } from './InboxCard';
 const t = ((key: string) => key) as unknown as TFunction;
 const session = (unread = 2): InboxSession => ({
   session_id: 'ses_a', title: 'Fix the cache', scope_id: null, project_id: 'proj', project_name: 'avibe',
-  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent',
   preview_text: 'Opened [PR #3141](https://github.com/avibe-bot/avibe/pull/3141), waiting on review.',
   preview_at: null, unread_count: unread, unread: unread > 0,
 });
