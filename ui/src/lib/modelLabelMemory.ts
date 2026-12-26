@@ -47,6 +47,10 @@ const current = (): LabelsByBackend => (labelsByBackend ??= readStored());
 export function rememberModelLabels(backend: string, labels: Record<string, string>): void {
   if (!backend) return;
   readThisLoad.add(backend);
+  // The same answer again wakes nobody: a reader that asks on every draw would ask without end.
+  const held = current()[backend];
+  const ids = Object.keys(labels);
+  if (held && ids.length === Object.keys(held).length && ids.every((id) => labelOf(backend, id) === labels[id])) return;
   const next = Object.assign(Object.create(null), current()) as LabelsByBackend;
   next[backend] = Object.assign(Object.create(null), labels);
   labelsByBackend = next;
@@ -63,20 +67,26 @@ const subscribe = (listener: () => void) => {
   return () => listeners.delete(listener);
 };
 
+const NO_LABELS: Readonly<Record<string, string>> = Object.freeze({});
+
 const labelOf = (backend: string, model: string): string | null => {
   const labels = current()[backend];
   return labels && Object.prototype.hasOwnProperty.call(labels, model) ? labels[model] : null;
 };
 
-/** The remembered label for `model`, reading the backend's labels once if this
- *  browser has none for it. Null keeps the caller on the raw id. */
-export function useRememberedModelLabel(backend: string, model: string | null | undefined): string | null {
+/** A backend's remembered labels, reading them once if this browser has none for one of `models`.
+ *  A model without one keeps the caller on the raw id. */
+export function useRememberedModelLabels(
+  backend: string,
+  models: readonly (string | null | undefined)[],
+): Readonly<Record<string, string>> {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
-  const getLabel = () => (backend && model ? labelOf(backend, model) : null);
-  const label = useSyncExternalStore(subscribe, getLabel, getLabel);
+  const getLabels = () => current()[backend] ?? NO_LABELS;
+  const labels = useSyncExternalStore(subscribe, getLabels, getLabels);
+  const missing = models.some((model) => Boolean(model) && labelOf(backend, model!) === null);
   useEffect(() => {
-    if (!surfaceActive || !backend || !model || label !== null || readThisLoad.has(backend)) return;
+    if (!surfaceActive || !backend || !missing || readThisLoad.has(backend)) return;
     readThisLoad.add(backend);
     effortMenuReadThisLoad.add(backend);
     const epoch = effortMenuEpoch;
@@ -97,8 +107,14 @@ export function useRememberedModelLabel(backend: string, model: string | null | 
         // No answer this load; the open menu still reads the full list.
         () => undefined,
       );
-  }, [api, backend, model, label, surfaceActive]);
-  return label;
+  }, [api, backend, missing, surfaceActive]);
+  return labels;
+}
+
+/** The remembered label for `model`, or null. */
+export function useRememberedModelLabel(backend: string, model: string | null | undefined): string | null {
+  useRememberedModelLabels(backend, [model]);
+  return backend && model ? labelOf(backend, model) : null;
 }
 
 // Per-backend Model Hub `effort_menu` answers held in memory for this page load

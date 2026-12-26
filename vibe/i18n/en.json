@@ -702,7 +702,7 @@
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
     "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
-    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one on the Agents page.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one under Intelligence, Agent templates.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",

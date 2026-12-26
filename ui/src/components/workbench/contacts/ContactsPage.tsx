@@ -56,6 +56,7 @@ import { PartnerAddressesReadOnly } from './PartnerAddressesReadOnly';
 import { PartnerCardView } from './PartnerCardView';
 import { QuietBoxView } from './QuietBoxView';
 import { QuietLetterView } from './QuietLetterView';
+import { CardWaitRow } from '../waits/CardWaitRow';
 import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
@@ -962,6 +963,7 @@ export function ContactsPage({
         onBack={!isDesktop && detailOpen ? handleBackToList : undefined}
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
+        renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
         onSelectDealingFriend={(friendId) =>
           openFriendsDetail({ kind: 'exchanged', id: friendId, bot: effectiveHandle, at: null })

@@ -1067,7 +1067,6 @@ const NON_KEY_LITERALS = [
   'modelHub.errors.submission_rejected_other_attempt',
 
   // Storage keys. Namespaced on purpose, which is also why they read like keys.
-  'avibe.agents.tab.v1',
   'avibe.devices.claim',
   'avibe.editor.fontSize.v1',
   'avibe.editor.recents.v1',

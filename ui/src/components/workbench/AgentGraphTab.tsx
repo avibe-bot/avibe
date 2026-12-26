@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, ChevronDown, Clock, FolderClosed, Loader2, RefreshCw, ServerCrash } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Clock, FolderClosed, Loader2, RefreshCw, ServerCrash, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
 import type { RunningAgent } from '../../context/ApiContext';
+import { useBots } from '../../context/BotsContext';
 import { useToast } from '../../context/ToastContext';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { Button } from '../ui/button';
@@ -19,6 +20,7 @@ import {
   GRAPH_WINDOWS,
   computeFillHeight,
   filterDisabledTriggers,
+  filterGraphSpawnedBy,
   isBackground,
   triggerRefId,
 } from '../../lib/agentGraph';
@@ -198,13 +200,27 @@ const GraphSearchController: React.FC<GraphSearchControllerProps> = memo(({
 });
 GraphSearchController.displayName = 'GraphSearchController';
 
-export const AgentGraphTab: React.FC = () => {
+export interface AgentGraphTabProps {
+  /** Optional partner handle (`?tab=running&from=<handle>`) to show only active sessions spawned by that partner. */
+  fromHandle?: string | null;
+  onClearFrom?: () => void;
+}
+
+export const AgentGraphTab: React.FC<AgentGraphTabProps> = ({ fromHandle = null, onClearFrom }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { bots, displayName: botDisplayName } = useBots();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const navigateRef = useLatestRef(navigate);
   const isDesktop = useIsDesktop();
+  const normalizedFromHandle = fromHandle?.trim() || null;
+  const fromBot = useMemo(
+    () => (normalizedFromHandle ? bots.find((bot) => bot.handle === normalizedFromHandle) ?? null : null),
+    [bots, normalizedFromHandle],
+  );
+  const fromSessionId = fromBot?.session_id ?? null;
+  const fromLabel = fromBot ? botDisplayName(fromBot) : normalizedFromHandle;
   // Desktop canvas + detail panel fill the viewport below their own top; the ref
   // goes on the graph-area grid so the measurement tracks it (mobile ⇒ undefined).
   const [graphAreaRef, fillHeight] = useGraphFillHeight(isDesktop);
@@ -331,12 +347,11 @@ export const AgentGraphTab: React.FC = () => {
         // parallel with the filtered graph; a running-agents failure must not
         // fail the graph fetch.
         const [result, running] = await Promise.all([
-          api.getAgentsGraph({
-            window: windowSel,
-            project: projectSel,
-            includeEnded: mode === 'history',
-            includeBackground: showBackground,
-          }),
+          // What a partner started hangs on the partner itself, which may be at rest: it comes along only
+          // where ended ones do, whatever the window, and in no Project but its own.
+          api.getAgentsGraph(normalizedFromHandle
+            ? { window: '1h', project: 'all', includeEnded: true, includeBackground: true }
+            : { window: windowSel, project: projectSel, includeEnded: mode === 'history', includeBackground: showBackground }),
           api.getRunningAgents().catch(() => null),
         ]);
         // Ignore a stale response: a slower earlier request must not clobber a
@@ -389,7 +404,7 @@ export const AgentGraphTab: React.FC = () => {
         }
       }
     },
-    [api, windowSel, projectSel, mode, showBackground, pendingLocateRef, selectedTriggerIdRef],
+    [api, windowSel, projectSel, mode, showBackground, normalizedFromHandle, pendingLocateRef, selectedTriggerIdRef],
   );
   const fetchGraphRef = useLatestRef(fetchGraph);
   const handleForegroundRefresh = useCallback(() => {
@@ -522,10 +537,20 @@ export const AgentGraphTab: React.FC = () => {
   // legend switch is on OR a search reveal is active) before they reach the
   // canvas/mobile list. Returned by reference when nothing is filtered, so the
   // layout stays stable otherwise.
-  const { triggerNodes: displayTriggers, edges: displayEdges } = useMemo(
+  const { triggerNodes: filteredTriggers, edges: filteredEdges } = useMemo(
     () => filterDisabledTriggers(triggerNodes, edges, effectiveShowDisabled),
     [triggerNodes, edges, effectiveShowDisabled],
   );
+  const {
+    nodes: visibleNodes,
+    edges: displayEdges,
+    triggerNodes: displayTriggers,
+  } = useMemo(() => {
+    if (!normalizedFromHandle) {
+      return { nodes, edges: filteredEdges, triggerNodes: filteredTriggers };
+    }
+    return filterGraphSpawnedBy(nodes, filteredEdges, filteredTriggers, fromSessionId);
+  }, [filteredEdges, filteredTriggers, fromSessionId, nodes, normalizedFromHandle]);
   // The set of chips actually rendered — search membership ("outside filters")
   // and reveal-on-select are judged against this, not the raw trigger map.
   const displayTriggerIds = useMemo(
@@ -703,7 +728,7 @@ export const AgentGraphTab: React.FC = () => {
   const handleSelectProject = useCallback((value: string) => {
     setProjectSel(value);
   }, []);
-  const fitKey = `${windowSel}|${projectSel}|${mode}|${showBackground}|${effectiveShowDisabled}`;
+  const fitKey = `${windowSel}|${projectSel}|${mode}|${showBackground}|${effectiveShowDisabled}|${normalizedFromHandle ?? ''}`;
 
   const counts = graph?.counts;
 
@@ -712,7 +737,7 @@ export const AgentGraphTab: React.FC = () => {
       {/* Header strip: subtitle + live pill */}
       <div className="flex flex-wrap items-center gap-3">
         <p className="min-w-0 flex-1 text-[12.5px] text-muted">{t('agents.graph.subtitle')}</p>
-        {counts && (
+        {counts && !normalizedFromHandle && (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-mint/40 bg-mint-soft px-3 py-1 text-[12px] font-semibold text-mint-ink">
             <span className="size-1.5 rounded-full bg-mint" />
             {t('agents.graph.livePill', { active: counts.active, queued: counts.queued })}
@@ -722,44 +747,69 @@ export const AgentGraphTab: React.FC = () => {
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <GraphSearchController
-          windowSel={windowSel}
-          projectSel={projectSel}
-          nodesById={nodesById}
-          displayTriggerIds={displayTriggerIds}
-          searchStaleRef={searchStaleRef}
-          onSelect={onSelectResult}
-        />
-        <SegmentedRadio
-          value={mode}
-          onChange={setMode}
-          ariaLabel={t('agents.graph.filters.modeLabel')}
-          options={modeOptions}
-        />
-        <FilterDropdown
-          icon={CLOCK_ICON}
-          label={t(`agents.graph.window.${windowSel}`)}
-          options={windowOptions}
-          selectedValue={windowSel}
-          onSelect={handleSelectWindow}
-        />
-        <FilterDropdown
-          icon={FOLDER_ICON}
-          label={`${t('agents.graph.filters.project')}: ${projectLabel}`}
-          options={projectOptions}
-          selectedValue={projectSel}
-          onSelect={handleSelectProject}
-        />
+        {/* One partner's are all of its Sessions at work now: there is nothing to filter. */}
+        {!normalizedFromHandle && (
+          <>
+            <GraphSearchController
+              windowSel={windowSel}
+              projectSel={projectSel}
+              nodesById={nodesById}
+              displayTriggerIds={displayTriggerIds}
+              searchStaleRef={searchStaleRef}
+              onSelect={onSelectResult}
+            />
+            <SegmentedRadio
+              value={mode}
+              onChange={setMode}
+              ariaLabel={t('agents.graph.filters.modeLabel')}
+              options={modeOptions}
+            />
+            <FilterDropdown
+              icon={CLOCK_ICON}
+              label={t(`agents.graph.window.${windowSel}`)}
+              options={windowOptions}
+              selectedValue={windowSel}
+              onSelect={handleSelectWindow}
+            />
+            <FilterDropdown
+              icon={FOLDER_ICON}
+              label={`${t('agents.graph.filters.project')}: ${projectLabel}`}
+              options={projectOptions}
+              selectedValue={projectSel}
+              onSelect={handleSelectProject}
+            />
+          </>
+        )}
+        {normalizedFromHandle && fromLabel ? (
+          <span
+            data-from-filter={normalizedFromHandle}
+            className="inline-flex items-center gap-1.5 rounded-full border border-mint/40 bg-mint-soft px-2.5 py-1 text-[12px] font-medium text-mint-ink"
+          >
+            <span>{t('agents.graph.filters.fromPartner', { name: fromLabel })}</span>
+            {onClearFrom ? (
+              <button
+                type="button"
+                onClick={onClearFrom}
+                aria-label={t('agents.graph.filters.clearFrom')}
+                className="rounded-full p-0.5 transition hover:bg-mint/20"
+              >
+                <X className="size-3" />
+              </button>
+            ) : null}
+          </span>
+        ) : null}
         <span className="flex-1" />
-        <label className="inline-flex items-center gap-2 text-[12px] text-muted">
-          {t('agents.graph.filters.showBackground')}
-          <Switch checked={showBackground} onCheckedChange={setShowBackground} label={t('agents.graph.filters.showBackground')} />
-        </label>
+        {!normalizedFromHandle && (
+          <label className="inline-flex items-center gap-2 text-[12px] text-muted">
+            {t('agents.graph.filters.showBackground')}
+            <Switch checked={showBackground} onCheckedChange={setShowBackground} label={t('agents.graph.filters.showBackground')} />
+          </label>
+        )}
         {/* Mobile has no canvas legend, so surface the disabled-trigger toggle here;
             otherwise a transient search-reveal can never be turned off on mobile. Its
             checked state tracks the effective value, so a transient reveal shows as on
             and can be toggled back off. */}
-        {!isDesktop && (
+        {!isDesktop && !normalizedFromHandle && (
           <label className="inline-flex items-center gap-2 text-[12px] text-muted">
             {t('agents.graph.legend.showDisabled')}
             <Switch checked={effectiveShowDisabled} onCheckedChange={setShowDisabledChoice} label={t('agents.graph.legend.showDisabled')} />
@@ -786,7 +836,7 @@ export const AgentGraphTab: React.FC = () => {
       )}
 
       {/* Session-less live processes strip (A3 + r6) — above the graph. */}
-      <MemoAgentGraphOrphanStrip rows={orphans} onEnd={killOrphan} />
+      {!normalizedFromHandle && <MemoAgentGraphOrphanStrip rows={orphans} onEnd={killOrphan} />}
 
       {loading && !graph ? (
         <div className="flex items-center justify-center py-16">
@@ -810,13 +860,13 @@ export const AgentGraphTab: React.FC = () => {
           )}
         >
           <div className={clsx('min-w-0', detailOpen && 'max-lg:hidden')}>
-            {nodes.length === 0 ? (
+            {visibleNodes.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center text-[13px] text-muted">
                 {t('agents.graph.empty')}
               </div>
             ) : isDesktop ? (
               <MemoAgentGraphCanvas
-                nodes={nodes}
+                nodes={visibleNodes}
                 triggerNodes={displayTriggers}
                 edges={displayEdges}
                 selectedId={selectedNodeId}
@@ -838,7 +888,7 @@ export const AgentGraphTab: React.FC = () => {
               />
             ) : (
               <MemoAgentGraphMobileList
-                nodes={nodes}
+                nodes={visibleNodes}
                 edges={displayEdges}
                 triggerNodes={displayTriggers}
                 selectedId={selectedNodeId}

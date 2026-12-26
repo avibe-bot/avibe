@@ -6,7 +6,7 @@
 // list — which may start OpenCode — is never read for a label.
 
 import { createElement, type ReactNode } from 'react';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = {
@@ -49,6 +49,21 @@ describe('remembered model labels', () => {
     expect(result.current).toBe('Opus 5.5');
     expect(api.readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
     expect(api.claudeModels).not.toHaveBeenCalled();
+  });
+
+  it('wakes no reader when the same names are answered again', async () => {
+    const { rememberModelLabels, useRememberedModelLabels } = await freshMemory();
+    rememberModelLabels('vibey', { m1: 'One', m2: 'Two' });
+    let draws = 0;
+    const { result } = renderHook(() => { draws += 1; return useRememberedModelLabels('vibey', ['m1']); });
+    const before = draws;
+    act(() => rememberModelLabels('vibey', { m2: 'Two', m1: 'One' }));
+    expect(draws).toBe(before);
+    // Fewer names, or another one, is news.
+    act(() => rememberModelLabels('vibey', { m1: 'One' }));
+    expect(result.current).toEqual({ m1: 'One' });
+    act(() => rememberModelLabels('vibey', { m1: 'First' }));
+    expect(result.current).toEqual({ m1: 'First' });
   });
 
   it('reads a backend once per load on a miss, then names every model of it', async () => {

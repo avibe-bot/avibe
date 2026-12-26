@@ -94,9 +94,23 @@ export const TopicsPlacePage = lazyPage(() => withCopy('projects', () => import(
 export const NewTopicPage = lazyPage(() => import('./components/workbench/topics/NewTopicPage').then((m) => m.NewTopicPage));
 // A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
 // and draws once both are here.
-export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
+export const IntelligencePage = lazyPage(() =>
+  withCopy('settings', () => import('./components/workbench/intelligence/IntelligencePage')).then((m) => m.IntelligencePage),
+);
+export const AgentsPage = lazyPage(() =>
+  withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage),
+);
+export const PartnerAgentDetail = lazyPage(() =>
+  withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.PartnerAgentDetail),
+);
+export const ContactsPage = lazyPage(() =>
+  withCopy('harness', () => import('./components/workbench/contacts/ContactsPage')).then((m) => m.ContactsPage),
+);
 export const BalancePage = lazyPage(() => withCopy('settings', () => import('./components/settings/models/BalancePage')).then((m) => m.BalancePage));
 export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
+export const WaitsPage = lazyPage(() =>
+  withCopy('harness', () => import('./components/workbench/waits/WaitsPage')).then((m) => m.WaitsPage),
+);
 export const HarnessPage = lazyPage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
 export const VaultsPage = lazyPage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
 export const Wizard = lazyPage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
@@ -147,9 +161,10 @@ const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
   '/inbox': InboxPage,
   '/projects': ProjectsPage,
   '/archived': ArchivedChatsPage,
-  '/agents': AgentsPage,
+  '/agents': IntelligencePage,
+  '/contacts': ContactsPage,
   '/skills': SkillsPage,
-  '/harness': HarnessPage,
+  '/harness': WaitsPage,
   '/vaults': VaultsPage,
   '/setup': Wizard,
   '/setup/remote-access': SetupRemoteAccess,
@@ -158,6 +173,7 @@ const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
 function pageForPath(pathname: string): { preload: () => Promise<unknown> } | null {
   if (pathname === '/topics/new') return NewTopicPage;
   if (pathname.startsWith('/chat/')) return ChatPage;
+  if (pathname.startsWith('/contacts/')) return ContactsPage;
   if (pathname.startsWith('/topics/')) return TopicsPlacePage;
   if (pathname.startsWith('/balance/')) return BalancePage;
   if (pathname === '/settings' || pathname.startsWith('/settings/')) return SettingsLayout;
@@ -179,6 +195,18 @@ export function preloadInitialRoute(): void {
     pathname = readLastPwaPath() ?? pathname;
   }
   pageForPath(pathname)?.preload().catch(ignore);
+  if (pathname === '/agents' && window.location.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') || params.get('agent')) {
+      AgentsPage.preload().catch(ignore);
+    }
+  }
+  if (pathname === '/harness' && window.location.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') === 'runs' || params.get('run')) {
+      HarnessPage.preload().catch(ignore);
+    }
+  }
   if (pathname === '/') LazyHomeGuide.preload().catch(ignore);
   if (isDesktopViewport()) {
     LazyWorkbenchSidebar.preload().catch(ignore);
@@ -206,8 +234,11 @@ const PREFETCH_ORDER = [
   DeferredMarkdown,
   InboxPage,
   ProjectsPage,
+  IntelligencePage,
+  ContactsPage,
   AgentsPage,
   SkillsPage,
+  WaitsPage,
   HarnessPage,
   VaultsPage,
   LazySettingsOverlayDialog,

@@ -1,12 +1,9 @@
 import { useAppLaunch } from '../../apps/useAppLaunch';
-import type { TranslationKey } from '@/i18n/types';
 import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Activity,
   Archive,
-  Bot,
   ChevronDown,
   CodeXml,
   Ellipsis,
@@ -15,18 +12,18 @@ import {
   FolderOpen,
   FolderPlus,
   Inbox,
-  KeyRound,
   Loader2,
   MessageSquare,
   Pencil,
   Plus,
   Search,
   Settings2,
-  WandSparkles,
 } from 'lucide-react';
 import clsx from 'clsx';
 import type { LucideIcon } from 'lucide-react';
 
+import { visibleAbilityEntries } from '../../lib/abilityEntries';
+import { isSettingsEntryPath, useSettingsOverlayOrigin } from '../../lib/settingsOverlay';
 import { useSidebarSectionOpen } from '../../lib/sidebarSectionsMemory';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
@@ -84,53 +81,34 @@ import { SidebarTopics } from './topics/SidebarTopics';
 import { treeMotion } from './treeMotion';
 import logoImg from '../../assets/logo.png';
 
-interface CapabilityNavItem {
-  to: string;
-  i18nKey: TranslationKey;
-  icon: LucideIcon;
-}
-
-const CAPABILITY_NAV: CapabilityNavItem[] = [
-  { to: '/agents', i18nKey: 'workbench.nav.agents', icon: Bot },
-  { to: '/skills', i18nKey: 'workbench.nav.skills', icon: WandSparkles },
-  { to: '/harness', i18nKey: 'workbench.nav.harness', icon: Activity },
-  { to: '/vaults', i18nKey: 'workbench.nav.vaults', icon: KeyRound },
-];
-
 // One capability row, in the approved compact treatment: a 13px medium label
 // behind a 16px icon on a rounded-lg row, with mint reserved for the selected
 // state. The mint and foreground opacities are the approved reference's own and
 // already follow the theme; they are not interchangeable with the nav tokens.
 const SidebarNavRow: React.FC<{
   to: string;
-  end?: boolean;
+  active: boolean;
   icon: LucideIcon;
   label: string;
-}> = memo(({ to, end, icon: Icon, label }) => (
-  <NavLink
+}> = memo(({ to, active, icon: Icon, label }) => (
+  <Link
     to={to}
-    end={end}
-    className={({ isActive }) =>
-      clsx(
-        'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
-        isActive
-          ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
-          : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
-      )
-    }
-  >
-    {({ isActive }) => (
-      <>
-        <Icon
-          className={clsx(
-            'size-4 shrink-0',
-            isActive ? 'text-mint-ink' : 'text-muted group-hover:text-foreground',
-          )}
-        />
-        <span className="truncate">{label}</span>
-      </>
+    aria-current={active ? 'page' : undefined}
+    className={clsx(
+      'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
+      active
+        ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
+        : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
     )}
-  </NavLink>
+  >
+    <Icon
+      className={clsx(
+        'size-4 shrink-0',
+        active ? 'text-mint-ink' : 'text-muted group-hover:text-foreground',
+      )}
+    />
+    <span className="truncate">{label}</span>
+  </Link>
 ));
 SidebarNavRow.displayName = 'SidebarNavRow';
 
@@ -1158,6 +1136,12 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const activeSessionId = location.pathname.startsWith('/chat/')
     ? location.pathname.slice('/chat/'.length)
     : null;
+  // Settings lies over the page it was opened from, whose entry stays lit.
+  const settingsOverlayOrigin = useSettingsOverlayOrigin(location);
+  const surfacePathname =
+    isSettingsEntryPath(location.pathname) && settingsOverlayOrigin
+      ? settingsOverlayOrigin.location.pathname
+      : location.pathname;
   const surfaceActive = useRouteSurfaceActive();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const {
@@ -1168,20 +1152,8 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const canChat = capabilities.can_chat;
   const canCreateProject = canCreateLocalProject(capabilities);
   const capabilityNav = useMemo(
-    () =>
-      CAPABILITY_NAV.filter(({ to }) => {
-        if (to === '/harness') return capabilities.can_chat;
-        if (to === '/agents') return capabilities.can_use_agents;
-        if (to === '/skills') return capabilities.can_use_skills;
-        if (to === '/vaults') return capabilities.can_use_vault_secrets;
-        return false;
-      }),
-    [
-      capabilities.can_chat,
-      capabilities.can_use_agents,
-      capabilities.can_use_skills,
-      capabilities.can_use_vault_secrets,
-    ],
+    () => visibleAbilityEntries(capabilities),
+    [capabilities],
   );
   const { unreadBySession, unreadLoaded } = useWorkbenchInbox({
     feed: false,
@@ -1375,8 +1347,14 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
           </button>
           {capabilitiesOpen && (
             <nav id="workbench-capability-nav" className="flex flex-col gap-0.5">
-              {capabilityNav.map(({ to, i18nKey, icon }) => (
-                <SidebarNavRow key={to} to={to} icon={icon} label={t(i18nKey)} />
+              {capabilityNav.map((entry) => (
+                <SidebarNavRow
+                  key={entry.id}
+                  to={entry.to}
+                  active={entry.matchesPath(surfacePathname)}
+                  icon={entry.icon}
+                  label={t(entry.labelKey)}
+                />
               ))}
             </nav>
           )}

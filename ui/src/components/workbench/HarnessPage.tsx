@@ -10,12 +10,9 @@ import {
   Eye,
   History,
   Plus,
-  Play,
-  Pause,
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
-  Trash2,
   XCircle,
   Loader2,
   Clock,
@@ -34,7 +31,8 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
-import { DEFAULT_TAB, harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
+import { isHarnessRunsRoute } from '../../lib/harnessRoutes';
+import { harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
 import type {
   HarnessDefinitionCounts,
   HarnessDefinitionStatus,
@@ -55,6 +53,7 @@ import { PlatformIcon } from '../visual/PlatformIcon';
 import { CreateViaChatDialog } from './CreateViaChatDialog';
 import type { CreateViaChatKind } from './CreateViaChatDialog';
 import { CapabilityTabs } from './CapabilityTabs';
+import { HarnessRowActions } from './HarnessRowActions';
 import { useIncrementalList } from './useIncrementalList';
 import { SearchBox } from '../ui/search-box';
 import {
@@ -200,7 +199,6 @@ export const HarnessPage: React.FC = () => {
   // switch must read as read-only instead of silently reverting.
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
-  const [tab, setTab] = useState<TabKey>(DEFAULT_TAB);
   const [tasks, setTasks] = useState<HarnessTask[]>([]);
   const [watches, setWatches] = useState<HarnessWatch[]>([]);
   const [runs, setRuns] = useState<HarnessRun[]>([]);
@@ -253,6 +251,9 @@ export const HarnessPage: React.FC = () => {
   // specific run. One-way URL -> state, keyed per-param so a user's tab click
   // (which doesn't touch the URL) is never clobbered by a re-sync.
   const [searchParams, setSearchParams] = useSearchParams();
+  // `?run=` alone names a run too, and is the Runs list with that run open.
+  const tabInAddress: TabKey = isHarnessRunsRoute(searchParams) ? 'runs' : harnessTabFromParam(searchParams.get('tab'));
+  const [tab, setTab] = useState<TabKey>(tabInAddress);
   const [sessionFilter, setSessionFilter] = useState<string | undefined>(undefined);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   const [bannerEnabled, setBannerEnabled] = useState(true);
@@ -263,13 +264,12 @@ export const HarnessPage: React.FC = () => {
     return () => window.clearTimeout(timeout);
   }, [search]);
 
-  const tabParam = searchParams.get('tab');
   const sessionParam = searchParams.get('session');
   const runParam = searchParams.get('run');
   const definitionParam = searchParams.get('definition');
   useEffect(() => {
-    setTab(harnessTabFromParam(tabParam));
-  }, [tabParam]);
+    setTab(tabInAddress);
+  }, [tabInAddress]);
   // ?definition=<id> — a run row's trigger chip pointing back at the task/watch
   // that produced it. Seeding the search box (rather than a hidden filter) keeps
   // the narrowing visible and removable; the definition search already matches
@@ -746,7 +746,7 @@ export const HarnessPage: React.FC = () => {
           <Activity className="size-5" />
         </div>
         <div className="flex flex-1 flex-col">
-          <h1 className="text-2xl font-bold text-foreground">{t('harness.title')}</h1>
+          <h1 className="text-2xl font-bold text-foreground">{t('waits.runsRow')}</h1>
           <p className="text-[13px] text-muted">{t('harness.subtitle')}</p>
         </div>
         {(tab === 'tasks' || tab === 'watches') && (
@@ -795,6 +795,17 @@ export const HarnessPage: React.FC = () => {
               onClick={() => {
                 setTab(key);
                 setSelection(null);
+                if (key !== 'runs' && tabInAddress === 'runs') {
+                  setSearchParams(
+                    (prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.delete('tab');
+                      next.delete('run');
+                      return next;
+                    },
+                    { replace: false },
+                  );
+                }
               }}
               className={clsx(
                 'flex shrink-0 items-center gap-2 whitespace-nowrap px-4 py-3 text-[13px] transition',
@@ -1321,71 +1332,12 @@ function DefinitionRowInner<T extends HarnessTask | HarnessWatch>({
           </div>
         </div>
       </button>
-      <RowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
+      <HarnessRowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
     </div>
   );
 }
 
 const DefinitionRow = memo(DefinitionRowInner) as typeof DefinitionRowInner;
-
-interface RowActionsProps {
-  enabled: boolean;
-  pending: boolean;
-  onToggle: () => void;
-  onDelete: () => void;
-}
-
-// Desktop-only hover action cluster. Mobile opens the detail panel first, where
-// destructive/enable controls are explicit instead of invisible row hit targets.
-const RowActions: React.FC<RowActionsProps> = memo(function RowActions({ enabled, pending, onToggle, onDelete }) {
-  const { t } = useTranslation();
-  return (
-    <div className="pointer-events-none hidden items-center gap-1 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 md:flex">
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggle();
-        }}
-        disabled={pending}
-        aria-label={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        title={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border transition',
-          enabled
-            ? 'border-edge text-muted hover:text-foreground bg-field hover:bg-field-hover'
-            : 'border-mint/40 bg-mint/[0.08] text-mint-ink hover:brightness-110',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        {pending ? (
-          <Loader2 className="size-3 animate-spin" />
-        ) : enabled ? (
-          <Pause className="size-3" />
-        ) : (
-          <Play className="size-3" />
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-        disabled={pending}
-        aria-label={t('harness.row.delete')}
-        title={t('harness.row.delete')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border border-edge text-muted transition bg-field hover:bg-field-hover',
-          'hover:border-pink/40 hover:bg-pink/[0.08] hover:text-pink-ink',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        <Trash2 className="size-3" />
-      </button>
-    </div>
-  );
-});
 
 /** What to print for a command task that stores no working directory of its own.
  *

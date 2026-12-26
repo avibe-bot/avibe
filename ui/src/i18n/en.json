@@ -735,6 +735,12 @@
     "doctor": "Doctor",
     "inbox": "Inbox",
     "capabilities": "Capabilities",
+    "abilities": {
+      "intelligence": "Intelligence",
+      "contacts": "Contacts",
+      "skills": "Skills",
+      "vaults": "Vaults"
+    },
     "more": "More",
     "apps": "Apps",
     "workbench": "Workbench",
@@ -5229,11 +5235,7 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "New chat"
     },
     "search": {
       "roleYou": "You",
@@ -6314,7 +6316,9 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions"
+        "showBackground": "Show background sessions",
+        "fromPartner": "Started by {{name}}",
+        "clearFrom": "Show all"
       },
       "window": {
         "1h": "Last 1h",
@@ -6549,7 +6553,7 @@
       "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
-      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
+      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one first under Intelligence, Agent templates.",
       "pickAgent": "Choose an Agent.",
       "create": "Add Bot",
       "set": "Set as Bot",
@@ -7038,6 +7042,7 @@
       "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
     },
     "runsRow": "Run history",
+    "emptyWaiting": "Nothing is waiting right now.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7212,7 +7217,7 @@
     },
     "titlePlaceholder": "Session title",
     "pickAgent": "Pick an agent",
-    "noAgents": "No enabled agents. Create one on the Agents page.",
+    "noAgents": "No enabled agents. Create one under Intelligence, Agent templates.",
     "modelPlaceholder": "Model override",
     "changesPersist": "changes apply on the next reply",
     "sessionOverrideHint": "New sessions inherit the project's defaults; changes here apply immediately and only to this session.",

@@ -27,7 +27,7 @@ function queueAppBadge(count, refreshId = null, pageRevisionAtStart = null) {
   return badgeWrite;
 }
 
-const APP_SHELL_PATHS = ['/inbox', '/search', '/agents', '/skills', '/harness', '/vaults', '/projects', '/apps', '/settings', '/more', '/chat', '/admin'];
+const APP_SHELL_PATHS = ['/inbox', '/search', '/agents', '/contacts', '/balance', '/skills', '/harness', '/vaults', '/projects', '/apps', '/settings', '/more', '/chat', '/admin'];
 
 function isAppShellClient(client) {
   try {

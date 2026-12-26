@@ -8,6 +8,7 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RouteSurfaceActivityBoundary } from '../RouteSurfaceActivityBoundary';
+import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import type { VaultRequest } from '../../context/ApiContext';
 import { PendingVaultRequestsContext } from '../../context/PendingVaultRequestsContext';
 
@@ -24,6 +25,8 @@ const hookCalls = vi.hoisted(() => ({
   tree: vi.fn(),
 }));
 const capabilities = vi.hoisted(() => ({
+  is_instance_owner: true,
+  can_read_instance: true,
   can_chat: true,
   can_manage_projects: true,
   // Project creation is `can_manage_projects && can_use_files`; both are named so
@@ -135,6 +138,8 @@ beforeEach(() => {
   hookCalls.inbox.mockClear();
   hookCalls.tree.mockClear();
   Object.assign(capabilities, {
+    is_instance_owner: true,
+    can_read_instance: true,
     can_chat: true,
     can_manage_projects: true,
     can_use_files: true,
@@ -264,22 +269,24 @@ describe('Workbench sidebar inbox counter', () => {
 });
 
 describe('Workbench sidebar capability navigation', () => {
-  it('can collapse and restore the capability links', async () => {
+  it('can collapse and restore the four capability links in exact order', async () => {
     const user = userEvent.setup();
     const onOpenSearch = vi.fn();
     renderSidebar(true, onOpenSearch);
     const destinations = [
-      en.workbench.nav.agents,
-      en.workbench.nav.skills,
-      en.workbench.nav.harness,
-      en.workbench.nav.vaults,
+      en.nav.abilities.intelligence,
+      en.nav.abilities.contacts,
+      en.nav.abilities.skills,
+      en.nav.abilities.vaults,
     ];
 
     const toggle = screen.getByRole('button', { name: en.nav.capabilities });
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByRole('link', { name: `${en.appShell.title} ${en.appShell.subtitle}` }).getAttribute('href')).toBe('/');
     expect(screen.getByRole('navigation').id).toBe(toggle.getAttribute('aria-controls'));
-    for (const name of destinations) expect(screen.getByRole('link', { name })).toBeTruthy();
+    const navLinks = Array.from(screen.getByRole('navigation').querySelectorAll('a'));
+    expect(navLinks.map((a) => a.textContent)).toEqual(destinations);
+    expect(navLinks.map((a) => a.getAttribute('href'))).toEqual(['/agents', '/contacts', '/skills', '/vaults']);
 
     await user.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
@@ -295,6 +302,41 @@ describe('Workbench sidebar capability navigation', () => {
     for (const name of destinations) expect(screen.getByRole('link', { name })).toBeTruthy();
   });
 
+  it('lights Contacts on /harness and /contacts/:handle, Intelligence on /balance/:id, and keeps the background entry lit behind Settings', () => {
+    const checkLit = (entry: Parameters<typeof MemoryRouter>[0]['initialEntries'], expectedHref: string) => {
+      const view = render(
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={entry}>
+            <RouteSurfaceActivityBoundary active>
+              <WorkbenchSidebar />
+            </RouteSurfaceActivityBoundary>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+      const navLinks = Array.from(screen.getByRole('navigation').querySelectorAll('a'));
+      const lit = navLinks.filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href'));
+      expect(lit).toEqual([expectedHref]);
+      view.unmount();
+    };
+
+    checkLit(['/harness'], '/contacts');
+    checkLit(['/contacts/main'], '/contacts');
+    checkLit(['/balance/bal_relay'], '/agents');
+    checkLit(
+      [{
+        pathname: '/settings/models',
+        state: settingsOverlayContinuationState({
+          pathname: '/agents',
+          search: '',
+          hash: '',
+          state: null,
+          key: 'k1',
+        }),
+      }],
+      '/agents',
+    );
+  });
+
   it('preserves collapsed navigation across Settings suspension and reactivation', async () => {
     const user = userEvent.setup();
     const { rerender } = renderSidebar();
@@ -308,27 +350,32 @@ describe('Workbench sidebar capability navigation', () => {
     expect(hookCalls.inbox).toHaveBeenLastCalledWith({ feed: true });
     expect(hookCalls.tree).toHaveBeenLastCalledWith({ active: true });
     expect(screen.getByRole('button', { name: en.nav.capabilities }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: en.workbench.nav.agents })).toBeNull();
+    expect(screen.queryByRole('link', { name: en.nav.abilities.intelligence })).toBeNull();
   });
 
-  it('only restores destinations permitted by the current authorization', async () => {
+  it('only restores destinations permitted by the current authorization (viewer sees Intelligence + Contacts)', async () => {
     const user = userEvent.setup();
+    capabilities.is_instance_owner = false;
     capabilities.can_chat = false;
+    capabilities.can_use_agents = false;
     capabilities.can_use_skills = false;
     capabilities.can_use_vault_secrets = false;
+    capabilities.can_read_instance = true;
     renderSidebar();
 
     const toggle = screen.getByRole('button', { name: en.nav.capabilities });
     await user.click(toggle);
     await user.click(toggle);
 
-    expect(screen.getByRole('link', { name: en.workbench.nav.agents })).toBeTruthy();
-    expect(screen.queryByRole('link', { name: en.workbench.nav.skills })).toBeNull();
-    expect(screen.queryByRole('link', { name: en.workbench.nav.harness })).toBeNull();
-    expect(screen.queryByRole('link', { name: en.workbench.nav.vaults })).toBeNull();
+    expect(screen.getByRole('link', { name: en.nav.abilities.intelligence })).toBeTruthy();
+    expect(screen.getByRole('link', { name: en.nav.abilities.contacts })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: en.nav.abilities.skills })).toBeNull();
+    expect(screen.queryByRole('link', { name: en.nav.abilities.vaults })).toBeNull();
   });
 
   it('omits the capability group when no destinations are permitted', () => {
+    capabilities.is_instance_owner = false;
+    capabilities.can_read_instance = false;
     capabilities.can_chat = false;
     capabilities.can_use_agents = false;
     capabilities.can_use_skills = false;
@@ -373,7 +420,7 @@ describe('Workbench sidebar projects section', () => {
 
     renderSidebar();
     expect(screen.getByRole('button', { name: en.nav.capabilities }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: en.workbench.nav.agents })).toBeNull();
+    expect(screen.queryByRole('link', { name: en.nav.abilities.intelligence })).toBeNull();
     expect(projectsToggle().getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByText(en.workbench.projectsEmpty)).toBeNull();
   });
