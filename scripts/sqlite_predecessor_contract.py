@@ -105,6 +105,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261226_0149',  # Ordinary open checks browser_handover_grants.topic_id in model metadata.
     '20261226_0150',  # Head admission requires mail_known, and every mail read names the stranger column.
     '20261226_0151',  # A mail read names the outside column.
+    '20261227_0152',  # Head admission requires the two message_search_words tables in model metadata.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

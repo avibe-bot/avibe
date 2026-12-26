@@ -196,8 +196,6 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "message_search_dirty",
     "message_search_documents",
     "message_search_state",
-    "message_search_words",
-    "message_search_words_state",
     "session_turns",
     "session_turn_replies",
     "session_delegations",
@@ -279,6 +277,7 @@ HEAD_TABLES = (
         "session_digest_runs",
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
+        "message_search_words", "message_search_words_state",
         "task_clock",
     }
 )
