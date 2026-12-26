@@ -36,6 +36,7 @@ from core.caller_context import (
 )
 from core.agent_output import AgentError, TurnEnd, TurnOutcome, emit_output
 from core.message_output import terminal_output_for
+from core.folder_health import FolderTimeout, read_folder
 from core.managed_skills import (
     BUILTIN_SKILLS_ROOT_ENV,
     managed_skill_environment,
@@ -1831,7 +1832,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
-                display_text=self._server_start_error_display_text(
+                cause=e,
+                display_text=None if isinstance(e, FolderTimeout) else self._server_start_error_display_text(
                     e,
                     resource_failure=resource_failure,
                 ),
@@ -1882,6 +1884,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
+                cause=e,
                 display_text=f"{message}{self._resource_failure_suffix(resource_failure)}",
                 request=request,
             )
@@ -2075,10 +2078,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
 
             project_base = managed_skill_project_base(request.context)
-            managed_skills_env = managed_skill_environment(
-                request.working_path,
-                project_base=project_base,
-            )
+            managed_skills_env = await read_folder(request.working_path, lambda: managed_skill_environment(
+                request.working_path, project_base=project_base,
+            ))
             binding_extra_env = {**caller_context_env, **managed_skills_env}
             binding_token = secrets.token_hex(16)
             binding_payload = request.context.platform_specific or {}
@@ -2422,7 +2424,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error(f"OpenCode request failed: {error_text}", exc_info=True)
-            await self.record_model_hub_native_failure(request.context, error_text)
+            if not isinstance(e, FolderTimeout):
+                await self.record_model_hub_native_failure(request.context, error_text)
             if native_start_phase != "before_write" and not isinstance(e, OpenCodeHistoryContinuityError):
                 try:
                     abort_server = poll_server or server
@@ -3554,11 +3557,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     restored_catalog_root = restored_catalog.get("root")
                 elif catalog_present:
                     restored_catalog_root = ""
-                restored_managed_skills_env = managed_skill_environment(
-                    poll_info.working_path,
-                    project_base=restored_project_base,
-                    builtin_catalog_root=restored_catalog_root,
-                )
+                restored_managed_skills_env = await read_folder(poll_info.working_path, lambda: managed_skill_environment(
+                    poll_info.working_path, project_base=restored_project_base, builtin_catalog_root=restored_catalog_root,
+                ))
                 restored_bound = False
                 restored_bind_attempted = False
                 if server is not None:
@@ -3619,6 +3620,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         caller_context_binding_generation_id=restored_generation_id,
                     )
                 )
+            except FolderTimeout:
+                self._polls_awaiting_restore.add(session_id)
+                await self._release_binding(binding)
+                continue
             except BaseException:
                 # Until the poll task owns the binding, nothing else releases it.
                 await self._release_binding(binding)
