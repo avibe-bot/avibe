@@ -229,6 +229,15 @@ describe('words of his in an answer', () => {
     expect(goTo.mock.calls).toEqual([['one'], ['two']]);
   });
 
+  it('leave a link in them its own tap', () => {
+    const goTo = vi.fn();
+    open([his('one', 1), answer('> See [the page](https://example.com)\nYes.', [{ line: 0, lines: 1, text: 'See the page', message_id: 'one' }])], { onGoToMessage: goTo });
+    fireEvent.click(screen.getByText('the page'));
+    expect(goTo).not.toHaveBeenCalled();
+    fireEvent.click(quotes()[0]);
+    expect(goTo).toHaveBeenCalledWith('one');
+  });
+
   it('light up once in the message they lead to', () => {
     vi.useFakeTimers();
     const lit: string[] = [];

@@ -198,10 +198,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const server = sessionDraftServerState(payload?.draft);
         sessionDraftQuotes.read(sessionId, quote, payload?.draft?.quote ?? null);
         const text = drafts.persistence.reconcileRead(sessionId, read, server);
-        void drafts.persistence.retry(
-          sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
-        );
+        void drafts.writeOwedDraft(sessionId, server);
         return text === server.text
           ? payload
           : { ...payload, draft: { ...(payload.draft ?? {}), text } };
@@ -521,10 +518,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const server = sessionDraftServerState(payload);
         sessionDraftQuotes.read(sessionId, quote, payload?.quote ?? null);
         const text = drafts.persistence.reconcileRead(sessionId, read, server);
-        void drafts.persistence.retry(
-          sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
-        );
+        void drafts.writeOwedDraft(sessionId, server);
         return { text };
       } catch (error) {
         drafts.persistence.releaseRead(sessionId, read);
