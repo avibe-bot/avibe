@@ -127,6 +127,8 @@ def test_stacked_prefixes_task_boxes_grouped_numbers_and_unclosed_wraps() -> Non
     assert summarize("### 1. BNB 价格走势：急跌近 9%") == Summary(text="BNB 价格走势：急跌近 9%")
     assert summarize("> - 他说可以") == Summary(text="他说可以")
     assert summarize("> ### 2) **结论**：先发这一版。") == Summary(text="结论：先发这一版")
+    assert summarize("**1. 标题**：内容") == Summary(text="标题：内容")
+    assert summarize("**1.** 标题") == Summary(text="标题")
     # A bare '>' without space before a number is not a quote marker.
     assert summarize(">50% 的用户已经升级。") == Summary(text=">50% 的用户已经升级")
 

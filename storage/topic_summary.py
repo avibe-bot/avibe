@@ -110,21 +110,27 @@ def short_address(address: str) -> str:
     return f"…/{parts[-1]}" if len(parts) > 1 else address
 
 
-def strip_markdown_line(line: str) -> str:
-    """Remove inline and leading markdown marks from one line while keeping bare URLs/paths."""
-    out = _INLINE_IMG_RE.sub(r"\1", line)
-    out = _MD_LINK_RE.sub(r"\1", out)
-    out = _MD_REF_LINK_RE.sub(r"\1", out)
-    out = out.lstrip()
+def _strip_leading_marks(text: str) -> str:
+    out = text.lstrip()
     while True:
         nxt = _MD_LIST_PREFIX_RE.sub("", _MD_BLOCK_PREFIX_RE.sub("", out))
         if nxt == out:
             break
         out = nxt
+    return out
+
+
+def strip_markdown_line(line: str) -> str:
+    """Remove inline and leading markdown marks from one line while keeping bare URLs/paths."""
+    out = _INLINE_IMG_RE.sub(r"\1", line)
+    out = _MD_LINK_RE.sub(r"\1", out)
+    out = _MD_REF_LINK_RE.sub(r"\1", out)
+    out = _strip_leading_marks(out)
     out = _MD_WRAP_RE.sub(r"\2", out)
     out = _MD_DANGLING_WRAP_RE.sub("", out)
     out = _MD_ITALIC_RE.sub(r"\1", out)
     out = _MD_CODE_RE.sub(r"\1", out)
+    out = _strip_leading_marks(out)
     return out.strip()
 
 
