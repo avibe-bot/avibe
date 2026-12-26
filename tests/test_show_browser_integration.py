@@ -101,6 +101,29 @@ async def show_browser_env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(show_runtime, "get_show_runtime_manager", lambda: manager)
 
+    async def handle_control(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(4096)
+            old_pid = manager._process.pid if manager._process is not None else None
+            await asyncio.to_thread(manager.stop)
+            ready = await manager.ensure()
+            new_pid = manager._process.pid if manager._process is not None else None
+            ok = bool(ready.available and new_pid is not None and new_pid != old_pid)
+            payload = json.dumps({"ok": ok}).encode("utf-8")
+            status = "200 OK" if ok else "500 Internal Server Error"
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + payload
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    control_server = await asyncio.start_server(handle_control, "127.0.0.1", 0)
+    control_port = control_server.sockets[0].getsockname()[1]
+
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -119,11 +142,14 @@ async def show_browser_env(tmp_path, monkeypatch):
             assert server.started
             yield {
                 "origin": f"http://127.0.0.1:{port}",
+                "restart_url": f"http://127.0.0.1:{control_port}/restart-runtime",
                 "node": node,
                 "playwright_env": playwright_env,
                 "tmp_path": tmp_path,
             }
         finally:
+            control_server.close()
+            await control_server.wait_closed()
             server.should_exit = True
             try:
                 if task is not None:
@@ -413,6 +439,23 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
+    # 10. Open tab surviving a Show Runtime restart in /show/ and /p/.
+    restart_dir, _ = record("restart_open", "sesrst10")
+    (restart_dir / "src/pages/index.tsx").write_text(
+        textwrap.dedent(
+            """\
+            export default function RestartOpenPage() {
+              return (
+                <main>
+                  <h1 id="restart-heading">Before restart v1</h1>
+                </main>
+              )
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+
     return pages
 
 
@@ -420,7 +463,15 @@ async def test_every_kind_of_show_page_opens_in_browser(show_browser_env):
     pages = _seed_all_pages()
     manifest_path = show_browser_env["tmp_path"] / "show-browser-manifest.json"
     manifest_path.write_text(
-        json.dumps({"origin": show_browser_env["origin"], "pages": pages}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {
+                "origin": show_browser_env["origin"],
+                "restartUrl": show_browser_env["restart_url"],
+                "pages": pages,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
 

@@ -110,6 +110,7 @@ export default function Item({ params, query }: PageProps) {
   for (const sessionId of sessions) {
     for (const basePath of [`/show/${sessionId}/`, "/p/public-share/"]) {
       const headers = {
+        ...server.transportHeaders(),
         "x-vibe-show-base": basePath,
         "x-avibe-show-protocol": "1",
         "x-avibe-show-context": basePath.startsWith("/p/") ? "shared" : "private"
@@ -163,7 +164,7 @@ export default function Item({ params, query }: PageProps) {
       env: { ...process.env, AVIBE_SHOW_API_RUNTIME_ROOT: runtimeRoot },
       stdio: "inherit"
     })
-    execFileSync(values.python, ["-m", "pytest", "tests/test_show_browser_integration.py", "-q"], {
+    execFileSync(values.python, ["-m", "pytest", "tests/test_show_browser_integration.py", "-q", "-s"], {
       cwd: repository,
       env: {
         ...process.env,
