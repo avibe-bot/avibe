@@ -246,7 +246,7 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None,
                     yield
             handle.flush()
             yield
-            os.fsync(handle.fileno())
+            mutation.sync(handle.fileno())
             if mode is not None and not _WINDOWS:
                 os.fchmod(handle.fileno(), mode)
         current = _check_publishable(path, target, expected)
@@ -287,6 +287,6 @@ def _rewrite(path: str, target: str, expected: Optional[FileIdentity], data: byt
         while view:
             view = view[os.write(fd, view) :]
         os.ftruncate(fd, len(data))
-        os.fsync(fd)
+        mutation.sync(fd)
     finally:
         os.close(fd)

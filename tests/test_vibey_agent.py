@@ -1143,6 +1143,76 @@ async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
     assert len(observed) == 2 and h.provider.requests[2].system == original
 
 
+@pytest.mark.parametrize('case', ['saved', 'first', 'stop', 'silent'])
+async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, monkeypatch, case):
+    """Only a matching snapshot lets a Turn skip a busy flush. Never invent a folder outage."""
+    import os
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.tools.base import ToolContext
+    from core.agent_core.tools.write import WriteTool
+    from core.folder_health import folder_silence
+    from modules.agents.codex.agent import CodexAgent
+
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))] for _ in range(2)])
+    instructions = tmp_path / 'AGENTS.md'
+    if case == 'saved':
+        instructions.write_text('previous local rule')
+        await h.agent.handle_message(h.request('one'))
+        assert 'previous local rule' in h.provider.requests[0].system
+    instructions.write_text('latest local rule')
+    started, release = threading.Event(), threading.Event()
+    real = os.fsync
+
+    def slow(fd):
+        if threading.current_thread().name == 'folder-read' and not started.is_set():
+            started.set()
+            release.wait(10)
+        return real(fd)
+
+    monkeypatch.setattr(os, 'fsync', slow)
+    if case == 'silent':
+        monkeypatch.setattr('core.agent_core.tools.paths._FLUSH_SECONDS', .6)
+    ctx = ToolContext('other', 'writer', None, str(tmp_path), {}, CancelToken())
+    writer = asyncio.create_task(WriteTool().execute({'path': 'note', 'content': 'saved'}, ctx))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        request = h.request('two')
+        if case != 'silent':
+            asyncio.get_running_loop().call_later(4, release.set)
+        before = time.monotonic()
+        turn = asyncio.create_task(h.agent.handle_message(request))
+        if case == 'stop':
+            await asyncio.sleep(.3)
+            assert not turn.done()
+            await asyncio.wait_for(h.agent.handle_stop(AgentRequest(**{**request.__dict__, 'message': 'stop'})), 1)
+            await asyncio.wait_for(turn, 1)
+            assert not h.provider.requests and not release.is_set()
+            assert h.controller.terminals[-1]['settled_by'] == 'stopped'
+        elif case == 'first':
+            # Codex takes the same folder before assembling launch inputs. It
+            # has no saved reading and must wait, not refuse a healthy launch.
+            assert await CodexAgent._folder_call(request, instructions.read_text) == 'latest local rule'
+            assert release.is_set()
+            await turn
+            assert 'latest local rule' in h.provider.requests[-1].system
+        else:
+            await asyncio.wait_for(turn, 5)
+            assert not release.is_set()
+            if case == 'saved':
+                assert time.monotonic() - before >= 2.8
+                assert h.provider.requests[-1].system == h.provider.requests[0].system
+            else:
+                assert folder_silence(tmp_path).reason == 'hang'
+                assert 'does not answer' in h.provider.requests[-1].system
+        if case != 'silent':
+            assert folder_silence(tmp_path) is None
+            await asyncio.wait_for(asyncio.shield(writer), 6)
+    finally:
+        release.set()
+        result = await writer
+    assert result.is_error == (case == 'silent')
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()

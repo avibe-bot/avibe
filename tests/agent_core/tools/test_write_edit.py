@@ -665,6 +665,30 @@ async def test_a_written_file_keeps_its_named_streams_and_encryption(tmp_path, m
     assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]
 
 
+@pytest.mark.parametrize('sync_number', [1, 2] if WINDOWS else [1])
+async def test_a_slow_flush_is_not_a_silent_folder(tmp_path, make_ctx, monkeypatch, sync_number):
+    """A healthy disk can take longer than one read deadline draining queued writes."""
+    from core.folder_health import folder_silence
+
+    target = tmp_path / 'f.txt'
+    target.write_bytes(b'old\n')
+    real_sync, calls = os.fsync, []
+    observed = []
+
+    def slow_sync(fd):
+        calls.append(fd)
+        if len(calls) == sync_number:
+            time.sleep(4)
+            observed.append(folder_silence(tmp_path))
+        real_sync(fd)
+
+    monkeypatch.setattr(os, 'fsync', slow_sync)
+    result = await _replace_with('edit', make_ctx, 'f.txt')
+    assert not result.is_error, result_text(result)
+    assert observed == [None]
+    assert target.read_bytes() == b'new\n'
+
+
 @pytest.mark.skipif(not WINDOWS, reason="Windows file sharing")
 async def test_a_reader_holding_the_file_does_not_stop_a_write(tmp_path, make_ctx):
     """A rename onto a file another program has open fails on Windows; a rewrite in place shares it with readers."""
