@@ -61,6 +61,16 @@ async function openAndCheck(browser, label, url, check) {
     assert.deepEqual(pageErrors, [], `${label}: page errors on ${url}`)
     assert.deepEqual(consoleErrors, [], `${label}: console errors on ${url}`)
     console.log(`PASS ${label} (${url})`)
+  } catch (err) {
+    const bodyText = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
+    console.error(`FAIL ${label} (${url})`, {
+      bodyText: bodyText.slice(0, 400),
+      consoleErrors,
+      pageErrors,
+      failedRequests,
+      badResponses
+    })
+    throw err
   } finally {
     await context.close()
   }
@@ -98,9 +108,10 @@ async function checkNpmPackages(browser, engine, surface, url) {
   await openAndCheck(browser, `${engine}:2-npm:${surface}`, url, async (page, { seenUrls }) => {
     await waitForText(page, "h1", "NPM Packages Show Page")
     await waitForText(page, "#npm-label", "npm-packages ready")
-    await waitForText(page, "#shim-status", "node-standin-ok")
+    await waitForText(page, "#shim-status", "postcss-nodes:1:standin:true")
     await page.waitForSelector('svg[aria-label="check-icon"]', { timeout: 15_000 })
     const standinSeen = seenUrls.some((entry) => entry.url.includes("__vite-browser-external") && entry.status === 200)
+    assert(standinSeen, `Expected 200 OK request for __vite-browser-external stand-in on ${url}`)
     console.log(`  [${engine}:2-npm:${surface}] browser-external-standin-request=${standinSeen}`)
   })
 }
