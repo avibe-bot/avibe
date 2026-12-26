@@ -3817,13 +3817,13 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
 
 def _job_output_hint(watch):
     from storage import resource_access_service as access
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     # The Watch's authority, never that of the worker that happens to finish it.
     metadata = watch.metadata or {}
     if access.metadata_has_remote_resource_context(metadata):
         try:
-            if not partner_topic_owner(access.resource_user_context_from_metadata(metadata)):
+            if not manages(access.resource_user_context_from_metadata(metadata)):
                 return ''
         except access.ResourceAccessError:
             return ''

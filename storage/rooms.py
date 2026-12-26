@@ -79,10 +79,11 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
 
 
 def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str | None = None) -> str | None:
-    """The topic for a card whose partner named none: where its Owner spoke last in this Turn, so where he waits.
+    """The topic for a card whose partner named none: where the person it works for spoke last in this Turn, so where he
+    waits.
 
     ``begun`` is the message the Turn of the command began with: a command in the background may outlive that Turn, and
-    another one may be running, which then has nothing to do with it. None is the main chat, also when the Owner did not
+    another one may be running, which then has nothing to do with it. None is the main chat, also when he did not
     speak in the Turn at all, or it began in a chat app, whose message ids are not ours. A mark on a Show Page is
     speaking too; what somebody else says in the main chat meanwhile does not move his card.
     """
@@ -90,6 +91,7 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     from storage import project_access_service
     from storage.message_deliveries import active_turn
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
+    from vibe.authorization import instance_owner_context, same_person
 
     if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
         return None
@@ -109,8 +111,9 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     for row in said:
         said_by = json.loads(row["metadata_json"] or "{}")
         # Without a snapshot it was said at this machine. One that no longer holds is somebody unknown.
-        if (RESOURCE_USER_CONTEXT_METADATA_KEY not in said_by
-                or project_access_service.partner_topic_owner(resource_user_context_from_metadata(said_by))):
+        who = (resource_user_context_from_metadata(said_by) if RESOURCE_USER_CONTEXT_METADATA_KEY in said_by
+               else instance_owner_context())
+        if project_access_service.manages(who) and same_person(who, reader):
             return open_topic(conn, person, topic_of(row))
     return None
 

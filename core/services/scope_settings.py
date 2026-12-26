@@ -222,8 +222,8 @@ def apply_scope_change(
                 from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
                 if user_context is None:
-                    raise InstanceAuthorizationError("owner")
-                require_instance_role(user_context, "owner")
+                    raise InstanceAuthorizationError("member")
+                require_instance_role(user_context, "member")
             if expected_bot_handle != stored_bot:
                 raise StaleScopeAgentBindingError(scope_id=scope_id)
         if routing_changes is not None and expected_agent_name != stored_agent:

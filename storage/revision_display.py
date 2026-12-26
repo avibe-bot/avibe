@@ -4,20 +4,11 @@ import logging
 
 from storage import message_revisions
 from storage.agent_session_rows import is_bot_session_id, is_partner_topic
-from vibe.authorization import InstanceAuthorizationError, require_room_owner
+from vibe.authorization import manages
 
 
 FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision', 'revision_restored')
 PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', 'held_revision')
-
-
-def may_answer(context, sid):
-    if context is None:
-        return True  # internal projection; events are filtered again per reader
-    if is_partner_topic(sid):
-        from storage.project_access_service import partner_topic_owner
-        return partner_topic_owner(context)
-    return context.has_role('member')
 
 
 class Projection:
@@ -56,10 +47,10 @@ class Projection:
             # Row identity survives switch and role changes; only the display
             # coordinates belong in FIELDS, which streams may strip at delivery.
             output = {'revision_successor': True} if successor else {}
-            if withdrawn and self.enabled and may_answer(self.context, sid):
+            if withdrawn and self.enabled:
                 output.update(withdrawn=True, revised_at=values['revised_at'])
             return output
-        if kind != 'result' or type(number) is not int or number < 1 or not self.enabled or not may_answer(self.context, sid):
+        if kind != 'result' or type(number) is not int or number < 1 or not self.enabled:
             return {}
         if values['revision_restored'] is not True:
             values.pop('revision_restored')
@@ -70,9 +61,7 @@ class Projection:
 def seen_candidates(context, sid, items):
     if not isinstance(items, list) or not 0 < len(items) <= 20 or not (is_bot_session_id(sid) or is_partner_topic(sid)):
         return []
-    try:
-        require_room_owner(context)
-    except InstanceAuthorizationError:
+    if not manages(context):
         return []
     return [(item['message_id'], item['revision']) for item in items if isinstance(item, dict)
             and isinstance(item.get('message_id'), str) and 0 < len(item['message_id']) <= 256

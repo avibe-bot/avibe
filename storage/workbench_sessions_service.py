@@ -188,7 +188,7 @@ def _session_payloads(conn, rows, *, include_local_details, context):
         if agent_id not in people:
             people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
         facts = people[agent_id]
-        if project_access_service.partner_topic_owner(context):
+        if project_access_service.manages(context):
             topic.update(facts)
         else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
             topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
@@ -521,7 +521,7 @@ def get_session(
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
-    if bot and not context.is_instance_owner and not bot_conversation:
+    if bot and not context.can_manage_instance and not bot_conversation:
         raise LookupError(f"Session not found: {session_id}")
     if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
@@ -532,8 +532,7 @@ def get_session(
     if reply_admission is not None:
         row = dict(row)
         reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))
-    include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
-    return _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
+    return _session_payloads(conn, [row], include_local_details=_include_local_details(context), context=context)[0]
 
 
 def get_active_session(
@@ -760,7 +759,7 @@ def list_sessions_page(
     # Keep the CLI's existing owner roster: the Web conversation grant is not
     # authority to discover Bots through ordinary Sessions browsing.
     hidden = (
-        hidden_bot_session_ids(conn, can_read=True) if context.is_instance_owner else bot_session_ids(conn)
+        hidden_bot_session_ids(conn, can_read=True) if context.can_manage_instance else bot_session_ids(conn)
     )
     if hidden:
         query = query.where(agent_sessions.c.id.not_in(sorted(hidden)))
@@ -1252,11 +1251,11 @@ def ensure_bot_session(
 ) -> dict[str, Any]:
     """Resolve a Bot's permanent Session, creating it on first use (``bots.md`` D1, D2).
 
-    The Session is ``ses_<handle>``: no scope, the Bot's Agent, its directory as the workdir. Only the instance Owner
+    The Session is ``ses_<handle>``: no scope, the Bot's Agent, its directory as the workdir. Whoever manages the instance
     initializes or repairs it. The caller prepares ``workdir`` before this reserves the writer lock.
     """
 
-    context = require_instance_role(authorization_context, "owner")
+    context = require_instance_role(authorization_context, "member")
     if desktop_mini_owner_key(context) is None:
         raise ProjectAccessDeniedError
     from core.bots import bot_handle_for_session_id, is_valid_handle
@@ -2663,7 +2662,7 @@ def restore_session(
 ) -> dict[str, Any]:
     """Reopen a chat, never its old work. Serialize with archive and other restores."""
     if is_partner_topic(session_id):
-        if not project_access_service.partner_topic_owner(authorization_context):
+        if not project_access_service.manages(authorization_context):
             raise LookupError("not_found")
         return set_partner_topic_archived(conn, session_id, False, authorization_context=authorization_context)
     context = require_instance_role(authorization_context, "member")
@@ -2747,9 +2746,6 @@ def archive_session(
     context = require_instance_role(authorization_context, "member")
     if is_partner_topic(session_id):
         return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
-    if not context.is_instance_owner and is_bot_session(conn, session_id):
-        # Archiving a Bot's retained conversation remains owner-only.
-        raise LookupError(f"Session not found: {session_id}")
     existing = conn.execute(
         select(agent_sessions.c.status, agent_sessions.c.session_anchor, agent_sessions.c.metadata_json)
         .where(agent_sessions.c.id == session_id)

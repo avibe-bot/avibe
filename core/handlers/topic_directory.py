@@ -65,7 +65,7 @@ class _Caller:
 
 def topic_operation(operation: str, args: Namespace, invocation):
     authority = default_authorization_context()
-    if not access.partner_topic_owner(authority):
+    if not access.manages(authority):
         return {'ok': False, 'code': 'not_owner'}
     context = caller_context_from_env(invocation.caller_env)
     sid = context.session_id if context else None

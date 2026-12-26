@@ -141,10 +141,8 @@ async def vibe_agent_delete(name):
     except (ValueError, PermissionError) as exc:
         return ui_server._vibe_agent_error_response(exc)
     bot_session_id = result.pop("bot_session_id", None)
-    context = getattr(g, "authorization_context", None)
-    if result.get("ok") and bot_session_id and getattr(context, "is_instance_owner", False):
-        # No Bot can reconnect to a deleted Agent's Session: it is archived the way its owner would archive it
-        # (a Bot's Session is the owner's, bots.md D1); another member's deletion leaves it as it was.
+    if result.get("ok") and bot_session_id:
+        # No Bot can reconnect to a deleted Agent's Session: it is archived as from its own page.
         archived = await ui_server.sessions_archive(bot_session_id)
         status = archived[1] if isinstance(archived, tuple) and len(archived) > 1 else 200
         # The Agent is deleted either way. A lost controller reply answers 503 even when the archive committed, so
@@ -206,7 +204,7 @@ def bots_list():
     unavailable = None
     context = g.authorization_context
     try:
-        if context.is_instance_owner:
+        if context.can_manage_instance:
             store = VibeAgentStore(track_changes=False)
             try:
                 with BotService(store) as service:
@@ -224,7 +222,7 @@ def bots_list():
             from storage.quota_waits import visible_heads
 
             holds = visible_heads(conn, (bot.session_id for bot in bots), context=context)
-            if not context.is_instance_owner:
+            if not context.can_manage_instance:
                 statuses = dict(conn.execute(
                     select(agent_sessions.c.id, agent_sessions.c.agent_status)
                     .where(agent_sessions.c.id.in_([bot.session_id for bot in bots]))
@@ -238,7 +236,7 @@ def bots_list():
             for bot, row in zip(bots, rows, strict=True):
                 if wait := holds.get(bot.session_id):
                     row.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
-            if not context.is_instance_owner:
+            if not context.can_manage_instance:
                 return jsonify({"ok": True, "bots": rows})
     except Exception as exc:
         return _bot_error_response(exc)

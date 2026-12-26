@@ -1474,10 +1474,10 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
 def private_steps(conn, session_id, context, turn_ids):
     """A marked partner's tool text belongs to the room owner, live and on expand."""
     from storage.agent_session_rows import is_bot_session_id
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     topic = is_partner_topic(session_id)
-    if not (topic or is_bot_session_id(session_id)) or partner_topic_owner(context):
+    if not (topic or is_bot_session_id(session_id)) or manages(context):
         return False
     if topic:
         return True

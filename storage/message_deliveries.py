@@ -4486,10 +4486,9 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
 
 
 def owns_draft(context) -> bool:
-    """A Session stores one unsent text: its Owner's. No context is the Owner at this machine."""
-    from storage.project_access_service import partner_topic_owner
-
-    return context is None or partner_topic_owner(context)
+    """A Session has room for one unsent text. Two people would overwrite each other's, so it is the Owner's; everybody
+    else's stays in his browser. No context is the Owner at this machine."""
+    return context is None or context.owns_instance
 
 
 def get_draft_state(conn: Connection, session_id: str, context=None) -> dict[str, Any] | None:
