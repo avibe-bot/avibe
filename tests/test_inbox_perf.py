@@ -140,16 +140,14 @@ def _capture_plans(engine, fn):
 
 @pytest.mark.parametrize("with_precomputed_unread", [True, False])
 @pytest.mark.parametrize("with_cursor", [False, True])
-def test_list_inbox_sessions_defers_display_and_turn_subqueries_past_limit(
+def test_list_inbox_sessions_defers_display_subqueries_past_limit(
     isolated_state,
     with_precomputed_unread,
     with_cursor,
 ):
     """Two-stage materialized ranking must keep non-ranking subqueries out of the pre-LIMIT scan.
 
-    Regressing to pre-LIMIT evaluation of last_author, last_input_id,
-    last_input_turn_state, scopes, or unread_count causes O(all_sessions) random
-    messages-table and delivery/turn reads before LIMIT.
+    Keep scope, author, identity and unread probes bounded by the winning page.
     """
     engine = create_sqlite_engine()
     try:
@@ -198,9 +196,6 @@ def test_list_inbox_sessions_defers_display_and_turn_subqueries_past_limit(
         assert len(plans) == 1
         _sql, steps = plans[0]
 
-        # SQLite lists nested MATERIALIZE blocks top-down:
-        # inbox_page -> inbox_page_input -> inbox_ranked -> [inbox_activity ->] inbox_candidates,
-        # then executes inbox_candidates, [inbox_activity,] inbox_ranked, inbox_page_input, inbox_page.
         ranked_scan_idx = next(i for i, s in enumerate(steps) if "SCAN inbox_ranked" in s)
         pre_limit_steps = steps[:ranked_scan_idx]
         post_limit_steps = steps[ranked_scan_idx:]
@@ -219,16 +214,34 @@ def test_list_inbox_sessions_defers_display_and_turn_subqueries_past_limit(
         ):
             assert not any(forbidden in s for s in pre_limit_steps), (forbidden, pre_limit_steps)
 
-        # Post-LIMIT enrichment (<= limit + 1 rows) handles scopes, last_author,
-        # last_input_id (computed ONCE, reused by turn_state), category LIST SUBQUERY,
-        # and unread_count when not precomputed.
+        # Page enrichment must not consult input or Turn history, even for a single row.
         assert any("SEARCH scopes" in s for s in post_limit_steps), post_limit_steps
-        assert sum("ix_messages_inbox_user_send" in s for s in post_limit_steps) == 1, post_limit_steps
-        assert any("ix_message_deliveries_message" in s for s in post_limit_steps), post_limit_steps
+        assert not any("ix_messages_inbox_user_send" in s or "message_deliveries" in s or "session_turns" in s for s in steps), steps
         assert any("LIST SUBQUERY" in s for s in post_limit_steps), post_limit_steps
         if not with_precomputed_unread:
             assert any("COVERING INDEX ix_messages_unread_session (" in s for s in post_limit_steps), post_limit_steps
         assert not any(s.startswith("SCAN messages") for s in steps), steps
+    finally:
+        engine.dispose()
+
+
+def test_inbox_batches_topic_identity_and_keeps_saved_handle_without_a_partner(isolated_state):
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            for idx in range(5):
+                sid = f"top_missing_{idx}"
+                _seed_session(conn, sid, scope_id=None, title="Topic", visibility="topic")
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
+                    agent_backend="topic", metadata_json=json.dumps({"partner": f"old{idx}", "partner_agent_id": f"gone{idx}"}),
+                ))
+                _insert_message(conn, msg_id=f"answer_{idx}", session_id=sid, scope_id=None, author="agent",
+                                msg_type="result", text="hello", created_at=f"2026-06-01T00:00:0{idx}Z")
+        page, plans = _capture_plans(engine, lambda conn: messages_service.list_inbox_sessions(conn, topics=True))
+        assert [(row["partner"], row["agent_backend"]) for row in page["sessions"]] == [
+            (f"old{idx}", "topic") for idx in reversed(range(5))
+        ]
+        assert len(plans) <= 3  # Feed, handles and visible backends, regardless of partner count.
     finally:
         engine.dispose()
 
@@ -681,7 +694,7 @@ def test_inbox_scale_parity_across_filters_pagination_and_rbac(isolated_state):
                 read_at=None,
             )
 
-            # Session with active linked turn on top of prior reply -> replied=True
+            # A session with an active linked turn on top of a prior reply.
             _seed_session(conn, "ses_active_turn", scope_id=scope_a, title="ActiveTurn")
             _insert_message(
                 conn,
@@ -765,9 +778,8 @@ def test_inbox_scale_parity_across_filters_pagination_and_rbac(isolated_state):
             p1_no_map = messages_service.list_inbox_sessions(conn, platform="avibe", limit=30)
             assert p1 == p1_no_map
 
-            # Active turn row reports replied=True and preview stays prior reply.
+            # An active turn leaves the prior reply as the preview.
             by_id = {row["session_id"]: row for row in p1["sessions"]}
-            assert by_id["ses_active_turn"]["replied"] is True
             assert by_id["ses_active_turn"]["preview_text"] == "prior reply"
             assert by_id[main_bot.session_id]["category"] == CATEGORY_BOT
             assert by_id["ses_fg_119"]["category"] == CATEGORY_SESSION

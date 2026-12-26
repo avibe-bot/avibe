@@ -396,6 +396,16 @@ def visible_bot_session_ids(conn: Connection) -> set[str]:
     return set(conn.execute(_visible_bot_sessions()).scalars())
 
 
+def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str]:
+    """Backend by Agent id, using the same visible permanent Session as the topic list."""
+    from storage.models import agents
+
+    if not agent_ids:
+        return {}
+    rows = conn.execute(_visible_bot_sessions().add_columns(agent_sessions.c.agent_backend).where(agents.c.id.in_(agent_ids)))
+    return {row.bot_agent_id: row.agent_backend for row in rows}
+
+
 def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
     if not is_bot_session_id(session_id):
         return None

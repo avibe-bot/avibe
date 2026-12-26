@@ -144,6 +144,8 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
         assert call(client, "GET", base + suffix).status_code == 200
     feed = call(client, "GET", "/api/inbox").get_json()
     assert {row["session_id"] for row in feed["sessions"]} == {"ses_visible"}
+    card, = feed["sessions"]
+    assert (card["agent_backend"], card["partner"]) == ("vibey", None)
     assert feed["unread_by_session"] == {"ses_visible": 1}
     hits = call(client, "GET", "/api/search/messages?q=find+this").get_json()
     assert [row["session_id"] for row in hits["sessions"]] == ["ses_visible"]
@@ -330,7 +332,7 @@ def change_partner(installed_state, in_process_cli_control, monkeypatch, capsys)
 
 
 def test_partner_change_is_one_history_row_not_a_reply_or_inbox_activity(installed_state, change_partner):
-    """An ordinary notify would replace the preview, settle a pending input and reorder the inbox."""
+    """An ordinary notify would replace the preview and reorder the inbox."""
     from core.web_push_notifications import _is_notifiable_message
 
     viewer = signed_client(installed_state, "viewer")
@@ -342,7 +344,7 @@ def test_partner_change_is_one_history_row_not_a_reply_or_inbox_activity(install
     def inbox():
         data = call(viewer, "GET", "/api/inbox").get_json()
         # The fixture's preview includes a live mention; its label follows the new name.
-        return [(r["session_id"], r["last_activity_at"], r["preview_at"], r["replied"], r["unread_count"])
+        return [(r["session_id"], r["last_activity_at"], r["preview_at"], r["unread_count"])
                 for r in data["sessions"]]
 
     before = inbox()
