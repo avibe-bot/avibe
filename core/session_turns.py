@@ -386,6 +386,12 @@ def _parse_queue_timestamp(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _answered_message_id(payload: Mapping[str, Any]) -> str:
+    """The message in its chat app that this input is. A person's words that run again after a Stop are still that one."""
+    said = (payload.get("metadata") or {}).get("carried_native_message_id") if payload.get("author") == "user" else None
+    return str(payload.get("native_message_id") or said or "").strip()
+
+
 def _answers_elsewhere(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
     """A Turn from before topics came on answers with its end, in the main chat. A topic's words wait for the next."""
     return delivery["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(conn, str(turn["id"]))
@@ -3861,9 +3867,7 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
-        native_message_id = str(payload.get("native_message_id") or "").strip()
-        if payload.get("author") == "user":  # A copy after a Stop answers the message it was said with.
-            native_message_id = native_message_id or str((payload.get("metadata") or {}).get("carried_native_message_id") or "")
+        native_message_id = _answered_message_id(payload)
         context.message_id = (
             native_message_id
             if context.platform != "avibe" and native_message_id
@@ -7558,9 +7562,7 @@ class SessionTurnManager:
                     }
                 )
         else:
-            native_message_id = str(
-                delivery_payload.get("native_message_id") or ""
-            ).strip()
+            native_message_id = _answered_message_id(delivery_payload)
             resolved.message_id = (
                 native_message_id
                 if resolved.platform != "avibe" and native_message_id

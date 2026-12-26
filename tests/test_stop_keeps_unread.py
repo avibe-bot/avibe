@@ -189,9 +189,10 @@ async def test_a_stop_at_the_end_of_a_run_leaves_nothing_behind(engine, session,
     assert str(h.provider.requests[-1].messages).count("Next") == 1
 
 
-async def test_words_from_a_chat_app_are_answered_there(managers):  # noqa: F811
-    """MESSAGE-DELIVERY-346: In their thread, for their sender, and without a second message there."""
-    manager, _, engine, _, _ = managers  # noqa: F811
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_words_from_a_chat_app_are_answered_there(managers, restarted):  # noqa: F811
+    """MESSAGE-DELIVERY-346: In their thread, for their sender, once, also when the service starts anew before they ran."""
+    manager, other, engine, _, _ = managers  # noqa: F811
     turn, _ = await _activate(manager)
     with engine.begin() as conn:
         conn.execute(session_turns.update().where(session_turns.c.id == turn).values(backend="vibey"))
@@ -204,12 +205,18 @@ async def test_words_from_a_chat_app_are_answered_there(managers):  # noqa: F811
     assert _settle(engine, turn, {})
     # The app delivers a message twice. The copy does not make it a new one.
     assert (await manager.deliver(said, context=_context())).delivery_id == first.delivery_id
+    starts = other if restarted else manager
+    starts._run = AsyncMock(side_effect=starts._run)
+    if restarted:
+        await starts.recover_durable_delivery_state("ses_fsm", service_restart=True)
+    for _ in range(2):
+        await starts.drain_delivery_queue("ses_fsm")
+    starts._run.assert_awaited_once()
+    _, context, words = starts._run.await_args.args
+    assert (words, context.platform, context.message_id, context.user_id) == ("From Slack", "slack", "171.42", "U42")
     with engine.connect() as conn:
         copy = store.get_delivery(conn, first.delivery_id + "~carry")
-        assert copy["state"] in ("queued", "claimed")
-    context = _context()
-    payload = manager._hydrate_delivery_context(context, copy)
-    assert (context.platform, context.message_id, context.user_id) == ("slack", "171.42", "U42")
+        payload = store.delivery_payload(copy)
     assert (payload["type"], payload["native_message_id"]) == ("agent_initiated", None)
 
 
