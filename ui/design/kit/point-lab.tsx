@@ -556,7 +556,7 @@ function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
     play(
       ghost,
       [
-        { transform: 'none', opacity: 1, easing: 'cubic-bezier(0.3, 0.7, 0.2, 1)' },
+        { transform: 'none', opacity: 1, easing: 'cubic-bezier(0.4, 0, 0.2, 1)' },
         { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 1, offset: 0.8, easing: 'linear' },
         { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 0 },
       ],
