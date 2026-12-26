@@ -19,7 +19,9 @@ import struct
 from dataclasses import dataclass
 from typing import Any, Awaitable, BinaryIO, Callable, Mapping, Optional, Union
 
+from core.folder_health import FolderTimeout, read_folder
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock, TextBlock
+from core.agent_core.tools import folder_words
 from core.agent_core.tools.args import (
     ToolInputError,
     error_result,
@@ -36,7 +38,10 @@ from core.agent_core.tools.paths import (
     database_refusal,
     open_regular,
     os_reason,
+    folder_error,
+    folder_root,
     resolve_read_path,
+    resolve_to_cwd,
     target_kind,
 )
 from core.agent_core.tools.shell import read_line_advice
@@ -93,15 +98,25 @@ class ReadTool:
             return error_result(str(exc))
 
         try:
-            absolute = resolve_read_path(path, ctx.cwd)
-            refusal = await asyncio.to_thread(_refusal, absolute)
-            if refusal:
-                return error_result(f"Cannot read {path}: {refusal}.")
-            # Off the event loop, which every Session and surface shares; the scan stops on cancel.
-            loaded = await asyncio.to_thread(_load, absolute, path, offset, limit, lambda: ctx.cancel.cancelled)
+            root = folder_root(resolve_to_cwd(path, ctx.cwd), ctx.cwd)
+
+            def read():
+                absolute = resolve_read_path(path, ctx.cwd)
+                refusal = _refusal(absolute)
+                if refusal:
+                    return absolute, error_result(f"Cannot read {path}: {refusal}.")
+                return absolute, _load(absolute, path, offset, limit, lambda: ctx.cancel.cancelled)
+
+            absolute, loaded = await read_folder(root, read)
             if isinstance(loaded, _Image):
                 return await self._attach(absolute, loaded)
+            if isinstance(loaded, _Scanned):
+                if len(loaded.lines) > 32 or sum(map(len, loaded.lines)) > 4096:
+                    return await asyncio.to_thread(_render_text, loaded, absolute, offset, limit)
+                return _render_text(loaded, absolute, offset, limit)
             return loaded
+        except FolderTimeout as exc:
+            return folder_error(exc, folder_words.READ)
         except _Aborted:
             return error_result("Operation aborted")
         except NotRegularFile as exc:
@@ -135,6 +150,16 @@ class _Image:
     size: int
 
 
+@dataclass(frozen=True)
+class _Scanned:
+    lines: list[bytearray]
+    total_lines: int
+    first_line_bytes: int
+
+    def decoded(self) -> list[str]:
+        return [shown(decode_file(bytes(line))) for line in self.lines]
+
+
 class _Aborted(Exception):
     pass
 
@@ -157,7 +182,7 @@ def _refusal(absolute: str) -> Optional[str]:
 
 def _load(
     absolute: str, path: str, offset: Optional[int], limit: Optional[int], cancelled: Callable[[], bool]
-) -> Union[ToolResult, _Image]:
+) -> Union[ToolResult, _Image, _Scanned]:
     """Everything read takes from the file, through one descriptor: the kind, the image type, the size,
     and the bytes. A file swapped or grown after an earlier check by path cannot get past its limits,
     and image work never looks past the bytes the cap allows."""
@@ -166,7 +191,8 @@ def _load(
         mime_type = _sniff_image(head)
         try:
             if mime_type is None:
-                return _read_text(handle, absolute, path, offset, limit, cancelled, span)
+                start = (offset or 1) - 1
+                return _scan_lines(handle, start, start + limit if limit is not None else None, cancelled, span)
             image = _load_image(handle, head, mime_type)
         finally:
             # Logical file extent consumed, not re-reading the sniffed prefix.
@@ -278,18 +304,10 @@ def _png_is_animated(data: bytes) -> bool:
     return False
 
 
-def _read_text(
-    handle: BinaryIO,
-    absolute: str,
-    path: str,
-    offset: Optional[int],
-    limit: Optional[int],
-    cancelled: Callable[[], bool],
-    span,
-) -> ToolResult:
+def _render_text(scan: _Scanned, absolute: str, offset: Optional[int], limit: Optional[int]) -> ToolResult:
     start_line = offset - 1 if offset is not None else 0
     stop_line = start_line + limit if limit is not None else None
-    collected, total_lines, first_line_bytes = _scan_lines(handle, start_line, stop_line, cancelled, span)
+    collected, total_lines, first_line_bytes = scan.decoded(), scan.total_lines, scan.first_line_bytes
     if start_line >= total_lines:
         raise ToolInputError(f"Offset {offset} is beyond end of file ({total_lines} lines total)")
 
@@ -325,7 +343,7 @@ def _read_text(
 
 def _scan_lines(
     handle: BinaryIO, start: int, stop: Optional[int], cancelled: Callable[[], bool] = lambda: False, span=None,
-) -> tuple[list[str], int, int]:
+) -> _Scanned:
     """Lines ``[start, stop)`` as Pi's ``text.split("\\n")`` gives them, without the ``\\r`` of a CRLF break,
     the file's line count, and the size of line ``start`` as it is shown.
 
@@ -413,7 +431,7 @@ def _scan_lines(
     if collecting and opened != index and index >= start:
         # An empty file: its one line is empty.
         lines.append(bytearray())
-    return [shown(decode_file(bytes(line))) for line in lines], index + 1, first_line_bytes
+    return _Scanned(lines, index + 1, first_line_bytes)
 
 
 def detect_supported_image_mime_type(data: bytes) -> Optional[str]:

@@ -69,6 +69,13 @@ _GIT_LINE = 8192
 
 
 def _read(path: str) -> Optional[tuple[str, int, Optional[str]]]:
+    from core.folder_health import shared_root
+
+    with shared_root(path):
+        return _read_file(path)
+
+
+def _read_file(path: str) -> Optional[tuple[str, int, Optional[str]]]:
     """A candidate's text and size, or None when it is not a readable file. Symlinks are followed.
 
     Reads no more than the section can hold (plus a character's worth, so a cut still falls on a whole one): every

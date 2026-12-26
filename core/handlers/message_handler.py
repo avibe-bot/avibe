@@ -20,6 +20,7 @@ from core.backend_failure import (
     harness_run_identity,
     output_with_next_step,
 )
+from core.folder_health import read_folder
 from core.delivery_target import routed_delivery_context
 from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
@@ -617,10 +618,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = load_claude_subagent(
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_claude_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model
@@ -631,10 +631,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = load_codex_subagent(
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_codex_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model

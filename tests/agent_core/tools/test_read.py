@@ -155,7 +155,8 @@ async def test_streaming_matches_reading_the_whole_file(tmp_path, monkeypatch):
         stop = None if rng.random() < 0.5 else start + rng.randint(1, 6)
 
         with open(path, "rb") as handle:
-            lines, total, first_line_bytes = read_module._scan_lines(handle, start, stop)
+            scan = read_module._scan_lines(handle, start, stop)
+        lines, total, first_line_bytes = scan.decoded(), scan.total_lines, scan.first_line_bytes
         expected, whole_lines = _whole_file_read(data, start, stop)
         expected_total = len(whole_lines)
 

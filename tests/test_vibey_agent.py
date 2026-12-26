@@ -986,6 +986,135 @@ async def test_a_turn_commits_its_context_once_and_shows_the_reply_once(
         assert harness.controller.im_client.sent[0] == "Listing."
 
 
+async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
+    engine, session, tmp_path, published, monkeypatch,
+) -> None:
+    """A parked open, not a slow tool. The other partner must answer before release."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core import managed_skills
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=14))
+    silent = tmp_path / "silent"
+    skill = silent / ".agents" / "skills" / "parked" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: parked\ndescription: test-only skill\n---\nhello\n")
+    release = threading.Event()
+    parked = []
+    original = managed_skills._open_regular_file
+
+    def park(path, **kwargs):
+        if Path(path) == skill:
+            parked.append(threading.current_thread())
+            release.wait(15)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(managed_skills, "_open_regular_file", park)
+    started = asyncio.Event()
+
+    async def until_stopped(arguments, ctx):
+        started.set()
+        await ctx.cancel.wait()
+        return ToolResult((text("aborted"),), is_error=True)
+
+    partner = _Harness(engine, tmp_path, "avibe", [[Done(assistant("here"))], *_tool_turn()],
+                       tools=[FakeTool("echo", execute=until_stopped)])
+    ids = [f"ses_silent_{i}" for i in range(20)]
+    with engine.begin() as conn:
+        for sid in ids:
+            _insert_session(conn, sid, _SCOPES["avibe"])
+    others = [_Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]], session_id=sid) for sid in ids]
+    tasks = []
+    for h in others:
+        request = h.request("listen")
+        request.working_path = str(silent)
+        tasks.append(asyncio.create_task(h.agent.handle_message(request)))
+
+    async def independent():
+        await partner.agent.handle_message(partner.request("there?"))
+        assert partner.rows("result")[0]["content_text"] == "here"
+        request = partner.request("work")
+        running = asyncio.create_task(partner.agent.handle_message(request))
+        tasks.append(running)
+        await started.wait()
+        turn, native = _turn(request.context), partner.controller.started[-1]
+        delivery, attempt = partner.open_steer("more", turn, native)
+        receipt = await partner.agent.steer_active_turn(
+            SteerRequest(SESSION, turn, native, "more", attempt_id=attempt),
+            ActiveSteerTarget("runtime", turn, request.context, request, partner.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        partner.accept_steer(delivery, attempt, turn)
+        assert await partner.agent.handle_stop(AgentRequest(**{**request.__dict__, "message": "stop"}))
+        await running
+
+    try:
+        for _ in range(200):
+            if parked:
+                break
+            await asyncio.sleep(0.01)
+        assert parked, "the test must exercise a real Skill open"
+        # On the broken path let all fourteen workers reach open before sending.
+        for _ in range(50):
+            if len(parked) >= 14:
+                break
+            await asyncio.sleep(0.01)
+        independent_task = asyncio.create_task(independent())
+        tasks.append(independent_task)
+        done, _ = await asyncio.wait([independent_task], timeout=2)
+        assert done, f"another partner was held behind {len(parked)} blocked opens"
+        await independent_task
+        _, pending = await asyncio.wait(tasks, timeout=4)
+        assert not pending and len(parked) == 1
+        for h in others:
+            assert h.rows("result")[0]["content_text"] == "answer"
+            assert f"[The folder {silent} does not answer. Its AGENTS.md and Skills could not be read.]" in h.provider.requests[0].system
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
+    engine, session, tmp_path, published, monkeypatch,
+) -> None:
+    from modules.agents.vibey import instructions
+    from core.folder_health import folder_silence
+
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))] for _ in range(3)])
+    path = tmp_path / "AGENTS.md"
+    path.write_text("a distinctive local instruction")
+    await h.agent.handle_message(h.request("one"))
+    original = h.provider.requests[0].system
+    assert "a distinctive local instruction" in original
+    release = threading.Event()
+    read = instructions._read_file
+    observed = []
+
+    def blocked(name):
+        if name == str(path):
+            observed.append(name)
+            release.wait(10)
+        return read(name)
+
+    monkeypatch.setattr(instructions, "_read_file", blocked)
+    try:
+        before = time.monotonic()
+        await h.agent.handle_message(h.request("two"))
+        assert 2.8 <= time.monotonic() - before < 5
+        assert observed == [str(path)] and h.provider.requests[1].system == original
+    finally:
+        release.set()
+    for _ in range(100):
+        if folder_silence(tmp_path) is None:
+            break
+        await asyncio.sleep(0.01)
+    await h.agent.handle_message(h.request("three"))
+    assert len(observed) == 2 and h.provider.requests[2].system == original
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()

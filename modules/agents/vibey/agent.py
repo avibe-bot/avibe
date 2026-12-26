@@ -114,6 +114,7 @@ from modules.agents.vibey.context import (
     mark_skill_loads,
 )
 from modules.agents.vibey.errors import error_text
+from core.folder_health import FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
 from modules.agents.vibey.prompt_snapshot import (
@@ -198,6 +199,17 @@ def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
 
 
 @dataclass(frozen=True, repr=False)
+class _FolderInputs:
+    sections: list[RenderedPromptBlock]
+    catalog: dict | None
+    files: Sequence[InstructionFile]
+    environment: dict[str, str]
+    rg: bool
+    key: list[str] | None
+    reuse: Prefix | None = None
+
+
+@dataclass(frozen=True)
 class _PreparedPrompt:
     state: PromptState
     candidate: Prefix
@@ -461,17 +473,16 @@ class VibeyAgent(BaseAgent):
         if turn.stop_requested:
             return await self._settle_stopped(turn)
         speaks_by_send = bool(context.platform_specific.get("speaks_by_send"))
-        sections, skill_catalog = await self._avibe_sections(
-            request, cwd, model=turn.router.preflight.endpoint.model_id, speaks_by_send=speaks_by_send,
+        folder = await self._prompt_inputs(
+            request, session_id, cwd, model=turn.router.preflight.endpoint.model_id, speaks_by_send=speaks_by_send,
         )
+        if turn.stop_requested:
+            return await self._settle_stopped(turn)
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        environment = await asyncio.to_thread(self._turn_environment, request, cwd)
-        files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
+        self._start_agent(turn, cwd, folder.environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
         prompt_state = (await self._prepare_prompt(
-            turn.agent, request, turn.router, sections, files, environment,
-            builtin_agent=builtin_agent, catalog=skill_catalog, speaks_by_send=speaks_by_send,
+            turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
         )).state
         turn.instructions_notice = prompt_state.notice
         runtime.cwd = cwd
@@ -1458,8 +1469,7 @@ class VibeyAgent(BaseAgent):
 
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
-        blocks: Sequence[RenderedPromptBlock], files: Sequence[InstructionFile], environment: Mapping[str, str], *,
-        builtin_agent: bool, persist: bool = True, catalog: Optional[dict] = None, speaks_by_send: bool = False,
+        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False,
     ) -> _PreparedPrompt:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
@@ -1470,8 +1480,8 @@ class VibeyAgent(BaseAgent):
 
         def prepare():
             candidate = candidate_prefix(
-                tuple(agent.tools), endpoint, blocks, files, builtin_agent=builtin_agent,
-                rg=shutil.which("rg", path=environment.get("PATH", "")) is not None, catalog=catalog,
+                tuple(agent.tools), endpoint, folder.sections, folder.files, builtin_agent=builtin_agent,
+                rg=folder.rg, catalog=folder.catalog if persist else None, folder_key=folder.key, reuse=folder.reuse,
                 speaks_by_send=speaks_by_send,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
@@ -1581,20 +1591,17 @@ class VibeyAgent(BaseAgent):
                 return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
 
         speaks_by_send = await asyncio.to_thread(preview_policy)
-        sections, _ = await self._avibe_sections(
-            request, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send,
+        folder = await self._prompt_inputs(
+            request, session_id, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send, preview=True,
         )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        environment = await asyncio.to_thread(self._turn_environment, request, cwd)
-        files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment,
+            request, session_id, router, cwd, folder.environment,
             offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
             speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
-            agent, request, router, sections, files, environment,
-            builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
+            agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
         )
         return agent, router, prepared
 
@@ -2410,8 +2417,48 @@ class VibeyAgent(BaseAgent):
             return error_text(kind, self._language())
         return _visible(message)(value)
 
-    async def _avibe_sections(
+    async def _prompt_inputs(
+        self, request: AgentRequest, session_id: str, cwd: str, *, model: str, speaks_by_send: bool, preview: bool = False,
+    ) -> _FolderInputs:
+        """One budget for all folder reads. Publish neither late results nor stale caller identity."""
+        from config.workdirs import ensure_workdir
+        from core.managed_skills import managed_skill_project_base
+
+        key = [cwd, managed_skill_project_base(request.context) or "", request.vibe_agent_id or ""]
+
+        def read():
+            if preview and not Path(cwd).is_dir():
+                raise ValueError("request_preview_workdir_unavailable")
+            if cwd and not preview:
+                ensure_workdir(cwd, refuse_former=True)
+            sections, catalog = self._avibe_sections(request, cwd, model=model, speaks_by_send=speaks_by_send)
+            environment = self._turn_environment(request, cwd)
+            files = load_instruction_files(cwd, paths.get_global_instructions_path(), include_empty=True)
+            rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
+            return _FolderInputs(sections, catalog, files, environment, rg, key)
+
+        def fallback():
+            previous = self.prompt_snapshots.load(session_id)
+            prefix = previous.snapshot.prefix if previous else None
+            if not prefix or not prefix.folder or prefix.folder["key"] != key:
+                prefix = None
+            saved = [RenderedPromptBlock(item.id, item.content) for item in prefix.components
+                     if item.id.startswith(("skills-", "mcp-")) or item.id == "vault-routing-prompt"] if prefix else []
+            sections, _ = self._avibe_sections(
+                request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
+                notice="" if prefix else f"[The folder {cwd} does not answer. Its AGENTS.md and Skills could not be read.]",
+            )
+            return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
+                                 key if prefix else None, prefix)
+
+        try:
+            return await read_folder(cwd, read)
+        except (FolderTimeout, InterruptedError):
+            return await asyncio.to_thread(fallback)
+
+    def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
+        folder_blocks: list[RenderedPromptBlock] | None = None, notice: str = "",
     ) -> tuple[list[RenderedPromptBlock], Optional[dict]]:
         """Avibe's injected prompt sections, for the model the Turn's route resolved, and the skill catalog they offered.
 
@@ -2432,7 +2479,8 @@ class VibeyAgent(BaseAgent):
         def build() -> list[RenderedPromptBlock]:
             # Every lookup runs here, off the loop: the enabled-Agent list and the Bot read SQLite.
             bot = bot_for_turn(
-                getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None), cwd=cwd
+                getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
+                cwd=cwd, lexical_only=folder_blocks is not None,
             )
             topics = False
             if speaks_by_send and bot is not None:
@@ -2440,7 +2488,8 @@ class VibeyAgent(BaseAgent):
                     topics = topic_list_setting.enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
-                agent_instructions=request.vibe_agent_system_prompt or "",
+                agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
+                folder_blocks=folder_blocks,
                 backend=BACKEND,
                 include_quick_replies=getattr(self.config, "reply_enhancements", True)
                 and context.platform != "wechat",
@@ -2456,7 +2505,7 @@ class VibeyAgent(BaseAgent):
                 topics=topics,
             )
 
-        sections = await asyncio.to_thread(build)
+        sections = build()
         return sections, (skill_catalog_sink[0] if skill_catalog_sink else None)
 
     def _is_builtin_agent(self, request: AgentRequest) -> bool:
@@ -2472,7 +2521,7 @@ class VibeyAgent(BaseAgent):
         builtin = store.get_builtin_default_agent_for_backend(BACKEND, enabled_only=False)
         return builtin is not None and builtin.id == request.vibe_agent_id
 
-    def _turn_environment(self, request: AgentRequest, cwd: str) -> dict[str, str]:
+    def _turn_environment(self, request: AgentRequest, cwd: str | None) -> dict[str, str]:
         """The environment a Turn's commands run in, from the owners the other backends' shells use.
 
         The service's environment without its own caller provenance, then this Turn's
@@ -2497,6 +2546,8 @@ class VibeyAgent(BaseAgent):
                 fallback_platform=getattr(self.config, "platform", None),
             )
         )
+        if cwd is None:
+            return environment
         environment.update(
             managed_skill_environment(
                 cwd or None,

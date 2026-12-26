@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 
 from config import paths
+from core.folder_health import FolderTimeout, read_folder
 
 try:  # POSIX-only; the PTY + tmux terminal is not supported on native Windows.
     import fcntl
@@ -281,7 +282,11 @@ class TerminalService:
             # A validated, enterable start directory for a brand-new session ("Open Terminal
             # Here"); None (unset, invalid, or inaccessible) falls back to home. An unusable cwd
             # must never fail the connection. See _resolve_initial_cwd.
-            start_dir = _resolve_initial_cwd(initial_cwd)
+            try:
+                start_dir = await read_folder(initial_cwd, lambda: _resolve_initial_cwd(initial_cwd)) if initial_cwd else None
+            except FolderTimeout as exc:
+                # A hung directory is not an invalid directory. Never open somewhere else.
+                raise TerminalServiceError('folder_timeout') from exc
 
             persistent = False
             tmux_binary = resolve_tmux_binary()
@@ -300,9 +305,13 @@ class TerminalService:
             else:
                 cmd = [os.environ.get("SHELL") or "/bin/bash", "-l"]
 
-            # For a new tmux session this becomes its start directory (via the client cwd); for the
-            # plain-shell fallback it is the shell's own cwd. Falls back to home when unset.
-            spawn_cwd = start_dir or str(Path.home())
+            # Popen waits for the first exec, including any pre-exec chdir. Enter a selected
+            # folder only in the new process, as data, never as shell or tmux command text.
+            spawn_cwd = None if start_dir else str(Path.home())
+            if start_dir:
+                cmd = [sys.executable, '-I', '-S', '-B', '-c',
+                       'import os,sys; os.chdir(sys.argv[1]); os.execvp(sys.argv[2], sys.argv[2:])',
+                       start_dir, *cmd]
 
             master_fd, slave_fd = os.openpty()
             try:
