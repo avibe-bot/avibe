@@ -258,7 +258,7 @@ def _bot_blocks(bot: BotPromptInfo) -> list[RenderedPromptBlock]:
     return blocks
 
 
-def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, lexical_only: bool = False) -> Optional[BotPromptInfo]:
+def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd: str | None = None, lexical_only: bool = False) -> Optional[BotPromptInfo]:
     """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory.
 
     This is the one rule for the Bot sections, and it needs no Session id: the Bot's own Session runs there, and so
@@ -272,8 +272,13 @@ def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, lexical_only:
 
     agent = store.get_by_id(agent_id)
     bot = bot_from_agent(agent) if agent is not None else None
-    if bot is None or (cwd != str(bot.directory) and (lexical_only or os.path.realpath(cwd) != os.path.realpath(bot.directory))):
+    if bot is None:
         return None
+    if cwd != str(bot.directory):
+        # Only the Avibe-owned directory can require normalization here.
+        # A Turn supplies its physical cwd from inside the bounded read.
+        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(bot.directory):
+            return None
     return BotPromptInfo(
         handle=bot.handle,
         display_name=bot.display_name,

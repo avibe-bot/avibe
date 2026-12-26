@@ -387,7 +387,7 @@ async def test_silent_directory_notifies_the_chat_not_the_provider(tmp_path, bac
     controller.emit_agent_message = AsyncMock()
     controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=AsyncMock())
     context = SimpleNamespace(platform="avibe", platform_specific={})
-    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    evidence = set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
     request = SimpleNamespace(
         base_session_id="session-1", working_path=error.args[0],
         context=context, session_key="settings-1", ack_message_id=None, message="keep me",
@@ -414,4 +414,5 @@ async def test_silent_directory_notifies_the_chat_not_the_provider(tmp_path, bac
         await agent._run_turn(request, SimpleNamespace())
     controller.agent_auth_service.maybe_emit_auth_recovery_message.assert_not_awaited()
     assert controller.emit_agent_message.await_args_list[0].args[1:3] == ("notify", folder_message(error.args[0], "en"))
+    assert evidence["failure"] == {"reason": "folder_silent", "requires_explicit_retry": True}
     assert request.message == "keep me"

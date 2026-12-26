@@ -1081,6 +1081,16 @@ async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_silent_turn_keeps_the_shell_inside_its_session_skill_boundary(engine, session, tmp_path, published):
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("done"))]])
+    request = harness.request("continue")
+    request.working_path = str(tmp_path / "project" / "sub")
+    request.context.platform_specific["agent_run_target"] = {"project_base": str(tmp_path / "project")}
+    env = harness.agent._turn_environment(request, None)
+    assert env["AVIBE_SKILL_PROJECT_BASE"] == str(tmp_path / "project")
+    assert env["AVIBE_SKILL_WORKING_DIR"] == request.working_path
+
+
 def test_prompt_inputs_are_private_in_logs():
     from modules.agents.vibey.agent import _FolderInputs, _PreparedPrompt
 

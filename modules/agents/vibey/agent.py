@@ -1498,6 +1498,13 @@ class VibeyAgent(BaseAgent):
                     last_model_at=runtime.response_clocks if runtime is not None else None,
                 ),
             )
+            if folder.reuse and previous and previous.pending and decision.reason is None:
+                # We did not observe the files reverting. Keep their edit deadlines.
+                pending = tuple(item for item in previous.pending if item.component.startswith("file:"))
+                kept = {item.component for item in decision.state.pending}
+                decision = replace(decision, state=replace(decision.state, pending=decision.state.pending + tuple(
+                    item for item in pending if item.component not in kept
+                )))
             if persist and decision.state != previous:
                 publish = decision.reason is not None or previous is None or decision.state.snapshot != previous.snapshot
                 if not self.prompt_snapshots.save(agent.session_id, decision.state, snapshot=publish):
@@ -2445,7 +2452,7 @@ class VibeyAgent(BaseAgent):
             if result is not None:
                 candidates, mcp, environment, files, rg, resolved = result
                 sections, catalog = self._avibe_sections(
-                    request, resolved, model=model, speaks_by_send=speaks_by_send, folder_blocks=mcp,
+                    request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=mcp, resolved_cwd=resolved,
                     skill_candidates=candidates,
                 )
                 return _FolderInputs(sections, catalog, files, environment, rg, key)
@@ -2474,6 +2481,7 @@ class VibeyAgent(BaseAgent):
     def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
         folder_blocks: list[RenderedPromptBlock] | None = None, notice: str = "", skill_candidates=None,
+        resolved_cwd: str | None = None,
     ) -> tuple[list[RenderedPromptBlock], Optional[dict]]:
         """Avibe's injected prompt sections, for the model the Turn's route resolved, and the skill catalog they offered.
 
@@ -2495,7 +2503,7 @@ class VibeyAgent(BaseAgent):
             # Every lookup runs here, off the loop: the enabled-Agent list and the Bot read SQLite.
             bot = bot_for_turn(
                 getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
-                cwd=cwd, lexical_only=folder_blocks is not None,
+                cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
             topics = False
             if speaks_by_send and bot is not None:
@@ -2562,6 +2570,14 @@ class VibeyAgent(BaseAgent):
             )
         )
         if cwd is None:
+            # The CLI validates physical containment at discovery. Preserve
+            # both lexical bindings without touching the stalled drive here.
+            from core.managed_skills import SKILL_PROJECT_BASE_ENV, SKILL_WORKING_DIR_ENV
+            if request.working_path:
+                environment[SKILL_WORKING_DIR_ENV] = request.working_path
+            environment.pop(SKILL_PROJECT_BASE_ENV, None)
+            if base := managed_skill_project_base(context):
+                environment[SKILL_PROJECT_BASE_ENV] = base
             return environment
         environment.update(
             managed_skill_environment(

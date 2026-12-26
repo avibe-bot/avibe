@@ -104,9 +104,7 @@ async def test_a_late_refusal_is_an_answer(tmp_path, error):
     try:
         with pytest.raises(FolderTimeout):
             await read_folder(tmp_path, refuse, timeout=0.05)
-        with pytest.raises(FolderTimeout) as blocked:
-            await read_folder(tmp_path / "child", lambda: None)
-        assert not blocked.value.started
+        assert await read_folder(tmp_path / "child", lambda: 42) == 42
     finally:
         release.set()
     for _ in range(100):
@@ -161,3 +159,16 @@ async def test_concurrent_silent_directories_do_not_exhaust_a_global_limit(tmp_p
         assert await read_folder(tmp_path / "elsewhere", lambda: "read") == "read"
     finally:
         release.set()
+
+
+async def test_queue_at_a_shared_skill_root_is_not_project_silence(tmp_path):
+    from core.folder_health import shared_root
+
+    def scan():
+        with shared_root(tmp_path / "global"):
+            time.sleep(0.03)
+            return True
+
+    assert all(await asyncio.gather(*(
+        read_folder(tmp_path / str(n), scan, timeout=0.4) for n in range(24)
+    )))

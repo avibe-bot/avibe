@@ -863,7 +863,7 @@ class ClaudeAgent(BaseAgent):
                 handled = False
                 if isinstance(e, FolderTimeout):
                     await emit_backend_failure(
-                        self.controller, context, self.name, str(e), display_text=e.message(self.controller), request=request, cause=e,
+                        self.controller, context, self.name, str(e), request=request, cause=e,
                     )
                     return
                 if not missing_session and not input_not_sent and not hub_refusal:
