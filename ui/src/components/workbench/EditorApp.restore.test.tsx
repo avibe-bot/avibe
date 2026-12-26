@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +43,19 @@ vi.mock('./MonacoEditor', () => ({
   MonacoDiffEditor: () => null,
 }));
 
+const previewMounts = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../ui/file-preview', async () => {
+  const React = await import('react');
+  return {
+    FilePreview: ({ source }: { source: { name: string } }) => {
+      React.useEffect(() => {
+        previewMounts.count += 1;
+      }, []);
+      return <div data-testid="file-preview">{source.name}</div>;
+    },
+  };
+});
+
 import { FilesApiError, type FsMeta } from '../../lib/filesApi';
 import { EditorApp } from './EditorApp';
 
@@ -69,6 +82,7 @@ function renderRestored(restore: { root: string; tabs: { path: string; name: str
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.stateProvider = null;
+  previewMounts.count = 0;
   mocks.listDir.mockResolvedValue({ ok: true, path: '/Users/demo/Docs', parent: '/Users/demo', entries: [] });
 });
 
@@ -187,5 +201,113 @@ describe('EditorApp session restore across silent folders', () => {
       tabs: [{ path: '/Users/demo/Docs/silent.txt', name: 'silent.txt', kind: undefined }],
       activePath: '/Users/demo/Docs/silent.txt',
     });
+  });
+
+  it('preserves text typed in a user-opened file while restore is still waiting on a silent tab', async () => {
+    let rejectPending: ((err: unknown) => void) | null = null;
+    mocks.listDir.mockResolvedValue({
+      ok: true,
+      path: '/Users/demo/Docs',
+      parent: '/Users/demo',
+      entries: [{ name: 'a.txt', kind: 'file', size: 16, mtime: 100, ext: 'txt' }],
+    });
+    mocks.fileMeta.mockImplementation((path: string) => {
+      if (path === '/Users/demo/Docs/a.txt') return Promise.resolve(textMeta('a.txt', 100));
+      return new Promise((_resolve, reject) => {
+        rejectPending = reject;
+      });
+    });
+    mocks.readText.mockImplementation(async (path: string) => {
+      if (path === '/Users/demo/Docs/a.txt') return 'disk a';
+      throw new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false);
+    });
+
+    const { container } = renderRestored({
+      root: '/Users/demo/Docs',
+      tabs: [
+        { path: '/Users/demo/Docs/a.txt', name: 'a.txt' },
+        { path: '/Users/demo/Docs/b.txt', name: 'b.txt' },
+      ],
+      activePath: '/Users/demo/Docs/b.txt',
+    });
+
+    // While b.txt's restore fileMeta is still pending, user opens a.txt from the explorer and types.
+    fireEvent.click(await screen.findByRole('button', { name: 'a.txt' }));
+    const buffer = (await screen.findByLabelText('editor-buffer')) as HTMLTextAreaElement;
+    expect(buffer.value).toBe('disk a');
+    fireEvent.change(buffer, { target: { value: 'typed during restore' } });
+    expect(buffer.value).toBe('typed during restore');
+
+    // Now b.txt fails with folder_silent and restore finishes merging.
+    await waitFor(() => expect(rejectPending).not.toBeNull());
+    await act(async () => {
+      rejectPending?.(new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      const tabNames = Array.from(container.querySelectorAll('.group\\/tab > button:first-child')).map((el) => el.textContent);
+      expect(tabNames).toEqual(['a.txt', 'b.txt']);
+    });
+    expect(buffer.value).toBe('typed during restore');
+    expect(mocks.stateProvider?.()).toMatchObject({ activePath: '/Users/demo/Docs/a.txt' });
+  });
+
+  it('retries a kept silent preview tab on tab click and remounts FilePreview once the folder answers', async () => {
+    let allowPhoto = false;
+    mocks.fileMeta.mockImplementation(async () => {
+      if (!allowPhoto) throw new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false);
+      return { ok: true, name: 'photo.png', ext: 'png', kind: 'file', size: 100, mtime: 400, mime: 'image/png', text: false };
+    });
+
+    renderRestored({
+      root: '/Users/demo/Docs',
+      tabs: [{ path: '/Users/demo/Docs/photo.png', name: 'photo.png', kind: 'preview' }],
+      activePath: '/Users/demo/Docs/photo.png',
+    });
+
+    await screen.findByTestId('file-preview');
+    expect(previewMounts.count).toBe(1);
+
+    // Folder wakes up; clicking the preview tab retries and remounts FilePreview.
+    allowPhoto = true;
+    fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));
+    await waitFor(() => expect(previewMounts.count).toBe(2));
+
+    // Once loaded, clicking the tab again does not remount FilePreview.
+    fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));
+    await act(async () => { await Promise.resolve(); });
+    expect(previewMounts.count).toBe(2);
+  });
+
+  it('retries an unloaded text tab from the explorer even when mtime is unchanged', async () => {
+    let allowRead = false;
+    mocks.listDir.mockResolvedValue({
+      ok: true,
+      path: '/Users/demo/Docs',
+      parent: '/Users/demo',
+      entries: [{ name: 'a.txt', kind: 'file', size: 16, mtime: 100, ext: 'txt' }],
+    });
+    mocks.fileMeta.mockResolvedValue(textMeta('a.txt', 100));
+    mocks.readText.mockImplementation(async () => {
+      if (!allowRead) throw new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false);
+      return 'recovered text';
+    });
+
+    renderRestored({
+      root: '/Users/demo/Docs',
+      tabs: [{ path: '/Users/demo/Docs/a.txt', name: 'a.txt' }],
+      activePath: '/Users/demo/Docs/a.txt',
+    });
+
+    // Stat succeeded (mtime: 100) at restore, but readText failed with folder_silent.
+    expect(await screen.findByText("Avibe can't read this folder right now.")).toBeTruthy();
+
+    // Clicking a.txt in the explorer returns the same mtime: 100, yet still reloads the unloaded tab.
+    allowRead = true;
+    const buttons = screen.getAllByRole('button', { name: 'a.txt' });
+    fireEvent.click(buttons[0]); // explorer row
+    const buffer = (await screen.findByLabelText('editor-buffer')) as HTMLTextAreaElement;
+    expect(buffer.value).toBe('recovered text');
   });
 });

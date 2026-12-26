@@ -208,16 +208,30 @@ export const EditorApp: React.FC<{
         if (target) setReveal({ tabId: id, line: target.line, column: target.column, endColumn: target.endColumn, nonce: ++revealSeq.current });
         if (!existing) return [...ts, { id, path, name, mtime }];
         // Jumping to an already-open tab whose file changed on disk since it was opened (e.g. a
-        // search hit in newer content): reload the clean buffer first so the revealed line matches
-        // what the search showed. A dirty tab keeps its edits.
-        if (mtime != null && existing.mtime !== mtime && !dirtyRef.current[existing.id]) {
-          return ts.map((x) => (x.id === id ? { ...x, mtime, reload: (x.reload ?? 0) + 1 } : x));
+        // search hit in newer content) or whose prior load failed: reload the clean buffer. A dirty
+        // tab keeps its edits.
+        if (
+          !dirtyRef.current[existing.id] &&
+          ((mtime != null && existing.mtime !== mtime) || unloadedTabsRef.current.has(existing.id))
+        ) {
+          return ts.map((x) => (x.id === id ? { ...x, mtime: mtime ?? x.mtime, reload: (x.reload ?? 0) + 1 } : x));
         }
         return ts;
       });
     },
     [],
   );
+
+  const retryPreviewTab = useCallback((id: string, path: string) => {
+    void fileMeta(path)
+      .then((m) => {
+        unloadedTabsRef.current.delete(id);
+        setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, mtime: m.mtime, reload: (x.reload ?? 0) + 1 } : x)));
+      })
+      .catch(() => {
+        setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
+      });
+  }, []);
 
   // Open (or focus) a rich file (raster image / PDF / Office doc) as a read-only preview tab (no
   // Monaco). Dedups by path inside the updater so a fast double-open can't append two tabs.
@@ -228,10 +242,13 @@ export const EditorApp: React.FC<{
       const existing = ts.find((x) => x.path === path);
       const id = existing ? existing.id : `t${++tabSeq.current}`;
       setActive(id);
-      if (existing) return ts;
+      if (existing) {
+        if (unloadedTabsRef.current.has(existing.id)) retryPreviewTab(existing.id, path);
+        return ts;
+      }
       return [...ts, { id, path, name, mtime: null, kind: 'preview' }];
     });
-  }, []);
+  }, [retryPreviewTab]);
 
   // Open (or focus) a file at a search match and select the range in Monaco. Fetch fresh metadata
   // for the save baseline + re-validation, mirroring the explorer's open path.
@@ -391,34 +408,32 @@ export const EditorApp: React.FC<{
           }
           // Rebuild in one update to preserve tab order + fresh mtimes; then re-select the saved
           // active tab (falling back to the last if it was among the dropped/vanished files).
-          const rebuilt: Tab[] = alive.map((m) => ({
-            id: `t${++tabSeq.current}`,
-            path: m.info.path,
-            name: m.info.name,
-            mtime: m.meta?.mtime ?? null,
-            kind: m.info.kind,
-          }));
+          const rebuilt: Tab[] = alive.map((m) => {
+            const tab: Tab = {
+              id: `t${++tabSeq.current}`,
+              path: m.info.path,
+              name: m.info.name,
+              mtime: m.meta?.mtime ?? null,
+              kind: m.info.kind,
+            };
+            if (tab.kind === 'preview' && m.meta == null) unloadedTabsRef.current.add(tab.id);
+            return tab;
+          });
           // The editor is interactive during the await (root is already set), so the user may have
-          // opened / created a tab meanwhile. Merge — restored tabs first, then any tab they opened
-          // that a restored one doesn't already cover (dedup saved files by path; untitled buffers
-          // have no path, so they always survive) — instead of replacing and discarding their work.
-          // Clear the pending flag inside the same update so the provider reports real state exactly
-          // when it goes live — no clobber window.
+          // opened and edited a tab meanwhile. Keep their live tab object in the restored slot so
+          // unsaved text and dirty state are never replaced; append any other tabs they opened.
           setTabs((current) => {
             restorePendingRef.current = false;
+            const byPath = new Map(current.filter((tb) => tb.path != null).map((tb) => [tb.path as string, tb]));
+            const merged = rebuilt.map((tb) => (tb.path != null ? byPath.get(tb.path) ?? tb : tb));
             const restoredPaths = new Set(rebuilt.map((tb) => tb.path));
             const userOpened = current.filter((tb) => tb.path == null || !restoredPaths.has(tb.path));
-            return [...rebuilt, ...userOpened];
+            return [...merged, ...userOpened];
           });
-          // Re-select the right tab. Keep the user's focused tab if it survived the merge (an
-          // untitled buffer, or a file not in the restored set); if it was a saved file the restore
-          // deduped away, follow it to the rebuilt tab by path so focus lands on a real tab (not the
-          // now-removed id); otherwise select the persisted active tab (fallback last).
           setActive((cur) => {
             const curTab = tabsRef.current.find((tb) => tb.id === cur);
-            if (curTab && (curTab.path == null || !rebuilt.some((tb) => tb.path === curTab.path))) return curTab.id;
-            const followed = curTab?.path != null ? rebuilt.find((tb) => tb.path === curTab.path) : undefined;
-            return (followed ?? rebuilt.find((tb) => tb.path === restore.activePath) ?? rebuilt[rebuilt.length - 1]).id;
+            if (curTab) return curTab.id;
+            return (rebuilt.find((tb) => tb.path === restore.activePath) ?? rebuilt[rebuilt.length - 1]).id;
           });
         })();
       }
@@ -496,6 +511,7 @@ export const EditorApp: React.FC<{
     // Closing a dirty tab drops its in-memory buffer (only the window-level guard existed before),
     // so confirm first when there are unsaved edits.
     if (dirty[id] && !window.confirm(t('apps.editor.confirmDiscardClose'))) return;
+    unloadedTabsRef.current.delete(id);
     setTabs((ts) => {
       const rest = ts.filter((x) => x.id !== id);
       setActive((cur) => (cur === id ? (rest.length ? rest[rest.length - 1].id : null) : cur));
@@ -802,7 +818,8 @@ export const EditorApp: React.FC<{
                         onClick={() => {
                           setActive(tab.id);
                           if (unloadedTabsRef.current.has(tab.id) && !dirtyRef.current[tab.id]) {
-                            setTabs((ts) => ts.map((x) => (x.id === tab.id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
+                            if (tab.kind === 'preview' && tab.path) retryPreviewTab(tab.id, tab.path);
+                            else setTabs((ts) => ts.map((x) => (x.id === tab.id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
                           }
                         }}
                         className="flex items-center gap-1.5"
@@ -838,7 +855,7 @@ export const EditorApp: React.FC<{
                         // Preview tabs have no chrome of their own (unlike the chat modal / Files
                         // Preview window / mobile overlay), so hand the kernel a download action for
                         // its image control cluster — the one image shell that would otherwise lack it.
-                        <FilePreview source={{ url: contentUrl(tab.path), name: tab.name }} onDownload={() => downloadFile(tab.path!)} />
+                        <FilePreview key={tab.reload ?? 0} source={{ url: contentUrl(tab.path), name: tab.name }} onDownload={() => downloadFile(tab.path!)} />
                       ) : (
                         <Suspense fallback={<div className="grid h-full place-items-center text-[12px] text-muted">{t('common.loading')}</div>}>
                           <FileEditorPane
