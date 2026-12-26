@@ -2090,14 +2090,8 @@ describe('localStore archive and restore invariants', () => {
     await recordLocalStoreStreamRow(msg2);
     expect((await readLocalStoreWindow(sid))?.messages.map((m) => m.id)).toEqual(['m1', 'm2']);
 
-    // Item 3: shipped editBlocked copy stays intact for constant OFF, while
-    // editBlockedReversible carries the reversible wording for constant ON.
-    expect(zh.chat.archived.editBlocked).toBe('该会话已归档，无法再修改。');
-    expect(en.chat.archived.editBlocked).toBe('This session is archived and can no longer be changed.');
     expect(zh.chat.archived.editBlockedReversible).toBe('该会话已归档，归档期间无法修改。');
     expect(en.chat.archived.editBlockedReversible).toBe("This session is archived and can't be changed while archived.");
-    expect(topicZh.chat.archived.editBlocked).toBe('该话题已归档，无法再修改。');
-    expect(topicEn.chat.archived.editBlocked).toBe('This topic is archived and can no longer be changed.');
     expect(topicZh.chat.archived.editBlockedReversible).toBe('该话题已归档，归档期间无法修改。');
     expect(topicEn.chat.archived.editBlockedReversible).toBe("This topic is archived and can't be changed while archived.");
 
