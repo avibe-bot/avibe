@@ -14,7 +14,7 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from core.send_address import AddressError, parse_address
 from core.vibe_agents import VibeAgentAccessError
-from storage import message_deliveries, message_revisions as revisions
+from storage import message_deliveries, message_reactions, message_revisions as revisions
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
@@ -143,6 +143,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
     if head.freeze_delivery_id or revisions.pending_person(
             conn, bot_sid, sid if sid != bot_sid else None, target.displayed_at):
         return _refused('frozen')
+    if emoji := message_reactions.of_a_person(conn, mid):
+        return _refused('reacted', emoji=emoji)  # It is his answer to these words, not to others.
     if head.state != 'live':
         return _refused('superseded', ref=ref)
     if base > number:

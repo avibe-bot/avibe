@@ -82,6 +82,7 @@ from core.show_pages import (
     show_public_event_write_token,
 )
 from vibe.mail_ring import MailRing, PATH as MAIL_RING_PATH
+from vibe.reaction_teller import ReactionTeller
 from core.show_session_events import (
     HUMAN_EVENT_TYPES,
     ShowSessionEventError,
@@ -160,7 +161,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
-from storage import message_quotes
+from storage import message_quotes, message_reactions
 from storage.project_access_service import can_read_partner_topic, manages
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.rooms import TOPIC_INPUT, heard_id, place, queue_of, room_of, shown_id
@@ -15420,6 +15421,97 @@ def _taken_message(body: dict, *, pending: bool = True):
     return jsonify({**body, **({'dispatch_pending': True} if pending else {})}), 200
 
 
+def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: str | None):
+    """What the instance itself knows of a person's input: who, with which rights, from which device."""
+    from storage import message_deliveries, resource_access_service
+    from storage.agent_session_rows import visible_bot_session_agent_id
+    from vibe.input_source import resolve_input
+
+    metadata = resource_access_service.metadata_with_resource_user_context(
+        {**given, "_web_push_user_key": web_push_user_key}, getattr(g, "authorization_context", None),
+    )
+    remote_authority = metadata.get(resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY)
+    if isinstance(remote_authority, dict) and visible_bot_session_agent_id(conn, person) is not None:
+        identity = getattr(g, "remote_session_identity", None) or {}
+        remote_authority[message_deliveries.WEB_BOT_CONVERSATION] = {
+            key: identity[key]
+            for key in (
+                "sub", "browser_session_id", "authorization_ref", "_device_binding",
+                "exp", "auth_time", "claims_issued_at", "iat",
+            )
+            if key in identity
+        }
+    # Overwrite caller-supplied resolved facts, including retries from old clients.
+    surface_hint = metadata.pop("input_surface", None)
+    resolved_input = resolve_input(
+        conn, identity=getattr(g, "remote_session_identity", None),
+        authorization=getattr(g, "authorization_context", None),
+        client_hint=request.headers.get("X-Avibe-Input-Source"),
+        surface_hint=surface_hint,
+    )
+    metadata["terminal_source"] = resolved_input.terminal
+    return metadata, resolved_input
+
+
+@app.route("/api/sessions/<session_id>/messages/<message_id>/reaction", methods=["PUT"])
+async def sessions_message_reaction(session_id: str, message_id: str):
+    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person.
+
+    Whoever may write in the chat may do it. It stands there at once; the partner is told a little later.
+    """
+    from core import reactions
+    from core.reaction_emojis import known
+    from storage import message_reactions, messages_service
+    from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
+    from storage.background import run_update_event_transaction
+    from vibe.sse_broker import broker
+
+    wished = (request.json or {}).get("emoji")
+    emoji = known(wished) if wished is not None else None
+    if wished is not None and emoji is None:
+        return _coded_error_response("unknown_emoji", "This emoji cannot be put on a message.", 400)
+    engine = _projects_engine()
+    authorization = getattr(g, "authorization_context", None)
+
+    def put():
+        session, _, where, answers = _load_workbench_send_target(engine, session_id)
+        if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
+            return None
+        archived = session.get("status") == "archived"
+        if archived and not where.topic:
+            raise PermissionError("session is archived")
+        web_push_user_key, author_id = _web_push_user_key(), _workbench_author_id()
+        with run_update_event_transaction(engine) as conn:
+            reserve_write_lock(conn)
+            if not reactions.target(conn, session_id, message_id):
+                return None
+            speaker = None
+            if where.person:
+                metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+                speaker = {"scope_id": answers["scope_id"], "author_id": author_id, "metadata": metadata,
+                           "steer": _steer_session_messages_enabled()}
+            changed = reactions.put(conn, where, session_id, message_id, message_reactions.person(authorization), emoji, speaker=speaker)
+        with engine.connect() as conn:
+            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed
+
+    try:
+        done = await asyncio.to_thread(put)
+    except LookupError as error:
+        return jsonify({"error": str(error)}), 404
+    except PermissionError as error:
+        return _coded_error_response("session_send_forbidden", str(error), 403)
+    if done is None or done[0] is None:
+        return _coded_error_response("not_found", "There is no such message in this chat.", 404)
+    row, changed = done
+    if changed:
+        _reaction_teller.wake()
+        try:
+            broker.publish("message.updated", row)
+        except Exception:
+            logger.warning("Could not publish a reaction", exc_info=True)
+    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or []})
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -15751,35 +15843,9 @@ async def sessions_messages_create(session_id: str):
                     }
             bring_back()
             delivery_id = heard_id(session_id, message_deliveries.new_delivery_id())
-            message_metadata = resource_access_service.metadata_with_resource_user_context(
-                {
-                    **(payload.get("metadata") or {}),
-                    "_web_push_user_key": web_push_user_key,
-                },
-                getattr(g, "authorization_context", None),
+            message_metadata, resolved_input = _person_input_metadata(
+                conn, where.person, payload.get("metadata") or {}, web_push_user_key,
             )
-            remote_authority = message_metadata.get(resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY)
-            if isinstance(remote_authority, dict) and visible_bot_session_agent_id(conn, where.person) is not None:
-                identity = getattr(g, "remote_session_identity", None) or {}
-                remote_authority[message_deliveries.WEB_BOT_CONVERSATION] = {
-                    key: identity[key]
-                    for key in (
-                        "sub", "browser_session_id", "authorization_ref", "_device_binding",
-                        "exp", "auth_time", "claims_issued_at", "iat",
-                    )
-                    if key in identity
-                }
-            from vibe.input_source import resolve_input
-
-            # Overwrite caller-supplied resolved facts, including retries from old clients.
-            surface_hint = message_metadata.pop("input_surface", None)
-            resolved_input = resolve_input(
-                conn, identity=getattr(g, "remote_session_identity", None),
-                authorization=getattr(g, "authorization_context", None),
-                client_hint=request.headers.get("X-Avibe-Input-Source"),
-                surface_hint=surface_hint,
-            )
-            message_metadata["terminal_source"] = resolved_input.terminal
             if reply is not None:
                 reply.load(conn)
                 if reply.unverified:
@@ -16910,6 +16976,11 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
+            changed = True
+        if data.pop('reactions', None) is not None:
+            # Which one is the reader's own depends on the reader.
+            with _projects_engine().connect() as conn:
+                message_reactions.attach(conn, [data], context)
             changed = True
         if data.get('type') in ('harness', 'annotation') and not manages(context):
             from storage.messages_service import project_triggers
@@ -21641,6 +21712,10 @@ async def _stop_mail_ring() -> None:
         ring.stop()
 
 
+# On a fresh install the service makes the database. An engine opened before would take it for missing for good.
+_reaction_teller = ReactionTeller(lambda: _projects_engine() if paths.get_sqlite_state_path().exists() else None)
+app.add_event_handler("startup", _reaction_teller.start)
+app.add_event_handler("shutdown", _reaction_teller.stop)
 app.add_event_handler("startup", _start_mail_ring)
 app.add_event_handler("shutdown", _stop_mail_ring)
 app.add_event_handler('startup', _start_account_signout_worker)

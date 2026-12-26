@@ -11,9 +11,10 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
+_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
+  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
   --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: your latest one in a topic, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
@@ -136,6 +137,7 @@ def add_send_parser(subparsers: Any) -> None:
     change = parser.add_mutually_exclusive_group()
     change.add_argument("--edit", action="store_true")
     change.add_argument("--withdraw", action="store_true")
+    change.add_argument("--react", metavar="EMOJI")
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
@@ -663,6 +665,7 @@ _UNCHANGED = {
     "not_yours": "{ref} is not a message of yours to the user.",
     "room_archived": "{archived}.{back}",
     "frozen": "the user has written below it.",
+    "reacted": "the user has put {emoji} on it.",
     "superseded": "it is not your latest message there any more.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
@@ -674,7 +677,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable", "unsupported_content"})
+_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:
@@ -684,6 +687,47 @@ def _is_own_room(name: str) -> bool:
 
     caller = caller_context_from_env()
     return is_partner_topic(name) or bool(caller and name == bot_handle_for_session_id(caller.session_id))
+
+
+#: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.
+_NOT_REACTED = {
+    "not_partner": "only a Bot can put an emoji on a message of the user.",
+    "not_his": "{ref} is not a message of the user in a topic of yours.",
+    "eyes": "👀 says that you have seen it, and the page shows that by itself.",
+    "unknown_emoji": "that emoji is not in the set the page can show. Take 👍 ❤️ 😂 🎉 ✅ 👏 🙏 🔥 💯 🤔 or another common one, or say it in words.",
+}
+
+
+def _react(args: argparse.Namespace) -> int:
+    """``--react``: an emoji on a message of the user, by the number its input came with."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    ref, refused = args.address.strip(), "No emoji put there"
+    name, _, number = ref.partition("/")
+    if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen:
+        return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
+    if not number:
+        return _error(f"{refused}: say which message, as in {_safe(name) or 'product'}/50433.")
+    if not _is_own_room(name):
+        return _error(f"{refused}: " + _NOT_REACTED["not_his"].format(ref=_safe(ref)))
+    try:
+        response = internal_client.control_request_sync(
+            new_request("room.react", {"command": "room", "room_command": "react", "ref": ref, "emoji": args.react}).to_payload(),
+            timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+    except internal_client.InternalServerUnavailable:
+        return _error(f"{refused}: the Avibe service is not running.")
+    except internal_client.InternalServerTimeout:
+        response = {"execution": "execution_unknown", "payload": {}}
+    payload = response["payload"]
+    code = str(payload.get("code") or "")
+    if response["execution"] == "execution_unknown" or code == "execution_unknown":
+        return _error("Not certain: no clear answer came from the service. The same command again is safe.")
+    if payload.get("ok"):
+        print(f"{payload['emoji']} is on {ref}. Nobody was notified." if payload.get("changed") else f"{payload['emoji']} is on {ref} already.")
+        return 0
+    sentence = _NOT_REACTED.get(code) or _UNCHANGED.get(code) or str(payload.get("error") or code or "the request failed.")
+    return _error(f"{refused}: " + sentence.format_map({**payload, "ref": _safe(ref)}))
 
 
 def _change(args: argparse.Namespace) -> int:
@@ -748,7 +792,7 @@ def _change(args: argparse.Namespace) -> int:
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
     return _error(f"{refused}: " + sentence.format(
         ref=_safe(ref), archived=archived_fact({**payload, "address": name}), back=way_back({**payload, "address": name}),
-        count=payload.get("count"), limit=payload.get("limit")) + anew, unsent=unsent)
+        count=payload.get("count"), limit=payload.get("limit"), emoji=payload.get("emoji")) + anew, unsent=unsent)
 
 
 def add_retired_room_parser(subparsers: Any) -> None:
@@ -766,6 +810,8 @@ def cmd_retired_room(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
+    if args.react is not None:
+        return _react(args)
     if args.edit or args.withdraw:
         return _change(args)
     if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):
