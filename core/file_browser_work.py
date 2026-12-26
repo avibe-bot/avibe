@@ -127,6 +127,8 @@ async def file_work(fn, *args, write=False, directory=False, quick=False, root=N
     """Use the lexical directory, never stat or resolve on the ASGI loop."""
     if root is None and not undo:
         root = _key(args[0], directory)
+    # Only a repeat of this exact Undo can inherit its uncertain outcome.
+    opaque_key = (fn, args[0] if isinstance(args[0], str) else '') if undo else None
     destination = _key(args[1]) if pair else None
     request = _Request(write)
 
@@ -141,7 +143,7 @@ async def file_work(fn, *args, write=False, directory=False, quick=False, root=N
         try:
             return await read_folder(root, run, timeout=_STEP_SECONDS, pool=_JOBS,
                                      quick=quick, cooperative=directory or not quick, abandon=abandon,
-                                     destination=destination)
+                                     destination=destination, opaque_key=opaque_key)
         except FolderTimeout as exc:
             raise request.expire(pending_write=exc.pending_write) from exc
     except BrowserTimeout as exc:

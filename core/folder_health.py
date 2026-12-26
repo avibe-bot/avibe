@@ -50,7 +50,7 @@ _T = TypeVar("_T")
 _Listener = Callable[[str, FolderSilence | None], None]
 _listener: _Listener | None = None
 _silent: dict[str, FolderSilence] = {}
-_reading: dict[str | None, _Access] = {}
+_reading: dict[str | tuple[Callable, str] | None, _Access] = {}
 # A Turn can itself work in a global Skill directory. Leaf reads must
 # never wait on an outer Turn slot: two such Turns could wait on each other.
 _shared: dict[str, _Access] = {}
@@ -201,7 +201,7 @@ class _Access:
 
     def __init__(self, root, timeout, *, shared=False):
         self.slots = _shared if shared else _reading
-        # None serializes opaque undo tokens without implicating the process cwd.
+        # An opaque reservation has no path to report, not even the process cwd.
         self.key = os.path.abspath(root) if root is not None else None
         self.writing = False
         self.keys = (self.key,)
@@ -239,7 +239,7 @@ class _Access:
             # healthy readers is not evidence of an unresponsive disk.
             if previous is None:
                 for key in self.keys:
-                    if key is not None and _hung and _silent_area(key):
+                    if isinstance(key, str) and _hung and _silent_area(key):
                         raise FolderTimeout(key, started=False, seconds=int(self.timeout))
                 self.began = time.monotonic()
                 for key in self.keys:
@@ -404,12 +404,17 @@ async def _wait(future, timeout):
 
 async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, timeout: float = 3.0,
                       abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None,
-                      quick: bool = False, cooperative: bool = False, destination: Path | None = None) -> _T:
+                      quick: bool = False, cooperative: bool = False, destination: Path | None = None,
+                      opaque_key: tuple[Callable, str] | None = None) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
-    access.cooperative = cooperative
-    if destination is not None:
-        access.keys = (access.key, os.path.abspath(destination))
+    if opaque_key is not None:
+        # Admission only: no folder health reports, reader loans or token in errors.
+        access.keys = (opaque_key,)
+    else:
+        access.cooperative = cooperative
+        if destination is not None:
+            access.keys = (access.key, os.path.abspath(destination))
     while True:
         # Registration and the matching wakeup must be captured together.
         with _lock:

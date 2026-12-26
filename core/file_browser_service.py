@@ -945,7 +945,8 @@ def _write_lock_for(path: Path) -> threading.Lock:
 
 
 def write_file(
-    raw_path: str, content: str, *, expected_mtime: float | None = None, create_only: bool = False
+    raw_path: str, content: str, *, expected_mtime: float | None = None, create_only: bool = False,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(content, str):
         raise FileBrowserError("invalid_content", "Content must be UTF-8 text", 400)
@@ -1044,6 +1045,8 @@ def write_file(
                     if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
                         raise ConflictError("conflict", "File changed on disk")
                 step(publish=True)
+                if before_publish is not None:
+                    before_publish()
                 os.replace(temp_name, target)
                 temp_name = ""
                 _fsync_dir(parent)
@@ -3310,9 +3313,16 @@ def undo_replace(token: str) -> dict[str, Any]:
 
     for path, snap in entry["files"].items():
         step()
-        with batch_update(batch):
-            del batch.files[path]
         target = Path(path)
+
+        def settled(reason: str | None = None, path: str = path) -> None:
+            # Timeout and the rename claim must agree on who owns this snapshot.
+            # Keep it through validation and temporary writes, not a pending rename.
+            with batch_update(batch):
+                batch.files.pop(path, None)
+                if reason is not None:
+                    skipped.append({"path": path, "reason": reason})
+
         # Read the mtime from the SAME window as the bytes we verify, and hand it to write_file as
         # expected_mtime. Otherwise a re-stat after hashing opens a race where an edit landing
         # between the hash check and the write would be silently clobbered by the restore.
@@ -3321,24 +3331,20 @@ def undo_replace(token: str) -> dict[str, Any]:
             require_non_database_file(target)
             current = target.read_bytes()
         except FileNotFoundError:
-            with batch_update(batch):
-                skipped.append({"path": path, "reason": "missing"})
+            settled("missing")
             continue
         except OSError:
-            with batch_update(batch):
-                skipped.append({"path": path, "reason": "unreadable"})
+            settled("unreadable")
             continue
         # Only revert files still holding exactly what the replace wrote — never
         # clobber edits the user (or anything else) made after the replace.
         if hashlib.sha256(current).hexdigest() != snap["after_sha"]:
-            with batch_update(batch):
-                skipped.append({"path": path, "reason": "modified"})
+            settled("modified")
             continue
         try:
-            write_file(path, snap["original"], expected_mtime=before_mtime)
+            write_file(path, snap["original"], expected_mtime=before_mtime, before_publish=settled)
         except FileBrowserError:
-            with batch_update(batch):
-                skipped.append({"path": path, "reason": "write_failed"})
+            settled("write_failed")
             continue
         with batch_update(batch):
             restored.append(path)

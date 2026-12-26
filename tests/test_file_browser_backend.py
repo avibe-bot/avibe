@@ -2367,6 +2367,63 @@ def test_replace_timeout_preserves_known_items_without_replaying_or_continuing(t
     assert [p.read_text() for p in files] == ['after', 'after', 'before']
 
 
+def _await_undo_worker(token):
+    from core import folder_health
+
+    until = time.monotonic() + 3
+    while (fs.undo_replace, token) in folder_health._reading:
+        assert time.monotonic() < until
+        time.sleep(.01)
+
+
+@pytest.mark.parametrize('size, stalled', [(1, 0), (3, 1)])
+def test_undo_stalled_read_keeps_current_original_through_another_attempt(tmp_path, monkeypatch, size, stalled):
+    """A read, unlike an in-flight rename, cannot publish after timeout. Keep its original too."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    files = [tmp_path / str(i) for i in range(size)]
+    for i, path in enumerate(files):
+        path.write_text('before ' * (i + 1))
+    paths = list(map(str, files))
+    token = fs.replace(str(tmp_path), 'before', 'after', paths=paths)['undo_token']
+    release = threading.Event()
+    check = fs.require_non_database_file
+
+    def parked(path, **kwargs):
+        if path == files[stalled]:
+            release.wait(10)
+        return check(path, **kwargs)
+
+    def undo(key):
+        return client.post('/api/files/search/undo', json={'token': key}, headers=headers)
+
+    monkeypatch.setattr(fs, 'require_non_database_file', parked)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .3)
+    consumed = []
+    try:
+        for attempt in range(2):
+            consumed.append(token)
+            response = undo(token)
+            assert response.status_code == 423
+            body = response.get_json()
+            assert body['error']['code'] == 'outcome_unknown'
+            assert body['restored'] == (paths[:stalled] if not attempt else [])
+            assert body['skipped'] == []
+            assert body['files_changed'] == size - stalled
+            assert body['total_replacements'] == sum(range(stalled + 1, size + 1))
+            token = body['undo_token']
+            assert token and token not in consumed
+    finally:
+        release.set()
+        for key in consumed:
+            _await_undo_worker(key)
+    assert all(undo(key).status_code == 404 for key in consumed)
+    assert undo(token).get_json() == {'restored': paths[stalled:], 'skipped': []}
+    assert [p.read_text() for p in files] == ['before ' * (i + 1) for i in range(size)]
+
+
 @pytest.mark.parametrize('undo, stalled', [(False, 0), (False, 1), (True, 1)])
 def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypatch, undo, stalled):
     """One late rename must never enter the returned token, even once it has landed."""
@@ -2382,6 +2439,10 @@ def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypa
     if undo:
         original = fs.replace(str(tmp_path), 'before', 'after', paths=payload['paths'])['undo_token']
         payload = {'token': original}
+        healthy = tmp_path / 'healthy' / 'note'
+        healthy.parent.mkdir()
+        healthy.write_text('saved')
+        deleted = fs.delete_path(str(healthy))['undo_token']
     route = '/api/files/search/undo' if undo else '/api/files/search/replace'
     release, landed = threading.Event(), threading.Event()
     rename = os.replace
@@ -2403,18 +2464,22 @@ def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypa
         assert body['total_replacements'] == (3 if undo else stalled)
         if undo:
             assert body['restored'] == [str(files[0])]
+            # Only a repeat of the same token inherits the pending write. A
+            # different Undo must still work while the second rename is parked.
+            repeat = client.post(route, json=payload, headers=headers)
+            assert repeat.status_code == 423 and repeat.get_json()['error']['code'] == 'outcome_unknown'
+            restored = client.post(route, json={'token': body['undo_token']}, headers=headers)
+            assert restored.get_json() == {'restored': [str(files[2])], 'skipped': []}
+            recovered = client.post('/api/files/delete/undo', json={'token': deleted}, headers=headers)
+            assert recovered.status_code == 200 and healthy.read_text() == 'saved'
+            assert not landed.is_set()
         else:
             assert [item['path'] for item in body['changed']] == list(map(str, files[:stalled]))
     finally:
         release.set()
         assert landed.wait(3)
         if undo:
-            # Undo owns the opaque (non-path) reservation until cleanup finishes.
-            from core import folder_health
-            until = time.monotonic() + 3
-            while None in folder_health._reading:
-                assert time.monotonic() < until
-                time.sleep(.01)
+            _await_undo_worker(original)
         else:
             _await_disk(tmp_path)
     if not stalled:
@@ -2425,8 +2490,9 @@ def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypa
         assert token != original
         with pytest.raises(FileBrowserError, match='Nothing to undo'):
             fs.undo_replace(original)
-    restored = client.post('/api/files/search/undo', json={'token': token}, headers=headers)
-    assert restored.get_json() == {'restored': [str(files[2 if undo else 0])], 'skipped': []}
+    else:
+        restored = client.post('/api/files/search/undo', json={'token': token}, headers=headers)
+        assert restored.get_json() == {'restored': [str(files[0])], 'skipped': []}
     assert client.post('/api/files/search/undo', json={'token': token}, headers=headers).status_code == 404
     assert files[1].read_text() == ('before ' if undo else 'after ') * 2
     assert files[0].read_text() == 'before ' and files[2].read_text() == 'before ' * 3
