@@ -364,9 +364,13 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
     )
     if registered and not runtime_entry:
         raise _UnverifiedHelper(f"registered service/UI pid={process.pid} failed cmdline identity")
-    # log_sink has no PID file: the pipe outlives its launching process.
-    if connector or tunnel or runtime_entry or "vibe.log_sink" in modules:
-        if not cwd or not exe or not argv or files is None or not process.is_running():
+    # log_sink has no PID file: the pipe outlives its launching process. One whose own
+    # tree an earlier version already deleted has no executable path left on macOS;
+    # its working directory and arguments still count.
+    sink = "vibe.log_sink" in modules
+    gone = sink and exe == "" and os.path.isabs(argv[0]) and not os.path.lexists(argv[0])
+    if connector or tunnel or runtime_entry or sink:
+        if not cwd or not (exe or gone) or not argv or files is None or not process.is_running():
             raise PermissionError("incomplete Avibe process evidence")
     return cwd or "", exe or "", argv, files or []
 

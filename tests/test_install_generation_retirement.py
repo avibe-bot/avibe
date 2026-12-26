@@ -2121,3 +2121,30 @@ def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_cp1252_pipes(tmp_
         if worker.poll() is None:
             worker.terminate()
             worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete the executable of a living process")
+def test_live_runtime_trees_goes_on_beside_a_log_sink_whose_own_tree_is_already_gone(tmp_path, monkeypatch):
+    """The connector and its log sink outlive updates. One started from a tree that a version before
+    this rule deleted must not hold every later pruning back. macOS reports its executable as ""."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    trees = tmp_path / "trees.noindex"
+    gone, live, idle = trees / "3.2.15rc22", trees / "3.2.15rc25", trees / "3.2.15rc24"
+    for tree in (live, idle):
+        tree.mkdir(parents=True)
+    argv = [str(gone / "python3"), "-c", "read line", "-m", "vibe.log_sink", str(tmp_path / "out.log")]
+    sink = subprocess.Popen(argv, executable="/bin/sh", cwd=str(live), stdin=subprocess.PIPE)
+    try:
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), sink.pid])
+        monkeypatch.setattr(retention.psutil.Process, "exe", lambda self: "")
+        candidates = [str(gone), str(live), str(idle)]
+        assert retention.live_runtime_trees(candidates) == [str(gone), str(live)]
+
+        # Its file is still there and only the path cannot be read: unknown, so nothing is decided.
+        gone.mkdir()
+        (gone / "python3").touch()
+        with pytest.raises(PermissionError, match="incomplete Avibe process evidence"):
+            retention.live_runtime_trees(candidates)
+    finally:
+        sink.stdin.close()
+        sink.wait(timeout=10)
