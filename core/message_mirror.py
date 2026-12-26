@@ -805,7 +805,7 @@ def _persist_agent_message_attempt(
         if prepared is None:
             from core.workbench_media import prepare_reply_media
             sources = _media_sources(context, canonical_type, text, hosted)
-            prepared = prepare_reply_media(*sources) if sources else {}
+            prepared = prepare_reply_media(*sources, keep_unread=True) if sources else {}
         with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent

@@ -64,7 +64,7 @@ from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions
 from storage.settings_service import upsert_scope
-from tests.citation_bridge import FIXTURE, UNRESOLVED_LABEL, build, utf16_slice, with_local_report
+from tests.citation_bridge import FIXTURE, UNRESOLVED_LABEL, build, utf16_slice
 from tests.test_message_dispatcher_platform_limits import _StubController
 
 BRIDGE: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -633,8 +633,6 @@ class TranscriptPersistenceTests(unittest.IsolatedAsyncioTestCase):
             platform=platform,
             platform_specific={"agent_session_id": self.SESSION} if avibe else None,
         )
-        if avibe:
-            row = {**row, 'agent_text': with_local_report(row['agent_text'], self._home.name)}
         text, bundle = registered(row)
         await dispatcher.emit_agent_message(context, "result", text, citations=bundle)
         return controller.im_client.sent

@@ -286,11 +286,12 @@ async def test_publication_failure_never_invalidates_or_retries_committed_receip
 
 @pytest.mark.asyncio
 async def test_parked_reply_link_frees_the_writer_and_the_shared_worker(state, monkeypatch, tmp_path_factory):
-    """The caller's receipt still lands once. A late optional probe never mints a token."""
+    """Land once, including a usable card. A late probe never publishes a second token."""
     from concurrent.futures import ThreadPoolExecutor
     from pathlib import Path
+    from vibe import ui_server
 
-    tmp_path = tmp_path_factory.mktemp('external')
+    tmp_path = tmp_path_factory.mktemp('external').resolve()
     slow = tmp_path / 'quiet' / 'slow.txt'
     fast = tmp_path / 'fast.txt'
     slow.parent.mkdir()
@@ -316,14 +317,32 @@ async def test_parked_reply_link_frees_the_writer_and_the_shared_worker(state, m
         other = await asyncio.wait_for(mirror.persist_agent_message_async(context('slack'), 'result', 'independent'), 2)
         assert other['text'] == 'independent'
         answer = await asyncio.wait_for(task, 5)
-        assert slow.as_uri() in answer['text'] and '/api/media/' in answer['text']
+        assert 'file:' not in answer['text'] and answer['text'].count('/api/media/') == 2
+        with state.connect() as conn:
+            token, size = conn.execute(select(media_objects.c.token, media_objects.c.size_bytes).where(
+                media_objects.c.local_path == str(slow))).one()
+        assert size is None and f'[one](/api/media/{token})' in answer['text']
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
     await asyncio.wait_for(finished.wait(), 2)
     with state.connect() as conn:
-        assert conn.execute(select(media_objects.c.local_path)).scalars().all() == [str(fast.resolve())]
+        assert sorted(conn.execute(select(media_objects.c.local_path)).scalars()) == sorted([str(fast), str(slow)])
         assert len(conn.execute(select(messages)).all()) == 2
+    response = await asyncio.to_thread(ui_server.app.test_client().get, f'/api/media/{token}', base_url='http://127.0.0.1')
+    assert response.status_code == 200 and response.content == b'slow'
+
+
+def test_missing_reply_file_and_directory_keep_cards_but_are_not_ready_to_send(state, tmp_path):
+    missing = tmp_path / 'missing.png'
+    text = f'![picture]({missing.as_uri()}) [folder]({tmp_path.as_uri()})'
+    assert not workbench_media.prepare_reply_media(text)  # A spoken attachment still has to exist.
+    row = mirror.persist_agent_message(context(), 'result', text)
+    assert row['text'].count('/api/media/') == 2 and 'file:' not in row['text']
+    with state.connect() as conn:
+        assert dict(conn.execute(select(media_objects.c.local_path, media_objects.c.size_bytes)).all()) == {
+            str(missing.resolve()): None, str(tmp_path.resolve()): None,
+        }
 
 
 def test_retry_rebuilds_media_and_citations_from_original_body(state, monkeypatch, tmp_path):

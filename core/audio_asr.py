@@ -356,7 +356,7 @@ class AudioAsrService:
         try:
             if path is not None:
                 try:
-                    handle = await attachment_stream(path)
+                    handle = await attachment_stream(path, max_bytes=self._get_audio_asr_config().max_file_bytes)
                 except OSError as exc:
                     raise AudioAsrProtocolError("composer audio file is unavailable") from exc
                 form.add_field("file", handle, filename=filename, content_type=mimetype)
@@ -463,7 +463,7 @@ class AudioAsrService:
         form.add_field("response_format", "json")
 
         try:
-            audio = await attachment_stream(path)
+            audio = await attachment_stream(path, max_bytes=asr_config.max_file_bytes)
         except OSError:
             logger.warning("Skipping audio ASR for %s: local file is unavailable", attachment.name)
             return None

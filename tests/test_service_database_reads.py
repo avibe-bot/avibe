@@ -95,7 +95,8 @@ async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_slack_rejects_oversize_before_buffering(tmp_path, monkeypatch):
+@pytest.mark.parametrize('adapter', [slack, discord], ids=['slack', 'discord'])
+async def test_upload_rejects_oversize_before_buffering(tmp_path, monkeypatch, adapter):
     from core import attachment_io
 
     path = tmp_path / 'large'
@@ -108,10 +109,15 @@ async def test_slack_rejects_oversize_before_buffering(tmp_path, monkeypatch):
         return source
 
     monkeypatch.setattr(attachment_io, 'open_attachment', guarded)
-    monkeypatch.setattr(slack, '_MAX_UPLOAD_BYTES', 3, raising=False)
-    bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=unexpected))
+    monkeypatch.setattr(adapter, '_MAX_UPLOAD_BYTES', 3, raising=False)
+    if adapter is slack:
+        bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=unexpected))
+        send = slack.SlackBot.upload_file_from_path
+    else:
+        bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _resolve_target=unexpected)
+        send = discord.DiscordBot.upload_file_from_path
     with pytest.raises(OSError):
-        await slack.SlackBot.upload_file_from_path(bot, MessageContext('user', 'channel'), str(path))
+        await send(bot, MessageContext('user', 'channel'), str(path))
 
 
 @pytest.mark.asyncio

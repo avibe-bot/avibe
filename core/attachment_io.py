@@ -48,6 +48,6 @@ async def attachment_bytes(path: str | Path, *, max_bytes: int | None = None) ->
     return await _read(Path(path), stream=False, max_bytes=max_bytes)
 
 
-async def attachment_stream(path: str | Path) -> BinaryIO:
+async def attachment_stream(path: str | Path, *, max_bytes: int | None = None) -> BinaryIO:
     """A private, seekable copy. The caller closes it after the upload."""
-    return await _read(Path(path), stream=True)
+    return await _read(Path(path), stream=True, max_bytes=max_bytes)

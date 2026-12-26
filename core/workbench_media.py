@@ -36,7 +36,7 @@ from sqlalchemy.exc import DBAPIError
 
 from config import paths
 from config.atomic_io import replace_snapshot
-from core.folder_health import read_folder, read_folder_sync
+from core.folder_health import FolderTimeout, read_folder, read_folder_sync
 from core.media_derivatives import schedule_media_derivative_warmup
 from core.media_types import resolve_media_row_type
 from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
@@ -411,18 +411,28 @@ def _reply_files(text, hosted):
     return files
 
 
-def _probe(path, kind):
-    info = media_service.prepare_reply_file(path, kind)
-    _schedule_warmup_best_effort(info[0], mimetypes.guess_type(info[0])[0])
+def _probe(path, kind, *, keep_unread):
+    info = media_service.prepare_reply_file(path, kind, keep_unread=keep_unread)
+    if info[1] is not None:
+        _schedule_warmup_best_effort(info[0], mimetypes.guess_type(info[0])[0])
     return info
 
 
-def prepare_reply_media(text, hosted=None):
+def _unread(path):
+    # No resolution after a timeout. The proxy must revalidate this exact path
+    # and refuse it if it turns out not to be canonical or safe to serve.
+    return [path, None, None, None, None]
+
+
+def prepare_reply_media(text, hosted=None, *, keep_unread=False):
     """Synchronous speech and mirror workers. No transaction or token in the folder slot."""
     result = {}
     for path, kind in _reply_files(text, hosted).items():
         try:
-            result[path] = read_folder_sync(Path(path).parent, lambda p=path, k=kind: _probe(p, k))
+            result[path] = read_folder_sync(Path(path).parent, lambda p=path, k=kind: _probe(p, k, keep_unread=keep_unread))
+        except FolderTimeout:
+            if keep_unread:
+                result[path] = _unread(path)
         except Exception:
             logger.debug('Unhostable media link', exc_info=True)
     return result
@@ -434,7 +444,9 @@ async def prepare_reply_media_async(text, hosted=None):
     files = await asyncio.to_thread(_reply_files, text, hosted)
     for path, kind in files.items():
         try:
-            result[path] = await read_folder(Path(path).parent, lambda p=path, k=kind: _probe(p, k))
+            result[path] = await read_folder(Path(path).parent, lambda p=path, k=kind: _probe(p, k, keep_unread=True))
+        except FolderTimeout:
+            result[path] = _unread(path)
         except Exception:
             logger.debug('Unhostable media link', exc_info=True)
     return result
