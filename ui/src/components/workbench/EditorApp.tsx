@@ -180,6 +180,7 @@ export const EditorApp: React.FC<{
   // so the persistence provider must NOT report that transient empty set (a save landing in the gap
   // would clobber the stored tabs). Cleared as the restored tabs become live — see the mount effect.
   const restorePendingRef = useRef(false);
+  const unloadedTabsRef = useRef<Set<string>>(new Set());
   const treeRefreshSeq = useRef(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   // Latest tabs + dirty for async callbacks (reloadTabs) so a reload landing after an in-flight
@@ -373,24 +374,30 @@ export const EditorApp: React.FC<{
           const metas = await Promise.all(
             infos.map(async (info) => {
               try {
-                return { info, meta: await fileMeta(info.path), ok: true as const };
-              } catch {
-                return { info, meta: null, ok: false as const };
+                return { info, meta: await fileMeta(info.path), gone: false as const };
+              } catch (e) {
+                return { info, meta: null, gone: e instanceof FilesApiError && e.code === 'not_found' };
               }
             }),
           );
-          // Keep only tabs whose file still exists AND still passes the same gate the normal open path
-          // applies — an 'edit' tab whose file became a directory / symlink / binary / oversized file
-          // is dropped rather than restored as a tab that only errors on read or fails on save.
-          // 'preview' tabs keep their lenient handling (FilePreview classifies + degrades on its own).
-          const alive = metas.filter((m) => m.ok && m.meta != null && (m.info.kind === 'preview' || isEditableMeta(m.meta)));
+          // Drop a tab only when the server confirms it is gone (not_found) or no longer passes
+          // the editability gate; any other failure (e.g. folder_silent) keeps the tab in place.
+          const alive = metas.filter((m) =>
+            m.meta != null ? m.info.kind === 'preview' || isEditableMeta(m.meta) : !m.gone,
+          );
           if (alive.length === 0) {
             restorePendingRef.current = false; // nothing restorable — the live empty tab set is now correct
             return; // leave the (already restored) folder open
           }
           // Rebuild in one update to preserve tab order + fresh mtimes; then re-select the saved
           // active tab (falling back to the last if it was among the dropped/vanished files).
-          const rebuilt: Tab[] = alive.map((m) => ({ id: `t${++tabSeq.current}`, path: m.info.path, name: m.info.name, mtime: m.meta!.mtime, kind: m.info.kind }));
+          const rebuilt: Tab[] = alive.map((m) => ({
+            id: `t${++tabSeq.current}`,
+            path: m.info.path,
+            name: m.info.name,
+            mtime: m.meta?.mtime ?? null,
+            kind: m.info.kind,
+          }));
           // The editor is interactive during the await (root is already set), so the user may have
           // opened / created a tab meanwhile. Merge — restored tabs first, then any tab they opened
           // that a restored one doesn't already cover (dedup saved files by path; untitled buffers
@@ -792,7 +799,12 @@ export const EditorApp: React.FC<{
                     >
                       <button
                         type="button"
-                        onClick={() => setActive(tab.id)}
+                        onClick={() => {
+                          setActive(tab.id);
+                          if (unloadedTabsRef.current.has(tab.id) && !dirtyRef.current[tab.id]) {
+                            setTabs((ts) => ts.map((x) => (x.id === tab.id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
+                          }
+                        }}
                         className="flex items-center gap-1.5"
                       >
                         {tab.kind === 'preview' ? (
@@ -836,6 +848,10 @@ export const EditorApp: React.FC<{
                             chromeless={!mobile}
                             forceDark
                             onDirtyChange={(d) => setDirty((prev) => (prev[tab.id] === d ? prev : { ...prev, [tab.id]: d }))}
+                            onLoadState={(loaded) => {
+                              if (loaded) unloadedTabsRef.current.delete(tab.id);
+                              else unloadedTabsRef.current.add(tab.id);
+                            }}
                             onCursor={(line, col, indent) => setStatus((s) => ({ ...s, [tab.id]: { line, col, insertSpaces: indent.insertSpaces, tabSize: indent.tabSize } }))}
                             onSaveAs={(textValue) => saveAs(tab.id, textValue)}
                             reveal={reveal?.tabId === tab.id ? { line: reveal.line, column: reveal.column, endColumn: reveal.endColumn, nonce: reveal.nonce } : null}
