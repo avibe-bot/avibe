@@ -179,7 +179,7 @@ class StandIn:
             self.notes.add(key)
         if '<project_instructions path=' in prompt and '/AGENTS.md' in prompt:
             self.instructions.add(key)
-        if '.agents/skills/parked/SKILL.md' in prompt:
+        if '- parked: test-only skill' in prompt:
             self.skill.add(key)
         hop = {'provider': 'custom', 'api': 'openai_chat', 'model': MODEL, 'source': SOURCE}
         stream = web.StreamResponse(headers={'Content-Type': 'text/event-stream', 'x-avibe-served-hop': json.dumps(hop)})
@@ -392,6 +392,7 @@ class Probe:
         report('folder_context', instructions='reopened' in self.model.instructions, skill='reopened' in self.model.skill)
         await self.idle(projects[0])
         if not red:
+            require('reopened' in self.model.instructions and 'reopened' in self.model.skill)
             # Establish a fresh pending kernel request; don't test exit against a thawed mount.
             stage('refreeze')
             await self.mount.freeze()

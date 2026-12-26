@@ -161,6 +161,56 @@ async def test_concurrent_silent_directories_do_not_exhaust_a_global_limit(tmp_p
         release.set()
 
 
+@pytest.mark.parametrize("count", [2, 3])
+async def test_skill_root_workdirs_cannot_wait_on_each_other(tmp_path, count):
+    from core.folder_health import shared_root
+
+    roots = [tmp_path / str(n) for n in range(count)]
+    ready = threading.Barrier(count, timeout=2)
+
+    def scan(other):
+        ready.wait()
+        with shared_root(other), shared_root(other):
+            return other
+
+    results = await asyncio.wait_for(asyncio.gather(*(
+        read_folder(root, lambda n=n: scan(roots[n - 1]), timeout=0.5) for n, root in enumerate(roots)
+    )), timeout=3)
+    assert results == roots[-1:] + roots[:-1]
+
+
+async def test_hung_shared_root_survives_a_workdir_answer_and_counts_toward_its_area(tmp_path):
+    from core.folder_health import shared_root
+
+    mount = tmp_path / "mount"
+    shared = mount / "shared"
+    release = threading.Event()
+
+    def blocked():
+        with shared_root(shared):
+            release.wait(5)
+
+    try:
+        with pytest.raises(FolderTimeout):
+            await read_folder(tmp_path / "project", blocked, timeout=0.1)
+        assert await read_folder(shared, lambda: "ok") == "ok"
+        assert folder_silence(shared).reason == "hang"
+        for n in range(3):
+            with pytest.raises(FolderTimeout):
+                await read_folder(mount / str(n), lambda: release.wait(5), timeout=0.05)
+        with pytest.raises(FolderTimeout) as rejected:
+            await read_folder(mount / "next", lambda: None)
+        assert not rejected.value.started
+    finally:
+        release.set()
+    for _ in range(100):
+        if folder_silence(shared) is None:
+            break
+        await asyncio.sleep(0.01)
+    assert folder_silence(shared) is None
+    assert await read_folder(mount / "next", lambda: "ok") == "ok"
+
+
 async def test_queue_at_a_shared_skill_root_is_not_project_silence(tmp_path):
     from core.folder_health import shared_root
 
