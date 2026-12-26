@@ -123,6 +123,18 @@ def _silent_area(key: str) -> bool:
 _worker = threading.local()
 
 
+def allow_processing_time(seconds: float) -> None:
+    """After a successful read, allow the active worker a longer total budget.
+
+    Never revive an expired slot. The waiter rechecks remaining() when the
+    initial deadline wakes it, including after a client disconnect.
+    """
+    owner = getattr(_worker, 'access', None)
+    with _lock:
+        if owner is not None and not owner.slot.done() and owner.remaining():
+            owner.timeout = max(owner.timeout, seconds)
+
+
 @contextmanager
 def shared_root(root: str | Path):
     """An ancestor or global root can be visited from many different workdirs.

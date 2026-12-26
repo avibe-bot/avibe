@@ -19,7 +19,7 @@ from urllib.parse import quote
 from fastapi import Request as FastAPIRequest
 from fastapi.responses import Response as FastAPIResponse
 
-from core.folder_health import FolderTimeout
+from core.folder_health import FolderTimeout, allow_processing_time
 from core.media_derivatives import (
     DEFAULT_THUMB_WIDTH,
     DerivativeResult,
@@ -240,6 +240,9 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
                     candidate,
                     max_width=width,
                     require_canonical=True,
+                    # Cached thumbnails never open the source. On a miss keep the
+                    # short deadline until Pillow has actually read its header.
+                    on_image_open=lambda: allow_processing_time(30),
                 )
             except (UnsafeMediaSourceError, FolderTimeout):
                 return jsonify({"error": "not_found"}), 404

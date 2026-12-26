@@ -449,6 +449,7 @@ def get_or_create_image_thumbnail(
     max_width: int = DEFAULT_THUMB_WIDTH,
     require_canonical: bool = False,
     cache_dir: Path | None = None,
+    on_image_open: Callable[[], None] | None = None,
 ) -> DerivativeResult | None:
     """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
 
@@ -487,6 +488,8 @@ def get_or_create_image_thumbnail(
         tmp_path: Path | None = None
         try:
             with Image.open(resolved) as img:
+                if on_image_open is not None:
+                    on_image_open()
                 width, height = img.size
                 if width <= 0 or height <= 0 or width * height > _effective_max_image_pixels():
                     _record_negative_cache(cache_key)

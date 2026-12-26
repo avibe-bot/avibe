@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import os
 import re
 import threading
@@ -126,6 +127,39 @@ async def test_silent_pictures_leave_both_page_pools_and_other_pictures_free(
             release.set()
             limiter.total_tokens = previous
             await asyncio.gather(*jobs, return_exceptions=True)
+            engine.dispose()
+
+
+async def test_cold_thumb_that_stats_but_cannot_open_releases_the_client_promptly(
+    tmp_path, monkeypatch, sqlite_schema_db_factory,
+):
+    engine, target, token = _seed_media(
+        tmp_path, monkeypatch, sqlite_schema_db_factory,
+        filename='cold.png', payload=b'picture', content_type='image/png',
+    )
+    source = str(target.resolve())
+    real_open = builtins.open
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def parked(path, *args, **kwargs):
+        if str(path) == source:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(12)
+            raise PermissionError  # The late worker must not reopen a torn-down fixture.
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', parked)
+    transport = httpx.ASGITransport(app=ui_server.app, client=('127.0.0.1', 1))
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:5123') as client:
+        job = asyncio.create_task(client.get(f'/api/media/{token}/thumb?w=640'))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            done, _ = await asyncio.wait([job], timeout=5)
+            assert done and job.result().status_code == 404
+        finally:
+            release.set()
+            await job
             engine.dispose()
 
 

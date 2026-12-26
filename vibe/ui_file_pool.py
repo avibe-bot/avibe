@@ -28,12 +28,8 @@ async def media_step(path, fn: Callable[..., _T], /, *args: Any, abandon=None, *
 
 
 async def generate_media(fn: Callable[..., _T], path: Path, /, **kwargs: Any) -> _T:
-    """A second open in the decoder must not pin the pool after a successful probe.
-
-    Allow more than the short probe budget here for image conversion. A video
-    transcode runs separately and retains its own wait and cache lifetime.
-    """
-    return await read_folder(path.parent, partial(fn, path, **kwargs), pool=_MEDIA, timeout=30)
+    """Use the probe budget until the source actually answers, not just stat."""
+    return await read_folder(path.parent, partial(fn, path, **kwargs), pool=_MEDIA)
 
 
 class MediaFileResponse(_StaticFileResponse):
