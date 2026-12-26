@@ -117,6 +117,9 @@ async function setupSurfaceWithSendCapture(page: Page, surface: Surface) {
     await page.route('**/api/sessions/ses_main', (route) => route.fulfill({
       json: { ok: true, session: { ...CHAT_SESSION, id: 'ses_main', title: null, agent_name: 'main' } },
     }));
+    await page.route('**/api/sessions/main', (route) => route.fulfill({
+      json: { ok: true, session: { ...CHAT_SESSION, id: 'ses_main', title: null, agent_name: 'main' } },
+    }));
     await page.route('**/api/sessions/ses_main/messages', async (route) => {
       if (route.request().method() !== 'POST') return route.fallback();
       sendCalls.push({ url: route.request().url(), body: route.request().postDataJSON() });
