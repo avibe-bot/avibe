@@ -529,6 +529,70 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
+@pytest.mark.parametrize("reject", [False, True])
+async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, reject):
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from tests.agent_core.ai.test_anthropic_prompt_cache import _breakpoints
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+
+    monkeypatch.setattr(mt, "get_state_dir", lambda: tmp_path)
+    # The previous response belongs to the chat even if this checkpoint fails or is still running.
+    chat = mt.Parent(b"r", b"f", 1, b"h", b"a", "msg_chat", 50_000, float("inf"))
+    monkeypatch.setattr(mt, "parents", type(mt.parents)(session=chat))
+    monkeypatch.setattr(mt, "claims", type(mt.claims)())
+    bodies = []
+
+    def gateway(wire):
+        bodies.append(json.loads(wire.content))
+        n = len(bodies)
+        if reject and n == 2:
+            return httpx.Response(404, json={"error": {"message": "thread not found"}})
+        if n <= (1 if reject else 5):
+            frames = [
+                {"type": "content_block_start", "content_block": {"type": "tool_use", "id": f"step{n}", "name": "read", "input": {}}},
+                {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": '{"path":"f"}'}},
+            ]
+            stop = "tool_use"
+        else:
+            frames, stop = _text(CHECKPOINT if n == 7 else "needs repair"), "end_turn"
+        stream = _response(frames, stop_reason=stop, input_tokens=50_000, output_tokens=20)
+        return httpx.Response(200, text=stream.replace('"message": {"usage"', f'"message": {{"id":"msg_{n}", "usage"'))
+
+    store = InMemoryTranscriptStore()
+    past = history()
+    past[-1] = [Done(replace(assistant("first"), content=tuple(text(f"old {i}") for i in range(24))))]
+    await run(make_agent(Model(past), store=store, tools=[reader(tokens(3_000))], selection=ROOMY))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        adapter = AnthropicAdapter(client)
+
+        class Route(Model):
+            def stream(self, request, cancel):
+                if not is_checkpoint(request):
+                    assert mt.parents == {"session": chat} and not mt.claims
+                    return super().stream(request, cancel)
+                return adapter.stream(request, cancel)
+
+        agent = make_agent(Route([[Done(assistant("after"))]]), store=store, tools=[reader("small")], selection=ROOMY,
+                           system="fixed")
+        events = await cross(agent)
+    assert events[-1].reason == "completed"
+    assert bodies[0].get("thread") == {"type": "create"}
+    marks = [where.split(".")[0] for where, _ in _breakpoints(bodies[0])]
+    assert marks == ["system", "messages", "messages"]
+    assert len(bodies[0]["messages"][-3]["content"]) == 24
+    assert bodies[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
+    if reject:
+        assert len(bodies[2]["messages"]) > len(bodies[0]["messages"])
+        assert any(isinstance(event, CompactionFailed) for event in events)
+    else:
+        assert len(bodies) == 7
+        for i, body in enumerate(bodies[1:], 1):
+            assert body["thread"] == {"type": "continue", "previous_message_id": f"msg_{i}"}
+            assert len(body["messages"]) == 1 and "tools" not in body and "system" not in body
+        assert any(row.kind == "compaction" for row in await store.load("session"))
+
+
 async def test_the_checkpoint_turn_gets_five_tool_rounds_then_must_write():
     tools = [reader(tokens(3_000)), FakeTool("bash")]
     rounds = [call("read", f"r{index}", path="f") for index in range(5)]

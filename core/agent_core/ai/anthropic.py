@@ -234,7 +234,7 @@ class AnthropicAdapter(ProviderAdapter):
 
     async def _stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[Any]:
         observation = request.thread_observation
-        session = observation.session_id if observation else None
+        session = (observation.checkpoint or observation.session_id) if observation else None
         # Claim before the first await: two requests can never continue the same response.
         parent, parent_state = threads.parent_entry(session, claim=True)
         claim = object()

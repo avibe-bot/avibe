@@ -76,6 +76,7 @@ from core.agent_core.agent.outcome import OutcomeOwner
 from core.agent_core.agent.preview import ContextTransition, RequestPreview
 from core.agent_core.agent.state import HookStateError, state_representation
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools, portable_endpoint, search_history_endpoint
+from core.agent_core.ai import message_threads
 from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
@@ -1127,6 +1128,7 @@ class Agent:
         *,
         compose: Optional[Callable[[ModelSelection], Awaitable[tuple[ModelRequest, dict[str, Tool], int | None]]]] = None,
         purpose: Literal["conversation", "side_turn"] = "conversation",
+        checkpoint: message_threads.CheckpointThread | None = None,
         after: Sequence[Message] = (),
         steerable: bool = False,
         transcript_resume: bool = False,
@@ -1208,6 +1210,7 @@ class Agent:
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,
+                        checkpoint=checkpoint,
                         ordinary_retry=len(self._attempts) > first,
                         carry_projection=self._carry_projection,
                         transcript_resume=transcript_resume,
@@ -1215,7 +1218,8 @@ class Agent:
                     request = replace(request, thread_observation=observation)
                     if cache is not None:
                         cache["thread_attempts"] = observation.attempts
-                    if purpose == "conversation":
+                    # A Stop during full replay must not erase the rejected thread send, even in a checkpoint.
+                    if purpose == "conversation" or checkpoint is not None:
 
                         async def settle_discard(wire_attempt: dict) -> None:
                             # A rejected send is a non-context attempt, not part of the replacement's context size.
@@ -3019,6 +3023,7 @@ class Agent:
             # Off the event loop, joined like any scratch call: the root closes only after it is done.
             return await self._scope.call(lambda: to_thread_joined(gate.read, list(turn.files)), interruptible=False)
 
+        checkpoint = message_threads.CheckpointThread()
         try:
             try:
                 if turn.files and turn.refused is None:
@@ -3030,7 +3035,8 @@ class Agent:
                 while turn.refused is None:
                     try:
                         async with self._model(
-                            system, _silent, selection, compose=compose, purpose="side_turn", after=(turn.prompt, *so_far)
+                            system, _silent, selection, compose=compose, purpose="side_turn",
+                            checkpoint=checkpoint, after=(turn.prompt, *so_far)
                         ) as (terminal, tools):
                             selection = None
                     except _SideTurnTooLarge:
@@ -3132,6 +3138,7 @@ class Agent:
                 finished["error"] = f"{type(failure).__name__}: {failure}"  # a failed fold, or a failed compose
             raise
         finally:
+            message_threads.forget_checkpoint(checkpoint)
             if not aborted:
                 if turn.length_key:
                     if finished["outcome"] == "completed":

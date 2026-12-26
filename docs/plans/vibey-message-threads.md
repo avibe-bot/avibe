@@ -1,6 +1,12 @@
 # Vibey native Anthropic message threads
 
-An upload optimization, never the source of conversation history. Only Vibey conversation requests may create a reusable response ID. Counted side requests, direct CLI backends, and Hub pass-through do not inherit this behavior.
+An upload optimization, never the source of conversation history. A conversation and each checkpoint have separate single-use parents. Direct CLI backends and Hub pass-through do not inherit this behavior.
+
+## Checkpoint isolation
+
+A checkpoint starts with its own full history. It never claims the conversation's parent, even when the two prefixes match. Its tool rounds and repair may continue only its own verified replies; the local key is discarded on success, failure or Stop. While a checkpoint runs or after it fails, the chat can still claim its own parent if valid. After a fold changes history, the ordinary history test rejects the old parent. Neither a restart nor loss of a parent changes stored history.
+
+For a checkpoint create with four markers, keep both user lookups and the single system marker if the marked final tool is immediately before it with the same lifetime. The system lookup can reach that tool; the create need not send the separate tool marker. Otherwise use the ordinary planner below. A plain fallback retains all four markers. This is not a guarantee of provider cache hits or support for threads.
 
 ## Acceptance contract
 
