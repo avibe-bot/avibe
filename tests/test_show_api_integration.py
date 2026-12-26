@@ -17,7 +17,9 @@ import subprocess
 import sys
 import textwrap
 
+import aiohttp
 import httpx
+import psutil
 import pytest
 import uvicorn
 
@@ -26,7 +28,7 @@ from core import show_runtime
 from tests.test_show_api import create_ingress
 from vibe import ui_server
 
-RUNTIME_SHA = "5a9a6a52f2ae03611d617a659bfd0c1c32389478"
+RUNTIME_SHA = "f9589924fdc046e6011bfb7ceb5d90ae8564125d"
 
 
 async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
@@ -148,6 +150,7 @@ async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
             assert forwarded["x-avibe-show-protocol"] == "1"
             assert forwarded["x-vibe-show-base"] == f"/p/{ingress.page.share_id}/"
             assert "authorization" not in forwarded and "cookie" not in forwarded
+            assert "x-avibe-show-transport" not in forwarded
             tampered = await client.post(ingress.path, headers=headers, content=body + b" ")
             assert tampered.status_code == 401
             assert tampered.json() == {"error": "show_server_api_rejected"}
@@ -156,6 +159,49 @@ async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
             (ingress.workspace / ".show-api.json").unlink()
             revoked = await client.post(ingress.path, headers=headers, content=body)
             assert revoked.status_code == 403
+
+            # Exercise both hops through the UI on each child generation.
+            base = f"/show/{ingress.page.session_id}/"
+            origin = f"http://127.0.0.1:{port}"
+            first = None
+            previous = None
+            for generation in range(2):
+                if generation:
+                    await asyncio.to_thread(manager.stop)
+                    assert previous is not None and previous.poll() is not None
+                page = await client.get(base, headers={"accept": "text/html", "X-Avibe-Show-Transport": "outside"})
+                assert page.status_code == 200 and "@vite/client" in page.text
+                previous = manager._process
+                assert previous is not None
+                process = psutil.Process(previous.pid)
+                assert manager._transport is not None
+                key = manager._transport.key
+                current = hashlib.sha256(key.encode()).digest()
+                assert current != first
+                first = current
+                async with aiohttp.ClientSession(trust_env=False) as session:
+                    async with session.ws_connect(
+                        origin + base + "__vite_hmr", origin=origin, protocols=["vite-hmr"],
+                    ) as socket_client:
+                        assert (await socket_client.receive_json(timeout=10))["type"] == "connected"
+                warm = await manager.prewarm_session(ingress.page.session_id, context=show_runtime.ShowRuntimeContext.PRIVATE)
+                assert warm.available
+                records = [page.text, repr(page.headers), repr(manager.status()), repr(process.cmdline()),
+                           repr(process.environ()), manager.stdout_path.read_text(), manager.stderr_path.read_text()]
+                for filename in tmp_path.rglob("*"):
+                    if filename.suffix in {".log", ".crash", ".ips"} and filename.is_file() and not filename.is_symlink():
+                        records.append(filename.read_text(errors="replace"))
+                assert not any(key in record for record in records)
+            await asyncio.to_thread(manager.stop)
+            # A separately configured CLI that does not accept this launch mode
+            # exits before listening. The document route must return recovery HTML.
+            mismatch = tmp_path / "other-cli.mjs"
+            mismatch.write_text("process.exit(1)\n")
+            manager.command = shlex.join([node, str(mismatch)])
+            recovery = await client.get(base, headers={"accept": "text/html", "accept-language": "en"})
+            assert recovery.status_code == 200 and "show-recovery-panel" in recovery.text
+            assert "The Show Runtime is installed but could not start." in recovery.text
+            assert manager._base_url is None
         assert (paths.get_vibe_remote_dir() / "vault/fixture-write").read_text() == "synthetic"
         assert proxy_requests == [], "Runtime loopback traffic must ignore environment proxies"
     finally:
