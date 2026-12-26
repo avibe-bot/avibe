@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from core.agent_core.agent.scratch import valid_name
+from core.agent_core.ai.provider import ModelRequest
 from core.agent_core.harness.projection import ContextView
 from core.agent_core.messages import (
     AssistantMessage, Message, ToolResultMessage, Usage, UserMessage,
@@ -39,7 +40,7 @@ class Freeze:
     reason: str
     boundary: str | None
 
-    def fingerprint(self, view: ContextView, prompt: UserMessage) -> str:
+    def fingerprint(self, view: ContextView, prompt: UserMessage, prefix: ModelRequest) -> str:
         # Compare the actual projection, not just the first/last IDs. A late tool result
         # can replace an interrupted placeholder without changing the unit's sequence.
         rows = []
@@ -50,7 +51,11 @@ class Freeze:
                     rendering = (message.hosted_render_epoch, message.hosted_render_rule,
                                  message.hosted_render_omitted, message.hosted_call_unretained)
                 rows.append((unit.seq, entry.row_id if entry else None, message_to_dict(message), rendering))
-        return _digest([asdict(self), view.compaction.payload if view.compaction else None,
+        # The applied system and tool declarations can change without a transcript edit.
+        # Hash what the side turn reads, not the underlying instruction files or credentials.
+        return _digest([asdict(self), prefix.system, [asdict(spec) for spec in prefix.tools],
+                        [message_to_dict(m) for m in prefix.messages], prefix.supports_images, prefix.speaks_by_send,
+                        view.compaction.payload if view.compaction else None,
                         sorted(view.opaque_refused, key=repr), rows, message_to_dict(prompt)])
 
 

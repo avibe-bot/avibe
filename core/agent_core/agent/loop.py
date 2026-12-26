@@ -2283,7 +2283,7 @@ class Agent:
         pending = None
         if self._check_for_work:
             self._check_for_work = False
-            pending = await self._pending_checkpoint(request, selected, view, plan)
+            pending = await self._pending_checkpoint(system, request, selected, view, plan)
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
         if transition is None and pending is None:
             return False
@@ -2731,7 +2731,7 @@ class Agent:
             logger.warning("Cannot retire checkpoint: %s", type(exc).__name__)
 
     async def _pending_checkpoint(
-        self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget,
+        self, system: str, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget,
     ) -> SideTurn | None:
         """Check once per run under its single writer, before starting any new checkpoint.
 
@@ -2763,7 +2763,8 @@ class Agent:
                                              reason=base.reason, skip_units=base.skip, resume=step)
                 if turn.refused:
                     return None
-                stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, turn.prompt))
+                prefix, _ = self._built(system, selected, messages=self._rehydrated())
+                stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, turn.prompt, prefix))
                 if stamp == step.fingerprint:
                     return turn
             await self._discard_checkpoint()
@@ -3087,6 +3088,7 @@ class Agent:
         """
         view = _borrowed_context_view(self._rows)
         saved = turn.resume
+        prefix = self._built(system, route, messages=self._rehydrated())[0] if turn.freeze and not saved else None
         if saved:
             view = replace(view, units=view.units[:saved.base.count], context_seq=saved.base.point)
         anchor = borrowed_last_anchor(self._rows, view)
@@ -3158,7 +3160,7 @@ class Agent:
             def encode():
                 nonlocal stamp
                 if not stamp:
-                    stamp = turn.freeze.fingerprint(view, turn.prompt)
+                    stamp = turn.freeze.fingerprint(view, turn.prompt, prefix)
                 names = gate.written | set(turn.files) if seeded else gate.written
                 scratch = gate.read(sorted(names)) if names else None
                 if scratch and checked:

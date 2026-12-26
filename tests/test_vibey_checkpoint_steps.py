@@ -143,6 +143,46 @@ async def test_stop_between_tools_rolls_back_the_whole_unfinished_step(engine, s
     assert "blue umbrella" in row.payload["mind"] and "unfinished edit" not in row.payload["mind"]
 
 
+@pytest.mark.parametrize("change", ["instructions", "tools"])
+@pytest.mark.parametrize("complete", [False, True])
+async def test_applied_prefix_change_invalidates_unfinished_and_complete_steps(
+    engine, session, tmp_path, monkeypatch, change, complete,
+):
+    from config import paths
+
+    boundary = Barrier()
+    global_file = tmp_path / "home" / "AGENTS.md"
+    monkeypatch.setattr(paths, "get_global_instructions_path", lambda: global_file)
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("", calls=[mind_edit(tmp_path)]))],
+                               [Done(assistant(CHECKPOINT))] if complete else boundary.stream)
+    if complete:
+        async def before_fold(_request):
+            await boundary.hold()
+            return ()
+
+        monkeypatch.setattr(harness.agent.context_host, "render_state", before_fold)
+    await interrupt(harness, boundary)
+    assert Step.decode(await harness.agent._transcript.checkpoint_work(SESSION), SESSION).complete == complete
+    before = harness.provider.requests[-1]
+    if change == "instructions":
+        global_file.parent.mkdir(exist_ok=True)
+        global_file.write_text("Do not retain the color of the umbrella.")
+    else:
+        tool = harness.tools[0]
+        tool.spec = replace(tool.spec, description="New declaration for the same tool")
+    harness.new_agent()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    sent = len(harness.provider.requests)
+    await _turn(harness, "after change")
+    fresh = harness.provider.requests[sent]
+    assert (before.system != fresh.system) if change == "instructions" else (before.tools != fresh.tools)
+    assert len(harness.provider.requests) == sent + 2
+    assert not any(isinstance(m, ToolResultMessage) for m in fresh.messages)
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert "blue umbrella" not in row.payload["mind"]
+    assert _texts(harness, "result") == ["noted", "answered"]
+
+
 @pytest.mark.parametrize("change", ["off", "smaller", "corrupt", "session", "changed_projection"])
 async def test_no_resumption_on_an_incompatible_base(engine, session, tmp_path, change):
     boundary = Barrier()
