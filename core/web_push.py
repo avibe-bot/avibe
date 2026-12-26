@@ -435,6 +435,10 @@ def send_web_push(
     # owns its authorization transaction and closes it before provider I/O.
     if admit_payload is None:
         data = serialize_notification_payload(payload)
+        if payload.get("quiet"):
+            # Tried once and never kept: a phone that is off still gets the first one, which rings. Kept, this one
+            # would take its place there, and the message would never have rung.
+            ttl = 0
     else:
         if payload is not None:
             raise ValueError('ambiguous_push_payload')
