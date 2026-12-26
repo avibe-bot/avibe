@@ -92,9 +92,10 @@ async def test_a_topic_that_ended_keeps_its_words_in_the_past(talk, partner, ask
 
 
 @pytest.mark.asyncio
-async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('kind', ['user', 'annotation', 'harness'])
+async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask, monkeypatch, kind):  # noqa: F811
     """The topic still shows the words, with a line that says so. By its own id the partner is not given them back."""
-    from storage import context_return, restore_points
+    from storage import context_return, message_deliveries, restore_points
     from tests.test_restore_points import _save
 
     engine, owner, wakes = talk
@@ -103,7 +104,16 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     with engine.begin() as conn:
         restore_points.set_enabled(conn, True)
     for n, word in enumerate(('kept', 'forgotten')):
-        send(owner, here, f'Quagga {word} question', key=word)
+        if kind == 'user':
+            send(owner, here, f'Quagga {word} question', key=word)
+        else:  # A mark on the topic's Show Page, or a Task that speaks there.
+            snapshot = message_deliveries.message_snapshot(
+                scope_id=None, session_id=PERSON, platform='avibe', author='harness', source='harness', message_type=kind,
+                text=f'Quagga {word} question', room_id=here)
+            with engine.begin() as conn:
+                wakes.append(message_deliveries.insert_delivery(
+                    conn, delivery_id=f'topic:msg_{word}', session_id=PERSON, state='queued', priority='p1',
+                    snapshot=snapshot, dispatch_text=f'Quagga {word} question'))
         tid = await begin(engine, wakes[n], f'turn_{word}')
         await step(engine, tid, word, address=here, words=f'Quagga {word} promise')
         assert end(engine, tid)
@@ -144,6 +154,16 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
         assert 'join a topic on transcript.topic' in said_beside(joined.format(listing, 'session_id', here[:12] + '*'))
         answer = json.loads(said_beside(joined.format(listing, 'topic', here[:12] + '*')))
         assert {row['text'] for row in answer['rows']} == {'Quagga question', 'Quagga promise: Friday'} and 'note' not in answer
+    # That join with the id written out, and the two ways that name none of ``transcript``'s own columns.
+    for once in (f"SELECT t.text FROM transcript t JOIN sessions s ON t.topic=s.session_id WHERE s.session_id='{here}'",
+                 f"SELECT text FROM transcript WHERE topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')",
+                 f"SELECT t.text, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.session_id='{here}'"):
+        answer = json.loads(said_beside(once))
+        assert len(answer['rows']) == 2 and 'note' not in answer, once
+    for none in (f"SELECT text FROM transcript WHERE '{here}'=session_id",
+                 f"SELECT text FROM transcript WHERE session_id='{here}' AND turn_id IN (SELECT turn_id FROM turns)"):
+        answer = json.loads(said_beside(none))
+        assert not answer['rows'] and 'join a topic on transcript.topic' in answer['note'], none
     # A title for each word, the usual join, keeps every word once.
     titled = "SELECT t.message_id, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.text LIKE 'Quagga%'"
     ids = [row['message_id'] for row in json.loads(said_beside(titled))['rows']]

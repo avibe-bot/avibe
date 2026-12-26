@@ -108,9 +108,21 @@ _NUMBER_JOIN = """LEFT JOIN main.agent_messages n ON n.number = CASE WHEN m.type
             WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
     AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
         JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))"""
-#: A Session's id in the statement itself: ``session_id = 'top...'`` or ``session_id IN (...)``.
-_ASKED_SESSIONS = re.compile(r"""\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')""", re.IGNORECASE)
+#: A Session's id in the statement itself, and whose: ``t.session_id = 'top...'`` or ``session_id IN (...)``.
+_ASKED_SESSIONS = re.compile(
+    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')""", re.IGNORECASE)
 
+
+def _asked_topics(statement: str) -> list[str]:
+    """The ids ``transcript`` itself is asked for. ``sessions`` and ``digests`` have a ``session_id`` too, and a topic
+    joined from there on ``topic`` must not come under both ids."""
+    names = {}
+    for table, alias in _TABLE_REFERENCE.findall(statement):
+        names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
+    alone = not {"sessions", "digests", "turns"} & set(names.values())
+    return [sid for owner, ids in _ASKED_SESSIONS.findall(statement)
+            if (names.get(owner.lower()) == "transcript" if owner else alone)
+            for sid in re.findall(r"'([A-Za-z0-9_-]+)'", ids)]
 
 def transcript_view(*, numbered: bool = True, returned: bool = False, topics: Iterable[str] = ()) -> str:
     """Everything said, each word once. The one place that knows how a partner's words are kept.
@@ -125,7 +137,7 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, topics: It
     asked = ", ".join(f"'{topic}'" for topic in dict.fromkeys(topics))
     by_topic = f" UNION SELECT id, id FROM agent_sessions WHERE visibility = 'topic' AND id IN ({asked})" if asked else ""
     remembered = f"FROM messages h WHERE h.id = '{TOPIC_INPUT}' || m.id"
-    forgotten = f"""AND (r.topic = r.person OR CASE WHEN m.type = 'user' THEN EXISTS (SELECT 1 {remembered})
+    forgotten = f"""AND (r.topic = r.person OR CASE WHEN m.author IN ('user', 'harness') THEN EXISTS (SELECT 1 {remembered})
             ELSE {turn} IS NULL OR EXISTS (SELECT 1 FROM session_turns t WHERE t.id = {turn}) END)""" if returned else ""
 
     def words(who, topic, context_seq, source, which):
@@ -153,14 +165,16 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, topics: It
 def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
     """Said beside the rows of a query that looks for a partner's words where only a part of them, or none, can be."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
-    listed = tables & {"sessions", "digests"} or ("turns" in tables and re.search(r"'top[a-z0-9]{10}'", statement))
+    by_id = re.findall(r"'(top[a-z0-9]{10})'", statement)
+    listed = (tables & {"sessions", "digests"} or by_id) and not ("transcript" in tables and set(by_id) & set(_asked_topics(statement)))
+    names_topic = re.search(r"\btopic\b", re.sub(r"'[^']*'", "''", statement), re.IGNORECASE)
     try:
         if "messages" in tables:
             for person in dict.fromkeys(re.findall(r"'(ses_[A-Za-z0-9_-]+)'", statement)):
                 if conn.execute(f"SELECT 1 FROM ({TOPICS_SQL}) WHERE person = ? LIMIT 1", (person,)).fetchone():
                     return (f"messages keeps what {person} says in a topic under the topic's id. transcript has all of it "
                             f"under session_id = '{person}', with a topic column.")
-        if (listed and tables & {"transcript", "turns"} and not re.search(r"\btopic\b", statement, re.IGNORECASE)
+        if (listed and tables & {"transcript", "turns"} and not names_topic
                 and conn.execute("SELECT 1 FROM agent_sessions WHERE visibility = 'topic' LIMIT 1").fetchone()):
             return ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "
                     "session_id: join a topic on transcript.topic. Turns are the partner's too.")
@@ -358,7 +372,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                     numbered=bool(conn.execute(
                         "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'").fetchone()),
                     returned=recall.mask is not None,
-                    topics=[sid for ids in _ASKED_SESSIONS.findall(statement) for sid in re.findall(r"'([A-Za-z0-9_-]+)'", ids)],
+                    topics=_asked_topics(statement),
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
