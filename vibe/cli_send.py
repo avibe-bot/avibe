@@ -48,7 +48,7 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{ended}. An answer they asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
+    "room_archived": "{ended}. An answer {who} asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
     "room_archived_with_project": "{ended}, and its Project is archived.",
     "room_nothing_to_show": "the message has no words to show.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
@@ -166,7 +166,9 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
 
 
 def way_back(topic: Mapping[str, Any]) -> str:
-    """The end of such a line, where the reader can bring the topic back."""
+    """The end of such a line: how the reader brings the topic back, or why nobody can."""
+    if topic.get("project_archived"):
+        return " Its Project is archived."
     return f" `vibe topic restore {_safe(str(topic.get('address') or ''))}` brings it back." if topic.get("restorable") else ""
 
 
@@ -208,7 +210,7 @@ def _room_refusal_text(
             ended = f"{'the user' if by == 'user' else 'you'} ended this topic {_local_time(at, 'at %H:%M' if today else 'on %m-%d %H:%M')}"
         if "restorable" not in data:
             return f"{ended}."
-        return ROOM_REFUSALS["room_archived" if data["restorable"] else "room_archived_with_project"].format(ended=ended)
+        return ROOM_REFUSALS["room_archived" if data["restorable"] else "room_archived_with_project"].format(ended=ended, who="they" if by == "user" and at else "the user")
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:

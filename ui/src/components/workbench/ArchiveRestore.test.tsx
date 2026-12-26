@@ -282,8 +282,6 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
     }
     expect(zh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
     expect(en.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
-    expect(topicZh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
-    expect(topicEn.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
 
     const repoRoot = path.resolve(process.cwd(), '..');
     const vibeZh = JSON.parse(fs.readFileSync(path.join(repoRoot, 'vibe/i18n/zh.json'), 'utf8'));
@@ -2092,8 +2090,6 @@ describe('localStore archive and restore invariants', () => {
 
     expect(zh.chat.archived.editBlockedReversible).toBe('该会话已归档，归档期间无法修改。');
     expect(en.chat.archived.editBlockedReversible).toBe("This session is archived and can't be changed while archived.");
-    expect(topicZh.chat.archived.editBlockedReversible).toBe('该话题已归档，归档期间无法修改。');
-    expect(topicEn.chat.archived.editBlockedReversible).toBe("This topic is archived and can't be changed while archived.");
 
     // Also verify SSE helper routes event='restored' to reopenLocalStoreSession.
     applyLocalStoreSessionActivity({ session_id: sid, event: 'restored' });

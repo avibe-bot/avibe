@@ -1952,13 +1952,14 @@ describe('ChatPage live archive and restore transitions', () => {
   });
 
   it.each([
-    ['keeps the box of an ended topic open and says that writing brings it back', undefined],
-    ['keeps an ended topic shut whose Project is archived', false],
-  ])('%s', async (_name, restorable) => {
+    ['keeps the box of an ended topic open and says that writing brings it back', undefined, true],
+    ['keeps an ended topic shut whose Project is archived', false, true],
+    ['has no box in an ended topic for somebody who may only read', undefined, false],
+  ])('%s', async (_name, restorable, canChat) => {
     const PARTNER_TOPIC = 'topk7m2x9qf4c';
     const row = { id: PARTNER_TOPIC, visibility: 'topic', partner: 'product', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' } as const;
     mocks.api.getSessionBootstrap.mockResolvedValue(
-      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], { session: { ...row, status: 'archived', restorable } }),
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], { session: { ...row, status: 'archived', restorable }, canChat }),
     );
     mount(null, `/chat/${PARTNER_TOPIC}`);
     await screen.findByText('partner topic note');
@@ -1970,6 +1971,10 @@ describe('ChatPage live archive and restore transitions', () => {
       return;
     }
     expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    if (!canChat) {
+      expect(composerState()).toBe('absent');
+      return;
+    }
     expect(composerState()).toBe('false');
     expect(mocks.composer!.placeholder).toBe('topics.endedPlaceholder');
     act(() => mocks.events!.onSessionActivity?.({ session_id: PARTNER_TOPIC, event: 'restored', visibility: 'topic', scope_id: null, project_id: null } as never));

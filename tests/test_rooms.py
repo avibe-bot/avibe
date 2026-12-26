@@ -190,8 +190,25 @@ def test_who_writes_in_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path
     assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
     assert send(owner, here, 'One thing more', 'one')['id'] == said['id']  # The page asks again whether it arrived: no new word.
     assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'archived'
-    with engine.begin() as conn:
-        projects_service.archive_project(conn, project['id'])
+    # A word the service had turned away is taken up again under the same id: it was not heard, so it brings the topic back too.
+    from vibe import internal_client
+
+    async def turned_away(_payload):
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
+    def again(key):
+        return owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'Again', 'metadata': {'client_message_id': key}}).status_code
+    for shut in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(internal_client, 'dispatch_async', turned_away)
+            assert again(str(shut)) == 502
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        if not shut:
+            assert again(str(shut)) == 202 and owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active'
+            continue
+        with engine.begin() as conn:
+            projects_service.archive_project(conn, project['id'])
+        woken = len(wakes)
+        assert again(str(shut)) in (404, 409) and len(wakes) == woken
     assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code in (404, 409)
 
 

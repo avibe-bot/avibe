@@ -51,7 +51,6 @@
   },
   "errors": {
     "session_agent_unavailable": "The source topic's Agent is no longer available. Choose an enabled Agent to fork this topic.",
-    "session_archived": "This topic is archived, so its Show Page can't be changed.",
     "backend_locked": "This conversation can't change to that backend now. A running turn has to finish first.",
     "backend_busy": "This conversation still has background work running on its current backend. Switch after it finishes.",
     "continue_agent_unavailable": "Vibey isn't available right now, so this conversation can't switch to it.",
@@ -75,12 +74,6 @@
     "sessionReference": "Reference this conversation",
     "sessionFork": "Fork topic",
     "sessionForkUnavailable": "This topic has no agent history to fork yet.",
-    "archiveSession": {
-      "permanent": {
-        "title": "Archive this topic permanently?",
-        "noReclaim": "No scheduled tasks or watches are linked to this topic."
-      }
-    },
     "sessionsLoading": "Loading topics…",
     "sessionsEmpty": "No topics in this project.",
     "untitledSession": "Untitled topic",
@@ -170,9 +163,7 @@
     "untitled": "Untitled topic",
     "archived": {
       "cannotRestore": "This conversation can't be brought back.",
-      "notFound": "This conversation is no longer here.",
-      "sendBlocked": "This topic is archived and read-only.",
-      "editBlockedReversible": "This topic is archived and can't be changed while archived."
+      "notFound": "This conversation is no longer here."
     },
     "selection": {
       "askInNew": "Ask in a new topic",

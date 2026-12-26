@@ -88,6 +88,7 @@ import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
+import { isPartnerTopicId } from '../../lib/partnerTopicId';
 import { isEndedTopic, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
@@ -431,7 +432,8 @@ export const ChatPage: React.FC = () => {
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
   const endedTopic = isEndedTopic(session);
-  const writable = canChat && (!readOnly || endedTopic);
+  const closed = readOnly && !endedTopic;
+  const writable = canChat && !closed;
   // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
   // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
   // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
@@ -498,10 +500,10 @@ export const ChatPage: React.FC = () => {
   // already forced offline. Fall back to the transcript instead.
   //
   // Derived rather than an effect on purpose: the fallback lands in the SAME
-  // render that flips ``readOnly``. An effect would first commit one frame with
+  // render that flips ``closed``. An effect would first commit one frame with
   // the chat surface still hidden and the iframe already gone — a blank chat.
   const showPageAccessDenied = showPageRestoreAccess === 'deny';
-  const showPageActive = isShowPageActive(readOnly, showPageMode, showPageAccessDenied);
+  const showPageActive = isShowPageActive(closed, showPageMode, showPageAccessDenied);
   // The voice chord belongs to the active Chat page, not to whichever child
   // happens to hold focus. Capture lets it win before the rich editor handles a
   // user-configured chord such as Ctrl+Z. Starting remains limited to a writable,
@@ -1671,7 +1673,7 @@ export const ChatPage: React.FC = () => {
         // rename or a re-route.
         setError(
           isSessionArchivedError(err)
-            ? t('chat.archived.editBlockedReversible')
+            ? t(isPartnerTopicId(patchedId) ? 'topics.ended' : 'chat.archived.editBlockedReversible')
             : (errorMessage(err) ?? String(err)),
         );
         return false;
@@ -3433,7 +3435,8 @@ export const ChatPage: React.FC = () => {
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
-            setError(t('chat.archived.sendBlocked'));
+            // A topic takes his words unless its Project is archived.
+            setError(t(isPartnerTopicId(sessionId) ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.sendBlocked'));
           }
           return false;
         }
@@ -3679,7 +3682,7 @@ export const ChatPage: React.FC = () => {
   // chat's remembered surface.
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
-      if (!canOpenShowPage || readOnly) return 'failed';
+      if (!canOpenShowPage || closed) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -3709,7 +3712,7 @@ export const ChatPage: React.FC = () => {
           // remembered view, the page opens as before and his next open offers
           // it. Never on a read-only (archived) session: the header withdraws
           // the toggle there, so this backstops a raced invocation.
-          const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
+          const offerPrompt = !closed && (res.existed === false || showPagePromptPendingRef.current.has(sid));
           const staged = offerPrompt && fromUser
             && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
           if (staged) showPagePromptPendingRef.current.delete(sid);
@@ -3738,7 +3741,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, t, i18n],
+    [canCreateShowPage, canOpenShowPage, closed, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
@@ -3762,7 +3765,7 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     const sid = sessionId;
     if (!sid || session?.id !== sid || showPageRestoreAttemptRef.current === sid) return;
-    if (readOnly) {
+    if (closed) {
       showPageRestoreAttemptRef.current = sid;
       writeChatViewMode(sid, 'chat');
       setShowPageViewResolved(true);
@@ -3786,7 +3789,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, closed, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -4953,7 +4956,7 @@ export const ChatPage: React.FC = () => {
       toggleToolCalls,
     ],
   );
-  const canShowTranscriptFooter = Boolean(sessionId && !readOnly && capabilities.can_use_vault_secrets);
+  const canShowTranscriptFooter = Boolean(sessionId && !closed && capabilities.can_use_vault_secrets);
   const transcriptFooter = useMemo(
     () =>
       canShowTranscriptFooter ? (
@@ -5388,7 +5391,7 @@ export const ChatPage: React.FC = () => {
             botName={conversationBotName}
           />
         )}
-        {sessionId && !readOnly && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
+        {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
           <VaultApprovalFloat offscreen={offscreenApprovals} pending={pendingApprovals} onResolved={refreshVaultRequests} />
         ) : null}
         {/* key by session so the composer remounts per session — its draft-seeding
@@ -5410,7 +5413,7 @@ export const ChatPage: React.FC = () => {
             error={archivedRestore.error}
             onRestore={() => void archivedRestore.restore()}
           />
-        ) : (writable || readOnlyReason !== null) && <Compose
+        ) : (writable || (closed && readOnlyReason !== null)) && <Compose
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}

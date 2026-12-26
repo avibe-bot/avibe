@@ -1,10 +1,11 @@
+import { isPartnerTopicId } from '../../lib/partnerTopicId';
 import { showPageEmbeddedPath, showPagePrivatePath, showPageLinkPath } from '../../apps/showPageAvatar';
 
 export type ShowPageWindowStatus = 'loading' | 'ready' | 'missing';
 
 /** An archived Session takes its page along. A topic with a partner (`top…`) is only ended: its page stays. */
 export const isShowPageGone = (sessionId: string, archived: boolean): boolean =>
-  archived && !/^top[a-z0-9]{10}$/.test(sessionId);
+  archived && !isPartnerTopicId(sessionId);
 
 /** Apply a silent session read without withdrawing a working frame on transient errors. */
 export function showPageWindowStatusAfterRead(

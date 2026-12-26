@@ -56,7 +56,6 @@
   },
   "errors": {
     "session_agent_unavailable": "源话题的 Agent 已不可用。请选择一个已启用的 Agent 来复刻此话题。",
-    "session_archived": "该话题已归档，无法修改它的展示页面。",
     "backend_locked": "这个对话现在不能切换到该后端：正在运行的回合需要先结束。",
     "backend_busy": "这个对话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "continue_agent_unavailable": "Vibey 现在用不了，这个对话暂时没法切换过去。",
@@ -82,13 +81,6 @@
     "sessionReference": "引用该对话",
     "sessionFork": "复刻话题",
     "sessionForkUnavailable": "这个话题还没有可复刻的对话记录。",
-    "archiveSession": {
-      "permanent": {
-        "title": "永久归档此话题？",
-        "body": "话题「{{name}}」将被永久归档，且无法恢复。",
-        "noReclaim": "此话题没有关联的定时任务或 Watch。"
-      }
-    },
     "sessionsLoading": "加载话题中…",
     "sessionsEmpty": "项目里还没有话题。",
     "untitledSession": "未命名话题",
@@ -183,9 +175,7 @@
     "untitled": "未命名话题",
     "archived": {
       "cannotRestore": "这个对话不能找回。",
-      "notFound": "这个对话已经不在了。",
-      "sendBlocked": "该话题已归档，无法发送消息。",
-      "editBlockedReversible": "该话题已归档，归档期间无法修改。"
+      "notFound": "这个对话已经不在了。"
     },
     "selection": {
       "askInNew": "在新话题询问",

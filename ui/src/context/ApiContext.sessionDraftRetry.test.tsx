@@ -13,7 +13,10 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+import { sessionDraftAttachmentsCache } from '../lib/sessionDraftAttachmentsCache';
 import { SessionDraftLocalCache } from '../lib/sessionDraftLocalCache';
+import { rememberSend, UNACKNOWLEDGED_SEND_PREFIX } from '../lib/unacknowledgedSends';
+import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { ApiProvider, useApi } from './ApiContext';
 
 let capturedApi: ReturnType<typeof useApi> | null = null;
@@ -307,6 +310,27 @@ describe('ApiProvider session draft reconnect', () => {
       dirty: true,
     });
     expect(capturedApi!.getCachedSessionDraft('session-a')).toBe('kept across archive');
+  });
+
+  it('keeps all he had in a topic that was only ended: what was on its way, his photo and his words', async () => {
+    setLocalSnapshotPrincipal('local');
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    const photo = [{ token: 't1', name: 'photo.png', mime: 'image/png', size: 42, kind: 'image', url: '/api/media/t1' }] as never;
+    const sends = () => Object.keys(window.localStorage).filter((key) => key.startsWith(UNACKNOWLEDGED_SEND_PREFIX)).length;
+    for (const [id, kept] of [['topk7m2x9qf4c', 1], ['session-a', 0]] as const) {
+      const before = sends();
+      rememberSend({ sessionId: id, clientId: `c-${id}`, text: 'on its way', attachments: [] });
+      sessionDraftAttachmentsCache.write(id, photo);
+      capturedApi!.cacheSessionDraft(id, 'typed here');
+      act(() => capturedApi!.convergeSessionArchived(id));
+      expect([sends() - before, sessionDraftAttachmentsCache.read(id).length]).toEqual([kept, kept]);
+    }
+    apiFetch.mockImplementation(async () => Response.json({
+      session: { id: 'topk7m2x9qf4c', status: 'archived' }, messages: [], draft: { text: '', updated_at: null },
+    }));
+    const opened = await act(async () => capturedApi!.getSessionBootstrap('topk7m2x9qf4c'));
+    expect(opened.draft?.text).toBe('typed here');
+    expect(sends()).toBe(1);
   });
 
   it('Finding A: keeps unsent local draft dirty when PUT /draft on an archived chat answers 200 with blank draft through retryAll', async () => {

@@ -137,7 +137,8 @@ export const useSessionActions = ({
       await archiveSession(ownerProjectId, targetId);
       showToast(t('topics.ended'), 'success', {
         label: t('common.undo'),
-        onClick: () => void api.restoreSession(targetId).catch(() => showToast(t('chat.archived.restoreFailed'), 'error')),
+        onClick: () => void api.restoreSession(targetId).catch((err: { code?: string }) => showToast(t(
+          err?.code === 'project_archived' ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.restoreFailed'), 'error')),
       });
       onArchived?.(targetId);
     } catch {

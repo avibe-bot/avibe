@@ -15624,6 +15624,11 @@ async def sessions_messages_create(session_id: str):
                     message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
                 )
 
+            def bring_back():
+                nonlocal reopened
+                if ended and (reopened := workbench_sessions_service.reopen_topic(conn, session_id, authorization)) is None:
+                    raise workbench_sessions_service.SessionArchivedError(session_id)  # Its Project is archived.
+
             # Bound answers own operation-level receipts.
             dedupe_key = composer_key("owner" if owner_resend else reader) if reserved_answer is None else None
             if dedupe_key is not None:
@@ -15635,6 +15640,7 @@ async def sessions_messages_create(session_id: str):
                     retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
                     if retried is None:
                         return _replay(existing, conn)
+                    bring_back()
                     # Only the request that reclaimed the definitive rejection may
                     # wake the controller. This is not a second submit or draft clear.
                     return {
@@ -15642,8 +15648,7 @@ async def sessions_messages_create(session_id: str):
                         "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id, authorization)),
                         "draft_advanced": False,
                     }
-            if ended and (reopened := workbench_sessions_service.reopen_topic(conn, session_id, authorization)) is None:
-                raise workbench_sessions_service.SessionArchivedError(session_id)  # Its Project is archived.
+            bring_back()
             delivery_id = heard_id(session_id, message_deliveries.new_delivery_id())
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {

@@ -445,6 +445,12 @@ const OUT_OF_SCOPE_PREFIXES: Record<string, string> = {
 const ALLOWED_SESSION_WORDING: Record<string, string> = {
   // Archiving is for Sessions. A topic with a partner is ended instead (owner, 2026-12-26), and the two are not one word.
   'workbench.sessionArchive': 'an ordinary Session',
+  'workbench.archiveSession.permanent.title': 'an ordinary Session',
+  'workbench.archiveSession.permanent.body': 'an ordinary Session',
+  'workbench.archiveSession.permanent.noReclaim': 'an ordinary Session',
+  'errors.session_archived': 'an ordinary Session',
+  'chat.archived.sendBlocked': 'an ordinary Session',
+  'chat.archived.editBlockedReversible': 'an ordinary Session',
   'workbench.search.includeArchived': 'archived Sessions; ended topics are always found',
   'settings.shortcuts.builtIn.archiveConversation': 'one chord for both',
   // macOS / Windows OS login & desktop GUI sessions (not Avibe chats)
