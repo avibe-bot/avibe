@@ -15,5 +15,7 @@ export default defineConfig({
   projects: [
     { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
     { name: 'mobile', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
+    // Selecting text is WebKit's own; the order itself is tested above.
+    { name: 'mobile-webkit', use: { ...devices['iPhone 13'] }, grep: /nothing can be selected/ },
   ],
 });

@@ -1,4 +1,4 @@
-import { useState, type ComponentPropsWithRef, type ReactNode } from 'react';
+import { useState, type ComponentPropsWithRef, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DndContext, DragOverlay, KeyboardSensor, MouseSensor, TouchSensor,
@@ -11,11 +11,15 @@ import { useReducedMotion } from '../../lib/motion';
 import { Folder } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { WorkbenchProject } from '../../context/ApiContext';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { orderProjects } from '../../lib/projectOrder';
 import { useSortableItems } from '../../lib/sortableItems';
 import { cn } from '../../lib/utils';
 
 export type ProjectDragHandle = ComponentPropsWithRef<'button'>;
+
+/** One function for every handle: the rows compare theirs to skip a render. */
+const holdPress = (event: PointerEvent<HTMLElement>) => selectNothingWhileHeld(event);
 
 const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
 
@@ -37,7 +41,7 @@ function SortableProject({ project, disabled, children }: {
       className={cn('project-sortable relative min-w-0', isDragging && 'opacity-0')}
       style={{ transform: CSS.Translate.toString(transform), transition }}
     >
-      {children(disabled ? {} : { ...attributes, ...listeners, ref: setActivatorNodeRef })}
+      {children(disabled ? {} : { ...attributes, ...listeners, onPointerDown: holdPress, ref: setActivatorNodeRef })}
     </div>
   );
 }

@@ -6,6 +6,7 @@ import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { whenIdle } from '@/lib/chatPrefetch';
+import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { appRecordsEveryTake } from '@/lib/voiceRuntimeCore';
 import { preloadableLazy } from '@/lib/preloadableLazy';
 import { voiceConsentForPress } from '@/lib/voiceConsent';
@@ -206,6 +207,7 @@ function ActiveBotHold({
         tapRef.current = onTap;
         setTarget(next);
       }
+      if (event.button === 0) selectNothingWhileHeld(event);
       gesture.onPointerDown(event);
     },
     onPointerMove: gesture.onPointerMove,
