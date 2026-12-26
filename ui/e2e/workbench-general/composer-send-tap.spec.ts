@@ -174,6 +174,8 @@ async function setupSurfaceWithSendCapture(page: Page, surface: Surface) {
     await page.route('**/api/sessions/ses_demo_chat', (route) => route.fulfill({
       json: { ...CHAT_SESSION, capabilities: { can_chat: true } },
     }));
+    // What stands unsent in the box is saved after a moment, which a slow run reaches before the press is over.
+    await page.route('**/api/sessions/ses_demo_chat/draft', (route) => route.fulfill({ json: { text: '', updated_at: null } }));
   }
 
   return { sendCalls, denied };
@@ -210,10 +212,12 @@ async function performMousePressHoldRelease(page: Page, selector: string) {
   const midTapState = await page.evaluate((sel) => {
     const h = document.querySelector('h1');
     const btn = document.querySelector<HTMLElement>(sel);
+    // The middle: a pressed button sinks around it (`press` in index.css), so its edges move and the layout does not.
+    const r = btn?.getBoundingClientRect();
     const active = document.activeElement;
     return {
       headingTop: h ? h.getBoundingClientRect().top : null,
-      btnTop: btn ? btn.getBoundingClientRect().top : null,
+      btnMiddle: r ? r.top + r.height / 2 : null,
       activeTag: active?.tagName ?? null,
       activeEditable: active instanceof HTMLElement && (active.tagName === 'TEXTAREA' || active.isContentEditable),
     };
@@ -223,7 +227,7 @@ async function performMousePressHoldRelease(page: Page, selector: string) {
   // pressed, mouseup lands on a different element and click does NOT fire.
   await page.mouse.up();
 
-  return { beforeHeadingTop, beforeBtnTop: box.y, midTapState };
+  return { beforeHeadingTop, beforeBtnMiddle: y, midTapState };
 }
 
 test.describe('single tap on Send while soft keyboard is open sends immediately', () => {
@@ -253,15 +257,7 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
         return box !== null && box.y + box.height <= IPHONE_SHRUNK.height + 1;
       }).toBe(true);
 
-      // ...and to stand still: its last pixel of settling is not a shift by the press.
-      let top = NaN;
-      await expect.poll(async () => {
-        const before = top;
-        top = (await page.locator(sendSelector).boundingBox())?.y ?? NaN;
-        return top === before;
-      }).toBe(true);
-
-      const { beforeHeadingTop, beforeBtnTop, midTapState } = await performMousePressHoldRelease(page, sendSelector);
+      const { beforeHeadingTop, beforeBtnMiddle, midTapState } = await performMousePressHoldRelease(page, sendSelector);
 
       // Wait for the POST and settle briefly so duplicate sends also fail.
       await expect.poll(() => sendCalls.length, { timeout: 1500 }).toBe(1);
@@ -271,8 +267,8 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
       // Pressing Send must NOT steal focus from the input before release, and
       // Home/Send must NOT shift vertically during the press (> 1px).
       expect(midTapState.activeEditable).toBe(true);
-      if (midTapState.btnTop !== null) {
-        expect(Math.abs(midTapState.btnTop - beforeBtnTop)).toBeLessThanOrEqual(1);
+      if (midTapState.btnMiddle !== null) {
+        expect(Math.abs(midTapState.btnMiddle - beforeBtnMiddle)).toBeLessThanOrEqual(1);
       }
       if (surface !== 'chat' && beforeHeadingTop !== null && midTapState.headingTop !== null) {
         expect(Math.abs(midTapState.headingTop - beforeHeadingTop)).toBeLessThanOrEqual(1);
@@ -312,9 +308,14 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
       const before = await page.evaluate((sel) => {
         const h = document.querySelector('h1');
         const btn = document.querySelector<HTMLElement>(sel);
+        // As above: a tapped button sinks around its middle.
+        const middle = (el: HTMLElement | null) => {
+          const box = el?.getBoundingClientRect();
+          return box ? box.top + box.height / 2 : null;
+        };
         const state = {
           atClickHeadingTop: null as number | null,
-          atClickBtnTop: null as number | null,
+          atClickBtnMiddle: null as number | null,
           atClickEditable: false,
         };
         (window as unknown as { __tapClickMetrics?: typeof state }).__tapClickMetrics = state;
@@ -323,13 +324,13 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
           const curBtn = document.querySelector<HTMLElement>(sel);
           const active = document.activeElement;
           state.atClickHeadingTop = curH ? curH.getBoundingClientRect().top : null;
-          state.atClickBtnTop = curBtn ? curBtn.getBoundingClientRect().top : null;
+          state.atClickBtnMiddle = middle(curBtn);
           state.atClickEditable = active instanceof HTMLElement
             && (active.tagName === 'TEXTAREA' || active.isContentEditable);
         }, { capture: true, once: true });
         return {
           headingTop: h ? h.getBoundingClientRect().top : null,
-          btnTop: btn ? btn.getBoundingClientRect().top : null,
+          btnMiddle: middle(btn),
         };
       }, sendSelector);
 
@@ -342,14 +343,14 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
         window as unknown as {
           __tapClickMetrics?: {
             atClickHeadingTop: number | null;
-            atClickBtnTop: number | null;
+            atClickBtnMiddle: number | null;
             atClickEditable: boolean;
           };
         }
       ).__tapClickMetrics);
       expect(atClick?.atClickEditable).toBe(true);
-      if (before.btnTop !== null && atClick?.atClickBtnTop != null) {
-        expect(Math.abs(atClick.atClickBtnTop - before.btnTop)).toBeLessThanOrEqual(1);
+      if (before.btnMiddle !== null && atClick?.atClickBtnMiddle != null) {
+        expect(Math.abs(atClick.atClickBtnMiddle - before.btnMiddle)).toBeLessThanOrEqual(1);
       }
       if (surface !== 'chat' && before.headingTop !== null && atClick?.atClickHeadingTop != null) {
         expect(Math.abs(atClick.atClickHeadingTop - before.headingTop)).toBeLessThanOrEqual(1);
