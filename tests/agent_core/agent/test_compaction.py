@@ -529,6 +529,101 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
+@pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format", "overflow", "lost_parent", "lost_format"])
+async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, case):
+    from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from tests.agent_core.ai.test_anthropic_prompt_cache import _breakpoints
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+
+    monkeypatch.setattr(mt, "get_state_dir", lambda: tmp_path)
+    # The previous response belongs to the chat even if this checkpoint fails or is still running.
+    chat = mt.Parent(b"r", b"f", 1, b"h", b"a", "msg_chat", 50_000, float("inf"))
+    monkeypatch.setattr(mt, "parents", type(mt.parents)(session=chat))
+    monkeypatch.setattr(mt, "claims", type(mt.claims)())
+    bodies = []
+
+    def gateway(wire):
+        bodies.append(json.loads(wire.content))
+        n = len(bodies)
+        if case in ("unsupported", "format"):
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED if case == "unsupported" else "thread: Extra inputs are not permitted")
+            if n == 2:
+                return httpx.Response(529, text="private overload detail")
+            n = sum("thread" not in body for body in bodies) - 1
+        if case == "overflow":
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED)
+            if n == 2:
+                return httpx.Response(400, json=anthropic_error(WINDOW_REFUSAL))
+            n = 7  # The smaller checkpoint can answer immediately.
+        if case in ("lost_parent", "lost_format") and n > 1:
+            if n == 2:
+                return httpx.Response(404, text="parent expired")
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED if case == "lost_parent" else "thread: Extra inputs are not permitted")
+            n -= 1
+        if case == "missing" and n == 2:
+            return httpx.Response(404, json={"error": {"message": "thread not found"}})
+        if n <= (1 if case == "missing" else 5):
+            frames = [
+                {"type": "content_block_start", "content_block": {"type": "tool_use", "id": f"step{n}", "name": "read", "input": {}}},
+                {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": '{"path":"f"}'}},
+            ]
+            stop = "tool_use"
+        else:
+            frames, stop = _text(CHECKPOINT if n == 7 else "needs repair"), "end_turn"
+        stream = _response(frames, stop_reason=stop, input_tokens=50_000, output_tokens=20)
+        return httpx.Response(200, text=stream.replace('"message": {"usage"', f'"message": {{"id":"msg_{n}", "usage"'))
+
+    store = InMemoryTranscriptStore()
+    past = history()
+    past[-1] = [Done(replace(assistant("first"), content=tuple(text(f"old {i}") for i in range(24))))]
+    await run(make_agent(Model(past), store=store, tools=[reader(tokens(3_000))], selection=ROOMY))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        adapter = AnthropicAdapter(client)
+
+        class Route(Model):
+            def stream(self, request, cancel):
+                if not is_checkpoint(request):
+                    assert mt.parents == {"session": chat} and not mt.claims
+                    return super().stream(request, cancel)
+                return adapter.stream(request, cancel)
+
+        agent = make_agent(Route([[Done(assistant("after"))]]), store=store, tools=[reader("small")], selection=ROOMY,
+                           system="fixed", retry=RetryPolicy(initial_delay_s=0))
+        events = await cross(agent)
+    assert events[-1].reason == "completed"
+    assert bodies[0].get("thread") == {"type": "create"}
+    marks = [where.split(".")[0] for where, _ in _breakpoints(bodies[0])]
+    assert marks == ["system", "messages", "messages"]
+    assert len(bodies[0]["messages"][-3]["content"]) == 24
+    if case == "overflow":
+        assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        return
+    if case in ("unsupported", "format"):
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        assert len(bodies) == 9 and bodies[1] == bodies[2]
+        assert all("thread" not in b and len(_breakpoints(b)) == 4 for b in bodies[1:])
+        return
+    assert bodies[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
+    if case in ("lost_parent", "lost_format"):
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        assert len(bodies) == 8 and all("thread" not in body for body in bodies[2:])
+    elif case == "missing":
+        assert len(bodies[2]["messages"]) > len(bodies[0]["messages"])
+        assert any(isinstance(event, CompactionFailed) for event in events)
+    else:
+        assert len(bodies) == 7
+        for i, body in enumerate(bodies[1:], 1):
+            assert body["thread"] == {"type": "continue", "previous_message_id": f"msg_{i}"}
+            assert len(body["messages"]) == 1 and "tools" not in body and "system" not in body
+        assert any(row.kind == "compaction" for row in await store.load("session"))
+
+
 async def test_the_checkpoint_turn_gets_five_tool_rounds_then_must_write():
     tools = [reader(tokens(3_000)), FakeTool("bash")]
     rounds = [call("read", f"r{index}", path="f") for index in range(5)]

@@ -155,9 +155,15 @@ class MediaLoader(Protocol):
         ...
 
 
+class CheckpointThread:
+    """An identity local to one checkpoint, never equal to a conversation Session id."""
+
+    refused: bool = False
+
+
 @dataclass
 class ThreadObservation:
-    """One Anthropic request's wire attempts. Side requests have no reusable Session parent."""
+    """One request's wire attempts. A checkpoint never borrows the conversation parent."""
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -166,6 +172,7 @@ class ThreadObservation:
     carry_projection: str = ""
     # True only for the initial conversation request of a transcript-only resume.
     transcript_resume: bool = False
+    checkpoint: CheckpointThread | None = None
 
 
 @dataclass(frozen=True)

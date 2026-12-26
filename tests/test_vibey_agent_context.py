@@ -605,6 +605,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         (2, "conversation"),
         (3, "conversation"),  # speculative full create is also too large
         (3, "conversation"),  # ordinary replay refused as overflow
+        (3, "checkpoint"),  # its speculative full create is also too large
         (3, "checkpoint"),  # the normal checkpoint request, refused as overflow
         (3, "checkpoint"),  # the rolling one
         (3, "conversation"),
