@@ -14,6 +14,7 @@ import {
   type FriendFindResult,
   type FriendKnownKind,
   type FriendsRefusal,
+  type LetterFriend,
   type LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
 import { PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
@@ -62,6 +63,9 @@ export interface AddFriendDialogProps {
     confirmed?: boolean;
   }) => Promise<FriendsActionResult<LetterSentRequest>>;
   onAdded?: (entry: LetterSentRequest) => void;
+  /** Absent where ordinary addresses cannot be added. */
+  onAddPerson?: (input: { address: string; name?: string }) => Promise<FriendsActionResult<LetterFriend>>;
+  onAddedPerson?: (entry: LetterFriend) => void;
   onOpenKnown?: (target: { kind: FriendKnownKind; id: string }) => void;
   /** SPA navigator (passes `settingsOverlayContinuationState` for Settings links). */
   onNavigate?: (href: string) => void;
@@ -95,6 +99,8 @@ export function AddFriendDialog({
   onFindFriend,
   onAddFriend,
   onAdded,
+  onAddPerson,
+  onAddedPerson,
   onOpenKnown,
   onNavigate,
 }: AddFriendDialogProps) {
@@ -114,6 +120,7 @@ export function AddFriendDialog({
   const findAbortRef = useRef<AbortController | null>(null);
   const submitSeqRef = useRef(0);
   const onFindRef = useRef(onFindFriend);
+  const onAddPersonRef = useRef(onAddPerson);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -128,7 +135,8 @@ export function AddFriendDialog({
 
   useEffect(() => {
     onFindRef.current = onFindFriend;
-  }, [onFindFriend]);
+    onAddPersonRef.current = onAddPerson;
+  }, [onAddPerson, onFindFriend]);
 
   // Debounced 500ms lookup: one in flight at a time, any late answer for older words is discarded.
   useEffect(() => {
@@ -160,7 +168,7 @@ export function AddFriendDialog({
         setFindState({ status: 'incomplete', query: trimmed });
         return;
       }
-      if (halves.isEmail) {
+      if (halves.isEmail && !onAddPersonRef.current) {
         setFindState({ status: 'email', query: trimmed });
         return;
       }
@@ -222,6 +230,24 @@ export function AddFriendDialog({
       : null;
   const isChecking = findState.status === 'checking' && findState.query === trimmedAddress;
 
+  // An ordinary address: nobody is asked, so there is no word to send along either.
+  const person = currentFind?.result === 'outside' && onAddPerson ? currentFind : null;
+
+  const submitPerson = async () => {
+    if (!person || !onAddPerson || submitting) return;
+    const seq = ++submitSeqRef.current;
+    setRefusalState(null);
+    const cleanedName = sanitizeFriendNameInput(name).trim();
+    const res = await onAddPerson({ address: person.address, ...(cleanedName ? { name: cleanedName } : {}) });
+    if (!mountedRef.current || seq !== submitSeqRef.current) return;
+    if (res.ok) {
+      handleOpenChange(false);
+      onAddedPerson?.(res.data);
+      return;
+    }
+    setRefusalState({ address: trimmedAddress, refusal: res.refusal, timedOut: res.timedOut });
+  };
+
   const submitRequest = async (confirmed = false) => {
     if (!trimmedAddress || submitting) return;
     if (onFindFriend && currentFind?.result !== 'found') return;
@@ -263,6 +289,10 @@ export function AddFriendDialog({
       onOpenKnown(target);
       return;
     }
+    if (person) {
+      void submitPerson();
+      return;
+    }
     void submitRequest(false);
   };
 
@@ -292,6 +322,8 @@ export function AddFriendDialog({
         tone: 'ok',
       };
     }
+  } else if (person) {
+    findLine = { text: t('contacts.mailFriends.add.findOutside'), tone: 'plain' };
   } else if (currentFind?.result === 'self') {
     findLine = { text: t('contacts.mailFriends.add.findSelf'), tone: 'plain' };
   } else if (currentFind?.result === 'known') {
@@ -332,14 +364,14 @@ export function AddFriendDialog({
 
   const isKnownWithOpener = currentFind?.result === 'known' && Boolean(onOpenKnown);
   const canSubmitAdd = onFindFriend
-    ? currentFind?.result === 'found' && !submitting
+    ? (currentFind?.result === 'found' || person !== null) && !submitting
     : Boolean(trimmedAddress) && !submitting;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
         <DialogHeader>
-          <DialogTitle>{t('contacts.mailFriends.add.title')}</DialogTitle>
+          <DialogTitle>{t(person ? 'contacts.mailFriends.add.titleOutside' : 'contacts.mailFriends.add.title')}</DialogTitle>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
@@ -405,11 +437,11 @@ export function AddFriendDialog({
                 if (refusal?.error === 'invalid_request') setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
-              placeholder={t('contacts.mailFriends.add.namePlaceholder')}
+              placeholder={(person?.name && sanitizeStrangerName(person.name).trim()) || t('contacts.mailFriends.add.namePlaceholder')}
             />
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className={cn('flex flex-col gap-1.5', person && 'hidden')}>
             <label htmlFor={noteId} className="text-xs font-medium text-muted">
               {t('contacts.mailFriends.add.noteLabel')}
             </label>
@@ -492,14 +524,16 @@ export function AddFriendDialog({
               {isKnownWithOpener
                 ? t('contacts.mailFriends.add.openExisting')
                 : submitting
-                  ? t('contacts.mailFriends.add.submitting')
-                  : t('contacts.mailFriends.add.submit')}
+                  ? t(person ? 'contacts.mailFriends.strangers.addingOutside' : 'contacts.mailFriends.add.submitting')
+                  : t(person ? 'contacts.mailFriends.add.submitOutside' : 'contacts.mailFriends.add.submit')}
             </Button>
           ) : null}
 
-          <p className="text-xs leading-relaxed text-muted">
-            {t('contacts.mailFriends.add.footer')}
-          </p>
+          {person ? null : (
+            <p className="text-xs leading-relaxed text-muted">
+              {t('contacts.mailFriends.add.footer')}
+            </p>
+          )}
         </form>
       </DialogContent>
     </Dialog>

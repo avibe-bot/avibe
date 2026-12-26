@@ -5,9 +5,12 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_names
+from core import mail, mail_failures, mail_files, mail_names
 from storage.agent_session_rows import try_reserve_write_lock
-from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
+from storage.models import (
+    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    runtime_records,
+)
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
 
@@ -80,11 +83,21 @@ def describe(conn, out, bot, *, own=False, group=None):
 
 
 def parse(text: str, *, pattern=False):
-    address, sep, suffix = text.lower().partition("/")
-    name, _, label = address.partition("@")
+    # An ordinary address may hold a slash of its own; ours never do.
+    address, sep, suffix = text.lower().rpartition("/")
+    if not sep or "@" not in address:
+        address, sep, suffix = text.lower(), "", ""
+    name, _, label = address.rpartition("@")
     label = label.removesuffix(mail._SUFFIX)
-    if (not text.isascii() or not mail._LABEL.fullmatch(label) or
-            sep and not (suffix.isdigit() and len(suffix) <= 19 and 0 < int(suffix) < 2**63)):
+    if not text.isascii() or sep and not (suffix.isdigit() and len(suffix) <= 19 and 0 < int(suffix) < 2**63):
+        raise mail.MailError("invalid_address")
+    if "." in label:
+        from core.mail_outside import domain_address
+
+        if not domain_address(address) and not (pattern and name == "*" and not sep and domain_address(f"x@{label}")):
+            raise mail.MailError("invalid_address")
+        return name, label, int(suffix) if sep else None
+    if not mail._LABEL.fullmatch(label):
         raise mail.MailError("invalid_address")
     if not (pattern and name == "*" and not sep):
         try:
@@ -100,7 +113,10 @@ def _source(bot, incoming, address=None, number=None, *, live=False):
     query = mail.numbered(bot, incoming, live=live).add_columns(numbers.c.number, endpoint.label("address"), c.date)
     if number:
         query = query.where(numbers.c.number == number)
-    if address:
+    if address and "." in address.rpartition("@")[2]:
+        endpoint = func.lower(endpoint)
+        query = query.where(endpoint.endswith(address[1:]) if address.startswith("*") else endpoint == address)
+    elif address:
         match = address + mail._SUFFIX
         query = query.where(endpoint.endswith(match[1:]) if address.startswith("*") else endpoint == match)
     return query
@@ -220,7 +236,8 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             if words and not row.read_at:
                 result["unsearched"] += int(not row.quiet)
                 continue
-            state = "answered" if row.answered else "read" if row.read_at else "blocked" if row.quiet else "unread"
+            state = ("answered" if row.answered else "read" if row.read_at else
+                     "unread" if not row.quiet else "blocked" if row.quiet == "blocked" else "junk")
         else:
             notice = row.id in unseen
             state, reason = _state(row, now)
@@ -243,7 +260,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         ranked.append((priority, row.number, item))
     page = _newest(result, ranked)
     result["items"].extend(page)
-    shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked")}
+    shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked", "junk")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
         bodies = select(numbers.c.number, c.body).join_from(numbers, letters, c.id == numbers.c.row_id)
@@ -253,6 +270,29 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             if body:
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
     return _ordered(result)
+
+
+_FRESH = timedelta(hours=1)
+
+
+def arrived(conn, bot, *, address, after, now):
+    """Unread letters of the last hour, also what told nobody: a code taken for junk is the likeliest mistake.
+
+    Never one of a sender he has blocked, or anybody could end a wait at will. Known people first, junk last."""
+    c = letters.c
+    query = _source(bot, True, address).add_columns(c.stranger, c.quiet).where(
+        c.read_at.is_(None), c.quiet.is_(None) | c.quiet.not_in(("blocked", "virus")), c.date > (now - _FRESH).isoformat(),
+        numbers.c.number > (after or 0))
+    items = []
+    rows = conn.execute(query.order_by(c.quiet.is_not(None), c.stranger.is_not(None), numbers.c.number.desc()).limit(11)).all()
+    for row in rows[:10]:
+        item = _item(row, "junk" if row.quiet else "unread")
+        if row.stranger:
+            item["stranger"] = row.stranger
+        if row.quiet:
+            item["junk"] = row.quiet
+        items.append(item)
+    return _ordered(dict(ok=True, items=items, more=len(rows) > 10))
 
 
 def settle(engine, sid, bot, owed):
@@ -315,7 +355,11 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     answer = select(numbers.c.number).join_from(parent, numbers, parent.c.id == numbers.c.row_id).where(
         parent.c.message_id == c.in_reply_to, parent.c.peer_instance_id == c.peer_instance_id,
         parent.c.route == "outgoing", parent.c.from_bot == bot).scalar_subquery()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, answer.label("answers")).where(c.id.in_(list(selected)))
+    contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
+        refs.c.local_instance_id == work.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known")).where(
+        c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
         item["text"] = row.body
@@ -323,7 +367,9 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             item["answers"] = row.answers
         if row.subject:
             item["subject"] = row.subject
-        if row.quiet:
+        if row.outside:
+            _outside(item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+        elif row.quiet:
             item["blocked"] = True
         items.append(item)
         if not row.read_at:
@@ -333,6 +379,18 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         unread = mail.numbered(bot, True).where(mail._telling()).exists()
         conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
     return _ordered(result)
+
+
+def _outside(item, facts, quiet):
+    """Ordinary mail: what is proven, where its files lie, and as much of a long text as one reading shows."""
+    shown = item["text"].encode()
+    if facts["whole"] and len(shown) > mail_files.SHOWN:
+        item["text"] = shown[:mail_files.SHOWN].decode(errors="ignore")
+    else:
+        facts["whole"] = None
+    item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    if quiet:
+        item["junk"] = quiet
 
 
 def withdraw(conn, bot, number, *, address=None):

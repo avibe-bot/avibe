@@ -162,7 +162,7 @@ def test_owner_approval_and_promotion_notify_once_then_private_removal_and_expli
     assert len(events) == 5
     topic = "mail.friends.updated"
     assert all(name == topic and set(data) == {"_event_id"} for name, data in events)
-    assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES}
+    assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK}
     assert can_receive_workbench_event(instance_owner_context(), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
     calls = homes.relay.calls.copy()

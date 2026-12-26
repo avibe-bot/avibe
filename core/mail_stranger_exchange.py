@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from core import mail_names, mail_notice
+from core.mail_outside import OutsideStore
 from core.mail_relay import Failure, RelayError, Stranger
 from core.mail_peer import Opened
 from core.mail_strangers import StrangerStore
@@ -27,6 +28,8 @@ class StrangerExchange:
     def __init__(self, turn):
         self.turn = turn
         self.store = StrangerStore(turn.store)
+        self.mail = OutsideStore(self.store)
+        self.outside: bool | None = None
         self.locked = False
 
     def run(self) -> None:
@@ -37,6 +40,8 @@ class StrangerExchange:
             if not mail_names.strangers_released(conn):
                 service.strangers = None
                 return
+            self.outside = mail_names.outside_released(conn) or None
+            self.word = mail_names.outside_word(conn) if self.outside else None
         if service.strangers and service.strangers.revision != turn.snapshot.revision:
             service.strangers = None
         try:
@@ -63,11 +68,31 @@ class StrangerExchange:
         if not self.store.room():
             self._rest(_FULL)
             return False
-        rows, delay = turn.relay.pull_strangers(turn.snapshot.current.key_id)
+        rows, delay, word = self._ask()
+        if word and word != self.word:
+            turn.commit(self._remember, word)
         self._rest(0 if rows else delay)
         if rows:
             service.strangers = Hand(turn.snapshot.revision, list(rows))
         return bool(rows)
+
+    def _ask(self):
+        from core.mail_exchange import _future, _now
+
+        turn, service, key_id = self.turn, self.turn.exchange, self.turn.snapshot.current.key_id
+        if not self.outside or _future(service.outside_at):
+            return turn.relay.pull_strangers(key_id)
+        try:
+            return turn.relay.pull_strangers(key_id, True)
+        except RelayError as exc:
+            if exc.code != Failure.INVALID:
+                raise
+            service.outside_at = _now() + _ABSENT  # An avibe.bot that knows no ordinary mail yet, or no longer.
+            return turn.relay.pull_strangers(key_id)
+
+    def _remember(self, word: str) -> None:
+        with self.store.store._connection(write=True) as conn:
+            mail_names.remember_outside(conn, word)
 
     def _open(self, hand: Hand) -> None:
         from core.mail_exchange import _now
@@ -82,7 +107,7 @@ class StrangerExchange:
                 if not self.store.room():
                     hand.rest = _now() + _FULL
                     break
-                if not turn.relay.available("strangers/lookup"):
+                if not row.outside and not turn.relay.available("strangers/lookup"):
                     # Every opening is counted, and without the directory it decides nothing.
                     hand.rest = _now() + _FULL
                     break
@@ -121,6 +146,13 @@ class StrangerExchange:
             return
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
                        opened.sender_sign_key, opened.sender_key_id)
+        if row.outside or facts.kind != 1:
+            # Each kind only on its own rows: the relay cannot pass one off as the other.
+            if row.outside and (arrived := self.mail.prepare(facts, opened.content)):
+                taken = turn.commit(self.mail.receive, facts, arrived)
+                if taken.wakes:
+                    mail_notice.notify_arrival(turn.engine, taken.wakes)
+            return
         directory = None
         if self.store.unknown(facts):
             try:

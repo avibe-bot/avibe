@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from typing import Any
 import unicodedata
 
@@ -31,10 +32,19 @@ To take one back that the other one does not have yet: vibe send --withdraw ADDR
 example: vibe outbox --all\n""",
 }
 
+_HELP["inbox.wait"] = """usage: vibe inbox wait [ADDRESS] [--after NUMBER]
+Wait up to 50 seconds for a letter, for example a code you have just asked for.
+  ADDRESS         only letters from there (qa@harbor, no-reply@atlas.example, *@atlas.example)
+  --after NUMBER  only what came after this letter, when one was not what you wait for
+Exit 0: one is there, unread and at most an hour old. Its text: vibe inbox read ADDRESS/NUMBER
+  A stranger's letter counts, and one in Junk, which no other notice ever mentions.
+Exit 75: nothing yet. In a Watch this goes on by itself:
+example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
+
 _HELP_MAILBOX = {
     "inbox.list": _HELP["inbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
-    ),
+    ).replace("\nexample:", "\n  wait       wait for a letter\nexample:"),
     "inbox.read": _HELP["inbox.read"].replace(
         "(product, sesr3l8q5w2n7, or *)", "(product, sesr3l8q5w2n7, qa@harbor, or *)",
     ),
@@ -56,16 +66,24 @@ _STRANGER_SOURCE = {
         "else may write from there now. The address is verified; what the letter says is not."
     ),
 }
+_JUNK = {
+    "virus": "a virus was found in it, and its files were left out",
+    "spam": "the mail service took it for spam",
+    "advertising": "a model took it for advertising, and can be wrong",
+    "scam": "a model took it for a scam, and can be wrong",
+    "blocked": "your user has blocked this address, which is not told",
+}
 _UNCONFIRMED_REASON = "It may have left. This Avibe keeps asking for up to 24 hours."
 _KEEP_CF = frozenset({"\u200c", "\u200d"})
 
 
 def _box_help(op: str) -> str:
-    return (_HELP_MAILBOX if caller_has_mailbox() else _HELP)[op]
+    return ({**_HELP, **_HELP_MAILBOX} if caller_has_mailbox() else _HELP)[op]
 
 _PARSE_ERROR = {
     "inbox.list": "{message}. See `vibe inbox --help`.",
     "inbox.read": "{message}. See `vibe inbox read --help`.",
+    "inbox.wait": "{message}. See `vibe inbox wait --help`.",
     "outbox.list": "{message}. See `vibe outbox --help`.",
 }
 
@@ -109,25 +127,36 @@ def add_box_parsers(subparsers: Any) -> None:
         for arg, kw in (("address", {"nargs": "?"}), ("--q", {"metavar": "WORDS"}), ("--all", {"action": "store_true"})):
             p.add_argument(arg, **kw)
         p.set_defaults(box_op=list_op)
+        verbs = {}
         if name == "inbox":
-            verb, sub = "read", VibeArgumentParser(
-                prog="vibe inbox read",
-                usage=_HELP["inbox.read"].splitlines()[0][7:],
-                exact_help=lambda: _box_help("inbox.read"),
-                plain_error=_PARSE_ERROR["inbox.read"],
-                allow_abbrev=False,
-            )
-            sub.add_argument("address", nargs="?")
-            sub.set_defaults(box_op="inbox.read")
+            for verb in ("read", "wait"):
+                op = f"inbox.{verb}"
+                sub = verbs[verb] = VibeArgumentParser(
+                    prog=f"vibe inbox {verb}",
+                    usage=_HELP[op].splitlines()[0][7:],
+                    exact_help=lambda _op=op: _box_help(_op),
+                    plain_error=_PARSE_ERROR[op],
+                    allow_abbrev=False,
+                )
+                sub.add_argument("address", nargs="?")
+                if verb == "wait":
+                    sub.add_argument("--after", type=_letter_number, metavar="NUMBER")
+                sub.set_defaults(box_op=op)
         else:  # Gone. An Agent with a long memory is told the new command.
-            verb, sub = "withdraw", VibeArgumentParser(
+            sub = verbs["withdraw"] = VibeArgumentParser(
                 prog="vibe outbox withdraw", exact_help="This is now `vibe send --withdraw ADDRESS/NUMBER`.\n")
             sub.add_argument("words", nargs=argparse.REMAINDER)
             sub.set_defaults(box_op="outbox.withdraw.retired")
         base = p.parse_known_args
         p.parse_known_args = (
-            lambda a=None, ns=None, _v=verb, _s=sub, _b=base: _s.parse_known_args(a[1:], ns) if a and a[0] == _v else _b(a, ns)
+            lambda a=None, ns=None, _v=verbs, _b=base: _v[a[0]].parse_known_args(a[1:], ns) if a and a[0] in _v else _b(a, ns)
         )
+
+
+def _letter_number(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or len(text) > 18:
+        raise argparse.ArgumentTypeError("--after takes the number of a letter")
+    return int(text)
 
 
 def _name(addr: Any, *, cli: bool = True, letter: bool = False) -> str:
@@ -152,6 +181,63 @@ def _quote_letter(body: str) -> str:
         for ch in body
     )
     return _quote(safe)
+
+
+def _size(value: Any) -> str:
+    if type(value) is not int or value < 0:
+        return "size unknown"
+    return f"{value} B" if value < 1000 else f"{value / 1000:.0f} KB" if value < 1_000_000 else f"{value / 1_000_000:.1f} MB"
+
+
+def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]:
+    """What is known about an ordinary mail, before anything its sender chose."""
+    domain, proof, known = address.rpartition("@")[2], facts.get("proof"), facts.get("known") is True
+    if address == "unknown@unknown.invalid":
+        line = "Ordinary mail from a stranger, not from your user. It names no sender that can be used."
+    elif known and proof == "domain":
+        line = (f"Ordinary mail, not from your user. It comes from {domain}, and the address is in your user's Contacts; "
+                "who wrote it, and what it says, is not verified.")
+    elif known and proof == "no_rule":
+        line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but {domain} offers no proof: "
+                "anybody could have written this under it.")
+    elif known and proof == "failed":
+        line = (f"Ordinary mail, not from your user. It uses an address from your user's Contacts, but nothing proves that "
+                f"{domain} sent it: somebody may be posing as that person.")
+    elif known:
+        line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but whether {domain} sent it "
+                "could not be checked.")
+    elif proof == "domain":
+        line = (f"Ordinary mail from a stranger, not from your user. It comes from {domain}; who wrote it, and what it says, "
+                "is not verified.")
+    else:
+        line = (f"Ordinary mail from a stranger, not from your user. Nothing proves that it comes from {domain}, "
+                "and what it says is not verified.")
+    lines = [line]
+    if junk:
+        lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "
+                     "It is deleted 30 days after it came.")
+    return lines
+
+
+def _outside_tail(facts: dict[str, Any], text: str) -> list[str]:
+    from vibe.mail_cli import _quote_subject
+
+    files, missing = facts.get("files") or [], facts.get("missing") or []
+    lines = []
+    if whole := facts.get("whole"):
+        lines.append(f"[This is its beginning. The whole text: {_safe(str(whole))}]")
+    if facts.get("cut") is True:
+        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing else
+                     "[The mail could not be read. Only its sender and its subject are known.]")
+    if files:
+        lines.append("files, as the sender named them; nobody has checked what is in them:")
+        lines.extend(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)
+    if missing:
+        more = facts.get("more")
+        rest = f", and {more} more" if type(more) is int and more > 0 else ""
+        lines.append("files that did not come along, because all of a mail may have about 1 MB: "
+                     + ", ".join(f"{_quote_subject(f['name'])} ({_size(f['size'])})" for f in missing) + rest)
+    return lines
 
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
@@ -198,6 +284,8 @@ def _refusal(op: str, payload: dict[str, Any], args: argparse.Namespace) -> int:
         return _error(f"Not withdrawn: it is not certain whether {_name(payload.get('address'), cli=False)} has {n}.")
     if code == "text_erased":
         return _error(f"The text of {_pos(payload.get('number'))} is no longer kept.")
+    if code == "no_letters":
+        return _error("You have no mailbox, so no letter can come. Your user can open one on your card.")
     if code == "invalid_address":
         addr = getattr(args, "address", None)
         if op == "inbox.list" and isinstance(addr, str) and _ADDR_NUM_RE.fullmatch(addr):
@@ -232,7 +320,19 @@ def _render_read_block(item: dict[str, Any]) -> str:
         source = _LETTER_SOURCE
         if stranger := item.get("stranger"):
             source = _STRANGER_SOURCE.get(stranger, _STRANGER_SOURCE["avibe"])
-        lines = [f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]", source]
+        head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
+        outside = item.get("outside")
+        if isinstance(outside, dict):
+            lines = [head, *_outside_source(addr, outside, item.get("junk"))]
+            if outside.get("name"):
+                lines.append(f"the name it gives itself: {_quote_subject(outside['name'])}")
+            if item.get("subject"):
+                lines.append(f"subject: {_quote_subject(item['subject'])}")
+            if item["text"].strip():
+                # avibe.bot marks a link whose words name another place than it leads to.
+                lines.append(_quote_letter(re.sub(r"\(≠ (https?://[^\s()]+)\)", r"(really opens \1)", item["text"])))
+            return "\n".join([*lines, *_outside_tail(outside, item["text"])]) + "\n"
+        lines = [head, source]
         if item.get("blocked") is True:
             lines.append(QUIET.format(avibe=addr.rpartition("@")[2]))
         if isinstance(item.get("subject"), str) and item["subject"]:
@@ -302,7 +402,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
         if not isinstance(i["state"], str) or not i["state"] or (i.get("text") is not None and not isinstance(i["text"], str)):
             raise ValueError
         is_letter = i.get("letter") is True
-        hide_text = op == "inbox.list" and i["state"] in {"unread", "blocked"}
+        hide_text = op == "inbox.list" and i["state"] in {"unread", "blocked", "junk"}
         preview = (_quote_subject(i["text"]) if is_letter else _safe(i["text"])) if i.get("text") and not hide_text else ""
         reason = _letter_reason(i) if op == "outbox.list" else None
         state = _safe(i["state"]).replace("_", " ") + (", a stranger" if op == "inbox.list" and i.get("stranger") else "")
@@ -327,7 +427,45 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
     return "\n".join(lines) + "\n"
 
 
+_WAIT_SECONDS, _WAIT_STEP = 50, 2.5  # Below what a shell call of an Agent usually may take.
+
+
+def _cmd_wait(args: argparse.Namespace) -> int:
+    """Exit codes as every Watch reads them: 0 something is there, 75 not yet, anything else a mistake."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    until, away = time.monotonic() + _WAIT_SECONDS, None
+    while True:
+        try:
+            response = internal_client.control_request_sync(
+                new_request("inbox.wait", {"address": args.address, "after": args.after}).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+            if response["exit_code"]:
+                return _refusal("inbox.wait", response["payload"], args)
+            items, away = response["payload"]["items"], None
+            if items:
+                for i in items:
+                    address = _name(i["address"], cli=False, letter=True)
+                    lies = f", in Junk: {_JUNK.get(i['junk'], 'it was taken for junk')}" if i.get("junk") else ", a stranger" if i.get("stranger") else ""
+                    sys.stdout.write(f"{address}/{_pos(i['number'])}, {_local_time(i['at'])}{lies}\n")
+                # Behind the highest number shown nothing is missed only if all of them are shown.
+                rest = ("There are more; name the ADDRESS you wait for." if response["payload"].get("more") else
+                        f"Not what you wait for? Then wait on with --after {max(_pos(i['number']) for i in items)}.")
+                sys.stdout.write(f"`vibe inbox read ADDRESS/NUMBER` prints one. {rest}\n")
+                return 0
+        except internal_client.InternalServerUnavailable:
+            away = "The Avibe service is not running."  # It may be in the middle of a restart.
+        except (internal_client.InternalServerTimeout, KeyError, TypeError, ValueError):
+            away = "No answer from the Avibe service."
+        if time.monotonic() + _WAIT_STEP > until:
+            sys.stderr.write(f"{away or 'No letter yet.'}\n")
+            return 75
+        time.sleep(_WAIT_STEP)
+
+
 def cmd_box(args: argparse.Namespace) -> int:
+    if args.box_op == "inbox.wait":
+        return _cmd_wait(args)
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
     from vibe import internal_client
 

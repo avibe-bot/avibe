@@ -29,6 +29,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "mail.propose": ("who", "add"),
     "inbox.list": ("inbox",),
     "inbox.read": ("inbox",),
+    "inbox.wait": ("inbox",),
     "outbox.list": ("outbox",),
     "outbox.withdraw": ("outbox",),
     "room.rewrite": ("room", "rewrite"),

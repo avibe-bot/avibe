@@ -93,7 +93,7 @@ def test_every_named_mutation_is_covered():
     # test_cli_control_requests and test_cli_send; test_room_revisions and test_topic_commands go
     # through the real controller, including its closed schema.
     assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
-                         "inbox.read", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
+                         "inbox.read", "inbox.wait", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
                          "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
 

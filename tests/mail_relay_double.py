@@ -168,6 +168,7 @@ class RelayDouble:
         self.strangers = {}
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
+        self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -248,6 +249,13 @@ class RelayDouble:
             if row.sender == name and row.expires <= self.now < row.expires + timedelta(days=7):
                 yield dict(id=key, letter_id=row.row["letter_id"], reason="expired")
 
+    def mail(self, to, sealed, letter_id):
+        """What the gateway leaves for one Avibe."""
+        key = uid()
+        self.strangers[key] = SimpleNamespace(to=to, sender=None, lease=self.now, expires=self.now + timedelta(days=7),
+            row=dict(id=key, letter_id=letter_id, key_id=self.keys[to].key_id, sealed=sealed, outside=True))
+        return key
+
     def stranger(self, name, action, body):
         """Rules of avibe-backend's lib/mail/strangers.ts. The row never names who wrote it."""
         if self.older:
@@ -272,15 +280,20 @@ class RelayDouble:
                 row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
             return 200, {"accepted": True}
         if action == "pull":
-            assert body.keys() == {"key_id"}
+            assert {"key_id"} <= body.keys() <= {"key_id", "outside"}
+            if "outside" in body and self.outside is None:
+                return 400, {"error": "invalid_request"}  # A build that knows no ordinary mail.
+            word = (self.outside if body["outside"] else "closed") if "outside" in body else None
             self.taking.add(name)
             letters = []
             for row in self.strangers.values():
+                if row.row.get("outside") and word != "open":
+                    continue
                 if row.to == name and row.row["key_id"] == body["key_id"] and row.lease <= self.now < row.expires:
                     row.row = dict(row.row, lease_token=uid())
                     row.lease = self.now + timedelta(seconds=120)
                     letters.append(row.row)
-            return 200, dict(letters=letters[:64], poll_after_seconds=300)
+            return 200, dict(letters=letters[:64], poll_after_seconds=300, **({"outside": word} if word else {}))
         assert action == "ack" and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

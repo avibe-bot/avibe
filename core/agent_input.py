@@ -114,11 +114,23 @@ def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int 
     return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
 
 
-def mail_notice_text(count: int) -> str:
-    """Format the unread-letter notice with exact singular/plural wording."""
+def mail_notice_text(count: int, *, outside: int = 0, unproven: int = 0) -> str:
+    """Format the unread-letter notice with exact singular/plural wording.
+
+    ``outside`` of them came by ordinary mail, ``unproven`` of those from a domain that offers no proof.
+    """
     if count == 1:
-        return MAIL_NOTICE_TEXT.format(count=1, noun="letter", origin="another Avibe", pronoun="it")
-    return MAIL_NOTICE_TEXT.format(count=count, noun="letters", origin="other Avibes", pronoun="them")
+        origin = "an ordinary mail address" if outside else "another Avibe"
+        text = MAIL_NOTICE_TEXT.format(count=1, noun="letter", origin=origin, pronoun="it")
+    else:
+        origin = "other Avibes" if not outside else "ordinary mail addresses" if outside >= count else "other Avibes and ordinary mail addresses"
+        text = MAIL_NOTICE_TEXT.format(count=count, noun="letters", origin=origin, pronoun="them")
+    if unproven:
+        which = "It comes from a domain" if count == 1 else "One of them comes from a domain" if unproven == 1 else (
+            f"{'All' if unproven >= count else unproven} of them come from domains")
+        verb, who = ("offers", "it") if unproven == 1 else ("offer", "them")
+        text += f" {which} that {verb} no proof of who sent {who}."
+    return text
 
 
 def mail_failure_notice_text(count: int) -> str:

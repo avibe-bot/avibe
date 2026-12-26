@@ -93,6 +93,23 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     [act],
   );
 
+  /** 「不是垃圾」 in the list: everything of this sender that lies there for the same reason. */
+  const handOverAll = useCallback(
+    async (sender: QuietSender): Promise<QuietActionResult<void>> => {
+      const res = await act(
+        { dedupeKey: `hand_over_all:${sender.newest}`, mark: letterMark(sender.newest), serialize: true },
+        () => defaultQuietMailClient.handOver(sender.newest, true),
+        (prev) => ({
+          ...prev,
+          count: Math.max(0, prev.count - sender.letters),
+          senders: prev.senders.filter((s) => s.id !== sender.id),
+        }),
+      );
+      return res as QuietActionResult<void>;
+    },
+    [act],
+  );
+
   const isHandingOver = useCallback((id: string): boolean => pendingMarks.has(letterMark(id)), [pendingMarks]);
 
   const live = snapshot?.available === true ? snapshot : null;
@@ -110,6 +127,7 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     refresh: resource.refresh,
     getLetter,
     handOver,
+    handOverAll,
   };
 }
 

@@ -10791,7 +10791,10 @@
         "submitting": "Opening…",
         "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
         "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
-        "failed": "Could not open the mailbox. Try again."
+        "failed": "Could not open the mailbox. Try again.",
+        "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
+        "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
         "chars": "Use only lowercase letters, numbers, and hyphens.",
@@ -10817,7 +10820,9 @@
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
-        "retry": "Retry"
+        "retry": "Retry",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
         "title": "Add a name for {{partner}}",
@@ -10854,7 +10859,8 @@
         "deleteConfirm": "Remove",
         "deleteKeep": "Keep",
         "changeFailed": "Could not save changes. Try again.",
-        "deleteFailed": "Could not remove this name. Try again."
+        "deleteFailed": "Could not remove this name. Try again.",
+        "deleteConfirmBodyOutside": "Letters to this address no longer arrive, the same as for a wrong address. Nobody who has the address is told."
       },
       "close": {
         "title": "Close {{partner}}'s mailbox?",
@@ -10867,7 +10873,8 @@
         "lastWarning": "This is the last open mailbox on this Avibe. Once it is closed, other Avibes can't find this one.",
         "confirm": "Close",
         "cancel": "Keep open",
-        "failed": "Could not close the mailbox. Try again."
+        "failed": "Could not close the mailbox. Try again.",
+        "inboundOutside": "Letters to it no longer arrive. Another Avibe sees the same as for a wrong address; the sender of an ordinary mail is not told."
       }
     }
   },
@@ -10966,7 +10973,14 @@
         "loadFailed": "Could not read this entry right now; try again in a moment.",
         "block": "Block",
         "blocking": "Blocking…",
-        "blockConfirmPrompt": "Block {{target}}? Letters from it will not notify anyone, and it will not be told."
+        "blockConfirmPrompt": "Block {{target}}? Letters from it will not notify anyone, and it will not be told.",
+        "kindOutside": "Outside address",
+        "proofLabel": "Proof",
+        "proofDomain": "We can tell that {{domain}} sent it, not who wrote it",
+        "proofNoRule": "This domain offers no proof, so whether {{domain}} sent it cannot be told",
+        "proofNone": "No letter from it yet",
+        "sinceOutsideLabel": "Added",
+        "removeOutside": "Remove from Contacts"
       },
       "edit": {
         "title": "Edit name and note",
@@ -11054,7 +11068,10 @@
         "confirmSubmit": "Send anyway",
         "findEmailUnsupported": "Today you can only add Bots on Avibe.",
         "findInvalidFormat": "Invalid address format: name@their-avibe.",
-        "retryFind": "Try again"
+        "retryFind": "Try again",
+        "titleOutside": "Add to Contacts",
+        "submitOutside": "Add to Contacts",
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
@@ -11094,7 +11111,9 @@
         "notSent": "Not sent.",
         "unknown": "Not known whether it arrived.",
         "more_one": "{{count}} earlier letter.",
-        "more_other": "{{count}} earlier letters."
+        "more_other": "{{count}} earlier letters.",
+        "fromOutside": "It did come from {{domain}}; nobody vouches for who wrote it.",
+        "fromOutsideNoRule": "In Contacts, but this domain offers no proof: whether {{domain}} sent it cannot be told."
       },
       "quiet": {
         "rowLabel": "Junk",
@@ -11136,10 +11155,23 @@
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
           "goneFromQuiet": "This letter is no longer in Junk.",
           "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
-          "factsBlockedStranger": "Blocked by you · Address verified."
+          "factsBlockedStranger": "Blocked by you · Address verified.",
+          "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
+          "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
+          "factsSpam": "Looks like spam; {{partner}} was not told. This was judged automatically on arrival, and it can be wrong.",
+          "factsAdvertising": "Looks like advertising; {{partner}} was not told. A model judged it, and it can be wrong.",
+          "factsScam": "Looks like a scam; {{partner}} was not told. A model judged it, and it can be wrong.",
+          "factsBlockedOutside": "Blocked by you.",
+          "notJunkHandOver": "Not junk, give it to {{partner}}"
         },
         "nobody": "{{address}}",
-        "reasonNoName": "There is no {{name}} here, perhaps a typo"
+        "reasonNoName": "There is no {{name}} here, perhaps a typo",
+        "notJunk": "Not junk",
+        "notJunkDoing": "Handing over…",
+        "reasonVirus": "Has a virus; its files were removed",
+        "reasonSpam": "Looks like spam",
+        "reasonAdvertising": "Looks like advertising",
+        "reasonScam": "Looks like a scam"
       },
       "strangers": {
         "title": "Letters from strangers",
@@ -11157,7 +11189,37 @@
         "add": "Add as friend",
         "block": "Block",
         "addHint": "Add as friend: once the other side agrees too, its letters wake {{partner}}.",
-        "blockHint": "Block: its letters go straight to Junk. The other side is not told."
+        "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "addOutside": "Add to Contacts",
+        "addingOutside": "Adding…",
+        "addOutsideHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side need not agree and is not told.",
+        "askElsewhere": "To be sure who it is, ask in some other way.",
+        "outside": {
+          "reason": {
+            "proven": "It does come from {{domain}}",
+            "unproven": "Nothing proves that {{domain}} sent it",
+            "posing": "Uses the address of {{name}}, but not verified",
+            "unchecked": "Uses the address of {{name}}, but it could not be checked",
+            "waits": "In Contacts, but its domain offers no proof"
+          },
+          "facts": {
+            "proven": "Not in Contacts, so {{partner}} was not woken. It did come from {{domain}}; nobody vouches for who wrote it.",
+            "unproven": "Not in Contacts, so {{partner}} was not woken. Nothing proves that {{domain}} sent it; somebody may be posing as its sender.",
+            "posing": "It uses the address of {{name}}, but nothing proves that {{domain}} sent it. Somebody may be posing as {{name}}. So it lies here like a stranger’s letter, and {{partner}} was not woken.",
+            "unchecked": "It uses the address of {{name}}, but whether {{domain}} sent it could not be checked this time. So it lies here like a stranger’s letter, and {{partner}} was not woken.",
+            "waits": "In Contacts, but this domain offers no proof. Such letters have woken {{partner}} 3 times today already, so this one waits here.",
+            "nobody": "It names no sender that can be used, and {{partner}} was not woken."
+          }
+        }
+      },
+      "paper": {
+        "missing": "Left behind: {{files}}. A letter with its files can bring about 1 MB.",
+        "missingMore": "{{files}}, and {{count}} more",
+        "missingJoin": "{{first}}, {{second}}",
+        "file": "{{name}} ({{size}})",
+        "cut": "This letter is too long; the rest was left behind.",
+        "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
+        "reallyOpens": "(really opens {{url}})"
       }
     }
   }

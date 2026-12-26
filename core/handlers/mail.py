@@ -28,7 +28,7 @@ _REMOTE_SEND_MARGIN_SECONDS = 10.0
 
 # Known refusals before storage. Never forward a new code as a lost receipt.
 _UNQUEUED = frozenset({
-    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "not_a_friend", "asked", "no_text",
+    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "asked", "no_text",
     "too_large", "reply_name_closed", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden",
 })
@@ -81,6 +81,8 @@ def _numbered(store, session_id, args):
         raise MailError(reason)
     bot = store.require_writer(session_id)
     name, label, answer = mail_box.parse(args.address)
+    if "." in label:
+        raise MailError("outside_address")
     target = Address(name, label)
     with store._connection(history=True) as conn:
         if label in (instance_label(config), "local"):

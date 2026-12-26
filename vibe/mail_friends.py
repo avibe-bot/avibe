@@ -156,6 +156,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             if reading:
                 return settings.read(conn, book, count=action == "count")
             settings.validate(action, data)
+            if action == "find" and (ordinary := settings.find_outside(conn, book, data)):
+                return ordinary
             target = settings.target(conn, book, action, data)
             if action == "find":
                 if known := settings.find(conn, book, target.label):

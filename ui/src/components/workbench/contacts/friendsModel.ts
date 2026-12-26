@@ -15,6 +15,7 @@ import {
   type LetterFriend,
   type LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
+import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
 import {
   formatRelativeTimestamp,
@@ -313,7 +314,8 @@ export function buildOutsideFriendRow(
   const title = cleanedName || friend.address;
   const mono = !cleanedName;
   // 「我的另一台」 ONLY for `same_owner: true` (`null` writes nothing about ownership).
-  const aside =
+  // An ordinary address stands there whole: its domain alone names a provider, not a person.
+  const aside = friend.outside && cleanedName ? friend.address :
     friend.same_owner === true
       ? t('contacts.mailFriends.myOtherAvibe')
       : cleanedName
@@ -558,3 +560,49 @@ export function formatFriendsRefusal(
       return fallbackFailureForContext(context, t);
   }
 }
+
+/** Judged, and possibly wrongly: the owner can say 「不是垃圾」. */
+export const isJudgedJunk = (reason: QuietSenderReason) =>
+  reason === 'spam' || reason === 'advertising' || reason === 'scam';
+
+/** Why a sender lies in one of the two boxes, as one short line. */
+export function senderReasonKey(reason: QuietSenderReason, outside?: OutsideFacts) {
+  switch (reason) {
+    case 'no_name': return 'contacts.mailFriends.quiet.reasonNoName' as const;
+    case 'blocked': return 'contacts.mailFriends.quiet.reasonBlocked' as const;
+    case 'virus': return 'contacts.mailFriends.quiet.reasonVirus' as const;
+    case 'spam': return 'contacts.mailFriends.quiet.reasonSpam' as const;
+    case 'advertising': return 'contacts.mailFriends.quiet.reasonAdvertising' as const;
+    case 'scam': return 'contacts.mailFriends.quiet.reasonScam' as const;
+    case 'outside': return outside?.proven
+        ? 'contacts.mailFriends.strangers.outside.reason.proven' as const
+        : 'contacts.mailFriends.strangers.outside.reason.unproven' as const;
+    case 'outside_posing': return 'contacts.mailFriends.strangers.outside.reason.posing' as const;
+    case 'outside_unchecked': return 'contacts.mailFriends.strangers.outside.reason.unchecked' as const;
+    case 'outside_waits': return 'contacts.mailFriends.strangers.outside.reason.waits' as const;
+    default: return `contacts.mailFriends.strangers.reason.${reason}` as const;
+  }
+}
+
+/** What is known about one ordinary mail in either box. */
+export function outsideFactsKey(letter: { reason: QuietSenderReason; address: string; outside?: OutsideFacts }) {
+  switch (letter.reason) {
+    case 'virus': return 'contacts.mailFriends.quiet.letter.factsVirus' as const;
+    case 'spam': return 'contacts.mailFriends.quiet.letter.factsSpam' as const;
+    case 'advertising': return 'contacts.mailFriends.quiet.letter.factsAdvertising' as const;
+    case 'scam': return 'contacts.mailFriends.quiet.letter.factsScam' as const;
+    case 'blocked': return 'contacts.mailFriends.quiet.letter.factsBlockedOutside' as const;
+    case 'no_name': return 'contacts.mailFriends.quiet.letter.factsNoName' as const;
+    case 'outside_posing': return 'contacts.mailFriends.strangers.outside.facts.posing' as const;
+    case 'outside_unchecked': return 'contacts.mailFriends.strangers.outside.facts.unchecked' as const;
+    case 'outside_waits': return 'contacts.mailFriends.strangers.outside.facts.waits' as const;
+    default:
+      if (letter.address === NO_SENDER) return 'contacts.mailFriends.strangers.outside.facts.nobody' as const;
+      return letter.outside?.proven
+        ? 'contacts.mailFriends.strangers.outside.facts.proven' as const
+        : 'contacts.mailFriends.strangers.outside.facts.unproven' as const;
+  }
+}
+
+/** Stands where a mail named no sender that can be used (`core/mail_outside.py` NOBODY). */
+export const NO_SENDER = 'unknown@unknown.invalid';

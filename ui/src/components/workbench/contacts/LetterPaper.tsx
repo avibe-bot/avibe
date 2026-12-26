@@ -2,7 +2,10 @@
 // Security: subject (optional, no subject is normal) and body are plain text inside a framed
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
 import { useTranslation } from 'react-i18next';
+import { Paperclip } from 'lucide-react';
 
+import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
+import { formatBytes } from '@/lib/formatBytes';
 import { cn } from '@/lib/utils';
 
 import { sanitizeDisplayText } from './friendsModel';
@@ -19,17 +22,47 @@ export interface LetterPaperProps {
   warning?: boolean;
   subject: string;
   text: string;
+  /** Ordinary mail: its files by name, never a link, and what stayed behind. */
+  attachments?: LetterAttachments;
   /** How many older ones there are, and the way to the next of them. */
   more: number;
   moreLabel?: string;
   onOpenMore?: () => void;
 }
 
-export function LetterPaper({ address, onOpenAddress, time, to, facts, warning = false, subject, text, more, moreLabel, onOpenMore }: LetterPaperProps) {
+export function LetterPaper({ address, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore }: LetterPaperProps) {
   const { t } = useTranslation();
   const cleanSubject = sanitizeDisplayText(subject).trim();
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
   const moreLine = moreLabel ?? t('contacts.mailFriends.quiet.letter.more', { count: more });
+
+  // avibe.bot marks a link whose words name another place than it leads to.
+  // What is said about it stands apart from the letter's own words, or anybody could write the same sentence.
+  const plain = sanitizeDisplayText(text);
+  const shown = attachments
+    ? plain.split(/\(≠ (https?:\/\/[^\s()]+)\)/).map((part, i) =>
+        i % 2 ? (
+          <bdi key={i} data-link-remark="" className="break-all rounded bg-field px-1 py-0.5 text-xs font-medium text-gold-ink">
+            {t('contacts.mailFriends.paper.reallyOpens', { url: part, interpolation: { escapeValue: false } })}
+          </bdi>
+        ) : (
+          part
+        ),
+      )
+    : plain;
+  const files = attachments?.files ?? [];
+  const left = attachments?.missing ?? [];
+  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && left.length === 0;
+  const named = left
+    .map((f) => {
+      const name = sanitizeDisplayText(f.name);
+      return f.size === null ? name : t('contacts.mailFriends.paper.file', { name, size: formatBytes(f.size) });
+    })
+    .reduce((acc, name) => (acc ? t('contacts.mailFriends.paper.missingJoin', { first: acc, second: name }) : name), '');
+  const leftNames =
+    attachments && attachments.moreMissing > 0
+      ? t('contacts.mailFriends.paper.missingMore', { files: named, count: attachments.moreMissing })
+      : named;
 
   return (
     <>
@@ -72,9 +105,31 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
           </h3>
         ) : null}
         <div data-quiet-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-          <bdi>{sanitizeDisplayText(text)}</bdi>
+          <bdi>{shown}</bdi>
         </div>
+        {files.length > 0 ? (
+          <ul className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
+            {files.map((file, index) => (
+              <li key={`${index}:${file.name}`} className="flex min-w-0 items-center gap-2 text-sm text-foreground">
+                <Paperclip aria-hidden="true" className="size-4 shrink-0 text-muted" />
+                <span className="min-w-0 truncate">
+                  <bdi>{sanitizeDisplayText(file.name)}</bdi>
+                </span>
+                <span className="shrink-0 text-xs text-muted">{formatBytes(file.size)}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
       </article>
+
+      {attachments?.cut || leftNames ? (
+        <div className="flex flex-col gap-1 text-xs leading-relaxed text-muted">
+          {attachments?.cut ? (
+            <p>{t(unreadable ? 'contacts.mailFriends.paper.unreadable' : 'contacts.mailFriends.paper.cut')}</p>
+          ) : null}
+          {leftNames ? <p>{t('contacts.mailFriends.paper.missing', { files: leftNames })}</p> : null}
+        </div>
+      ) : null}
 
       {more > 0 ? (
         onOpenMore ? (

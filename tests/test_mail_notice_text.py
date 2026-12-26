@@ -88,3 +88,18 @@ def test_trigger_defaults_and_bare_labels(trigger, intent, label):
     # tests/test_agent_input.py covers the full labels with names, ids and callback provenance.
     assert delivery_intent_for_trigger(trigger) == intent
     assert harness_source({"task_trigger_kind": trigger}) == label
+
+
+@pytest.mark.parametrize("count,outside,unproven,expected", [
+    (1, 1, 0, "1 unread letter from an ordinary mail address. `vibe inbox read` prints it."),
+    (1, 1, 1, "1 unread letter from an ordinary mail address. `vibe inbox read` prints it. "
+              "It comes from a domain that offers no proof of who sent it."),
+    (3, 1, 1, "3 unread letters from other Avibes and ordinary mail addresses. `vibe inbox read` prints them. "
+              "One of them comes from a domain that offers no proof of who sent it."),
+    (4, 4, 2, "4 unread letters from ordinary mail addresses. `vibe inbox read` prints them. "
+              "2 of them come from domains that offer no proof of who sent them."),
+    (2, 2, 2, "2 unread letters from ordinary mail addresses. `vibe inbox read` prints them. "
+              "All of them come from domains that offer no proof of who sent them."),
+])
+def test_ordinary_mail_is_named_as_that(count: int, outside: int, unproven: int, expected: str) -> None:
+    assert mail_notice_text(count, outside=outside, unproven=unproven) == expected
