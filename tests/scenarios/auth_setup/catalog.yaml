@@ -1280,6 +1280,19 @@ scenarios:
       - tests/test_vault_setup.py
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
+  - id: AUTH-SETUP-961
+    name: Same-credential copy preserves the live Vault and a later Passkey change retires all old wraps
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_same_passkey_copy_then_rotation
+    reason: >-
+      A synthetic pairing pin and actual HTTP, SQLite and WebAuthn proofs exercise
+      append and subsequent rotation, including rejection of inherited copies.
+      Device PRF behavior and sandbox deployment are separate gates.
+    supporting_tests:
+      - tests/test_vault_passkey_compat.py
   - id: AUTH-SETUP-960
     name: Owner replaces a live Vault Passkey and only the new key can authorize a policy change
     status: covered

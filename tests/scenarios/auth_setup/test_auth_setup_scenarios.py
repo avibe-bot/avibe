@@ -7253,6 +7253,30 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
 
 
+def test_vault_same_passkey_copy_then_rotation(monkeypatch):
+    """AUTH-SETUP-961: adding a copy preserves authority; rotation clears all old wraps."""
+    from sqlalchemy import select
+
+    from storage.models import vault_secrets
+    from tests.vault_passkey_change_helpers import ORIGIN
+    from tests.vault_passkey_compat_helpers import Pairing
+    from vibe import api
+
+    pair = Pairing(monkeypatch)
+    flow = pair.flow
+    flow.base = json.loads(pair.finish()["wrap_meta"])
+    flow.old.origin = ORIGIN
+    staged = flow.authorize(flow.begin(count=5))
+    contaminated = {**flow.replacement, "passkey_compat": flow.base["passkey_compat"]}
+    error = flow.post("stage", {**staged, "new_wrap_meta": json.dumps(contaminated)}, 409)
+    assert error["code"] == "unsupported_root_extension"
+    flow.post("commit", flow.stage(staged))
+    with api._vault_engine().connect() as conn:
+        stored = json.loads(conn.scalar(select(vault_secrets.c.wrap_meta)))
+    assert "passkey_compat" not in stored and stored["copies"] == flow.replacement["copies"]
+    assert pair.call("prepare")["factor"]["credential_id"] == flow.new.credential_id_b64
+
+
 def test_vault_passkey_change_replaces_live_policy_authority():
     """AUTH-SETUP-960: a fresh policy challenge accepts only the new credential after live rotation."""
     import base64

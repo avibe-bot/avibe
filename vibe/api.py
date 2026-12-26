@@ -4298,11 +4298,11 @@ def _sign_request_response_audience(request: dict[str, Any]) -> str:
     return vault_service.REQUEST_AUDIENCE_AGENT
 
 
-def _vault_webauthn_context(origin: str | None):
+def _vault_webauthn_context(origin: str | None, *, rp_id: str | None = None):
     from storage import vault_webauthn
 
     try:
-        return vault_webauthn.rp_context_from_origin(origin or "")
+        return vault_webauthn.rp_context_from_origin(origin or "", rp_id=rp_id)
     except vault_webauthn.WebAuthnVerificationError as exc:
         raise VaultApiError(str(exc), code="webauthn_origin_unsupported", status=409) from exc
 
@@ -4320,6 +4320,8 @@ def create_vault_authz_webauthn_options(*, origin: str | None = None, user_conte
                 origin=context.origin,
                 user_context=user_context,
             )
+    except vault_service.InvalidProtectedAuthzError as exc:
+        raise VaultApiError(str(exc), code="invalid_protected_authz", status=409) from exc
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
 
@@ -4496,8 +4498,9 @@ def complete_vault_standard_reveal(
 
 
 def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
-    if exc.code == "vault_standard_upgrade_passkey_change_in_flight":
-        return VaultApiError(str(exc), code="passkey_change_in_flight", status=409, message_key="vault.policy.factor_unavailable")
+    if exc.code in ("vault_standard_upgrade_passkey_change_in_flight", "vault_standard_upgrade_passkey_compat_in_flight"):
+        return VaultApiError(str(exc), code=exc.code.removeprefix("vault_standard_upgrade_"), status=409,
+                             message_key="vault.policy.factor_unavailable")
     return VaultApiError(
         str(exc),
         code=exc.code,
@@ -5083,6 +5086,44 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+def vault_passkey_request(
+    action: str, payload: Any, *, vault_host: str, binding: str, token: str | None, user_context: Any,
+) -> dict:
+    from storage import vault_passkey_compat as compat, vault_service
+    from vibe import vault_sandbox_release
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+        if not binding:
+            raise compat.Error("authz_invalid", 403)
+        if action == "passkey-diagnostics":
+            event, delivery = compat.diagnostic(payload)
+            with _vault_engine().begin() as conn:
+                vault_service.audit(conn, event, delivery=delivery)
+            return {"ok": True}
+        pin = vault_sandbox_release.pairing_profile()
+        if pin is None:
+            raise compat.Error("sandbox_unsupported", 404)
+        context = _vault_webauthn_context(pin["origin"], rp_id=pin["rpId"])
+        with _vault_engine().begin() as conn:
+            result = vault_service.vault_passkey_compat(
+                conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
+                binding=binding, token=token, user_context=user_context,
+            )
+        # Terminal conflicts retire just this transaction. Raising before the
+        # engine context has committed would resurrect the invalid slot.
+        if isinstance(result, compat.Abort):
+            raise result
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except compat.Error as exc:
+        key = "vault.policy.invalid_request" if exc.status == 400 else "vault.policy.factor_unavailable"
+        raise VaultApiError(exc.code, code=exc.code, status=exc.status, message_key=key) from exc
+    if action == "commit":
+        _publish_vaults_updated(scope="setup")
+    return result
+
+
 def change_vault_passkey(
     action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
 ) -> dict:
@@ -5120,7 +5161,7 @@ def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dic
     except vault_service.VaultPasskeyResetError as exc:
         with _vault_engine().begin() as conn:
             vault_service.purge_expired_passkey_change(conn)
-        if exc.reason == "passkey_change_in_flight":
+        if exc.reason in ("passkey_change_in_flight", "passkey_compat_in_flight"):
             raise VaultApiError(str(exc), code=exc.reason, status=409, message_key="vault.policy.factor_unavailable") from exc
         code = "vault_passkey_not_configured" if exc.reason == "not_configured" else f"vault_passkey_reset_{exc.reason}"
         raise VaultApiError(str(exc), code=code, status=409, message_key=f"vault.passkey_reset.{exc.reason}") from exc

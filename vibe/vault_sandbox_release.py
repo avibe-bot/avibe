@@ -113,6 +113,30 @@ def _sri(value: Any) -> bool:
     return len(raw) == 32 and base64.b64encode(raw).decode("ascii") == value[7:]
 
 
+# Independent source-owned pin. No ordinary build, config, request parameter
+# or network response can enable pairing. Promotion requires a reviewed change.
+PAIRING_PIN: dict | None = None
+
+
+def pairing_profile() -> dict | None:
+    pin = PAIRING_PIN
+    if pin is None:
+        return None
+    if (type(pin) is not dict or set(pin) != {"origin", "rpId", "buildHash", "resources", "manifestHash"}
+            or pin["origin"] != "https://pair.sandbox.avibe.bot" or pin["rpId"] != "sandbox.avibe.bot"
+            or not isinstance(pin["buildHash"], str) or not _HEX64.fullmatch(pin["buildHash"])
+            or not _sri(pin["manifestHash"])):
+        raise RuntimeError("Invalid packaged Vault pairing pin")
+    prefix = f"/v/{pin['buildHash']}/"
+    resources = pin["resources"]
+    if (type(resources) is not dict or not 1 <= len(resources) <= 128 or prefix + "index.html" not in resources
+            or any(not isinstance(path, str) or not path.startswith(prefix) or not _sri(sri)
+                   or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part) for part in path[len(prefix):].split("/"))
+                   for path, sri in resources.items())):
+        raise RuntimeError("Invalid packaged Vault pairing resources")
+    return {**pin, "resources": dict(resources)}
+
+
 def _valid_pin(pin: Any) -> bool:
     if type(pin) is not dict or set(pin) != _PIN_KEYS:
         return False

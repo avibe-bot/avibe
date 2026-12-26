@@ -346,7 +346,8 @@ def test_complete_registered_api_management_inventory():
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
     # + 1 Viewer message versions read, gated by the projected transcript row.
-    assert len(endpoints) == 527
+    # + 10 same-credential pairing methods and one closed unlock diagnostic.
+    assert len(endpoints) == 538
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
@@ -473,6 +474,17 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/passkey/change/stage"),
         ("POST", "/api/vault/passkey/change/commit"),
         ("POST", "/api/vault/passkey/change/cancel"),
+        ("GET", "/api/vault/passkey-compat/prepare"),
+        ("GET", "/api/vault/passkey-compat/status"),
+        ("POST", "/api/vault/passkey-compat/begin"),
+        ("POST", "/api/vault/passkey-compat/b1-authorize"),
+        ("POST", "/api/vault/passkey-compat/helper-init"),
+        ("POST", "/api/vault/passkey-compat/reveal-b"),
+        ("POST", "/api/vault/passkey-compat/transfer"),
+        ("POST", "/api/vault/passkey-compat/stage"),
+        ("POST", "/api/vault/passkey-compat/commit"),
+        ("POST", "/api/vault/passkey-compat/cancel"),
+        ("POST", "/api/vault/passkey-diagnostics"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),

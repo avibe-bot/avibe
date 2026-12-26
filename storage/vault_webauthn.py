@@ -45,6 +45,10 @@ class WebAuthnVerificationError(ValueError):
     """Raised when a WebAuthn ceremony cannot be verified."""
 
 
+class AssertionSignatureError(WebAuthnVerificationError):
+    """The assertion did not verify under the registered credential key."""
+
+
 @dataclass(frozen=True)
 class WebAuthnRpContext:
     origin: str
@@ -128,7 +132,7 @@ def challenge_hash(challenge: bytes) -> str:
     return hashlib.sha256(challenge).hexdigest()
 
 
-def rp_context_from_origin(origin: str) -> WebAuthnRpContext:
+def rp_context_from_origin(origin: str, *, rp_id: str | None = None) -> WebAuthnRpContext:
     parsed = urlsplit(str(origin or "").strip())
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
@@ -144,7 +148,10 @@ def rp_context_from_origin(origin: str) -> WebAuthnRpContext:
     netloc = parsed.netloc.lower()
     if not netloc:
         raise WebAuthnVerificationError("invalid WebAuthn origin")
-    return WebAuthnRpContext(origin=f"{scheme}://{netloc}", rp_id=host)
+    normalized = f"{scheme}://{netloc}"
+    if rp_id is not None and (origin, rp_id) != ("https://pair.sandbox.avibe.bot", "sandbox.avibe.bot"):
+        raise WebAuthnVerificationError("unapproved explicit WebAuthn RP")
+    return WebAuthnRpContext(origin=normalized, rp_id=rp_id or host)
 
 
 def _is_raw_ip(host: str) -> bool:
@@ -338,6 +345,20 @@ def _public_key_from_cose(public_key_cose: bytes):
         raise WebAuthnVerificationError("invalid RS256 COSE public key") from exc
 
 
+def pairing_factor(row: dict) -> dict:
+    """Export only the first stored COSE_Key, never authenticator extensions."""
+    raw = b64decode(row["public_key"])
+    reader = _CborReader(raw)
+    cose = reader.decode()
+    key, alg = _public_key_from_cose(raw)
+    if (alg != row["alg"] or reader.pos > 8192
+            or (alg == ALG_ES256 and (len(cose[-2]) != 32 or len(cose[-3]) != 32))
+            or (alg == ALG_RS256 and (key.key_size < 2048 or key.public_numbers().e != 65537))):
+        raise WebAuthnVerificationError("unsupported pairing key")
+    return {"id": row["id"], "credential_id": row["credential_id"], "rp_id": row["rp_id"],
+            "alg": alg, "public_key_cose": b64encode(raw[:reader.pos])}
+
+
 def validate_stored_public_key(public_key: str, alg: int) -> None:
     """Check registered public-factor readiness without invoking an authenticator."""
     if not isinstance(public_key, str) or type(alg) is not int:
@@ -440,5 +461,5 @@ def verify_assertion(
         else:
             raise WebAuthnVerificationError("unsupported WebAuthn public key algorithm")
     except InvalidSignature as exc:
-        raise WebAuthnVerificationError("invalid WebAuthn assertion signature") from exc
+        raise AssertionSignatureError("invalid WebAuthn assertion signature") from exc
     return WebAuthnAssertion(credential_id=credential_id, sign_count=sign_count)
