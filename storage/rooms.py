@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import MAIN_BOT_SESSION_ID, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -26,6 +26,13 @@ TOPIC_INPUT = "topic:"
 TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
     WHERE t.status = 'active' AND t.visibility = 'topic' AND json_extract(t.metadata_json, '$.partner_agent_id') = ?
     AND EXISTS (SELECT 1 FROM show_pages p WHERE p.session_id = t.id) ORDER BY t.id"""
+
+_HANDLE = "json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.bot.handle')"
+#: For a read over the rooms of many partners, removed ones too. One room is resolved by ``place`` and ``person_of``.
+MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT 'ses_' || {_HANDLE} FROM agents a WHERE {_HANDLE} IS NOT NULL"
+TOPICS_SQL = f"""SELECT t.id AS topic, coalesce('ses_' || {_HANDLE}, t.id) AS person FROM agent_sessions t LEFT JOIN agents a
+    ON a.id = json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')
+    WHERE t.visibility = 'topic'"""
 
 
 @dataclass(frozen=True)

@@ -216,7 +216,8 @@ def test_history_views_read_through_indexes(state_db: Path) -> None:
     assert any('SEARCH m USING INDEX' in step and 'id=?' in step for step in by_number), by_number
     for steps in (transcript, by_number):
         assert any('ix_message_deliveries_message' in step for step in steps), steps
-    assert not any(step.startswith('SCAN ') for step in transcript + by_number), (transcript, by_number)
+    # Only the few partners (``a``) and their topics (``r``) are gone through, never the messages.
+    assert not any(step.startswith('SCAN ') and step not in ('SCAN a', 'SCAN r', 'SCAN CONSTANT ROW') for step in transcript + by_number), (transcript, by_number)
 
     turns = plan("select reply from turns where session_id = 'x'")
     assert any(step.startswith("SEARCH") and "ix_messages_turn_id" in step for step in turns), turns
