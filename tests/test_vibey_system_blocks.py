@@ -167,7 +167,7 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             h.controller.hub_limits["context_window"] = 64_000
         launch = await h.controller._resolve("vibey", "test-model")
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=launch)
-        monkeypatch.setattr(h.agent, "_avibe_sections", AsyncMock(return_value=(sections, None)))
+        monkeypatch.setattr(h.agent, "_avibe_sections", lambda *a, **k: (sections, None))
         monkeypatch.setattr(h.agent, "_turn_environment", lambda *a: {"PATH": ""})
         monkeypatch.setattr("modules.agents.vibey.agent.load_instruction_files", lambda *a, **k: files)
         monkeypatch.setattr("modules.agents.vibey.agent.current_environment", lambda *a, **k: {"os": "fixture OS", "shell": "/bin/sh"})

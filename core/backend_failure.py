@@ -16,8 +16,9 @@ from core.delivery_evidence import (
     DeliveryEvidence,
 )
 from core.delivery_target import routed_delivery_context
+from core.folder_health import FolderTimeout
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
-from core.native_dispatch_phase import backend_dispatch_attempted
+from core.native_dispatch_phase import backend_dispatch_attempted, mark_prewrite_recovery_required
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
@@ -504,8 +505,11 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
+    if isinstance(cause, FolderTimeout):
+        mark_prewrite_recovery_required(context, "folder_silent")
+        display_text = cause.message(controller)
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
-    hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    hub_failure = None if isinstance(cause, FolderTimeout) else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
             and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
@@ -621,7 +625,8 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if (not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)
+    if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
+            and not is_model_hub_refusal(cause)
             and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(

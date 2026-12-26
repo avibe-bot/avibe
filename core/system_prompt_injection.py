@@ -258,7 +258,7 @@ def _bot_blocks(bot: BotPromptInfo) -> list[RenderedPromptBlock]:
     return blocks
 
 
-def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str) -> Optional[BotPromptInfo]:
+def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd: str | None = None, lexical_only: bool = False) -> Optional[BotPromptInfo]:
     """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory.
 
     This is the one rule for the Bot sections, and it needs no Session id: the Bot's own Session runs there, and so
@@ -272,8 +272,13 @@ def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str) -> Optional[B
 
     agent = store.get_by_id(agent_id)
     bot = bot_from_agent(agent) if agent is not None else None
-    if bot is None or os.path.realpath(cwd) != os.path.realpath(bot.directory):
+    if bot is None:
         return None
+    if cwd != str(bot.directory):
+        # Only the Avibe-owned directory can require normalization here.
+        # A Turn supplies its physical cwd from inside the bounded read.
+        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(bot.directory):
+            return None
     return BotPromptInfo(
         handle=bot.handle,
         display_name=bot.display_name,
@@ -387,6 +392,8 @@ def build_system_prompt_blocks(
     fallback_platform: Optional[str] = None,
     enabled_agents: Optional[Iterable[Any]] = None,
     skills_cwd: str | Path | None = None,
+    folder_blocks: Iterable[RenderedPromptBlock] | None = None,
+    skill_candidates: list[Any] | None = None,
     skills_project_base: str | Path | None = None,
     skill_catalog_sink: list[dict[str, Any]] | None = None,
     bot: BotPromptInfo | None = None,
@@ -405,7 +412,11 @@ def build_system_prompt_blocks(
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
     skills = None
-    if skills_cwd is not None:
+    if skill_candidates is not None:
+        from core.managed_skills import select_skills
+
+        skills = select_skills(skill_candidates, mailbox_session=bot.session_id if bot else "")
+    elif folder_blocks is None and skills_cwd is not None:
         from core.managed_skills import resolve_skills
 
         skills = resolve_skills(
@@ -463,7 +474,7 @@ def build_system_prompt_blocks(
         blocks.append(render_prompt_block("project-context-prompt"))
     from core.mcp_hub.prompt import build_mcp_prompt_blocks
 
-    blocks.extend(build_mcp_prompt_blocks(skills_cwd, skills_project_base))
+    blocks.extend(build_mcp_prompt_blocks(skills_cwd, skills_project_base) if folder_blocks is None else folder_blocks)
     if skills is not None:
         from core.managed_skills import render_skill_catalog_blocks
 
