@@ -54,6 +54,7 @@ class ToolContext:
     cancel: CancelToken
     on_progress: Optional[Callable[[str], None]] = None
     person_waiting_since: Optional[Callable[[], Optional[float]]] = None
+    defer_command_path: bool = False
 
 
 @dataclass(frozen=True)

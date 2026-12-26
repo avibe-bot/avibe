@@ -1158,22 +1158,28 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
     if case in ('saved', 'files'):
         import shutil
         from core import git_runtime, ripgrep_runtime
-        monkeypatch.setenv('PATH', '')
-        tools = tmp_path.parent / (tmp_path.name + '-tools')
-        tools.mkdir()
-        for name in ('git', 'rg'):
-            binary = tools / (name + ('.exe' if os.name == 'nt' else ''))
-            binary.touch(mode=0o755)
+        from core.agent_core.tools.bash import BashTool
+        tools = tmp_path.parent / (tmp_path.name + '-managed')
+        personal = tmp_path.parent / (tmp_path.name + '-personal')
+        for directory in (tools, personal):
+            directory.mkdir()
+            for name in ('git', 'rg'):
+                binary = directory / (name + ('.exe' if os.name == 'nt' else ''))
+                binary.touch(mode=0o755)
+        monkeypatch.setenv('PATH', str(personal) if case == 'saved' else '')
         monkeypatch.setattr(git_runtime.GitRuntimeManager, 'resolve_git_path', lambda self: tools / 'git')
         monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, 'resolve_binary', lambda self: tools / 'rg')
+        shell = BashTool(h.jobs)
+        h.tools[:] = [shell]
         paths = []
-        start = h.agent._start_agent
 
-        def capture(turn, cwd, environment, **kwargs):
-            paths.append(environment['PATH'])
-            return start(turn, cwd, environment, **kwargs)
+        async def capture(command, *, env, **kwargs):
+            paths.append(env['PATH'])
+            raise OSError('stop at the job boundary')
 
-        monkeypatch.setattr(h.agent, '_start_agent', capture)
+        monkeypatch.setattr(h.jobs, 'start', capture)
+        call = ToolCallBlock(id='which', name=shell.spec.name, arguments={'command': 'git --version'})
+        h.provider.scripts.insert(1, [Done(assistant('', calls=(call,)))])
         instructions.write_text('previous local rule')
         await h.agent.handle_message(h.request('one'))
         assert 'previous local rule' in h.provider.requests[0].system
@@ -1218,16 +1224,26 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
             assert release.is_set()
             await turn
             assert 'latest local rule' in h.provider.requests[-1].system
+        elif case in ('saved', 'files'):
+            # The model starts beside the flush; its command waits for the
+            # directory as usual. Inspect the actual job environment.
+            async def dispatched():
+                while len(h.provider.requests) < 2:
+                    await asyncio.sleep(.02)
+
+            await asyncio.wait_for(dispatched(), 5)
+            assert not release.is_set() and time.monotonic() - before >= 2.8
+            assert h.provider.requests[1].system == h.provider.requests[0].system
+            await asyncio.wait_for(turn, 6)
+            expected = personal if case == 'saved' else tools
+            assert len(paths) == 1
+            for name in ('git', 'rg'):
+                assert Path(shutil.which(name, path=paths[0])).parent == expected
         else:
             await asyncio.wait_for(turn, 5)
             assert not release.is_set()
-            if case in ('saved', 'files'):
-                assert time.monotonic() - before >= 2.8
-                assert h.provider.requests[-1].system == h.provider.requests[0].system
-                assert all(shutil.which(name, path=paths[-1]) for name in ('git', 'rg'))
-            else:
-                assert folder_silence(tmp_path).reason == 'hang'
-                assert 'does not answer' in h.provider.requests[-1].system
+            assert folder_silence(tmp_path).reason == 'hang'
+            assert 'does not answer' in h.provider.requests[-1].system
         if case != 'silent':
             assert folder_silence(tmp_path) is None
             await asyncio.wait_for(asyncio.shield(writer), 6)

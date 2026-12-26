@@ -209,6 +209,7 @@ class _FolderInputs:
     rg: bool
     key: list[str] | None
     reuse: Prefix | None = None
+    defer_command_path: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -495,6 +496,7 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
         self._start_agent(turn, cwd, folder.environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
+        turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
         )).state
@@ -2493,15 +2495,10 @@ class VibeyAgent(BaseAgent):
                 request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
                 notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
-            environment = self._turn_environment(request, None)
-            if saved_only:
-                # Do not resolve cwd or search PATH entries on the busy disk.
-                # Prefer verified tools from our own home for this Turn only.
-                from core.agent_path import prepend_managed_tools_to_path
-                managed = {}
-                if prepend_managed_tools_to_path(managed, base_env={}, working_dir=None):
-                    environment['PATH'] = os.pathsep.join(filter(None, (managed['PATH'], environment.get('PATH'))))
-            return _FolderInputs(sections, None, (), environment, False, key if prefix else None, prefix)
+            # Defer the normal PATH check to the command's own folder read.
+            # A busy workspace cannot tell us whether Git is missing.
+            return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
+                                 key if prefix else None, prefix, defer_command_path=saved_only)
 
         unavailable = cwd
         try:

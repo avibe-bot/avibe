@@ -445,6 +445,7 @@ class Agent:
         self.jobs = jobs if isinstance(jobs, TrackingJobHost) else TrackingJobHost(jobs)
         self.hooks = tuple(hooks)
         self.cwd, self.env = cwd, dict(env or {})
+        self.defer_command_path = False
         self.system = system
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
@@ -2028,6 +2029,7 @@ class Agent:
             self._ctx.cancel,
             on_progress=progress,
             person_waiting_since=lambda: next((i.person_at for i in self._steers if i.person_at is not None), None),
+            defer_command_path=self.defer_command_path,
         )
         async def execute():
             from core.speech_route import ENV, shell_call
