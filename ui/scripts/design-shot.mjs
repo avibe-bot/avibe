@@ -164,6 +164,10 @@ async function shoot(frame, t) {
   }
 }
 
+// SCRATCH (the Inbox to hold in the hand), never merged: what each frame logged, the walk and the page
+// itself as a small static app come down with the pictures, whatever a frame logged.
+const scratchInbox = prefixes.some((each) => each.startsWith('inbox/rows'));
+const scratchLines = [];
 let failed = false;
 const shots = [];
 let all = [];
@@ -190,9 +194,14 @@ try {
       if (shot) shots.push(shot);
       // A frame that fails is named and the run goes on, so one run reports every failing frame.
       console.log(JSON.stringify(line));
+      scratchLines.push(line);
     }
   };
   await Promise.all(Array.from({ length: Math.min(jobs, tasks.length) }, worker));
+  if (scratchInbox && lang === 'zh') {
+    const { inboxWalk } = await import('./design-walk-inbox.scratch.mjs');
+    await inboxWalk({ context, base, out }).catch((error) => scratchLines.push({ frame: '_walk', errors: [String(error).slice(0, 400)] }));
+  }
   if (completedCount !== selectedCount) throw new Error(`completed ${completedCount} of ${selectedCount} selected shots`);
 } catch (error) {
   failed = true;
@@ -231,4 +240,11 @@ console.error(`DESIGN_SHOT_SUMMARY ${JSON.stringify({
   frames: all.length, selected: selectedCount, completed: completedCount,
   ms: Date.now() - started, failed,
 })}`);
+if (scratchInbox) {
+  await mkdir(out, { recursive: true });
+  await writeFile(join(out, '_lines.json'), JSON.stringify(scratchLines, null, 1));
+  const { spawnSync } = await import('node:child_process');
+  spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-inbox.scratch.mjs'), join(out, '_inbox')], { cwd: uiRoot, stdio: 'inherit' });
+  process.exit(0);
+}
 process.exit(failed ? 1 : 0);
