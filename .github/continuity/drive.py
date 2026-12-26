@@ -353,6 +353,9 @@ def main():
         judge(death)
     else:
         print('control passed s from submission', round(now() - SENT['E1'], 3))
+    if sys.argv[1] == 'steering':
+        from steering import run
+        run(sys.modules[__name__], death)
     server.shutdown()
 
 

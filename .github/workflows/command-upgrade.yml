@@ -1,13 +1,13 @@
-name: CLI command continuity
+name: Service steering and Stop
 on:
   push:
     branches: [ci/command-upgrade]
 permissions:
   contents: read
 jobs:
-  control:
+  steer-and-stop:
     runs-on: ubuntu-24.04
-    timeout-minutes: 9
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -15,28 +15,4 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - run: bash .github/continuity/run.sh control
-  B-topics-on:
-    needs: control
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: bash .github/continuity/run.sh commands-on
-  A-topics-off:
-    needs: B-topics-on
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: bash .github/continuity/run.sh commands-off
+      - run: bash .github/continuity/run.sh steering
