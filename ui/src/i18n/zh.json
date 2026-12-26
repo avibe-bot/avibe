@@ -4898,7 +4898,11 @@
         "invalid_query": "请输入搜索内容。",
         "invalid_move": "不允许这样移动。",
         "invalid_copy": "不允许这样复制。",
-        "invalid_response": "服务器返回了异常响应，请重试。"
+        "invalid_response": "服务器返回了异常响应，请重试。",
+        "folder_silent": "现在读不到这个文件夹。",
+        "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+        "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+        "on_macos_hint": "请到 Mac 屏幕上看看，是不是有系统提问没回答。"
       }
     },
     "terminal": {
