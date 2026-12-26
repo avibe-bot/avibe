@@ -469,7 +469,6 @@
       "failureClass": "失败类型:{failureClass}",
       "lastSucceeded": "上次成功时间:{when}",
       "origin": "创建位置:{origin}",
-      "originLink": "打开创建它的那条消息:{url}",
       "originChannel": "{platform} 频道 {channel}",
       "originChannelThread": "{platform} 频道 {channel}(话题 {thread})",
       "originDirect": "{platform} 上与 {user} 的私聊",

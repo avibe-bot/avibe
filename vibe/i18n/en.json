@@ -469,7 +469,6 @@
       "failureClass": "Failure class: {failureClass}",
       "lastSucceeded": "Last succeeded: {when}",
       "origin": "Created in: {origin}",
-      "originLink": "Open the message that created it: {url}",
       "originChannel": "{platform} channel {channel}",
       "originChannelThread": "{platform} channel {channel} (thread {thread})",
       "originDirect": "a {platform} direct message with {user}",
