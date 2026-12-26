@@ -557,7 +557,7 @@ def test_concurrent_reset_during_offloop_admit_joins_compensates_and_resumes(
     fake_vibey = object.__new__(VibeyAgent)
     reset_calls: list[str] = []
 
-    async def _fake_reset_conversation(sid: str, *, notice: str, stopped_turn_id=None):
+    async def _fake_reset_conversation(sid: str, *, notice: str):
         reset_calls.append(sid)
         return {
             "ok": True,

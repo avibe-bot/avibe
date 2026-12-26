@@ -1551,6 +1551,10 @@ class Controller:
         if self.primary_platform == "avibe":
             workbench_platforms.add("")
         restore_started_at = time.monotonic()
+        if current_process_owns_service_instance() and not getattr(self, 'folder_monitor', None):
+            from core.folder_monitor import FolderMonitor
+
+            self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
         recovery_started_at = time.monotonic()
@@ -1956,6 +1960,7 @@ class Controller:
             base_session_id=base_session_id,
             source=source,
             create_session=create_session,
+            defer_workdir=True,
         )
 
     def _get_settings_key(self, context: MessageContext) -> str:
@@ -3790,6 +3795,9 @@ class Controller:
                 except asyncio.CancelledError:
                     pass
             self.mcp_discovery_task = None
+
+        if monitor := getattr(self, 'folder_monitor', None):
+            monitor.task.cancel()
 
         async def _cancel_web_ui_watchdog_task() -> None:
             task = self.web_ui_watchdog_task

@@ -192,7 +192,6 @@ async def _fenced(manager, adapter, sid, operation, *, returning=False):
             message_threads.parents.pop(sid, None)
             responses_native.forget(sid)
             adapter.store.forget(sid)
-            manager._reset_stopped_turns.pop(sid, None)
             try:
                 note = getattr(manager.controller, "note_session_tokens", None)
                 if note is not None:

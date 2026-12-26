@@ -16613,6 +16613,7 @@ def _workbench_event_connected_frame(
     via: str = "other",
     address_receipt: str | None = None,
     ping: bool = False,
+    folder_owner: bool = False,
 ) -> str:
     """The handshake: this subscription's id, and the cadence it is owed.
 
@@ -16637,6 +16638,10 @@ def _workbench_event_connected_frame(
     """
     interval_ms = _workbench_event_heartbeat_interval_ms()
     data: dict[str, Any] = {"sub_id": sub_id, "interval_ms": interval_ms, "via": via}
+    if folder_owner:
+        from vibe.inbox_bridge import silent_folders
+
+        data["silent_folders"] = silent_folders
     if ping:
         data["ping"] = True
     if address_receipt:
@@ -16682,6 +16687,8 @@ _BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
 
 
 def _workbench_event_visible_to_context(context, event_type: str, payload: str) -> bool:
+    if event_type == 'folders.changed':
+        return bool(context and context.can_change_owner_machine_settings)
     if event_type in {"notifications.preferences.updated", "voice.consent.updated"}:
         data = _workbench_event_data(payload)
         return bool(
@@ -17197,6 +17204,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             yield ": stream connected\n\n"
             frame = _workbench_event_connected_frame(
                 sub_id, via=stream_via, address_receipt=address_receipt, ping=ping_supported,
+                folder_owner=bool(authorization_context and authorization_context.can_change_owner_machine_settings),
             )
             await check()
             yield frame

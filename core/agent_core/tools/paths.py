@@ -15,15 +15,20 @@ import ipaddress
 import os
 import re
 import stat
+import sys
+import threading
+import time
 import unicodedata
-from contextlib import asynccontextmanager
 from concurrent.futures import Executor, Future
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Generator, Literal, Optional, TypeVar
 from urllib.parse import unquote
 
-from core.agent_core.tools import windows_files
-from core.agent_core.tools.args import ToolInputError
+from core.agent_core.tools import folder_words, windows_files
+from core.agent_core.tools.args import ToolInputError, error_result
+from core.agent_core.tools.base import ToolResult
+from core.folder_health import FolderTimeout, read_folder
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
+from core.read_attribution import track_read_op
 
 T = TypeVar("T")
 
@@ -263,7 +268,7 @@ def open_regular(path: str, flags: int = os.O_RDONLY) -> int:
     return fd
 
 
-def read_at_most(fd: int, limit: int) -> bytes:
+def read_at_most(fd: int, limit: int) -> Generator[None, None, bytes]:
     """Up to ``limit + 1`` bytes from ``fd``, so a caller can tell the file is over ``limit``."""
     chunks, remaining = [], limit + 1
     while remaining > 0:
@@ -272,6 +277,8 @@ def read_at_most(fd: int, limit: int) -> bytes:
             break
         chunks.append(chunk)
         remaining -= len(chunk)
+        if remaining:
+            yield
     return b"".join(chunks)
 
 
@@ -285,37 +292,120 @@ def errno_name(error: OSError) -> str:
     return errno.errorcode.get(error.errno or 0, "EIO")
 
 
-class _PathLock:
-    __slots__ = ("lock", "users")
-
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.users = 0
-
-
-_locks: dict[str, _PathLock] = {}
+def folder_error(error: FolderTimeout, template: str, path: str = '') -> ToolResult:
+    text = template.format(folder=error.args[0], file=path, n=error.seconds)
+    if sys.platform == 'darwin':
+        text += ' ' + folder_words.MAC_QUESTION
+    return error_result(text)
 
 
-@asynccontextmanager
-async def file_mutation_lock(path: str) -> AsyncIterator[None]:
-    """Serialize ``write`` and ``edit`` on one file, keyed by its canonical path.
+async def folder_steps(root: str, steps: Generator[Future | None, None, T]) -> T:
+    """Keep a single descriptor but give up the folder after each chunk.
 
-    Different files proceed in parallel. The key follows symlinks, so two names
-    for one file share a lock, and so do two spellings of one name on Windows, where names are
-    case-insensitive and a file that does not exist yet keeps the spelling it was named with.
+    A yield with a Future waits for another file owner without occupying the folder.
+    Closing the iterator can do I/O too. If a worker started, only it or its abandon
+    callback may close it. If the next step never started, we own the suspended file.
     """
-    key = os.path.normcase(os.path.realpath(path))
-    entry = _locks.get(key)
-    if entry is None:
-        entry = _locks[key] = _PathLock()
-    entry.users += 1
-    try:
-        async with entry.lock:
-            yield
-    finally:
-        entry.users -= 1
-        if entry.users == 0:
-            del _locks[key]
+    def advance():
+        if not claim.set_running_or_notify_cancel():
+            raise asyncio.CancelledError
+        try:
+            return False, next(steps)
+        except StopIteration as result:
+            return True, result.value
+
+    resumed = False
+    while True:
+        claim = Future()
+        try:
+            done, value = await read_folder(root, advance, abandon=lambda _: steps.close())
+        except BaseException:
+            if claim.cancel() and resumed:
+                threading.Thread(target=steps.close, daemon=True, name='folder-close').start()
+            raise
+        if done:
+            return value
+        resumed = True
+        if value is not None:
+            # Only yielded before the file has been opened or claimed.
+            await asyncio.shield(asyncio.wrap_future(value))
+
+
+_mutations = threading.Lock()
+_owners: dict[str, 'Mutation'] = {}
+
+
+class Mutation:
+    """A worker owns the canonical file until cleanup, even after the caller times out."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self.began = 0.0
+        self.expired = self.publishing = False
+        self.changed = Future()
+
+    def check(self) -> None:
+        elapsed = time.monotonic() - self.began
+        if self.expired or elapsed >= 3:
+            raise FolderTimeout(self.root, started=False, seconds=int(elapsed))
+
+    def publish(self) -> None:
+        # Last check before rename (Windows: first in-place write). No syscall under the lock.
+        with _mutations:
+            self.check()
+            self.publishing = True
+
+    def chunks(self, op, chunks):
+        """Read attribution and the publication deadline belong to the current worker only."""
+        try:
+            while True:
+                with track_read_op(op):
+                    try:
+                        next(chunks)
+                    except StopIteration as result:
+                        return result.value
+                yield
+                self.began = time.monotonic()
+        finally:
+            chunks.close()
+
+    def _run(self, absolute, operation, claim):
+        while True:
+            self.began = time.monotonic()
+            key = os.path.normcase(os.path.realpath(absolute))
+            with _mutations:
+                owner = _owners.get(key)
+                if not owner:
+                    self.check()
+                    if not claim.set_running_or_notify_cancel():
+                        raise asyncio.CancelledError
+                    _owners[key] = self
+                    break
+                if owner.expired:
+                    owner.check()
+            yield owner.changed
+        try:
+            return (yield from operation())
+        finally:
+            with _mutations:
+                del _owners[key]
+                if not self.changed.done():
+                    self.changed.set_result(None)
+
+    async def run(self, absolute: str, path: str, operation: Callable[[], Generator[None, None, T]]) -> T | ToolResult:
+        claim = Future()
+
+        async def guarded():
+            try:
+                return await folder_steps(self.root, self._run(absolute, operation, claim))
+            except FolderTimeout as exc:
+                with _mutations:
+                    self.expired = True
+                    if not self.changed.done():
+                        self.changed.set_result(None)
+                return folder_error(exc, folder_words.WRITE_UNKNOWN if self.publishing else folder_words.NOT_WRITTEN, path)
+
+        return await run_to_end(guarded(), claim=claim)
 
 
 async def read_in_worker(func: Callable[..., T], /, *args: Any) -> T:
@@ -341,7 +431,7 @@ async def read_in_worker(func: Callable[..., T], /, *args: Any) -> T:
 
 
 async def to_thread_joined(func: Callable[..., T], /, *args: Any) -> T:
-    """``asyncio.to_thread`` for work inside ``file_mutation_lock``: a cancel waits for the thread.
+    """``asyncio.to_thread`` for owned work: a cancel waits for the thread.
 
     Cancelling an await does not stop its worker thread, so without the wait a write could land after
     the lock was released and overwrite the next writer's result. The cancel is re-raised once the
@@ -355,7 +445,7 @@ async def run_joined(executor: Optional[Executor], func: Callable[..., T], /, *a
     return await run_to_end(asyncio.get_running_loop().run_in_executor(executor, functools.partial(func, *args)))
 
 
-async def run_to_end(awaitable: Awaitable[T]) -> T:
+async def run_to_end(awaitable: Awaitable[T], *, claim: Future | None = None) -> T:
     """Await ``awaitable`` to its end even if the caller is cancelled meanwhile, then re-raise the cancel.
 
     For state transitions that must not stop half-way once begun (a worker thread, a decision, a kill).
@@ -364,6 +454,8 @@ async def run_to_end(awaitable: Awaitable[T]) -> T:
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
+        if claim is not None and claim.cancel():
+            worker.cancel()
         while not worker.done():
             try:
                 await asyncio.wait({worker})

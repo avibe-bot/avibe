@@ -47,7 +47,9 @@ from core.agent_core.tools.jobs import (
     JobStartError,
     LocalJobHost,
 )
-from core.agent_core.tools.paths import os_reason
+from core.agent_core.tools import folder_words
+from core.agent_core.tools.paths import folder_error, os_reason
+from core.folder_health import FolderTimeout, read_folder
 from core.agent_core.tools.output import FINISH_BYTES, JobOutput
 from core.agent_core.tools.shell import Shell, default_shell
 
@@ -317,9 +319,16 @@ class BashTool:
             watch = optional_bool_arg(arguments, "watch")
         except ToolInputError as exc:
             return error_result(str(exc))
-        if not os.path.isdir(ctx.cwd):
+        def check_directory():
+            return os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
+
+        try:
+            exists, accessible = await read_folder(ctx.cwd, check_directory)
+        except FolderTimeout as exc:
+            return folder_error(exc, folder_words.NOT_STARTED)
+        if not exists:
             return error_result(f"Working directory does not exist: {ctx.cwd}\nCannot execute {self._spec.name} commands.")
-        if not os.access(ctx.cwd, os.X_OK):
+        if not accessible:
             return error_result(
                 f"Working directory is not accessible: {ctx.cwd}\nCannot execute {self._spec.name} commands."
             )
@@ -339,6 +348,9 @@ class BashTool:
                 timeout_s=timeout,
                 call=ctx.call,
             )
+        except FolderTimeout as exc:
+            # The wrapper cannot run the command without a go decision from start().
+            return folder_error(exc, folder_words.NOT_STARTED)
         except JobStartError as exc:
             return error_result(str(exc))
         except OSError as exc:

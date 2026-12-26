@@ -46,6 +46,7 @@ replaces a few times a second, would otherwise make the replace fail.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 import contextlib
 import hashlib
 import io
@@ -74,6 +75,7 @@ from core.read_attribution import track_read_op
 from core.agent_core.tools import windows_files, windows_job
 from core.agent_core.tools.base import CallInstance, JobStatus
 from core.agent_core.tools.paths import os_reason, read_in_worker, run_to_end
+from core.folder_health import read_folder
 from core.agent_core.tools.shell import Shell, default_shell
 from core.frozen_script import FrozenScript
 from core.process_isolation import (
@@ -544,15 +546,21 @@ class LocalJobHost:
             raise JobStartError("No Python interpreter is available to run the command.")
         # A queued launch can be skipped. Once it starts, join the worker on cancellation so we
         # know which undecided wrapper to abandon, even if cancellation raced its return.
+        claim = Future()
         spawned: list[str] = []
 
         def spawn(host, command, cwd, env, timeout_s, call):
+            if not claim.set_running_or_notify_cancel():
+                raise asyncio.CancelledError
             result = host._spawn(command, cwd, env, timeout_s, call)
             spawned.append(result[0])
             return result
 
         try:
-            job_id, proc, marker, meta = await read_in_worker(spawn, self, command, cwd, env, timeout_s, call)
+            job_id, proc, marker, meta = await run_to_end(read_folder(
+                cwd, lambda: spawn(self, command, cwd, env, timeout_s, call),
+                abandon=lambda late: self._create_decision(late[0], _ABANDON),
+            ), claim=claim)
             identity = await self._await_pid(job_id, proc, marker)
         except asyncio.CancelledError:
             if spawned:

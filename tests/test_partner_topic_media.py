@@ -78,7 +78,7 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     with engine.begin() as conn:
         assert accept(conn, tid)
     h = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
-    recovered, = h.agent._unconsumed_inputs('ses_main', turn_id=tid)
+    recovered, = h.agent._unconsumed_inputs('ses_main')
     assert [f.local_path for f in recovered[2]] == [f.local_path for f in ctx.files]
     rendered = await h.agent._render_input('ses_main', 'look', recovered[2], None)
     snapshot = rendered.content[-1].media_token
