@@ -2446,7 +2446,8 @@ def create_app(
                 # never fires and the crash-recovery ``running → idle`` reset
                 # (broadcast to no subscriber) would otherwise stay invisible
                 # until a manual reload (Codex P2).
-                yield _sse_event("connected", {})
+                snapshot = getattr(getattr(controller, 'folder_monitor', None), 'snapshot', None)
+                yield _sse_event("connected", {"silent_folders": snapshot} if isinstance(snapshot, list) else {})
                 while True:
                     # Same rule as the UI server's browser feed: a subscriber
                     # that lost an event is not a subscriber any more. Ending it

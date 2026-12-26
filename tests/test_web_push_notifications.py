@@ -721,6 +721,33 @@ def workspace_push(monkeypatch, tmp_path, request):
     engine.dispose()
 
 
+def test_folder_alert_all_stale_uses_backoff_not_sent(workspace_push):
+    from storage.models import remote_device_push_links
+
+    with workspace_push.engine.begin() as conn:
+        conn.execute(remote_device_push_links.delete())
+    assert web_push_notifications.push_folder_alert('folder', lambda: True) is None
+    assert not workspace_push.sent
+
+
+def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
+    w = workspace_push
+    push = web_push_notifications.push_folder_alert
+    assert not push('folder', lambda: False)
+    # A stale subscription cannot turn the linked phone's success into a retry.
+    with w.engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key='remote:alice', payload={
+            'endpoint': 'https://push.example.test/stale', 'keys': {'auth': 'test', 'p256dh': 'key'},
+        })
+    assert push('folder', lambda: True)
+    with monkeypatch.context() as muted:
+        muted.setattr('core.notification_preferences.category_is_loud', lambda *args: False)
+        assert push('folder', lambda: True) is None
+    w.grant(vibe_instance_access_source='email')
+    assert not push('folder', lambda: True)
+    assert [(item['subscription']['user_key'], item['payload']['body']) for item in w.sent] == [('remote:alice', 'folder')]
+
+
 @pytest.mark.parametrize("workspace_push", ["personal", "organization"], indirect=True)
 def test_workspace_last_resort_push(workspace_push, monkeypatch):
     """HFR-515: only the marked last resort, never a general missing-owner fallback."""
