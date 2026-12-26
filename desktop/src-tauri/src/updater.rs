@@ -242,10 +242,7 @@ fn defer_current_reconciliation_until_ready(
     {
         return true;
     }
-    if rollback.is_some_and(|rec| {
-        rec.state == avibe_runtime_host::update_rollback::UpdateRollbackState::PendingVerification
-            && rec.to_version == current
-    }) {
+    if rollback.is_some_and(|rec| rec.to_version == current) {
         return true;
     }
     false
@@ -272,20 +269,13 @@ fn status_for_publish_reconciled(
     checked_at: SystemTime,
     defer_reconcile: bool,
 ) -> Option<UpdateStatusRecord> {
-    // A local install is an overlay on the last check, including while an
-    // error/deferral is settling. Neither edge performed a new check.
-    if state.install.is_some() {
+    // A local install or an unverified pre-Ready update launch is an overlay on
+    // the last check; neither may overwrite `current` before `Ready` is proved.
+    if state.install.is_some() || defer_reconcile {
         return previous;
     }
-    check_record(state, current, checked_at).or_else(|| {
-        previous.map(|record| {
-            if defer_reconcile {
-                record
-            } else {
-                record.reconcile_running_version(current)
-            }
-        })
-    })
+    check_record(state, current, checked_at)
+        .or_else(|| previous.map(|record| record.reconcile_running_version(current)))
 }
 
 #[cfg(test)]
@@ -296,6 +286,34 @@ fn status_for_publish(
     checked_at: SystemTime,
 ) -> Option<UpdateStatusRecord> {
     status_for_publish_reconciled(state, current, previous, checked_at, false)
+}
+
+fn reconcile_persisted_record_on_ready(
+    state: &State,
+    current: &str,
+    previous: Option<UpdateStatusRecord>,
+) -> Option<UpdateStatusRecord> {
+    if state.install.is_some() {
+        return None;
+    }
+    let previous = previous?;
+    let reconciled = overlay_status(previous.clone().reconcile_running_version(current), state);
+    (reconciled != previous).then_some(reconciled)
+}
+
+fn reconcile_persisted_status_on_ready(app: &AppHandle) {
+    let Some(updater) = app.try_state::<Updater>() else {
+        return;
+    };
+    let state = updater.state.lock().expect("updater state");
+    let current = app.package_info().version.to_string();
+    let Some(reconciled) = reconcile_persisted_record_on_ready(&state, &current, updater.status.read().ok().flatten())
+    else {
+        return;
+    };
+    if let Err(error) = updater.status.write(&reconciled) {
+        eprintln!("desktop update status: {error}");
+    }
 }
 
 fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
@@ -336,7 +354,11 @@ fn publish_status(app: &AppHandle) {
 fn publish_check(app: &AppHandle) {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
-    let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
+    let current = app.package_info().version.to_string();
+    if should_defer_reconcile(app, &updater, &state, &current) {
+        return;
+    }
+    let Some(record) = check_record(&state, &current, SystemTime::now()) else {
         return;
     };
     let record = overlay_status(record, &state);
@@ -766,11 +788,9 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
         settle_restarting_remote_for_target(app, &current, Settlement::Completed);
         promote_startup_failed_remote_for_target(app, &current, RemoteRequestPhase::Completed, None);
     }
-    if app.try_state::<Updater>().is_some() {
-        // Reconcile update-status.json synchronously before rollback cleanup runs,
-        // including local/tray updates that have no remote_request.
-        publish_status(app);
-    }
+    // Reconcile persisted update-status.json synchronously before rollback
+    // cleanup runs, without re-dating `checked_at` on later recovery Ready.
+    reconcile_persisted_status_on_ready(app);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
@@ -3968,18 +3988,43 @@ mod tests {
         assert_eq!(pre_ready.phase, UpdateStatusPhase::Available);
         assert!(pre_ready.has_update);
 
-        // Once bootstrap proves Ready (defer_reconcile=false), rc.27 reconciles immediately.
-        let post_ready = status_for_publish_reconciled(
-            &idle_state(None),
+        // Even when a startup check finishes (Phase::Current) before Ready, or when
+        // macOS rollback transitions to Swapping, pre-Ready must still protect `current=A`.
+        let mut checked_pre_ready_state = idle_state(None);
+        checked_pre_ready_state.phase = Phase::Current;
+        let swapping_rb = pending_rb
+            .clone()
+            .transition(avibe_runtime_host::update_rollback::UpdateRollbackState::Swapping);
+        assert!(defer_current_reconciliation_until_ready(
+            &checked_pre_ready_state,
             "3.2.15-rc.27",
-            Some(pre_fix_record),
+            Some(&swapping_rb),
+        ));
+        let pre_ready_after_check = status_for_publish_reconciled(
+            &checked_pre_ready_state,
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
             completed_at,
-            false,
+            true,
         )
         .unwrap();
+        assert_eq!(pre_ready_after_check.current, "3.2.15-rc.26");
+
+        // Once bootstrap proves Ready, reconcile_persisted_record_on_ready updates `current`
+        // while keeping the original `checked_at` (never re-dating to Ready time).
+        let post_ready =
+            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(pre_fix_record))
+                .expect("stale current must reconcile on Ready");
         assert_eq!(post_ready.current, "3.2.15-rc.27");
         assert_eq!(post_ready.phase, UpdateStatusPhase::Current);
         assert!(!post_ready.has_update);
+        assert_eq!(post_ready.checked_at, pre_ready.checked_at);
+
+        // A later recovery Ready hours after a check must neither re-date nor rewrite.
+        assert!(
+            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(post_ready)).is_none(),
+            "already-reconciled status must not be re-dated or rewritten on later Ready"
+        );
 
         // Restored old version (from_version == current, RolledBack) does NOT defer reconciliation.
         let rolled_back_rb =
