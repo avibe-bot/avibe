@@ -26,11 +26,9 @@ class ReservationFailed(RuntimeError):
 def admission(session_id: str, authority, held: object) -> Admission | None:
     if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
         return None
-    from vibe.authorization import InstanceAuthorizationError, require_room_owner
+    from vibe.authorization import manages
 
-    try:
-        require_room_owner(authority)
-    except InstanceAuthorizationError:
+    if not manages(authority):
         return None
     return Admission(session_id, held)
 

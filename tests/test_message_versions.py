@@ -47,10 +47,10 @@ def test_versions_follow_the_readers_transcript(topic, management_http, room):
         rows = reader('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
         live, = [r for r in rows if r['id'] == mid]
         response = _get(reader, sid, mid)
-        if role == 'owner' or (role == 'member' and room == 'main'):
-            assert live['revision'] == 4
         if role == 'viewer':
             assert 'revision' not in live
+        else:  # A Member reads in a topic what the owner reads.
+            assert live['revision'] == 4
         # Topic membership can change independently. The visible row owns that decision.
         if 'revision' not in live:
             assert response.status_code == 404

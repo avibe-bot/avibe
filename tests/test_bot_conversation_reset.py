@@ -777,17 +777,17 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, cli.build_parser().parse_args(argv)) == 1
         assert json.loads(capsys.readouterr().err)["code"] == "confirmation_required"
         args = cli.build_parser().parse_args([*argv, "--yes"])
-        # A Member claiming to be the Bot still lacks Owner authority.
+        # A Viewer claiming to be the Bot has no more rights for it.
         for key, value in CallerContext(
-            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("viewer"),
         ).to_env().items():
             monkeypatch.setenv(key, value)
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 1
         denied = json.loads(capsys.readouterr().err)
-        assert denied["details"]["minimum_role"] == "owner"
+        assert denied["details"]["minimum_role"] == "member"
         assert [*bot.rows("user"), *bot.rows("result")] == history
         for key, value in CallerContext(
-            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("owner"),
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
         ).to_env().items():
             monkeypatch.setenv(key, value)
         controller.config.language = "zh"
@@ -852,7 +852,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
         response = guest.post(path, json=caller, headers=csrf_headers(guest, base_url=url),
                               base_url=url, environ_base=remote_peer())
         assert response.status_code == 401
-    for role, code in (("viewer", 403), ("member", 403), ("owner", 200)):
+    for role, code in (("viewer", 403), ("member", 200), ("owner", 200)):
         remote = app.test_client()
         remote.set_cookie(remote_access.SESSION_COOKIE_NAME, remote_session_cookie(
             config, f"{role}@example.com", f"{role}-1", role=role,
@@ -861,7 +861,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
         response = remote.post(path, json={}, headers=csrf_headers(remote, base_url=url),
                                base_url=url, environ_base=remote_peer())
         assert response.status_code == code, response.get_json()
-    assert reset.await_count == 2
+    assert reset.await_count == 3
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

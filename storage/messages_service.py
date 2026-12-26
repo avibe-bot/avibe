@@ -61,7 +61,7 @@ from storage.sender_identity import attach_sender_labels
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, NOTIFY_TYPE, VAULT_TYPE
-from vibe.message_types import types_with
+from vibe.message_types import spec_for, types_with
 
 
 logger = logging.getLogger(__name__)
@@ -441,28 +441,29 @@ def _attach_harness_provenance(
 
 def _marked_trigger(rows):
     # Probe the durable acceptance, not today's switch. A merged Delivery and
-    # a steer both resolve through ix_message_deliveries_message.
+    # a steer both resolve through ix_message_deliveries_message. In a topic every
+    # Turn speaks so, and a mark stands there on its own.
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
         d.join(t, t.c.id == d.c.turn_id)
     ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists())
+            ).correlate(rows).exists()))
 
 
 def _search_visibility(rows, context):
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
-    if partner_topic_owner(context):
+    if manages(context):
         return ()
     return (~_marked_trigger(rows),)
 
 
 def project_triggers(conn, rows, context):
     """One projection for every history window and both live message frames."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
-    if not candidates or partner_topic_owner(context):
+    if not candidates or manages(context):
         return False
     ids = set(conn.scalars(select(messages.c.id).where(
         messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
@@ -810,10 +811,8 @@ def search_messages(
     from storage import project_access_service, topic_list_setting
     context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
     visibility = project_access_service.history_visibility(context)
-    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
-        from storage.models import scopes
-        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
-        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
+    if context and not project_access_service.manages(context) and scope_ids is None:
+        visibility &= agent_sessions.c.visibility != 'topic'
     access = [
         visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
@@ -1083,6 +1082,43 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any], *, render_l
     return out
 
 
+def details_hidden(conn: Connection, session_id: str, context) -> bool:
+    """Whether this reader sees a partner's chat, main or topic, as a talk between two, without what woke the partner in between.
+
+    That is "Hide details" (docs/plans/bots.md D5): on unless who manages the instance turned it off, and always on for
+    who only reads. Any other chat shows everything.
+    """
+    from storage import rooms
+    from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
+    from storage.models import agents
+
+    topic = is_partner_topic(session_id)
+    person = rooms.person_of(conn, session_id) if topic else session_id
+    if (agent_id := visible_bot_session_agent_id(conn, person)) is None:
+        return topic  # Its partner was removed, and what was said there stays to read.
+    if context is None or not context.can_manage_instance:
+        return True
+    return conn.scalar(select(func.json_extract(agents.c.metadata_json, '$.bot.hide_details')).where(agents.c.id == agent_id)) != 0
+
+
+def shown_types(details_hidden: bool) -> tuple[str, ...]:
+    """What a transcript draws. A page is counted in these, or it shows less than a page."""
+    return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden else TRANSCRIPT_TYPES
+
+
+def left_out(conn: Connection, session_id: str, message_type: str, context) -> bool:
+    return message_type in DETAIL_TYPES and details_hidden(conn, session_id, context)
+
+
+def counted(conn: Connection, session_id: str, details_hidden: bool, context) -> dict[str, Any]:
+    """What a page says of the rows it leaves out: that it does, and when the last of them came. Nothing older can be
+    retried."""
+    last = list_session_messages(
+        conn, session_id=session_id, limit=1, tail=True, types=DETAIL_TYPES, authorization_context=context,
+    )["messages"] if details_hidden else []
+    return {"details_hidden": details_hidden, "last_detail_at": last[0]["delivered_at"] or last[0]["created_at"] if last else None}
+
+
 def _is_searchable_transcript_row(
     row: Mapping[str, Any],
     metadata: Mapping[str, Any],
@@ -1090,7 +1126,7 @@ def _is_searchable_transcript_row(
     include_harness: bool,
 ) -> bool:
     msg_type = str(row.get("type") or "")
-    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
+    if not include_harness and msg_type in DETAIL_TYPES:
         return False
     if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
@@ -2046,6 +2082,8 @@ INBOX_ACTIVITY_TYPES = types_with("inboxActivity")
 # message. Ordinary failure notices do not count as unread replies; new workspace
 # notices opt in at write time, leaving historical notices unchanged.
 TRANSCRIPT_TYPES = types_with("transcript")
+# What woke an Agent, drawn as its trigger: left out where a chat hides its details. The page reads the same catalog.
+DETAIL_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)["render"] == "harness")
 _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
 _UNREAD_TYPES = types_with("unread")
 

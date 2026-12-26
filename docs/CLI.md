@@ -187,8 +187,8 @@ matters) — never latest replies, raw message history, or private topics.
 caller Session. Each Session row carries `backend`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
-says about itself. Like the other Bot commands, `vibe who` is available to the
-instance Owner.
+says about itself. Like the other Bot commands, `vibe who` is available to whoever
+manages the instance.
 
 For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
@@ -1272,8 +1272,8 @@ MSG_END
 
 A Bot's topics with the user: rooms with a title and their own messages. Needs
 the running service, and topics turned on. A Bot opens and changes its own topics
-and reads those of the owner's other Bots. All of it is the instance owner's: a
-Turn that runs for somebody else is refused.
+and reads those of the user's other Bots. A Turn that runs for somebody who may
+only read this Avibe is refused.
 
 ```bash
 vibe topic
@@ -1300,7 +1300,7 @@ vibe topic restore topk7m2x9qf4c
 - `new` opens a topic with its first words. They count as unread and notify like
   any message, and one line in the Bot's main chat leads to the topic. Nothing is
   opened when the words are refused. Without `--project` the topic stands outside
-  of every Project and is the owner's alone; in a Project that other people can
+  of every Project, for those who manage this Avibe; in a Project that other people can
   read, they read the topic too, and the answer says so.
 - `archive` ends a topic: it leaves the list and keeps its messages; `restore`
   brings it back. A Bot that writes to an ended topic, or links to one in a
@@ -1508,7 +1508,7 @@ with its own runtime lifecycle.
 
 Manage Bots: standing members with one permanent Session and a directory of
 their own. A Bot is an enabled Vibey Agent; its role is the Agent's
-description. Bots belong to the instance Owner.
+description. Whoever manages the instance manages its Bots.
 
 ```bash
 vibe bot list

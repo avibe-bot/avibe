@@ -824,10 +824,10 @@ def test_marked_job_recovers_only_the_owners_committed_command(tmp_path: Path, t
             assert [item['id'] for item in listed] == [watch_id]
             with invocation_authority(context):
                 for view in (reader.get_watch(watch_id), listed[0], cli._watch_projection_payload(local)):
-                    assert ('private_job_needle' in json.dumps(view, default=str)) == (source == 'owner')
-                    if source != 'owner':
+                    assert ('private_job_needle' in json.dumps(view, default=str)) == (role != 'viewer')
+                    if role == 'viewer':
                         assert 'state_dir' not in json.dumps(view, default=str)
-                if source == 'owner':
+                if role != 'viewer':
                     assert cli._watch_projection_payload(listed[0], brief=True)['command_preview'] == command
         finally:
             reader.close()

@@ -161,7 +161,7 @@ from vibe import (
     ui_static_compression,
 )
 from storage import message_quotes
-from storage.project_access_service import can_read_partner_topic
+from storage.project_access_service import can_read_partner_topic, manages
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.rooms import TOPIC_INPUT, heard_id, place, queue_of, room_of, shown_id
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
@@ -3518,21 +3518,9 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
     return None
 
 
+# How one message read before it was rewritten is a read of the conversation too; who gets it, its route decides.
 _BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
-_BOT_CONVERSATION_CHAT = re.compile(r"/queue/[^/]+(?:/send-now)?")
-
-
-def _bot_conversation_capability(method: str, suffix: str) -> str | None:
-    if (method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)) or (method, suffix) == ("POST", "/mark-read"):
-        return "read"
-    if (method, suffix) in {("POST", "/messages"), ("POST", "/attachments"), ("GET", "/queue"),
-                             ("GET", "/draft"), ("PUT", "/draft")}:
-        return "chat"
-    if _BOT_CONVERSATION_CHAT.fullmatch(suffix) and (
-        (method == "POST" and suffix.endswith("/send-now")) or (method == "DELETE" and suffix.count("/") == 2)
-    ):
-        return "chat"
-    return None
+_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "attachments", "queue", "draft"})
 
 
 @app.before_request
@@ -3551,33 +3539,30 @@ def enforce_project_role_capabilities():
                 if request.method == 'POST' and request.path.endswith('/messages'):
                     return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
-        if not project_access_service.partner_topic_owner(context):
+        if not manages(context):
             suffix = request.path.split('/', 4)
             if (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
                     and _BOT_CONVERSATION_READS.fullmatch('/' + suffix[4] if len(suffix) == 5 else '')):
                 return None
             return jsonify({'code': 'not_found'}), 404
-        # The owner has in a topic what the partner's main chat has. Only a copy of the partner is not offered.
+        # A topic has what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
         session_id = resource[1]
-        suffix = request.path.split("/", 4)
-        access = _bot_conversation_capability(request.method, f"/{suffix[4]}" if len(suffix) == 5 else "")
+        suffix = "".join(f"/{rest}" for rest in request.path.split("/", 4)[4:])
+        talk = suffix.split("/")[1] in _BOT_CONVERSATION if suffix else request.method in {"GET", "HEAD"}
         with _projects_engine().connect() as conn:
             if is_bot_session(conn, session_id):
-                role = project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=True)
-                if not context.is_instance_owner and role is None:
+                gone = project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=True) is None
+                if gone and (talk or not manages(context)):  # Nobody talks to a partner that was removed.
                     return jsonify({"ok": False, "error": "not_found"}), 404
-                if access is None:
-                    if not context.is_instance_owner:
-                        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
-                else:
-                    if role is None:
-                        return jsonify({"ok": False, "error": "not_found"}), 404
-                    if access == "chat" and not context.can_chat:
-                        return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+                if manages(context):
+                    return None
+                if not (request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
+                        or (request.method, suffix) == ("POST", "/mark-read")):
+                    return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
-    if context is None or _has_runtime_management_access(context):
+    if context is None or manages(context):
         return None
 
     from vibe.authorization import required_instance_role
@@ -12427,25 +12412,27 @@ def agent_install_status(name, job_id):
 
 
 @app.route("/api/browse", methods=["POST"])
-def browse_directory():
+async def browse_directory():
     """List sub-directories of a given path for the directory picker UI."""
-    from vibe import api
+    from core.file_browser_work import BrowserTimeout, file_work
+    from vibe import api, ui_files_routes
 
     payload = request.json or {}
-    return jsonify(
-        api.browse_directory(
-            payload.get("path", "~"),
+    try:
+        return jsonify(await file_work(
+            api.browse_directory, payload.get("path") or "~", directory=True, quick=True,
             show_hidden=bool(payload.get("show_hidden", False)),
-        )
-    )
+        ))
+    except BrowserTimeout as exc:
+        return ui_files_routes._file_browser_error_response(exc)
 
 
 @app.route("/api/browse/favorites", methods=["GET"])
-def browse_favorites():
+async def browse_favorites():
     """OS-appropriate quick-access directories for the directory picker."""
     from vibe import api
 
-    return jsonify(api.browse_favorites())
+    return jsonify(await api.browse_favorites())
 
 
 # =============================================================================
@@ -12554,7 +12541,7 @@ def global_prompts_save():
 
 
 @app.route("/api/browse/mkdir", methods=["POST"])
-def browse_mkdir():
+async def browse_mkdir():
     """Create a new folder for the directory picker.
 
     Used by the workbench folder picker's "New Folder" button. Errors
@@ -12562,14 +12549,18 @@ def browse_mkdir():
     someone else's data dir.
     """
 
+    from core.file_browser_work import BrowserTimeout, file_work
     from storage import projects_service
+    from vibe import ui_files_routes
 
     payload = request.json or {}
     path = (payload.get("path") or "").strip()
     if not path:
         return jsonify({"error": "path is required"}), 400
     try:
-        resolved = projects_service.make_directory(path)
+        resolved = await file_work(projects_service.make_directory, path, write=True)
+    except BrowserTimeout as exc:
+        return ui_files_routes._file_browser_error_response(exc)
     except FileExistsError:
         return jsonify({"error": f"Folder already exists: {path}"}), 409
     except OSError as err:
@@ -12961,7 +12952,14 @@ def sessions_main():
     )
 
 
+def _bot_manager_context():
+    from vibe.authorization import require_instance_role
+
+    return require_instance_role(getattr(g, "authorization_context", None), "member")
+
+
 def _bot_owner_context():
+    """Voice hardware alone, until the switches open (tests/test_owner_only.py)."""
     from vibe.authorization import require_instance_role
 
     return require_instance_role(getattr(g, "authorization_context", None), "owner")
@@ -13197,9 +13195,7 @@ def _session_runtime_projection(
     )
     if shared_bot:
         activities = []
-        pending_output_count = 0
-        if not authorization_context.can_chat:
-            pending_input_count = 0
+        pending_output_count = pending_input_count = 0
     elif authorization_context is not None and not authorization_context.has_role("member"):
         activities = [
             item for item in activities if item.get("item_kind") == "backend_activity"
@@ -13234,6 +13230,10 @@ def _active_unmaterialized_input(conn, session_id: str, authorization_context=No
         str(turn["id"]),
     )
     if not _queue_item_for_context(conn, session_id, payload, authorization_context):
+        return None
+    from storage.messages_service import left_out
+
+    if left_out(conn, session_id, payload["type"], authorization_context):
         return None
     payload = message_deliveries.public_delivery_payload(payload, conn, authorization_context)
     payload.update(
@@ -13391,7 +13391,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
             if not can_read_partner_history(conn, authorization_context, session_id):
                 return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
-        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, place(conn, session_id).person))
+        shared_bot = bool(authorization_context and not manages(authorization_context) and is_bot_session(conn, place(conn, session_id).person))
         if can_chat:
             accessible_scope_ids = _accessible_project_scope_ids_for_context(conn, authorization_context)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
@@ -13406,14 +13406,16 @@ def _read_session_bootstrap(session_id, authorization_context, session):
             )
         else:
             unread_summary = {"unread_count": 0, "first_unread_message_id": None}
+        details_hidden = messages_service.details_hidden(conn, session_id, authorization_context)
         messages_result = messages_service.list_session_messages(
             conn,
             session_id=session_id,
             limit=50,
-            types=messages_service.TRANSCRIPT_TYPES,
+            types=messages_service.shown_types(details_hidden),
             authorization_context=authorization_context,
             tail=True,
         )
+        counted = messages_service.counted(conn, session_id, details_hidden, authorization_context)
         messages_result = _append_active_input(
             messages_result,
             _active_unmaterialized_input(conn, session_id, authorization_context),
@@ -13455,7 +13457,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
                 context_rewrite_payload = {"enabled": False}
 
     agents_payload = {"agents": [], "default_agent_name": None}
-    if can_chat and not shared_bot:
+    if can_chat:
         try:
             # Disabled and archived Agents too: a reply keeps the name of the Agent
             # that wrote it, which may have been disabled since. Pickers offer only
@@ -13480,6 +13482,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         "default_agent_name": agents_payload.get("default_agent_name"),
         "config": config_payload,
         "messages": messages_result["messages"],
+        **counted,
         "next_after_id": messages_result.get("next_after_id"),
         "next_before_id": messages_result.get("next_before_id"),
         "queued": queued,
@@ -14410,6 +14413,7 @@ def sessions_messages_list(session_id: str):
         # keep OUT of the conversation view, but ``notify`` rows are kept: a
         # terminal notify (e.g. an agent run that failed and stopped without a
         # result) marks the end of that turn and must stay visible.
+        details_hidden = messages_service.details_hidden(conn, session_id, authorization_context)
         result = messages_service.list_session_messages(
             conn,
             session_id=session_id,
@@ -14421,10 +14425,11 @@ def sessions_messages_list(session_id: str):
             around_turn_id=around_turn_id,
             around_run_id=around_run_id,
             limit=limit,
-            types=messages_service.TRANSCRIPT_TYPES,
+            types=messages_service.shown_types(details_hidden),
             authorization_context=authorization_context,
             tail=tail,
         )
+        result.update(messages_service.counted(conn, session_id, details_hidden, authorization_context))
         if tail and not any(
             (after_id, before_id, around_id, around_native_id, around_turn_id, around_run_id)
         ):
@@ -14544,7 +14549,7 @@ def sessions_activity(session_id: str):
             )
             if group is None:
                 return jsonify({"error": "activity group not found"}), 404
-            if authorization_context and not authorization_context.is_instance_owner:
+            if authorization_context and not manages(authorization_context):
                 from storage.agent_session_rows import is_bot_session
 
                 if is_bot_session(conn, session_id):
@@ -15767,18 +15772,12 @@ async def sessions_messages_create(session_id: str):
             if retry_for:
                 from core.backend_failure_retry import reserve_retry
 
-                allow_retained_input = None
-                if authorization is not None and not authorization.is_instance_owner and envelope.to_bot:
-                    def allow_retained_input(row):
-                        return _queue_item_for_context(conn, session_id, row, authorization)
-
                 row = reserve_retry(
                     conn,
                     session_id=where.person,
                     notice_id=retry_for,
                     envelope=envelope,
                     language=retry_language,
-                    allow_retained_input=allow_retained_input,
                     authorization=authorization,
                 )
                 # Only the live Retry lookup can supply this owner.
@@ -16445,7 +16444,7 @@ async def sessions_turn_state(session_id: str):
         )
     body = result.get("body") or {}
     authority = getattr(g, "authorization_context", None)
-    shared_bot = bool(authority and not authority.is_instance_owner and _is_bot_session(person))
+    shared_bot = bool(authority and not manages(authority) and _is_bot_session(person))
     own_pending = None
     if person != session_id or _is_bot_session(session_id):  # The partner's queue holds what was said in all its rooms.
         own_pending = 0
@@ -16465,17 +16464,12 @@ async def sessions_turn_state(session_id: str):
 
 
 def _queue_item_for_context(conn, session_id, row, context) -> bool:
-    """Whether ``row`` was said in this room, and by or for this reader."""
-    from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
-    from storage import message_deliveries
+    """Whether ``row`` was said in this room. What a partner has not taken in yet is for who may write to it."""
+    from storage.agent_session_rows import is_bot_session
 
     if not row or room_of(row) != session_id or (not row.get("room_id") and row["id"].startswith(TOPIC_INPUT)):
         return False
-    if context is None or context.is_instance_owner or not is_bot_session(conn, session_id):
-        return True
-    identity = message_deliveries.web_bot_conversation_identity(row)
-    return bool(context.can_chat and context.subject and identity and identity.get("sub") == context.subject
-                and visible_bot_session_agent_id(conn, session_id) is not None)
+    return context is None or manages(context) or not is_bot_session(conn, session_id)
 
 
 def _web_pending_input_count(queued: list[dict]) -> int:
@@ -16531,23 +16525,11 @@ def sessions_queue_remove(session_id: str, message_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
 async def sessions_queue_send_now(session_id: str, message_id: str):
     """Promote the exact queue head represented by the clicked row."""
-    from storage import message_deliveries
-    from storage.agent_session_rows import is_bot_session
     from vibe import internal_client
 
-    context = getattr(g, "authorization_context", None)
     message_id = heard_id(session_id, message_id)
     if (person := await _person_of(session_id)) is None:
         return _nobody_there()
-    if context is not None and not context.is_instance_owner:
-        def allowed(conn):
-            if not is_bot_session(conn, session_id):
-                return True
-            row = message_deliveries.get_delivery(conn, message_id)
-            return _queue_item_for_context(conn, session_id, row, context)
-
-        if not await _session_db(lambda: _projects_engine().connect(), allowed):
-            return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             person,
@@ -16730,7 +16712,7 @@ def _workbench_event_heartbeat_frame() -> str:
 _BOT_MESSAGE_EVENTS = frozenset({"message.new", "message.updated"})
 _BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
     "inbox.session.updated", "inbox.unread.changed",
-    "queue.updated", "session.activity", "session.status", "turn.start", "turn.end",
+    "session.activity", "session.status", "turn.start", "turn.end",
 })
 
 
@@ -16751,10 +16733,8 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     if data and event_type in _BOT_MESSAGE_EVENTS and str(data.get('id') or '').startswith(TOPIC_INPUT) and not step:
         return False  # What a partner remembers of a topic. Its steps are told in its main chat, below.
     if is_partner_topic(session_id) and event_type != "show.event":  # Its page has a rule of its own, below.
-        from storage.project_access_service import partner_topic_owner
-
-        # What still waits and its page are the owner's. Everything else, whoever reads the topic.
-        if (event_type == 'queue.updated' or data.get('event') == 'show_event') and not partner_topic_owner(context):
+        # What still waits and its page are for who may work in it. Everything else, whoever reads the topic.
+        if (step or event_type == 'queue.updated' or data.get('event') == 'show_event') and not manages(context):
             return False
         return _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
@@ -16772,7 +16752,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                         tid = metadata.get('turn_id') if isinstance(metadata, dict) else None
                         if private_steps(conn, session_id, context, (tid,)):
                             return False
-                    if context is not None and not context.is_instance_owner:
+                    if context is not None and not manages(context):
                         if event_type in _BOT_MESSAGE_EVENTS:
                             from storage.messages_service import TRANSCRIPT_TYPES
 
@@ -16780,10 +16760,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                             # as message.new. Match the HTTP transcript, not the topic.
                             if data.get("type") not in TRANSCRIPT_TYPES:
                                 return False
-                        return (
-                            event_type in _BOT_CHAT_EVENTS and context.can_read_instance
-                            and (event_type != "queue.updated" or context.can_chat)
-                        )
+                        return event_type in _BOT_CHAT_EVENTS and context.can_read_instance
     if context is None:
         return True
     if event_type == "show.event":
@@ -16848,7 +16825,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     """
     from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
 
-    if event_type == "bots.changed" and context is not None and not context.is_instance_owner:
+    if event_type == "bots.changed" and context is not None and not manages(context):
         return json.dumps({"type": event_type, "data": {}}, separators=(",", ":"))
 
     if event_type in {"message.new", "message.updated"}:
@@ -16870,9 +16847,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
-        from storage.project_access_service import partner_topic_owner
-
-        if data.get('type') in ('harness', 'annotation') and not partner_topic_owner(context):
+        if data.get('type') in ('harness', 'annotation') and not manages(context):
             from storage.messages_service import project_triggers
 
             with _projects_engine().connect() as conn:
@@ -16881,8 +16856,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         if 'revision' in data or 'withdrawn' in data:
             from storage import revision_display
             with _projects_engine().connect() as conn:
-                if not (revision_display.may_answer(context, data.get('session_id'))
-                        and revision_display.Projection(conn, context).enabled):
+                if not revision_display.Projection(conn, context).enabled:
                     # Without a revision the client cannot fence an old frame.
                     # Drop superseded words rather than stripping their fence.
                     if 'revision' in data:
@@ -16948,7 +16922,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
                 data = messages_service.get_inbox_session(conn, data['session_id'])
                 if not data:
                     return None
-                if not revision_display.may_answer(context, data['session_id']):
+                if not manages(context):
                     for key in (*revision_display.FIELDS, 'message_id'):
                         data.pop(key, None)
             envelope['data'] = data
@@ -17101,7 +17075,7 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
                 return None
             topic = is_partner_topic(data["session_id"])
-            owner = project_access_service.partner_topic_owner(context) if topic else context.can_manage_instance
+            owner = manages(context)
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
                 if topic and not topic_list_setting.enabled(conn):

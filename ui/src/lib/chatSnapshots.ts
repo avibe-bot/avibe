@@ -82,6 +82,7 @@ export function chatChromeFromBootstrap(bootstrap: WorkbenchSessionBootstrap): L
     agents: Array.isArray(bootstrap.agents) ? bootstrap.agents : [],
     default_agent_name: bootstrap.default_agent_name ?? null,
     can_chat: Boolean(bootstrap.capabilities?.can_chat),
+    details_hidden: bootstrap.details_hidden === true,
     chat_message_font_size: fontSizeOf(bootstrap.config),
   };
 }

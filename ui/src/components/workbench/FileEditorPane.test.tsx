@@ -123,4 +123,75 @@ describe('FileEditorPane silent-folder saves', () => {
     expect(saveBtn.disabled).toBe(false);
     expect(writeFileMock).toHaveBeenCalledTimes(1);
   });
+
+  it('stats before reading when mtime is unknown so saving sends expected_mtime and surfaces conflicts instead of overwriting', async () => {
+    const order: string[] = [];
+    fileMetaMock
+      .mockRejectedValueOnce(new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false))
+      .mockImplementationOnce(async () => {
+        order.push('meta');
+        return { ok: true, name: 'note.txt', ext: 'txt', kind: 'file', size: 12, mtime: 500, mime: 'text/plain', text: true };
+      });
+    readTextMock.mockImplementationOnce(async () => {
+      order.push('read');
+      return 'disk v1';
+    });
+    writeFileMock.mockRejectedValueOnce(new FilesApiError('conflict', 'File changed on disk.'));
+
+    const i18n = makeI18n('en');
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <FileEditorPane path="/Users/demo/Docs/note.txt" filename="note.txt" mtime={null} reloadNonce={0} />
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText("Avibe can't read this folder right now.")).toBeTruthy();
+
+    // Retry load after the folder answers.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <FileEditorPane path="/Users/demo/Docs/note.txt" filename="note.txt" mtime={null} reloadNonce={1} />
+      </I18nextProvider>,
+    );
+
+    const textarea = (await screen.findByLabelText('editor-buffer')) as HTMLTextAreaElement;
+    expect(textarea.value).toBe('disk v1');
+    expect(order).toEqual(['meta', 'read']);
+
+    fireEvent.change(textarea, { target: { value: 'user edit' } });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('apps.fileBrowser.save') }));
+
+    await waitFor(() => expect(writeFileMock).toHaveBeenCalledWith('/Users/demo/Docs/note.txt', 'user edit', 500));
+    expect(await screen.findByText(i18n.t('apps.editor.conflict.message'))).toBeTruthy();
+    expect(textarea.value).toBe('user edit');
+  });
+
+  it('opens the conflict bar instead of sending an unguarded write when mtime remains null', async () => {
+    fileMetaMock.mockResolvedValueOnce({
+      ok: true,
+      name: 'note.txt',
+      ext: 'txt',
+      kind: 'file',
+      size: 12,
+      mtime: null,
+      mime: 'text/plain',
+      text: true,
+    });
+    readTextMock.mockResolvedValueOnce('disk v1');
+
+    const i18n = makeI18n('en');
+    render(
+      <I18nextProvider i18n={i18n}>
+        <FileEditorPane path="/Users/demo/Docs/note.txt" filename="note.txt" mtime={null} />
+      </I18nextProvider>,
+    );
+
+    const textarea = (await screen.findByLabelText('editor-buffer')) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'local edit' } });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('apps.fileBrowser.save') }));
+
+    expect(await screen.findByText(i18n.t('apps.editor.conflict.message'))).toBeTruthy();
+    expect(writeFileMock).not.toHaveBeenCalled();
+    expect(textarea.value).toBe('local edit');
+  });
 });

@@ -10,7 +10,7 @@ import { SettingsOverlayRouteSurface } from '../../src/components/settings/Setti
 import { RouteSurfaceActivityBoundary } from '../../src/components/RouteSurfaceActivityBoundary';
 import { NewSessionSheet } from '../../src/components/workbench/NewSessionSheet';
 import { UnsavedChangesProvider } from '../../src/context/UnsavedChangesProvider';
-import { Workbench } from '../../src/components/Workbench';
+import { NewTopicPage } from '../../src/components/workbench/topics/NewTopicPage';
 import { settingsOverlayNavigationState } from '../../src/lib/settingsOverlay';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../src/lib/sessionInfo';
 import i18n from '../../src/i18n';
@@ -181,7 +181,7 @@ window.fetch = async (input, init) => {
 export function SettingsEntry() {
   const location = useLocation();
   const navigate = useNavigate();
-  return <button data-testid="settings-entry" onClick={() => navigate('/settings/general', { state: settingsOverlayNavigationState({ destinationPathname: '/settings/general', desktop: true, source: location, targetState: undefined }) })}>Settings</button>;
+  return <button data-testid="settings-entry" className="fixed right-2 top-2 z-[100]" onClick={() => navigate('/settings/general', { state: settingsOverlayNavigationState({ destinationPathname: '/settings/general', desktop: true, source: location, targetState: undefined }) })}>Settings</button>;
 }
 export function Settings() {
   const navigate = useNavigate();
@@ -226,11 +226,11 @@ function SheetHarness() {
 // The home's greeting reads the unread count; this fixture has none.
 const inbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [] } as unknown as InboxState;
 export function Fixture() {
-  return <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}>
+  return <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES, topicList: params.get('surface') !== 'sheet' }}>
     <ToastProvider><ApiProvider><UnsavedChangesProvider><WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={inbox}>
       <main className="mx-auto min-h-dvh max-w-6xl bg-background p-4 text-foreground md:p-8">
         {params.get('surface') === 'sheet' ? <SheetHarness /> : <SettingsOverlayRouteSurface fallbackElement={<div>Missing route</div>}>
-          <Route path="/" element={<><SettingsEntry /><Workbench /></>} />
+          <Route path="/" element={<><SettingsEntry /><NewTopicPage /></>} />
           <Route path="/chat/:sessionId" element={<Conversation />} />
           <Route path="/agents" element={<div>Agents destination</div>} />
           <Route path="/settings/general" element={<Settings />} />

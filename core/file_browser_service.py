@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from core.file_browser_work import BrowserTimeout, batch_update, browser_lock, finishing, finishing_cleanup, step
 from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
@@ -412,6 +413,7 @@ def _same_directory_entry(left: Path, right: Path) -> bool:
         return True
     same_inode_entries = 0
     for entry in left_parent.iterdir():
+        step()
         try:
             entry_stat = entry.lstat()
         except OSError:
@@ -750,6 +752,7 @@ def list_directory(raw_path: str, *, show_hidden: bool = False) -> dict[str, Any
     try:
         with os.scandir(target) as iterator:
             for entry in iterator:
+                step()
                 scanned_entries += 1
                 if mobile_boundary.is_private_path(Path(entry.path)):
                     continue
@@ -909,6 +912,7 @@ def _run_mutation(op: str, path: Path, func, **audit_extra: Any):
     return func()
 
 
+@finishing()
 def _fsync_dir(path: Path) -> None:
     # Persist the directory entry change (e.g. an os.replace rename) so the new
     # name survives a crash, not just the file's contents. Best-effort: some
@@ -941,7 +945,8 @@ def _write_lock_for(path: Path) -> threading.Lock:
 
 
 def write_file(
-    raw_path: str, content: str, *, expected_mtime: float | None = None, create_only: bool = False
+    raw_path: str, content: str, *, expected_mtime: float | None = None, create_only: bool = False,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(content, str):
         raise FileBrowserError("invalid_content", "Content must be UTF-8 text", 400)
@@ -970,7 +975,7 @@ def write_file(
             raise ConflictError("conflict", "File changed on disk")
 
     def _write() -> dict[str, Any]:
-        with _write_lock_for(target):
+        with browser_lock(_write_lock_for(target)):
             # Re-check at write time to defeat a file→symlink swap between the
             # checks above and the replace below.
             if target.is_symlink():
@@ -983,6 +988,7 @@ def write_file(
             if create_only:
                 _require_non_database_entry(target)
                 try:
+                    step(publish=True)
                     excl_fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                 except FileExistsError as exc:
                     raise ConflictError("exists", "Path already exists") from exc
@@ -994,8 +1000,9 @@ def write_file(
                 try:
                     with os.fdopen(excl_fd, "wb") as handle:
                         handle.write(data)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+                        with finishing():
+                            handle.flush()
+                            os.fsync(handle.fileno())
                 except OSError as exc:
                     # Remove the partial file we created so a retry isn't blocked by a stale
                     # `exists` — but ONLY if the path still resolves to OUR inode, so we never delete
@@ -1013,24 +1020,33 @@ def write_file(
             temp_name = ""
             try:
                 mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+                step(publish=True)
                 fd, temp_name = tempfile.mkstemp(prefix=_WRITE_TEMP_PREFIX, suffix=".tmp", dir=parent)
                 if mode is not None:
                     os.fchmod(fd, mode)
                 with os.fdopen(fd, "wb") as handle:
                     fd = -1
                     handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                    if expected_mtime is not None:
-                        try:
-                            disk_mtime = _mtime_seconds(target.stat())
-                        except FileNotFoundError as exc:
-                            raise ConflictError("conflict", "File was removed before save") from exc
-                        if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
-                            raise ConflictError("conflict", "File changed on disk")
-                        _advance_mtime_token(Path(temp_name), expected_mtime)
+                    with finishing():
+                        handle.flush()
                         os.fsync(handle.fileno())
+                    if expected_mtime is not None:
+                        _advance_mtime_token(Path(temp_name), expected_mtime)
+                        with finishing():
+                            os.fsync(handle.fileno())
                 _require_non_database_entry(target)
+                # Both flushes may lend the directory to a reader. Compare
+                # after the very last loan, directly at the publication fence.
+                if expected_mtime is not None:
+                    try:
+                        disk_mtime = _mtime_seconds(target.stat())
+                    except FileNotFoundError as exc:
+                        raise ConflictError("conflict", "File was removed before save") from exc
+                    if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
+                        raise ConflictError("conflict", "File changed on disk")
+                step(publish=True)
+                if before_publish is not None:
+                    before_publish()
                 os.replace(temp_name, target)
                 temp_name = ""
                 _fsync_dir(parent)
@@ -1066,6 +1082,7 @@ def make_directory(raw_path: str) -> dict[str, Any]:
 
     def _mkdir() -> dict[str, Any]:
         try:
+            step(publish=True)
             target.mkdir()
             return {"ok": True}
         except FileExistsError as exc:
@@ -1200,6 +1217,7 @@ def _publish_upload_temp_at(
     target_ref = _upload_entry_ref(dir_fd, directory, target_name)
     _require_non_database_entry(target_ref, dir_fd=dir_fd)
     if overwrite:
+        step(publish=True)
         os.replace(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return
     # Create-only publish ladder, mirroring _os_rename_noreplace's policy: hard link is
@@ -1208,6 +1226,7 @@ def _publish_upload_temp_at(
     # rename fallback emits. renameat2(RENAME_NOREPLACE) is not a useful middle rung
     # here: filesystems that refuse link() refuse its flags too.
     try:
+        step(publish=True)
         os.link(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
     except FileExistsError as exc:
         raise ConflictError("exists", "Destination already exists") from exc
@@ -1221,6 +1240,7 @@ def _publish_upload_temp_at(
             pass
         else:
             raise ConflictError("exists", "Destination already exists") from exc
+        step(publish=True)
         os.replace(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return
     _unlink_upload_temp_after_link(dir_fd, directory, temp_name, target_name)
@@ -1261,18 +1281,20 @@ def upload_file(
         _validate_upload_target_at(dir_fd, directory, target_name, overwrite=overwrite)
 
         def _upload() -> dict[str, Any]:
-            with _write_lock_for(target):
+            with browser_lock(_write_lock_for(target)):
                 current_mode = _validate_upload_target_at(dir_fd, directory, target_name, overwrite=overwrite)
                 fd = -1
                 temp_name = ""
                 size = 0
                 try:
+                    step(publish=True)
                     fd, temp_name = _create_upload_temp_at(dir_fd, directory)
                     if current_mode is not None and hasattr(os, "fchmod"):
                         os.fchmod(fd, current_mode)
                     with os.fdopen(fd, "wb") as handle:
                         fd = -1
                         while True:
+                            step()
                             chunk = source.read(_UPLOAD_CHUNK_BYTES)
                             if not chunk:
                                 break
@@ -1282,13 +1304,15 @@ def upload_file(
                                 raise FileBrowserError("too_large", "File is too large", 413)
                             handle.write(chunk)
                             size += len(chunk)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+                        with finishing():
+                            handle.flush()
+                            os.fsync(handle.fileno())
                     _publish_upload_temp_at(dir_fd, directory, temp_name, target_name, overwrite=overwrite)
                     temp_name = ""
                     if dir_fd is not None:
                         try:
-                            os.fsync(dir_fd)
+                            with finishing():
+                                os.fsync(dir_fd)
                         except OSError:
                             pass
                     else:
@@ -1343,10 +1367,12 @@ def rename_path(raw_path: str, new_name: str) -> dict[str, Any]:
     def _rename() -> dict[str, Any]:
         try:
             if same_directory_entry:
+                step(publish=True)
                 source.rename(target)
                 return {"ok": True, "path": str(target)}
             # Atomic no-replace rename: never clobber a destination that appears between the
             # precheck above and the rename itself.
+            step(publish=True)
             _rename_no_replace(source, target)
             return {"ok": True, "path": str(target)}
         except FileExistsError as exc:
@@ -1408,6 +1434,7 @@ def move_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
                 if _is_dir_no_follow(target) and not _is_dir_no_follow(source):
                     raise ConflictError("exists", "Cannot overwrite a directory with a non-directory")
                 backup = _reserve_backup_path(target)
+                step(publish=True)
                 target.rename(backup)
             try:
                 _move_to_absent_target(source, target, on_target_placed=mark_target_placed)
@@ -1465,7 +1492,7 @@ def copy_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
     boundary = MobileStorageBoundary()
 
     def _copy() -> dict[str, Any]:
-        with _write_lock_for(target):
+        with browser_lock(_write_lock_for(target)):
             _validate_copy_target(target, source_is_dir=source_is_dir, overwrite=overwrite)
             stage = _stage_checked_copy(
                 source, target, source_stat, boundary, size_cap=_copy_total_size_cap_bytes(),
@@ -1505,6 +1532,7 @@ def _stage_checked_copy(
                     os.close(scan_fd)
             else:
                 _measure_copy_directory_path(source, source_stat, size_cap, boundary=boundary)
+            step(publish=True)
             stage = _new_copy_stage_path(target)
             if source_fd is not None:
                 copy_fd = _open_copy_directory(".", source_stat, dir_fd=source_fd, boundary=boundary)
@@ -1523,6 +1551,7 @@ def _stage_checked_copy(
         elif stat.S_ISREG(source_stat.st_mode):
             _add_copy_size(0, source_stat.st_size, size_cap)
             source_fd = _open_copy_file(source, source_stat, boundary=boundary)
+            step(publish=True)
             stage = _new_copy_stage_path(target)
             _copy_file_from_fd(
                 source_fd, stage, source_stat, budget=[0], size_cap=size_cap, boundary=boundary,
@@ -1533,6 +1562,7 @@ def _stage_checked_copy(
             _require_copy_symlink(source, link_target, boundary)
             if not _same_copy_entry(source_stat, source.lstat()):
                 raise FileBrowserError("fs_error", "Source changed during copy", 400)
+            step(publish=True)
             stage = _stage_copy_symlink(target, link_target)
             if preserve_metadata:
                 shutil.copystat(source, stage, follow_symlinks=False)
@@ -1555,6 +1585,7 @@ def _move_to_absent_target(
     on_target_placed: Callable[[], None] | None = None,
 ) -> None:
     try:
+        step(publish=True)
         _os_rename_noreplace(source, target)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
@@ -1576,6 +1607,7 @@ def _copy_cross_fs_move_to_absent_target(
         temp_target = _stage_checked_copy(
             source, target, source.lstat(), MobileStorageBoundary(), preserve_metadata=True,
         )
+        step(publish=True)
         _os_rename_noreplace(temp_target, target)
         temp_target = None
         created_target_stat = target.lstat()
@@ -1648,6 +1680,7 @@ def _remove_created_cross_fs_move_target(target: Path, source: Path, created_tar
 
 
 def _remove_backup_path(path: Path) -> None:
+    finishing_cleanup()
     if _is_dir_no_follow(path):
         shutil.rmtree(path)
     else:
@@ -1754,6 +1787,7 @@ def _measure_copy_directory_fd(
     total = 0
     with os.scandir(dir_fd) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             _require_browser_identity(entry_stat, boundary)
             if stat.S_ISREG(entry_stat.st_mode):
@@ -1794,6 +1828,7 @@ def _measure_copy_directory_path(
     total = 0
     with os.scandir(source) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             child = source / entry.name
             _require_browser_identity(child.lstat(), boundary)
@@ -1841,14 +1876,16 @@ def _copy_file_from_fd(
         with os.fdopen(target_fd, "wb") as handle:
             target_fd = -1
             while True:
+                step()
                 chunk = os.read(source_fd, _COPY_CHUNK_BYTES)
                 if not chunk:
                     break
                 if budget is not None and size_cap is not None:
                     budget[0] = _add_copy_size(budget[0], len(chunk), size_cap)
                 handle.write(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
+            with finishing():
+                handle.flush()
+                os.fsync(handle.fileno())
             mode = stat.S_IMODE(source_stat.st_mode)
             if hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), mode)
@@ -1897,6 +1934,7 @@ def _copy_directory_from_fd(
     target.mkdir(mode=0o700)
     with os.scandir(dir_fd) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             _require_browser_identity(entry_stat, boundary)
             child_target = target / entry.name
@@ -1948,6 +1986,7 @@ def _copy_directory_from_path(
     target.mkdir(mode=0o700)
     with os.scandir(source) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             child_source = source / entry.name
             child_target = target / entry.name
@@ -1996,24 +2035,29 @@ def _stage_copy_symlink(target: Path, link_target: str) -> Path:
 def _publish_staged_copy(stage: Path, target: Path, *, source_is_dir: bool, overwrite: bool) -> None:
     _require_non_database_entry(target)
     if not overwrite:
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         return
     if not _exists_no_follow(target):
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         return
     if not source_is_dir:
         if _is_dir_no_follow(target):
             raise ConflictError("exists", "Cannot overwrite a directory with a non-directory")
         try:
+            step(publish=True)
             os.replace(stage, target)
         except (IsADirectoryError, NotADirectoryError) as exc:
             raise ConflictError("exists", "Destination type changed during copy") from exc
         return
 
     backup = _reserve_backup_path(target)
+    step(publish=True)
     _os_rename_noreplace(target, backup)
     published = False
     try:
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         published = True
     except Exception:
@@ -2030,6 +2074,7 @@ def _publish_staged_copy(stage: Path, target: Path, *, source_is_dir: bool, over
 
 
 def _remove_copy_stage_best_effort(path: Path) -> None:
+    finishing_cleanup()
     try:
         if _is_dir_no_follow(path):
             _make_copy_tree_removable(path)
@@ -2069,6 +2114,7 @@ def _make_copy_directory_writable(path: Path, expected: os.stat_result) -> None:
     path.chmod(mode)
 
 
+@finishing()
 def _delete_undo_remove_path(path: Path) -> bool:
     try:
         _remove_path_if_exists(path)
@@ -2124,6 +2170,7 @@ def _entry_size_no_follow(path: Path, *, cap: int) -> int | None:
     total = 0
     stack = [path]
     while stack:
+        step()
         current = stack.pop()
         try:
             stat_result = current.lstat()
@@ -2136,7 +2183,9 @@ def _entry_size_no_follow(path: Path, *, cap: int) -> int | None:
             continue
         try:
             with os.scandir(current) as iterator:
-                stack.extend(Path(entry.path) for entry in iterator)
+                for entry in iterator:
+                    step()
+                    stack.append(Path(entry.path))
         except OSError:
             return None
     return total
@@ -2177,7 +2226,8 @@ def _write_delete_undo_metadata(path: Path, payload: dict[str, Any]) -> None:
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         os.write(fd, data)
-        os.fsync(fd)
+        with finishing():
+            os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -2281,7 +2331,7 @@ def _schedule_delete_undo_expiry_locked(root: Path, entries: list[DeleteUndoEntr
 
 
 def _run_delete_undo_expiry_timer(root: Path) -> None:
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         try:
             root_stat = root.lstat()
             if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
@@ -2307,6 +2357,9 @@ def _purge_delete_undo_store_locked(
         return []
     for child in children:
         entry = _delete_undo_entry_from_dir(child)
+        # A lookup that outlived this request is not authority to purge
+        # what it could not read. Timer-driven expiry is unaffected.
+        step()
         if entry is None or current_time - entry.deleted_at > ttl:
             if _delete_undo_remove_path(child):
                 _fsync_dir(root)
@@ -2435,7 +2488,8 @@ def _fsync_delete_undo_parent(parent_fd: int | None, parent: Path) -> None:
         _fsync_dir(parent)
         return
     try:
-        os.fsync(parent_fd)
+        with finishing():
+            os.fsync(parent_fd)
     except OSError:
         pass
 
@@ -2444,7 +2498,7 @@ def _ensure_delete_undo_initialized() -> None:
     global _DELETE_UNDO_INITIALIZED
     if _DELETE_UNDO_INITIALIZED:
         return
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         if _DELETE_UNDO_INITIALIZED:
             return
         try:
@@ -2458,7 +2512,7 @@ def _ensure_delete_undo_initialized() -> None:
 
 def _purge_delete_undo_store_best_effort() -> None:
     _ensure_delete_undo_initialized()
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         try:
             root = _ensure_delete_undo_root()
             _purge_delete_undo_store_locked(root)
@@ -2470,10 +2524,14 @@ def _delete_permanently(target: Path, target_stat: os.stat_result, *, recursive:
     try:
         if stat.S_ISDIR(target_stat.st_mode):
             if recursive:
-                shutil.rmtree(target)
+                step(publish=True)
+                with finishing():
+                    shutil.rmtree(target)
             else:
+                step(publish=True)
                 target.rmdir()
         else:
+            step(publish=True)
             target.unlink()
         return {"ok": True, "undo_token": None, "undo_expires_seconds": None}
     except OSError as exc:
@@ -2498,7 +2556,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
     now = time.time()
     token = uuid.uuid4().hex
 
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         stage_dir: Path | None = None
         renamed_to_stage = False
         try:
@@ -2522,6 +2580,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
             if not _same_staged_entry(current_stat, post_size_stat):
                 return None
             stage_dir = root / token
+            step(publish=True)
             stage_dir.mkdir(mode=0o700)
             _fsync_dir(root)
             metadata_path = stage_dir / _DELETE_UNDO_METADATA_NAME
@@ -2544,6 +2603,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
                 _delete_undo_remove_path(stage_dir)
                 _fsync_dir(root)
                 return None
+            step(publish=True)
             _os_rename_noreplace(target, staged_entry)
             renamed_to_stage = True
             if current_is_dir and not recursive and _directory_empty_no_follow(staged_entry) is not True:
@@ -2556,6 +2616,12 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
             if staged_size != size:
                 metadata_payload["size"] = staged_size
                 _replace_delete_undo_metadata(metadata_path, metadata_payload)
+        except BrowserTimeout:
+            # A completed rename now belongs to the undo store. Never discard
+            # that file, or take the ordinary permanent-delete fallback.
+            if stage_dir is not None and not renamed_to_stage:
+                _delete_undo_remove_path(stage_dir)
+            raise
         except OSError as exc:
             if stage_dir is not None:
                 _discard_delete_undo_stage_or_raise(
@@ -2611,7 +2677,7 @@ def delete_path(raw_path: str, *, recursive: bool = False) -> dict[str, Any]:
 def undo_delete_path(token: str) -> dict[str, Any]:
     token = _validate_delete_undo_token(token)
     _ensure_delete_undo_initialized()
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         now = time.time()
         try:
             root = _ensure_delete_undo_root()
@@ -2621,12 +2687,14 @@ def undo_delete_path(token: str) -> dict[str, Any]:
         stage_dir = root / token
         entry = _delete_undo_entry_from_dir(stage_dir)
         if entry is None or now - entry.deleted_at > _delete_undo_ttl_seconds():
+            step()
             _delete_undo_remove_path(stage_dir)
             raise FileBrowserError("expired", "Undo token expired or unavailable", 410)
         try:
             parent_fd = _open_verified_delete_undo_parent(entry)
         except FileBrowserError as exc:
             if exc.code == "expired":
+                step()
                 _delete_undo_remove_path(stage_dir)
                 _fsync_dir(root)
             raise
@@ -2639,6 +2707,7 @@ def undo_delete_path(token: str) -> dict[str, Any]:
 
             def _restore() -> dict[str, Any]:
                 try:
+                    step(publish=True)
                     _rename_no_replace_into_dir(
                         entry.entry_path,
                         parent_fd,
@@ -2815,12 +2884,14 @@ def _iter_search_files(root: Path, include: list[str], exclude: list[str]):
     exclude_names = [pat for pat in exclude if "/" not in pat]
     mobile_boundary = MobileStorageBoundary()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        step()
         base = Path(dirpath)
         dirnames[:] = sorted(
             d for d in dirnames if d not in SEARCH_SKIP_DIRS and not _match_globs(d, exclude_names)
             and not mobile_boundary.is_private_path(base / d)
         )
         for name in sorted(filenames):
+            step()
             fpath = base / name
             if mobile_boundary.is_private_path(fpath):
                 continue
@@ -2999,6 +3070,7 @@ def search_names(
     # os.walk swallows per-directory errors by default, so an unreadable subtree is silently skipped
     # (the search keeps going) rather than aborting the whole walk.
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        step()
         # Prune in place: drop noise trees and (unless show_hidden) hidden dirs so os.walk never
         # descends into them. The retained dir names are still candidates to MATCH below.
         base = Path(dirpath)
@@ -3008,6 +3080,7 @@ def search_names(
         )
         # Directories first, then files, each alphabetically — mirrors the listing's grouping.
         for name in list(dirnames) + sorted(filenames):
+            step()
             if mobile_boundary.is_private_path(base / name):
                 continue
             if not show_hidden and name.startswith("."):
@@ -3079,6 +3152,40 @@ def _store_undo(token: str, files: dict[str, Any]) -> None:
         _UNDO_STORE[token] = {"created": now, "files": files, "bytes": size}
 
 
+class _ReplaceBatch:
+    """Undo owns the completed prefix of Replace or the untouched suffix of Undo."""
+
+    def __init__(self, *, undo=False):
+        self.undo = undo
+        self.files = {}
+        self.changed = []
+        self.restored = []
+        self.skipped = []
+        self._finished = None
+        self._lock = threading.Lock()
+
+    def finish(self):
+        # A timeout can race normal completion. Mint just one token and
+        # never let a late worker extend it or reinsert a consumed token.
+        with self._lock:
+            if self._finished is None:
+                files = self.files.copy()
+                token = None
+                if files:
+                    token = uuid.uuid4().hex
+                    _store_undo(token, files)
+                self._finished = {
+                    **({"restored": self.restored.copy()} if self.undo else {"changed": self.changed.copy()}),
+                    "skipped": self.skipped.copy(),
+                    "files_changed": len(files) if self.undo else len(self.changed),
+                    "total_replacements": sum(item["replacements"] for item in (
+                        files.values() if self.undo else self.changed
+                    )),
+                    "undo_token": token,
+                }
+            return self._finished
+
+
 def replace(
     raw_root: str,
     query: str,
@@ -3095,27 +3202,32 @@ def replace(
 ) -> dict[str, Any]:
     if not isinstance(replacement, str):
         raise FileBrowserError("invalid_content", "Replacement must be text", 400)
+    batch = _ReplaceBatch()
+    with batch_update(batch):
+        skipped = batch.skipped
     root = _require_directory(raw_root)
     matcher = _compile_search_matcher(query, regex=regex, case_sensitive=case_sensitive, whole_word=whole_word)
 
-    pre_skipped: list[dict[str, Any]] = []
     # `paths is not None` (not truthiness) marks explicit mode: an empty list means "replace none of
     # the shown files" (a no-op), never "walk and rewrite the whole root".
     if paths is not None:
         candidates: list[tuple[Path, str]] = []
         for raw in paths:
+            step()
             try:
                 resolved = _require_regular_file(raw)
             except FileBrowserError as exc:
                 # A displayed file deleted/renamed/replaced since the search must be reported as
                 # skipped, not abort the whole batch (the other shown files should still apply).
-                pre_skipped.append({"path": raw, "rel": raw, "reason": exc.code})
+                with batch_update(batch):
+                    skipped.append({"path": raw, "rel": raw, "reason": exc.code})
                 continue
             # Search skips symlinks; an explicit path that is now a symlink (e.g. swapped in for a
             # shown file after the search) must not be followed, or replace could write through it to
             # a target outside the root.
             if _expanded_absolute_path(raw).is_symlink():
-                pre_skipped.append({"path": raw, "rel": raw, "reason": "symlink"})
+                with batch_update(batch):
+                    skipped.append({"path": raw, "rel": raw, "reason": "symlink"})
                 continue
             if resolved != root and root not in resolved.parents:
                 raise FileBrowserError("invalid_path", "Path is outside the search root", 400)
@@ -3130,12 +3242,10 @@ def replace(
     # an ASCII match) is reported as skipped rather than silently dropped. In walk mode a None just
     # means "not a candidate", so stay quiet.
     explicit = paths is not None
-    changed: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = list(pre_skipped)
-    snapshots: dict[str, Any] = {}
-    total = 0
+    changed = batch.changed
     truncated = False
     for fpath, rel in candidates:
+        step()
         if len(changed) >= max_files:
             # Stop after the file cap, but tell the caller the batch was bounded so the UI doesn't
             # claim the whole root was rewritten.
@@ -3149,19 +3259,22 @@ def replace(
             before_mtime = _mtime_seconds(fpath.stat())
         except OSError:
             if explicit:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "missing"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "missing"})
             continue
         # Reject a file that changed between the search the user previewed and this replace, so the
         # batch never rewrites matches they never saw (expected_mtimes carries the search-time mtime).
         if explicit and expected_mtimes is not None:
             expected = expected_mtimes.get(str(fpath))
             if expected is not None and abs(before_mtime - float(expected)) > 1e-6:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "modified"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "modified"})
                 continue
         text, _ = _read_file_text(fpath, lossy=False)
         if text is None:
             if explicit:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "unreadable"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "unreadable"})
             continue
         new_text, count = _apply_replacement(text, matcher, replacement, regex=regex)
         if count == 0 or new_text == text:
@@ -3172,39 +3285,44 @@ def replace(
             # One file failing (read-only, vanished, concurrent edit) must NOT abort the whole batch
             # and strip undo from the files already replaced. Record it and keep going; the token
             # below still covers every file that did change.
-            skipped.append({"path": str(fpath), "rel": rel, "reason": exc.code})
+            with batch_update(batch):
+                skipped.append({"path": str(fpath), "rel": rel, "reason": exc.code})
             continue
-        snapshots[str(fpath)] = {
+        snap = {
             "original": text,
             "after_sha": hashlib.sha256(new_text.encode("utf-8")).hexdigest(),
+            "replacements": count,
         }
-        changed.append({"path": str(fpath), "rel": rel, "replacements": count})
-        total += count
+        with batch_update(batch):
+            batch.files[str(fpath)] = snap
+            changed.append({"path": str(fpath), "rel": rel, "replacements": count})
 
-    token: str | None = None
-    if snapshots:
-        token = uuid.uuid4().hex
-        _store_undo(token, snapshots)
-    return {
-        "changed": changed,
-        "skipped": skipped,
-        "total_replacements": total,
-        "files_changed": len(changed),
-        "truncated": truncated,
-        "undo_token": token,
-    }
+    return {**batch.finish(), "truncated": truncated}
 
 
 def undo_replace(token: str) -> dict[str, Any]:
+    batch = _ReplaceBatch(undo=True)
+    restored, skipped = batch.restored, batch.skipped
     with _UNDO_LOCK:
-        entry = _UNDO_STORE.pop(token, None)
-    if not entry or time.monotonic() - entry["created"] > _UNDO_TTL_SECONDS:
-        raise FileBrowserError("undo_unavailable", "Nothing to undo — it expired or was already undone", 404)
+        step(publish=True)
+        with batch_update(batch):
+            entry = _UNDO_STORE.pop(token, None)
+            if not entry or time.monotonic() - entry["created"] > _UNDO_TTL_SECONDS:
+                raise FileBrowserError("undo_unavailable", "Nothing to undo — it expired or was already undone", 404)
+            batch.files = entry["files"].copy()
 
-    restored: list[str] = []
-    skipped: list[dict[str, str]] = []
     for path, snap in entry["files"].items():
+        step()
         target = Path(path)
+
+        def settled(reason: str | None = None, path: str = path) -> None:
+            # Timeout and the rename claim must agree on who owns this snapshot.
+            # Keep it through validation and temporary writes, not a pending rename.
+            with batch_update(batch):
+                batch.files.pop(path, None)
+                if reason is not None:
+                    skipped.append({"path": path, "reason": reason})
+
         # Read the mtime from the SAME window as the bytes we verify, and hand it to write_file as
         # expected_mtime. Otherwise a re-stat after hashing opens a race where an edit landing
         # between the hash check and the write would be silently clobbered by the restore.
@@ -3213,20 +3331,21 @@ def undo_replace(token: str) -> dict[str, Any]:
             require_non_database_file(target)
             current = target.read_bytes()
         except FileNotFoundError:
-            skipped.append({"path": path, "reason": "missing"})
+            settled("missing")
             continue
         except OSError:
-            skipped.append({"path": path, "reason": "unreadable"})
+            settled("unreadable")
             continue
         # Only revert files still holding exactly what the replace wrote — never
         # clobber edits the user (or anything else) made after the replace.
         if hashlib.sha256(current).hexdigest() != snap["after_sha"]:
-            skipped.append({"path": path, "reason": "modified"})
+            settled("modified")
             continue
         try:
-            write_file(path, snap["original"], expected_mtime=before_mtime)
+            write_file(path, snap["original"], expected_mtime=before_mtime, before_publish=settled)
         except FileBrowserError:
-            skipped.append({"path": path, "reason": "write_failed"})
+            settled("write_failed")
             continue
-        restored.append(path)
+        with batch_update(batch):
+            restored.append(path)
     return {"restored": restored, "skipped": skipped}

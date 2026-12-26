@@ -22,14 +22,14 @@ _MEDIA = DaemonPool(max_workers=8, thread_name_prefix='page-media')
 async def media_step(path, fn: Callable[..., _T], /, *args: Any, abandon=None, **kwargs: Any) -> _T | None:
     """A short probe. An inaccessible source gets the same response as any other missing file."""
     try:
-        return await read_folder(Path(path).parent, partial(fn, *args, **kwargs), pool=_MEDIA, abandon=abandon)
+        return await read_folder(Path(path).parent, partial(fn, *args, **kwargs), pool=_MEDIA, quick=True, abandon=abandon)
     except FolderTimeout:
         return None
 
 
 async def generate_media(fn: Callable[..., _T], path: Path, /, **kwargs: Any) -> _T:
     """Use the probe budget until the source actually answers, not just stat."""
-    return await read_folder(path.parent, partial(fn, path, **kwargs), pool=_MEDIA)
+    return await read_folder(path.parent, partial(fn, path, **kwargs), pool=_MEDIA, quick=True)
 
 
 class MediaFileResponse(_StaticFileResponse):
@@ -103,7 +103,7 @@ class MediaFileResponse(_StaticFileResponse):
         while True:
             claim = Future()
             try:
-                chunk = await read_folder(root, advance, pool=_MEDIA, abandon=lambda _: reader.close())
+                chunk = await read_folder(root, advance, pool=_MEDIA, quick=True, abandon=lambda _: reader.close())
             except BaseException as exc:
                 if claim.cancel():
                     _MEDIA.submit(reader.close)

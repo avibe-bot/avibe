@@ -54,13 +54,24 @@ export const SILENT_FOLDER_ERROR_CODES: ReadonlySet<string> = new Set([
   'outcome_unknown',
 ]);
 
+export type PartialReplaceOutcome = {
+  changed?: { path: string; rel?: string; replacements?: number }[];
+  restored?: string[];
+  skipped?: { path: string; rel?: string; reason: string }[];
+  files_changed?: number;
+  total_replacements?: number;
+  undo_token?: string | null;
+};
+
 export class FilesApiError extends Error {
   code: string;
   onMacos: boolean;
-  constructor(code: string, message: string, onMacos = false) {
+  partial?: PartialReplaceOutcome;
+  constructor(code: string, message: string, onMacos = false, partial?: PartialReplaceOutcome) {
     super(message);
     this.code = code;
     this.onMacos = onMacos;
+    this.partial = partial;
     this.name = 'FilesApiError';
   }
 }
@@ -96,10 +107,27 @@ async function parse<T>(res: Response): Promise<T> {
     }
   }
   if (!res.ok || (data as { ok?: boolean } | undefined)?.ok === false) {
-    const rawErr = (data as { error?: RawErrorField } | undefined)?.error;
+    const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+    const rawErr = (record as { error?: RawErrorField } | null)?.error;
     const err = typeof rawErr === 'object' && rawErr !== null ? rawErr : {};
     const msg = typeof rawErr === 'string' ? rawErr : err.message;
-    throw new FilesApiError(err.code || String(res.status), msg || 'Request failed', err.on_macos === true);
+    const hasPartial = Boolean(
+      record &&
+      ('undo_token' in record || 'changed' in record || 'restored' in record || 'skipped' in record || 'files_changed' in record || 'total_replacements' in record),
+    );
+    const partial: PartialReplaceOutcome | undefined = hasPartial && record
+      ? {
+          changed: Array.isArray(record.changed)
+            ? record.changed.filter((c): c is { path: string; rel?: string; replacements?: number } => Boolean(c && typeof (c as { path?: unknown }).path === 'string'))
+            : undefined,
+          restored: Array.isArray(record.restored) ? record.restored.filter((p): p is string => typeof p === 'string') : undefined,
+          skipped: Array.isArray(record.skipped) ? (record.skipped as PartialReplaceOutcome['skipped']) : undefined,
+          files_changed: typeof record.files_changed === 'number' ? record.files_changed : undefined,
+          total_replacements: typeof record.total_replacements === 'number' ? record.total_replacements : undefined,
+          undo_token: typeof record.undo_token === 'string' ? record.undo_token : null,
+        }
+      : undefined;
+    throw new FilesApiError(err.code || String(res.status), msg || 'Request failed', err.on_macos === true, partial);
   }
   if (data === undefined) {
     // 2xx but the body was empty or not valid JSON (truncated / upstream error page). Surface it as

@@ -48,6 +48,13 @@ describe('groupHarnessRuns', () => {
     expect(shape(groupHarnessRuns([harness('h1'), vault], { hasOlder: true }))).toEqual([['h1', 'v1']]);
   });
 
+  it('draws nothing for a mark whose words this reader does not get', () => {
+    const mark = (id: string, content: object, text = '') => ({ ...harness(id), type: 'annotation', content, text });
+    const quote = { annotation: { action: 'created', direction: 'user', quote: 'Here' } };
+    const items = groupHarnessRuns([user('u1'), mark('gone', {}), reply('r1'), mark('kept', quote), mark('said', {}, 'Look')], { hasOlder: false });
+    expect(items.map((item) => (item.kind === 'message' ? item.message.id : item.kind))).toEqual(['u1', 'r1', 'kept', 'said']);
+  });
+
   it('draws no Harness row at all when Harness is hidden, the first included', () => {
     const messages = [harness('h0'), reply('r1'), harness('h1'), harness('h2'), reply('r2'), user('u1')];
 

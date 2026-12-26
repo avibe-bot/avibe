@@ -26,6 +26,7 @@ class DaemonPool(Generic[T]):
             tuple[Future[T], Callable[[], T]] | None
         ] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
+        self._outstanding = 0
         self._shutdown = False
 
     def submit(self, fn: Callable[[], T]) -> Future[T]:
@@ -33,16 +34,18 @@ class DaemonPool(Generic[T]):
         with self._lock:
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
-            self._queue.put((future, fn))
-            if len(self._threads) < self._max_workers:
+            # Grow with concurrent demand, not every chunk of a single download.
+            if len(self._threads) < min(self._max_workers, self._outstanding + 1):
                 idx = len(self._threads)
                 worker = threading.Thread(
                     target=self._run_worker,
                     name=f"{self._thread_name_prefix}_{idx}",
                     daemon=True,
                 )
-                self._threads.append(worker)
                 worker.start()
+                self._threads.append(worker)
+            self._outstanding += 1
+            self._queue.put((future, fn))
         return future
 
     def _run_worker(self) -> None:
@@ -51,6 +54,8 @@ class DaemonPool(Generic[T]):
             if item is None:
                 return
             self._run(*item)
+            with self._lock:
+                self._outstanding -= 1
             del item  # Do not retain a request or file until another job arrives.
 
     @staticmethod

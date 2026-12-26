@@ -301,4 +301,18 @@ describe('ChatTranscript retryDisabled with server content.retry_done', () => {
     expect((within(earlierRow).getByRole('button', { name: zh.common.retry }) as HTMLButtonElement).disabled).toBe(true);
     expect((within(laterRow).getByRole('button', { name: zh.common.retry }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('offers no Retry for what failed before a report this chat leaves out', () => {
+    const failed = makeFailureNotice('n_1');
+    const retry = (lastDetailAt: string | null) => {
+      const view = renderTranscript({ messages: [failed], lastDetailAt });
+      const button = within(view.container).getByRole('button', { name: zh.common.retry }) as HTMLButtonElement;
+      const { disabled } = button;
+      view.unmount();
+      return disabled;
+    };
+    expect(retry('2026-12-24T12:00:01Z')).toBe(true);
+    expect(retry('2026-12-24T11:59:59Z')).toBe(false);
+    expect(retry(null)).toBe(false);
+  });
 });

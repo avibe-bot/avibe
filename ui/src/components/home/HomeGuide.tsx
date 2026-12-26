@@ -45,7 +45,7 @@ export function HomeGuide({
   name,
   onAsk,
 }: {
-  /** The Owner (with Bots); a member sees what is theirs to fix and to try. */
+  /** Chat apps and the owner's own devices are still the Owner's to set up. */
   owner: boolean;
   noModel: boolean;
   /** The main Bot's name, which the copy speaks of. */
@@ -75,9 +75,9 @@ export function HomeGuide({
 
   const available = TIP_IDS.filter((id): boolean => {
     switch (id) {
-      case 'bots':
       case 'chatApps':
         return owner;
+      case 'bots':
       case 'showPages':
         return capabilities.can_use_show_pages;
       case 'tasks':
