@@ -309,6 +309,8 @@
   "harness": {
     "retried": "已重试",
     "quotaContinuation": "已自动继续",
+    "folderUnreadable": "Avibe 现在读不到「{folder}」。",
+    "folderMacQuestion": "Avibe 现在读不到「{folder}」。请到 Mac 屏幕上看看，是不是有系统提问没回答。",
     "turnCarry": {
       "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送——{inputs}",
       "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试——{inputs}",

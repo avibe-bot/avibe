@@ -475,7 +475,8 @@ def test_managed_watch_exec_uses_stable_supervisor(tmp_path: Path, monkeypatch) 
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
-    assert captured["kwargs"]["cwd"] == str(paths.get_vibe_remote_dir())
+    assert Path(captured["kwargs"]["cwd"]).is_relative_to(paths.get_runtime_dir())
+    assert captured["kwargs"]["env"]["AVIBE_SUPERVISOR_CWD"] == str(paths.get_vibe_remote_dir())
     process = captured["process"]
     assert isinstance(process, _FakeProcess)
     assert process.stdin.closed is True
@@ -533,7 +534,8 @@ def test_managed_watch_shell_uses_stable_supervisor(tmp_path: Path, monkeypatch)
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
-    assert captured["kwargs"]["cwd"] == str(paths.get_vibe_remote_dir())
+    assert Path(captured["kwargs"]["cwd"]).is_relative_to(paths.get_runtime_dir())
+    assert captured["kwargs"]["env"]["AVIBE_SUPERVISOR_CWD"] == str(paths.get_vibe_remote_dir())
     process = captured["process"]
     assert isinstance(process, _FakeProcess)
     assert process.stdin.closed is True

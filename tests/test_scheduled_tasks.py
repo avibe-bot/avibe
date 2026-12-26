@@ -18887,6 +18887,37 @@ def test_command_task_timeout_fails_the_run_with_the_timeout_exit_code(
     ), "the UI would tell the user to raise a limit that was never reached"
 
 
+@pytest.mark.asyncio
+async def test_folder_task_stays_queued_until_its_directory_recovers(tmp_path, monkeypatch):
+    from core.folder_monitor import FolderMonitor, _in_use
+    from core.folder_health import folder_silence, report_folder
+
+    _command_task_env(tmp_path, monkeypatch)
+    cwd = tmp_path / 'external'
+    store = ScheduledTaskStore()
+    task = _add_command_task(store, shell_command='echo ok > marker', cwd=str(cwd))
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    queued = service.request_store.enqueue_task_run(task.id, source_kind='scheduler', task=task)
+    assert str(cwd) in _in_use()
+    monitor = service.controller.folder_monitor = FolderMonitor(service.controller)
+    try:
+        await monitor.probe(str(cwd))
+        assert folder_silence(cwd).reason == 'missing'
+        await service._process_pending_request(queued)
+        assert [r.id for r in service.request_store.list_pending()] == [queued.id]
+        assert not service._inflight_executions
+        cwd.mkdir()
+        await monitor.probe(str(cwd))
+        await service._process_pending_request(queued)
+        await asyncio.gather(*service._inflight_executions.values())
+        assert (cwd / 'marker').read_text().strip() == 'ok'
+        assert not service.request_store.list_pending()
+    finally:
+        monitor.task.cancel()
+        await asyncio.gather(monitor.task, return_exceptions=True)
+        report_folder(cwd, None)
+
+
 def test_command_task_with_a_missing_cwd_fails_without_spawning(
     tmp_path: Path, monkeypatch
 ) -> None:

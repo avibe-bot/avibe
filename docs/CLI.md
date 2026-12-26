@@ -1190,6 +1190,8 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
+While a working directory is unreadable (for example, while macOS is waiting on a folder permission prompt), new Tasks wait and resume once the folder is readable again. If it stays unreadable for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push.
+
 ### `vibe send`
 
 Send a numbered message to an existing Bot or Session of this Avibe. The message
@@ -1629,6 +1631,8 @@ user wants a managed background task with a guaranteed follow-up message.
 per-cycle timeout, while any positive value is persisted unchanged. A waiter exit
 listed in `--retry-exit-code` means "still waiting": the watch records it as
 `last_exit_code` and keeps `last_error` for real failures.
+
+While a working directory is unreadable, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with an unreadable folder does not count as a failure. If it stays unreadable for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push.
 
 ### `vibe version`
 

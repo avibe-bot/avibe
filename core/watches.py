@@ -34,6 +34,7 @@ from core.watch_protocol import (
     WATCH_ID_ENV,
 )
 from core import device_channel_release, watch_worker
+from core.folder_health import read_folder
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -3013,6 +3014,10 @@ class ManagedWatchService:
             # Watches already in steady stateless ``poll-wait`` state use a read-only
             # activation check instead of writing ``mark_cycle_start`` on every tick;
             # any cycle that actually persists a result stamps ``last_started_at`` there.
+            monitor = getattr(self.controller, 'folder_monitor', None)
+            if monitor and not watch.job_target and await monitor.blocked(watch.cwd):
+                await asyncio.sleep(1)
+                continue
             cycle_started_at = _utc_now_iso()
             persisted_started_at = watch.last_started_at
             skip_start_write = _is_quiet_poll_wait_steady(watch)
@@ -3039,7 +3044,8 @@ class ManagedWatchService:
                 return
             cwd_error = None
             try:
-                cwd_error = _missing_watch_cwd_error(watch)
+                if not monitor and watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     raise FileNotFoundError(cwd_error)
                 if skip_start_write:
@@ -3055,6 +3061,8 @@ class ManagedWatchService:
             except Exception as exc:
                 if not self._owns_service_instance():
                     return
+                if monitor and watch.cwd and await monitor.interrupted(watch.cwd):
+                    continue
                 if watch.mode == "forever":
                     if not await self._record_waiter_error(
                         watch, cycle_activation, 1, str(exc) or type(exc).__name__,
@@ -3062,7 +3070,8 @@ class ManagedWatchService:
                     ):
                         return
                     continue
-                cwd_error = _missing_watch_cwd_error(watch)
+                if not monitor and watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
                     return
@@ -3076,6 +3085,10 @@ class ManagedWatchService:
             if not self._owns_service_instance():
                 return
 
+            if monitor and watch.cwd and result.exit_code and (result.timed_out or result.exit_code in (4, 126) or
+                                          'EINTR' in result.stderr or 'Interrupted system call' in result.stderr):
+                if await monitor.interrupted(watch.cwd) and not result.timed_out:
+                    continue
             if _is_done_cycle(watch, result):
                 # The final hook, delivery acknowledgement and retirement must
                 # share the existing guarded transaction. Never re-arm between them.
@@ -3267,6 +3280,8 @@ class ManagedWatchService:
 
         spawn_cwd = _watch_spawn_cwd(watch)
         loop = asyncio.get_running_loop()
+        monitor = getattr(self.controller, 'folder_monitor', None)
+        check = loop.call_later(3, monitor.stall) if monitor and watch.cwd else None
         defer_pid_persist = watch.id in self._defer_pid_persist_watches
         pid_persisted = False
         pid_persist_handle: Optional[asyncio.TimerHandle] = None
@@ -3330,6 +3345,8 @@ class ManagedWatchService:
                 detail or self._t("harness.watch.supervisorExitedDuringStartup")
             ) from None
         finally:
+            if check:
+                check.cancel()
             if pid_persist_handle is not None:
                 pid_persist_handle.cancel()
                 pid_persist_handle = None

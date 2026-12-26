@@ -721,6 +721,22 @@ def workspace_push(monkeypatch, tmp_path, request):
     engine.dispose()
 
 
+def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
+    from types import SimpleNamespace
+
+    w = workspace_push
+    workers = []
+    monkeypatch.setattr(web_push_notifications, 'threading', SimpleNamespace(
+        Thread=lambda target, args, daemon: SimpleNamespace(start=lambda: workers.append(lambda: target(*args))))
+    )
+    for pending in (False, True, True):
+        web_push_notifications.push_folder_alert('folder', lambda: pending)
+        workers.pop()()
+        if w.sent:
+            w.grant(vibe_instance_access_source='email')
+    assert [(item['subscription']['user_key'], item['payload']['body']) for item in w.sent] == [('remote:alice', 'folder')]
+
+
 @pytest.mark.parametrize("workspace_push", ["personal", "organization"], indirect=True)
 def test_workspace_last_resort_push(workspace_push, monkeypatch):
     """HFR-515: only the marked last resort, never a general missing-owner fallback."""

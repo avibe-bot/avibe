@@ -14274,6 +14274,8 @@ class SessionTurnManager:
                         rearm_caught_cancellation()
                     return
             task = asyncio.create_task(_runner(), name="internal-dispatch-async")
+            if monitor := getattr(self.controller, 'folder_monitor', None):
+                monitor.check_later(task)
             self.in_flight[session_id] = Turn(
                 task=task,
                 context=context,
@@ -16681,6 +16683,8 @@ class SessionTurnManager:
             # roll the sink back so it doesn't leak, and skip FSM registration.
             self.pop_turn_sink(session_key, done)
             return False
+        if monitor := getattr(self.controller, 'folder_monitor', None):
+            monitor.check_later(task)
         self.in_flight[session_id] = Turn(
             task=task,
             context=context,
