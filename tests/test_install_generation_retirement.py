@@ -1977,3 +1977,187 @@ def test_windows_collection_defers_when_watched_cmdline_or_non_system_exe_denied
     assert retention.collect_install_generations(launcher) == []
     assert old.parent.parent.is_dir()
     assert current.parent.parent.is_dir()
+
+
+def test_live_runtime_trees_keeps_detached_log_sink_and_retires_after_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    trees = tmp_path / "runtime" / "trees.noindex"
+    rc22 = trees / "3.2.15rc22"
+    rc18 = trees / "3.2.15rc18"
+    rc16 = trees / "3.2.15rc16"
+    for tree in (rc22 / "aaaa", rc18 / "bbbb", rc16 / "cccc"):
+        tree.mkdir(parents=True)
+    log_sink_log = tmp_path / "cloudflared_stdout.log"
+    job_script = rc18 / "bbbb" / "job_wrapper.py"
+    job_script.write_text("# marker\n", encoding="utf-8")
+
+    # 1. Detached `vibe.log_sink` fed by an open pipe with cwd inside rc22 (mimics cloudflared).
+    sink = subprocess.Popen(
+        [sys.executable, "-m", "vibe.log_sink", str(log_sink_log)],
+        cwd=str(rc22 / "aaaa"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # 2. A background process with cwd outside rc18 whose argument points into rc18.
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()", str(job_script)],
+        cwd=str(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Hermetic scope: inspect real psutil.Process objects for this test's
+        # own processes so unrelated live host processes cannot interfere.
+        scoped_pids = lambda: [os.getpid(), sink.pid, worker.pid]
+        monkeypatch.setattr(retention.psutil, "pids", scoped_pids)
+        candidates = [str(rc22), str(rc18), str(rc16)]
+        assert retention.live_runtime_trees(candidates) == [str(rc22), str(rc18)]
+
+        # End the detached log_sink (pipe closes, as when cloudflared exits) -> rc22 becomes idle.
+        assert sink.stdin is not None
+        sink.stdin.close()
+        sink.wait(timeout=10)
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), worker.pid])
+        assert retention.live_runtime_trees(candidates) == [str(rc18)]
+
+        # End the argv-only worker -> every candidate tree becomes idle.
+        assert worker.stdin is not None
+        worker.stdin.close()
+        worker.wait(timeout=10)
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid()])
+        assert retention.live_runtime_trees(candidates) == []
+    finally:
+        for proc in (sink, worker):
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+def test_live_runtime_trees_fails_closed_on_unreadable_or_incomplete_process_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    old = tmp_path / "trees.noindex" / "3.2.15rc22"
+    old.mkdir(parents=True)
+
+    monkeypatch.setattr(retention.psutil, "pids", lambda: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        retention.live_runtime_trees([old])
+
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [])
+    with pytest.raises(RuntimeError, match="incomplete process list"):
+        retention.live_runtime_trees([old])
+
+
+def test_path_key_strips_windows_extended_prefix(monkeypatch):
+    monkeypatch.setattr(retention.sys, "platform", "win32")
+    assert retention._path_key(r"\\?\C:\Users\Alex\AppData\Local\Avibe\trees.noindex\3.2.15rc22") == (
+        "c:/users/alex/appdata/local/avibe/trees.noindex/3.2.15rc22"
+    )
+    assert retention._path_key(r"\\?\UNC\server\share\Avibe") == "//server/share/avibe"
+
+
+def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_cp1252_pipes(tmp_path):
+    """Execute the exact LIVE_RUNTIME_TREES_SCRIPT embedded in launcher.rs with
+    CP1252 text-mode pipes (reproducing Windows stdio encoding while keeping
+    UTF-8 filesystem encoding on Linux) and verify non-ASCII paths round-trip."""
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    launcher_rs = (repo_root / "desktop" / "runtime-host" / "src" / "launcher.rs").read_text(encoding="utf-8")
+    match = re.search(
+        r"const LIVE_RUNTIME_TREES_SCRIPT:\s*&str\s*=\s*concat!\((.*?)\);",
+        launcher_rs,
+        re.DOTALL,
+    )
+    assert match is not None, "LIVE_RUNTIME_TREES_SCRIPT not found in launcher.rs"
+    embedded_script = "".join(json.loads(lit) for lit in re.findall(r'"(?:\\.|[^"\\])*"', match.group(1)))
+    assert "sys.stdin.buffer" in embedded_script and "sys.stdout.buffer" in embedded_script
+
+    profile = tmp_path / "José 中文"
+    live_tree = profile / "trees.noindex" / "3.2.15rc22"
+    idle_tree = profile / "trees.noindex" / "3.2.15rc16"
+    live_tree.mkdir(parents=True)
+    idle_tree.mkdir(parents=True)
+    script = live_tree / "job_wrapper.py"
+    script.write_text("# marker\n", encoding="utf-8")
+
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()", str(script)],
+        cwd=str(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Hermetically scope psutil.pids before executing the exact embedded script.
+        harness = (
+            "import os, vibe.install_generations as _ig\n"
+            f"_ig.psutil.pids = lambda: [os.getpid(), {worker.pid}]\n"
+            + embedded_script
+        )
+        env = {
+            **os.environ,
+            "AVIBE_HOME": str(tmp_path / "home"),
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "cp1252",
+            "PYTHONPATH": str(repo_root),
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", harness],
+            input=json.dumps([str(live_tree), str(idle_tree)], ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        assert json.loads(result.stdout.decode("utf-8")) == [str(live_tree)]
+    finally:
+        if worker.stdin and not worker.stdin.closed:
+            worker.stdin.close()
+        if worker.poll() is None:
+            worker.terminate()
+            worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete the executable of a living process")
+def test_live_runtime_trees_goes_on_beside_a_log_sink_whose_own_tree_is_already_gone(tmp_path, monkeypatch):
+    """The connector and its log sink outlive updates. One started from a tree that a version before
+    this rule deleted must not hold every later pruning back. macOS reports its executable as ""."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    trees = tmp_path / "trees.noindex"
+    gone, live, idle = trees / "3.2.15rc22", trees / "3.2.15rc25", trees / "3.2.15rc24"
+    for tree in (live, idle):
+        tree.mkdir(parents=True)
+    argv = [str(gone / "python3"), "-c", "read line", "-m", "vibe.log_sink", str(tmp_path / "out.log")]
+    sink = subprocess.Popen(argv, executable="/bin/sh", cwd=str(live), stdin=subprocess.PIPE)
+    try:
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), sink.pid])
+        monkeypatch.setattr(retention.psutil.Process, "exe", lambda self: "")
+        candidates = [str(gone), str(live), str(idle)]
+        assert retention.live_runtime_trees(candidates) == [str(gone), str(live)]
+
+        # Unreadable path lookup (PermissionError / I/O error) must defer, never infer deletion.
+        real_lstat = os.lstat
+
+        def deny_gone(path, *args, **kwargs):
+            if str(path) == str(gone / "python3"):
+                raise PermissionError("cannot stat executable")
+            return real_lstat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(retention.os, "lstat", deny_gone)
+            with pytest.raises(PermissionError, match="cannot stat executable"):
+                retention.live_runtime_trees(candidates)
+
+        # Its file is still there and only the path cannot be read: unknown, so nothing is decided.
+        gone.mkdir()
+        (gone / "python3").touch()
+        with pytest.raises(PermissionError, match="incomplete Avibe process evidence"):
+            retention.live_runtime_trees(candidates)
+    finally:
+        sink.stdin.close()
+        sink.wait(timeout=10)
