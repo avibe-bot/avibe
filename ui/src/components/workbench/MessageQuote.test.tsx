@@ -273,9 +273,10 @@ describe('a tap on a bubble', () => {
 
   it('brings the bar, and a second one takes it away', () => {
     const quote = vi.fn();
-    open([his('one', 1), its('two', 2)], { onQuoteMessage: quote });
+    open([his('one', 1), its('two', 2)], { onQuoteMessage: quote, onReact: vi.fn() });
     tap(bubble('one'));
-    expect(bar()?.textContent).toBe('引用复制');
+    expect(bar()?.querySelectorAll('button')).toHaveLength(8);
+    expect(bar()?.textContent).toContain('引用复制');
     tap(bubble('one'));
     expect(bar()).toBeNull();
     tap(bubble('two'));
@@ -285,7 +286,7 @@ describe('a tap on a bubble', () => {
   });
 
   it('leaves links, buttons and selected words their own', () => {
-    open([his('one', 1), { ...link(), text: 'See [the page](https://example.com) now' }], { onQuoteMessage: vi.fn() });
+    open([his('one', 1), { ...link(), text: 'See [the page](https://example.com) now' }], { onQuoteMessage: vi.fn(), onReact: vi.fn() });
     tap(screen.getByText('the page'));
     expect(bar()).toBeNull();
     window.getSelection()!.selectAllChildren(bubble('one'));
@@ -298,11 +299,11 @@ describe('a tap on a bubble', () => {
   });
 
   it('does nothing where he may only read, and on what cannot be quoted yet', () => {
-    open([his('one', 1)], { onQuoteMessage: vi.fn(), readOnly: true });
+    open([his('one', 1)], { onQuoteMessage: vi.fn(), onReact: vi.fn(), readOnly: true });
     tap(bubble('one'));
     expect(bar()).toBeNull();
     cleanup();
-    open([{ ...his('one', 1), delivery_pending: true }], { onQuoteMessage: vi.fn() });
+    open([{ ...his('one', 1), delivery_pending: true }], { onQuoteMessage: vi.fn(), onReact: vi.fn() });
     tap(bubble('one'));
     expect(bar()).toBeNull();
   });
