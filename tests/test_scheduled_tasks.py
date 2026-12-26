@@ -18888,6 +18888,42 @@ def test_command_task_timeout_fails_the_run_with_the_timeout_exit_code(
 
 
 @pytest.mark.asyncio
+async def test_folder_before_per_run_session_uses_its_scope_not_output(tmp_path, monkeypatch):
+    from core.folder_monitor import FolderMonitor, _in_use
+    from core.folder_health import report_folder
+    from storage.models import scope_settings
+    from storage.settings_service import upsert_scope
+
+    db_path = _command_task_env(tmp_path, monkeypatch)
+    work = str(tmp_path / 'project')
+    now = '2026-05-22T00:00:00+00:00'
+    with create_sqlite_engine(db_path).begin() as conn:
+        scope_id = upsert_scope(conn, 'slack', 'channel', 'C123', now=now)
+        conn.execute(scope_settings.insert().values(scope_id=scope_id, enabled=1, workdir=work,
+                     settings_version=1, settings_json='{}', created_at=now, updated_at=now))
+    store = ScheduledTaskStore()
+    task = store.add_task(session_key='', prompt='check', session_policy='create_per_run', schedule_type='at',
+                          run_at='2026-07-28T09:00:00+00:00', timezone_name='UTC', deliver_key='slack::channel::C456',
+                          metadata={'session_scope_id': scope_id})
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    assert work in _in_use()
+    pending = service.request_store.enqueue_task_run(task.id, source_kind='scheduler', task=task,
+        expected_run_at=task.run_at, expected_timezone=task.timezone, expected_job_id=f'test:{task.id}')
+    assert not ScheduledTaskStore().get_task(task.id).enabled
+    assert work in _in_use()  # The Run still needs the scope after consuming the definition.
+    monitor = service.controller.folder_monitor = FolderMonitor(service.controller)
+    try:
+        await monitor.probe(work)
+        assert not await service._folder_wait(pending)  # The Turn can create the missing leaf.
+        report_folder(work, 'hang')
+        assert await service._folder_wait(pending)
+    finally:
+        monitor.task.cancel()
+        await asyncio.gather(monitor.task, return_exceptions=True)
+        report_folder(work, None)
+
+
+@pytest.mark.asyncio
 async def test_folder_task_stays_queued_until_its_directory_recovers(tmp_path, monkeypatch):
     from core.folder_monitor import FolderMonitor, _in_use
     from core.folder_health import folder_silence, report_folder

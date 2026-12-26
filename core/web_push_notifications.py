@@ -1664,7 +1664,7 @@ def push_folder_alert(text, pending):
     return _send_to_enabled_subscriptions(payload, pending)
 
 
-def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None) -> bool:
+def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None) -> bool | None:
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
     deadline = time.monotonic() + _ON_SCREEN_DELAY
     cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
@@ -1686,6 +1686,10 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None)
         if deferred:
             time.sleep(max(0.0, deadline - time.monotonic()))
             _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
+    if attempt['disposition'] in (WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION, WEB_PUSH_DISPOSITION_MUTED) or (
+        attempt.get('reason') == 'workspace_device_unlinked'
+    ):
+        return None
     return attempt["disposition"] == WEB_PUSH_DISPOSITION_SENT
 
 

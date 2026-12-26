@@ -35,7 +35,7 @@ try:
                 continue
             if path == '/Volumes' or (previous and previous != str(device)):
                 sys.exit(11)
-            break
+            sys.exit(12)
 except InterruptedError: sys.exit(10)
 except OSError: pass
 """
@@ -48,7 +48,9 @@ def _in_use() -> set[str]:
                 SELECT session_id, cwd, CASE WHEN json_valid(metadata_json) THEN
                     coalesce(json_extract(metadata_json, '$.session_scope_id'), deliver_key, legacy_session_key) END scope
                 FROM run_definitions WHERE retired_at IS NULL AND deleted_at IS NULL AND enabled = 1
-                UNION ALL SELECT r.session_id, d.cwd, NULL FROM agent_runs r
+                UNION ALL SELECT coalesce(r.session_id, d.session_id), d.cwd, CASE WHEN json_valid(d.metadata_json) THEN
+                    coalesce(json_extract(d.metadata_json, '$.session_scope_id'), d.deliver_key, d.legacy_session_key) END
+                FROM agent_runs r
                 LEFT JOIN run_definitions d ON r.definition_id = d.id
                 WHERE r.status IN ('pending','queued','running','processing')
             ), busy AS (
@@ -81,6 +83,7 @@ class FolderMonitor:
         self.known = set()
         self.devices = {}
         self.live = set()
+        self.waiting = set()
         self.silent = {}
         self.alerted = {}
         self.probes = {}
@@ -121,8 +124,10 @@ class FolderMonitor:
             return False
         path = os.path.abspath(os.path.expanduser(path))
         if folder_silence(path):
+            self.waiting.add(path)
             if path not in self.live:
-                self.stall()
+                self.live.add(path)
+                self.wake.set()
             return True
         if path not in self.known:
             self.probe(path)
@@ -164,10 +169,12 @@ class FolderMonitor:
                         child.kill()
                     raise
                 self.children.pop(path)
-                if child.returncode not in (0, 10, 11):
+                if child.returncode not in (0, 10, 11, 12):
                     logging.warning('Inconclusive folder probe: %s', child.returncode)
                     return
                 reason = {10: 'eintr', 11: 'missing'}.get(child.returncode)
+                if child.returncode == 12:
+                    self.devices.pop(path, None)
                 if data.strip().isdigit():
                     self.devices[path] = data.strip().decode()
             except asyncio.TimeoutError:
@@ -196,7 +203,8 @@ class FolderMonitor:
                 try:
                     if self.refresh or (self.silent and self.loop.time() >= retry):
                         full, self.refresh = self.refresh, False
-                        self.live = await asyncio.to_thread(_in_use)
+                        self.live = await asyncio.to_thread(_in_use) | self.waiting
+                        self.waiting.clear()
                         default = getattr(getattr(self.controller, 'config', None), 'default_cwd', None)
                         if default:
                             self.live.add(os.path.abspath(os.path.expanduser(default)))
@@ -263,5 +271,7 @@ class FolderMonitor:
         if success:
             self.alerted.update((r['folder'], r['since']) for r in rows if self.current(r))
         else:
-            self.next_alert = self.loop.time() + 15
+            # A transient refusal retries next pass. An opted-out or unlinked Owner
+            # needs no new issuer lookup and delivery record every fifteen seconds.
+            self.next_alert = self.loop.time() + (3600 if success is None else 15)
         self.wake.set()

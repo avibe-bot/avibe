@@ -721,11 +721,14 @@ def workspace_push(monkeypatch, tmp_path, request):
     engine.dispose()
 
 
-def test_folder_alert_goes_only_to_the_live_owner(workspace_push):
+def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
     w = workspace_push
     push = web_push_notifications.push_folder_alert
     assert not push('folder', lambda: False)
     assert push('folder', lambda: True)
+    with monkeypatch.context() as muted:
+        muted.setattr('core.notification_preferences.category_is_loud', lambda *args: False)
+        assert push('folder', lambda: True) is None
     w.grant(vibe_instance_access_source='email')
     assert not push('folder', lambda: True)
     assert [(item['subscription']['user_key'], item['payload']['body']) for item in w.sent] == [('remote:alice', 'folder')]
