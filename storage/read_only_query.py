@@ -16,7 +16,7 @@ from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
 from storage.models import MESSAGE_TURN_ID_SQL
-from storage.rooms import MAIN_CHATS_SQL, REMEMBERED_SQL, TOPIC_INPUT, TOPICS_SQL
+from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
 from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
 from storage.query_policy import SCHEMA_PRAGMAS
@@ -109,6 +109,9 @@ _NUMBER_JOIN = """LEFT JOIN main.agent_messages n ON n.number = CASE WHEN m.type
     AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
         JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))"""
 _TOPIC_ID = re.compile(r"'(top[a-z0-9]{10})'")
+#: ``topic`` compared with something, not only read.
+_TOPIC_TESTED = re.compile(
+    r"""\btopic["`\]]?\s*(?:[=<>!]|\b(?:is|in|like|glob|not|between|regexp)\b)|=\s*(?:\w+\s*\.\s*)?["`\[]?topic\b""", re.IGNORECASE)
 #: A Session's id in the statement itself, and whose: ``t.session_id = 'top...'`` or ``session_id IN (...)``.
 _ASKED_SESSIONS = re.compile(
     r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')""", re.IGNORECASE)
@@ -116,11 +119,12 @@ _ASKED_SESSIONS = re.compile(
 
 def _asked_ids(statement: str) -> list[str]:
     """The Sessions and topics ``transcript`` itself is asked for. ``sessions`` and ``digests`` have a ``session_id`` too, and a topic
-    joined from there on ``topic`` must not come under both ids."""
+    joined from there on ``topic`` must not come under both ids. Where no name says whose it is, it counts only if
+    the statement reads nothing else: an id not seen here costs a ``note``, one seen wrongly doubles the words."""
     names = {}
     for table, alias in _TABLE_REFERENCE.findall(statement):
         names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
-    alone = not {"sessions", "digests", "turns"} & set(names.values())
+    alone = set(names.values()) == {"transcript"}
     return [sid for owner, ids in _ASKED_SESSIONS.findall(statement)
             if (names.get(owner.lower()) == "transcript" if owner else alone)
             for sid in re.findall(r"'([A-Za-z0-9_-]+)'", ids)]
@@ -161,8 +165,7 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
         words("m.session_id", "NULL", "m.context_seq", "messages m",
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
         words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", "m.context_seq", "messages m",
-              # The partner's own notes of a Turn that began in a topic carry the mark too, and stand nowhere else.
-              f"{main_chat} AND NOT (m.id GLOB '{TOPIC_INPUT}*' AND m.author != 'agent')"),
+              f"{main_chat} AND NOT {IS_COPY_SQL}"),
         words("r.person", "r.topic", f"(SELECT h.context_seq {remembered})",
               f"({TOPICS_SQL}{by_topic}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
     ))
@@ -175,14 +178,14 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
     # Asked beside its partner, a topic's words come under the partner's id alone.
     found = by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
     listed = (tables & {"sessions", "digests"} or by_id) and not found
-    names_topic = re.search(r"\btopic\b", re.sub(r"'[^']*'", "''", statement), re.IGNORECASE)
+    by_topic = _TOPIC_TESTED.search(re.sub(r"'[^']*'", "''", statement))
     try:
         if "messages" in tables:
             for person in dict.fromkeys(re.findall(r"'(ses_[A-Za-z0-9_-]+)'", statement)):
                 if conn.execute(f"SELECT 1 FROM ({TOPICS_SQL}) WHERE person = ? LIMIT 1", (person,)).fetchone():
                     return (f"messages keeps what {person} says in a topic under the topic's id. transcript has all of it "
                             f"under session_id = '{person}', with a topic column.")
-        if (listed and tables & {"transcript", "turns"} and not names_topic
+        if (listed and tables & {"transcript", "turns"} and not by_topic
                 and conn.execute("SELECT 1 FROM agent_sessions WHERE visibility = 'topic' LIMIT 1").fetchone()):
             return ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "
                     "session_id: join a topic on transcript.topic. Turns are the partner's too.")

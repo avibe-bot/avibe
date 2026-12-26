@@ -73,9 +73,10 @@ async def test_a_partner_finds_all_it_heard_and_said_under_its_own_id(talk, ask,
 
 
 @pytest.mark.asyncio
-async def test_what_it_wrote_down_between_two_steps_is_part_of_its_past(talk, ask):  # noqa: F811
-    """In a Turn that a topic began, its own notes carry the same mark as the copy of the question. They are no copy."""
+async def test_what_only_the_partner_wrote_or_read_is_part_of_its_past(talk, ask):  # noqa: F811
+    """In a Turn that a topic began, its own notes carry the same mark as its copy of the question. They are no copy."""
     from core.agent_core.messages import ToolCallBlock
+    from storage import message_deliveries
     from storage.agent_transcript import SQLiteTranscriptStore
     from tests.test_tool_activity_projection import _mark
     from tests.two_rooms import assistant
@@ -86,7 +87,15 @@ async def test_what_it_wrote_down_between_two_steps_is_part_of_its_past(talk, as
     note = await SQLiteTranscriptStore(engine).append_response(
         PERSON, assistant('Quagga: look first', calls=(ToolCallBlock('a', 'bash', {'command': 'ls'}),)), final=False, turn_id=tid, metadata=_mark())
     assert note.row_id.startswith('topic:')
-    assert [row['topic'] for row in ask("SELECT topic FROM transcript WHERE text='Quagga: look first'")] == ['main']
+    # So does a wake of an older version, which only the partner read.
+    with engine.begin() as conn:
+        wake = message_deliveries.insert_delivery(
+            conn, delivery_id='topic:msg_wake', session_id=PERSON, state='queued', priority='p3', dispatch_text='Quagga: wake',
+            snapshot=message_deliveries.message_snapshot(scope_id=None, session_id=PERSON, platform='avibe', author='harness',
+                                                         source='harness', message_type='harness', text='Quagga: wake'))
+    await hear(engine, tid, wake)
+    assert said(ask("SELECT * FROM transcript WHERE text LIKE 'Quagga: %' ORDER BY at")) == [
+        ('main', 'agent', 'Quagga: look first'), ('main', 'harness', 'Quagga: wake')]
 
 
 @pytest.mark.asyncio
@@ -187,7 +196,10 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
                  f"SELECT t.text, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.session_id='{here}'"):
         answer = json.loads(said_beside(once))
         assert len(answer['rows']) == 2 and 'note' not in answer, once
-    for none in (f"SELECT text FROM transcript WHERE '{here}'=session_id",
+    # An id asked of another table in the same statement is not asked of ``transcript``.
+    asked_there = f"SELECT text FROM transcript WHERE topic='{here}' AND message_id IN (SELECT id FROM messages WHERE session_id='{here}')"
+    assert len(json.loads(said_beside(asked_there))['rows']) == 2
+    for none in (f"SELECT topic, text FROM transcript WHERE '{here}'=session_id",
                  f"SELECT text FROM transcript WHERE session_id='{here}' AND turn_id IN (SELECT turn_id FROM turns)"):
         answer = json.loads(said_beside(none))
         assert not answer['rows'] and 'join a topic on transcript.topic' in answer['note'], none

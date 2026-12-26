@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import MAIN_BOT_SESSION_ID, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -39,6 +39,10 @@ TOPICS_SQL = f"""SELECT t.id AS topic, CAST('ses_' || {_HANDLE} AS TEXT) AS pers
 #: The partner's own copy ``h`` of the user's words ``m`` in a topic. Older ones are found by the key ``topic_of`` reads.
 REMEMBERED_SQL = f"""h.id IN ('{TOPIC_INPUT}' || m.id, (SELECT d.message_id FROM message_deliveries d WHERE d.dedupe_key =
     'avibe:avibe:scope:' || length('avibe::channel::' || m.session_id) || ':avibe::channel::' || m.session_id || ':' || m.native_message_id))"""
+#: The same from the other side: ``m`` is such a copy. A partner's own notes and a wake shown nowhere have the mark too.
+IS_COPY_SQL = f"""(m.id GLOB '{TOPIC_INPUT}*' AND (EXISTS (SELECT 1 FROM messages s WHERE s.id = substr(m.id, {len(TOPIC_INPUT) + 1}))
+    OR EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id
+        AND d.dedupe_key GLOB 'avibe:avibe:scope:*:avibe::channel::{PARTNER_TOPIC_GLOB}:*')))"""
 
 
 @dataclass(frozen=True)
