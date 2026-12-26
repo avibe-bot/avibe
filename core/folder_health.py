@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -64,6 +65,20 @@ def on_folder_change(callback: _Listener | None) -> None:
 def folder_silence(root: str | Path) -> FolderSilence | None:
     with _lock:
         return _silent.get(os.path.abspath(root))
+
+
+def command_silence(cwd: str, command: str) -> tuple[str, int] | None:
+    """The closest hung ancestor, otherwise a hung path the command mentions. No disk probes."""
+    with _lock:
+        hung = {root: state.since for root, state in _silent.items() if state.reason == 'hang'}
+    if not hung:
+        return None
+    directory = Path(os.path.abspath(cwd))
+    root = next((str(p) for p in (directory, *directory.parents) if str(p) in hung), None)
+    if root is None and isinstance(command, str):
+        root = max((p for p in hung if p in command and re.search(
+            r'''(?<![\w./\\-])''' + re.escape(p) + r'''(?=[/\\\s'";|&<>()]|$)''', command)), key=len, default=None)
+    return (root, max(0, int(time.time() - hung[root]))) if root else None
 
 
 def report_folder(root: str | Path, reason: str | None) -> None:

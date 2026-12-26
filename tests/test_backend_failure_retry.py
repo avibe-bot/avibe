@@ -45,7 +45,7 @@ def _with_vibey_recovery(controller, engine, tmp_path, jobs):
     suite = ToolSuite(
         jobs=jobs, create_tools=lambda *_args: [], render_recovered=handed_over,
         find_job=lambda call: "job_1" if call.tool_call_id == "call_bash" else None,
-        wait_recovered=lambda call, job_id, stop: settle_in_foreground(jobs, call, job_id, stop=stop),
+        wait_recovered=lambda call, job_id, stop, person_at: settle_in_foreground(jobs, call, job_id, stop=stop, person_at=person_at),
     )
     controller.agent_service.agents["vibey"] = VibeyAgent(
         controller, engine=engine, tool_suite=suite, state_dir=tmp_path / "agent_core"

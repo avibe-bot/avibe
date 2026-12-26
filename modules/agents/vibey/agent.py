@@ -33,7 +33,7 @@ import secrets
 import shutil
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1103,7 +1103,7 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id, run.turn_id)
+            message_id, bot_im, person = await asyncio.to_thread(self._attempt_leader, request.attempt_id, run.turn_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
             # A first binding can arrive after this Turn froze its tools and trust rule.
@@ -1127,7 +1127,7 @@ class VibeyAgent(BaseAgent):
 
         async with run.steer_admission:
             if message_id in run.accepted_input_ids or (
-                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit)
+                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit, person=person)
             ):
                 run.accepted_input_ids.add(message_id)
                 run.accepted_steers.add(request.attempt_id)
@@ -1173,7 +1173,7 @@ class VibeyAgent(BaseAgent):
         before it clears it on exit. Only that exit (or a previous instance),
         not absence from the adapter's set of calls, proves the run ended.
         """
-        message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
+        message_id, _, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
@@ -1967,7 +1967,7 @@ class VibeyAgent(BaseAgent):
             if handoff:
                 metadata = replace(metadata or AgentInputMetadata(), handoff=handoff)
             message = await self._render_input(session_id, text_value, files, metadata)
-            inputs.append(AgentInput(message_id, message))
+            inputs.append(AgentInput(message_id, message, time.monotonic() if delivery.get('_waiting_person') else None))
         return tuple(inputs)
 
     async def _input_metadata(self, delivery: dict[str, Any]) -> Optional[AgentInputMetadata]:
@@ -2096,9 +2096,13 @@ class VibeyAgent(BaseAgent):
         wait_running = None
         if stop is not None and suite.wait_recovered is not None:
             wait_recovered = suite.wait_recovered
+            person_at = None
+            if owner_turn and job_ids and not stop.is_set():
+                with suppress(Exception):  # Missing timing evidence leaves the original foreground window.
+                    person_at = await asyncio.to_thread(self._waiting_person_at, owner_turn)
 
             async def wait_running(call: Any, job_id: str) -> Any:
-                return await wait_recovered(call, job_id, stop)
+                return await wait_recovered(call, job_id, stop, person_at)
 
         async def render_recovered(call, job_id, status, watch_id):
             result = await suite.render_recovered(call, job_id, status, watch_id)
@@ -2309,6 +2313,9 @@ class VibeyAgent(BaseAgent):
                 delivery = delivery_store.get_delivery(conn, row["delivery_id"])
                 if delivery is None:
                     continue
+                if row['turn_role'] == 'steer':
+                    with suppress(Exception):
+                        delivery['_waiting_person'] = VibeyAgent._sender(conn, delivery)[1]
                 specs = resolve_delivery_attachments(conn, delivery, content.get('attachments'))
                 # A Turn's initial input is sent as the Turn's dispatch text, which the Turn owner
                 # derived from its Delivery batch (attachment notes, merged scheduled inputs) and
@@ -3087,18 +3094,32 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool]:
-        """The steer Message id and whether its first Delivery needs ``ReplyTool``."""
-        if not attempt_id:
-            return None, False
+    @staticmethod
+    def _sender(conn, delivery) -> tuple[bool, bool]:
+        # Bot IM is a person's message carried by a Harness delivery, even in a topic.
+        payload = delivery_store.execution_delivery_payload(conn, delivery)
+        provenance = delivery_store.scheduled_delivery_provenance(payload)
+        if provenance and provenance['platform_specific'].get('im_origin'):
+            return not topic_of(delivery), True
+        with suppress(Exception):  # Missing optional Run evidence must not reject an input.
+            return False, delivery_store.person_input(conn, delivery, snapshot=payload)
+        return False, False
+
+    def _waiting_person_at(self, turn_id: str) -> float | None:
         with self._engine.connect() as conn:
-            rows = delivery_store.attempt_deliveries(conn, attempt_id)
-            if not rows:
-                return None, False
-            # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
-            provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
-            origin = provenance["platform_specific"].get("im_origin") if provenance else None
-            return str(rows[0]["id"]), bool(origin) and not topic_of(rows[0])
+            for row in delivery_store.deliveries_for_turn(conn, turn_id):
+                if row['turn_role'] != 'steer' or row['state'] != 'accepted' or not row.get('materialized_at'):
+                    continue
+                seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id']))
+                if seq is None and self._sender(conn, row)[1]:
+                    return datetime.fromisoformat(row['materialized_at'].replace('Z', '+00:00')).timestamp()
+        return None
+
+    def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool, bool]:
+        """Steer id, whether it needs ReplyTool, and whether a person sent it."""
+        with self._engine.connect() as conn:
+            rows = delivery_store.attempt_deliveries(conn, attempt_id) if attempt_id else []
+            return (str(rows[0]['id']), *self._sender(conn, rows[0])) if rows else (None, False, False)
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:
