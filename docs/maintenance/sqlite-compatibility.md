@@ -452,7 +452,7 @@ minutes before the service can answer a request.
   and run history with wide text, JSON or search payloads: `messages`,
   `agent_events`, `message_deliveries`, `agent_runs`, `message_revisions`, the one-per-message
   search mapping `message_search_documents`, the copy of their words
-  `message_words`, compressed cold payloads in
+  `message_search_words`, compressed cold payloads in
   `payload_blobs`, the FTS5 table `message_search_fts` and its
   `message_search_fts_*` shadow tables.
   `messages_fts` and `messages_fts_*` are reserved under the same rule.
@@ -502,11 +502,11 @@ word together with its new independent tables. The Message-search journal writes
 bounded ids only and does not invoke FTS; the optional index is built after
 readiness. See [the search contract](../plans/message-search-fts5.md) and its real
 old-writer, crash/resume and negative-classifier tests. The copy of the words
-(`message_words`, `storage/message_words.py`) writes the text of the same Message
+(`message_search_words`, `storage/message_search_words.py`) writes the text of the same Message
 in the same transaction. It deletes the id first and takes any text, so it cannot
 refuse a write that `messages` accepts; what was there before is copied after
 readiness. `vibe data query` searches `transcript` by a word through it, and no one
-reads it directly. Its tests are `tests/test_message_words.py`. Type sizes/precision must be literal
+reads it directly. Its tests are `tests/test_message_search_words.py`. Type sizes/precision must be literal
 integers: SQLAlchemy accepting a
 string constructor argument does not make its emitted DDL safe. A function or
 module annotation/default that could run code is also not proof. Extend this allowlist

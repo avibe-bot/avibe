@@ -161,15 +161,17 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     context_return.switch(engine, PERSON, point, save_present=False)
     words = "SELECT text FROM transcript WHERE text LIKE 'Quagga%' AND {} ORDER BY at"
     kept = [{'text': f'Quagga kept {side}'} for side in ('question', 'promise')]
-    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1'):
+    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1', f"session_id='{here}'",
+                f"topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')"):
         assert ask(words.format(one)) == kept, one
-    assert len(ask(words.format(f"session_id='{here}'"))) == 4
+    # What the page shows is still there.
+    assert len(ask(f"SELECT id FROM messages WHERE session_id='{here}' AND content_text LIKE 'Quagga%'")) == 4
 
 
 @pytest.mark.asyncio
 async def test_no_statement_meets_a_word_twice(ask, spoken):
-    """A topic's own id is understood wherever a ``session_id`` is compared with it. Its words move there; they are not
-    added, so a statement that is read wrongly may miss the partner's id, but it never counts or shows a word twice."""
+    """A topic's own id is understood where ``transcript`` is asked for it. Its words move there; they are not added, so
+    whatever else the statement does, it never counts or shows a word twice."""
     here, *_ = spoken
     whole = [row['message_id'] for row in ask('SELECT message_id FROM transcript')]
     topic = {row['message_id'] for row in ask(f"SELECT message_id FROM transcript WHERE topic='{here}'")}
@@ -186,7 +188,10 @@ async def test_no_statement_meets_a_word_twice(ask, spoken):
         (get + f"WHERE t.topic='{here}' AND t.message_id IN (SELECT id FROM messages WHERE session_id='{here}')", topic),
         (get + f"WHERE t.topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')", topic),
         (get + f"JOIN sessions s ON t.topic=s.session_id WHERE s.session_id='{here}'", topic),
-        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE s.session_id='{here}'", topic),
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE t.session_id='{here}'", topic),
+        # The id is asked of another table: here nothing moves.
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE t.message_id IN (SELECT id FROM messages WHERE session_id='{here}')", topic),
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE s.session_id='{here}'", set()),
         (f"SELECT message_id, session_id='{here}' AS there FROM transcript", set(whole)),
     ):
         ids = [row['message_id'] for row in ask(statement)]
@@ -224,6 +229,12 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
         assert {row['text'] for row in answer['rows']} == {'Quagga question', 'Quagga promise: Friday'} and 'note' not in answer
     # Its id among ``turns``, which are its partner's, finds no Turn.
     assert "Turns are the partner's too" in said_beside(f"SELECT text FROM transcript WHERE session_id='{here}' AND turn_id IN (SELECT turn_id FROM turns)")
+    # Without rows it comes even where the statement compares ``topic``; with rows, or where nothing was asked that way, not.
+    asked = f"SELECT text FROM transcript WHERE session_id='{here}' AND topic='{here}' AND turn_id IN (SELECT turn_id FROM turns)"
+    assert 'join a topic on transcript.topic' in json.loads(said_beside(asked))['note']
+    for silent in (f"SELECT text FROM transcript WHERE topic='{here}' AND text LIKE '%never said%'",
+                   f"SELECT text FROM transcript WHERE session_id='{here}' AND text LIKE '%never said%'"):
+        assert not json.loads(said_beside(silent)).get('note'), silent
     # The word ``topic`` read, not compared, does not keep the line back.
     assert 'join a topic on transcript.topic' in said_beside("SELECT t.topic, t.text FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE s.title='x'")
     # A title for each word, the usual join, keeps every word once.

@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
+import re
 import sqlite3
 from threading import Event
 
 from alembic import command
 import pytest
 
-from storage import message_words, migrations, read_only_query
+from storage import message_search_words, migrations, read_only_query
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.migration_policy import classify_migration, classify_migration_source
@@ -25,7 +26,7 @@ from tests.test_room_revisions import _call, _start
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.two_rooms import begin, step
 
-MIGRATION = next((migrations.alembic_dir() / "versions").glob("*_message_words.py"))
+MIGRATION = next((migrations.alembic_dir() / "versions").glob("*_message_search_words.py"))
 INSERT = ("INSERT INTO messages (id,platform,author,type,content_text,content_json,metadata_json,created_at,updated_at) "
           "VALUES (?,'avibe','user','user',?,'{}','{}','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')")
 
@@ -41,7 +42,7 @@ def engine(monkeypatch, tmp_path):
 
 def fill(engine):
     for _ in range(1000):
-        if (status := message_words.run_batch(engine)) != "pending":
+        if (status := message_search_words.run_batch(engine)) != "pending":
             return status
     pytest.fail("a small database was not filled")
 
@@ -49,7 +50,7 @@ def fill(engine):
 def in_step(engine):
     """The copy and what ``messages`` says, word for word."""
     with engine.connect() as conn:
-        copied = conn.exec_driver_sql("SELECT message_id, text FROM message_words ORDER BY 1").all()
+        copied = conn.exec_driver_sql("SELECT message_id, text FROM message_search_words ORDER BY 1").all()
         said = conn.exec_driver_sql("SELECT id, content_text FROM messages WHERE content_text != '' ORDER BY 1").all()
     assert copied == said
     return dict(copied)
@@ -70,6 +71,9 @@ def test_whatever_happens_to_a_message_happens_to_its_words(engine):
     assert "silent" not in do("UPDATE messages SET content_text='' WHERE id='silent'")
     assert do(INSERT + " ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text", "b", "upsert")["b"] == "upsert"
     assert do(INSERT.replace("INSERT INTO", "INSERT OR REPLACE INTO"), "b", "replaced")["b"] == "replaced"
+    for silent in (None, ""):  # SQLite runs no delete trigger for a replaced row.
+        assert "b" not in do(INSERT.replace("INSERT INTO", "INSERT OR REPLACE INTO"), "b", silent)
+        do(INSERT.replace("INSERT INTO", "INSERT OR REPLACE INTO"), "b", "back")
     assert do("DELETE FROM messages") == {}
     # With its Session or its chat, a message goes by the foreign key.
     for parent in ("agent_sessions", "scopes"):
@@ -106,21 +110,22 @@ def test_what_does_not_change_the_words_does_not_touch_the_copy(engine):
     """The slimming of old rows rewrites their raw content by the hundred thousand."""
     with engine.begin() as conn:
         conn.exec_driver_sql(INSERT, ("a", "words"))
-        before = conn.exec_driver_sql("SELECT id FROM message_words").scalar()
+        before = conn.exec_driver_sql("SELECT id FROM message_search_words").scalar()
         conn.exec_driver_sql("UPDATE messages SET content_json='{\"slim\":1}', metadata_json='{\"x\":1}', content_text=content_text")
         conn.exec_driver_sql(INSERT, ("b", "later"))
-        ids = dict(conn.exec_driver_sql("SELECT message_id, id FROM message_words").all())
+        ids = dict(conn.exec_driver_sql("SELECT message_id, id FROM message_search_words").all())
     assert ids["a"] == before and ids["b"] == before + 1
 
 
 def test_older_messages_are_filled_in_small_steps_beside_writers(engine):
-    count = message_words.BATCH_SIZE * 2 + 5
+    count = message_search_words.BATCH_SIZE * 2 + 5
     with engine.begin() as conn:
         for n in range(count):
             conn.exec_driver_sql(INSERT, (f"m{n:04d}", f"word {n}" if n % 3 else None))
-        conn.exec_driver_sql("DELETE FROM message_words")  # As after the update to this version.
-    ready = lambda: engine.connect().exec_driver_sql(message_words.READY_SQL).first() is not None  # noqa: E731
-    assert message_words.run_batch(engine) == "pending" and not ready()
+        conn.exec_driver_sql(INSERT, ("", "the smallest id there can be"))
+        conn.exec_driver_sql("DELETE FROM message_search_words")  # As after the update to this version.
+    ready = lambda: engine.connect().exec_driver_sql(message_search_words.READY_SQL).first() is not None  # noqa: E731
+    assert message_search_words.run_batch(engine) == "pending" and not ready()
     # What is written, rewritten and deleted meanwhile, on both sides of the step.
     with engine.begin() as conn:
         for statement in ("UPDATE messages SET content_text='early, rewritten' WHERE id='m0001'", "DELETE FROM messages WHERE id='m0002'",
@@ -130,7 +135,7 @@ def test_older_messages_are_filled_in_small_steps_beside_writers(engine):
         conn.exec_driver_sql(INSERT, ("z-behind-it", "new"))
     assert fill(engine) == "idle" and ready()
     assert in_step(engine)["m0001"] == "early, rewritten"
-    assert message_words.run_batch(engine) == "idle"
+    assert message_search_words.run_batch(engine) == "idle"
 
 
 def test_the_filling_gives_way_and_stops(engine, monkeypatch):
@@ -139,24 +144,24 @@ def test_the_filling_gives_way_and_stops(engine, monkeypatch):
             conn.exec_driver_sql(INSERT, (f"m{n:04d}", "word"))
     with closing(sqlite3.connect(engine.url.database)) as writer:
         writer.execute("BEGIN IMMEDIATE")
-        assert message_words.run_batch(engine) == "busy"
-        monkeypatch.setattr(message_words, "PASS_SECONDS", 0.1)
-        assert message_words.run_pass(engine) == "pending"
+        assert message_search_words.run_batch(engine) == "busy"
+        monkeypatch.setattr(message_search_words, "PASS_SECONDS", 0.1)
+        assert message_search_words.run_pass(engine) == "pending"
         writer.rollback()
     stop = Event()
     stop.set()
-    assert message_words.run_pass(engine, cancel_event=stop) == "cancelled"
-    monkeypatch.setattr(message_words, "PASS_SECONDS", 5.0)
-    assert message_words.run_pass(engine) == "idle"
+    assert message_search_words.run_pass(engine, cancel_event=stop) == "cancelled"
+    monkeypatch.setattr(message_search_words, "PASS_SECONDS", 5.0)
+    assert message_search_words.run_pass(engine) == "idle"
 
 
 def test_without_its_triggers_the_copy_is_not_used(engine):
     assert fill(engine) == "idle"
     with engine.begin() as conn:
-        assert conn.exec_driver_sql(message_words.READY_SQL).first()
-        conn.exec_driver_sql("DROP TRIGGER message_words_update")
-        assert conn.exec_driver_sql(message_words.READY_SQL).first() is None
-    assert message_words.run_batch(engine) == "unsupported"
+        assert conn.exec_driver_sql(message_search_words.READY_SQL).first()
+        conn.exec_driver_sql("DROP TRIGGER message_search_words_update")
+        assert conn.exec_driver_sql(message_search_words.READY_SQL).first() is None
+    assert message_search_words.run_batch(engine) == "unsupported"
 
 
 @pytest.mark.asyncio
@@ -197,7 +202,7 @@ async def test_a_search_gives_the_same_rows_from_both(talk, monkeypatch):  # noq
     in_step(engine)
 
 
-@pytest.mark.parametrize("table", ["message_words", "main.message_words", "message_words_state"])
+@pytest.mark.parametrize("table", ["message_search_words", "main.message_search_words", "message_search_words_state"])
 def test_nobody_reads_the_copy_itself(engine, table):
     with engine.begin() as conn:
         conn.exec_driver_sql(INSERT, ("a", "words"))
@@ -206,6 +211,21 @@ def test_nobody_reads_the_copy_itself(engine, table):
                 f"SELECT text FROM transcript WHERE text LIKE '%w%' AND EXISTS (SELECT 1 FROM {table})"):
         with pytest.raises(read_only_query.ReadOnlyQueryError, match="prohibited|not readable|not authorized"):
             read_only_query.run_read_only_query(sql, db_path=Path(engine.url.database), page_request=PageRequest(page=1, limit=10))
+
+
+def test_what_a_message_says_decides_not_the_copy(engine):
+    """A row that replaced another id leaves words behind in the copy. No one is shown them, and no writer does that."""
+    with engine.begin() as conn:
+        conn.exec_driver_sql(INSERT, ("a", "words now"))
+        conn.exec_driver_sql("UPDATE message_search_words SET text='words before' WHERE message_id='a'")
+        conn.exec_driver_sql("INSERT INTO message_search_words (message_id, text) VALUES ('gone', 'words of nobody')")
+    fill(engine)
+    assert read_only_query.run_read_only_query(
+        "SELECT text FROM transcript WHERE text LIKE '%words%'", db_path=Path(engine.url.database), page_request=PageRequest(page=1, limit=10)).rows == []
+    root = Path(read_only_query.__file__).parents[1]
+    for folder in ("core", "storage", "modules", "vibe"):
+        for path in (root / folder).rglob("*.py"):
+            assert not re.search(r"replace\s+into\s+(?:main\.)?messages\b", path.read_text(encoding="utf-8"), re.IGNORECASE), path
 
 
 @pytest.mark.no_sqlite_template
@@ -219,10 +239,10 @@ def test_the_update_brings_empty_tables_and_the_way_back_throws_them_away(tmp_pa
     migrations.run_migrations(path, revision=revision)
     assert classify_migration(MIGRATION).permitted == "additive"
     with closing(sqlite3.connect(path)) as conn, conn:
-        assert conn.execute("SELECT * FROM message_words").fetchall() == conn.execute("SELECT * FROM message_words_state").fetchall() == []
+        assert conn.execute("SELECT * FROM message_search_words").fetchall() == conn.execute("SELECT * FROM message_search_words_state").fetchall() == []
     command.downgrade(migrations.alembic_config(path), before)
     with closing(sqlite3.connect(path)) as conn, conn:
-        assert conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE 'message_words%'").fetchall() == []
+        assert conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE 'message_search_words%'").fetchall() == []
         conn.execute("UPDATE messages SET content_text='an older version writes'")
     migrations.run_migrations(path, revision=revision)
 
@@ -230,10 +250,12 @@ def test_the_update_brings_empty_tables_and_the_way_back_throws_them_away(tmp_pa
 @pytest.mark.parametrize("old,new", [
     ("AFTER INSERT ON messages", "BEFORE INSERT ON messages"),
     ("AFTER UPDATE OF id, content_text ON messages", "AFTER UPDATE ON messages"),
-    ("DELETE FROM message_words WHERE message_id = new.id;", ""),
+    ("DELETE FROM message_search_words WHERE message_id = new.id;", ""),
     ("VALUES (new.id, new.content_text)", "VALUES (new.id, new.content_json)"),
     ('sa.Column("message_id", sa.Text(), nullable=False, unique=True)', 'sa.Column("message_id", sa.Integer(), nullable=False, unique=True)'),
     ('sa.Column("text", sa.Text(), nullable=False)', 'sa.Column("text", sa.Text(), nullable=False, unique=True)'),
+    ('sa.Column("message_id", sa.Text(), nullable=False, unique=True)', 'sa.Column("message_id", sa.Text(), nullable=False, unique=True, primary_key=True)'),
+    ('"message_search_words_state",', '"another_table",'),
     ('END""")\n\n\ndef downgrade', 'DELETE FROM messages; END""")\n\n\ndef downgrade'),
 ])
 def test_only_these_triggers_are_proven_harmless(old, new):

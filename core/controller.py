@@ -3326,10 +3326,10 @@ class Controller:
             )
         if not self._message_search_pending and not (cancel_event and cancel_event.is_set()):
             # The search index first: people wait for it. Then the copy of the words, at the same unhurried pace.
-            from storage import message_words
+            from storage import message_search_words
 
             try:
-                self._message_search_pending = message_words.run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event) == "pending"
+                self._message_search_pending = message_search_words.run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event) == "pending"
             except Exception as exc:
                 original = getattr(exc, "orig", exc)
                 code = getattr(original, "sqlite_errorcode", None)

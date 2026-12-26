@@ -25,30 +25,31 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 64
 PASS_SECONDS = 5.0
 #: The copy is worth nothing without the triggers that keep it in step.
-_KEPT_SQL = "(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'messages' AND name GLOB 'message_words_*') = 3"
+_KEPT_SQL = "(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'messages' AND name GLOB 'message_search_words_*') = 3"
 #: Whether the copy holds every word. Asked in the reader's own transaction.
-READY_SQL = f"SELECT 1 FROM main.message_words_state WHERE id = 1 AND ready = 1 AND {_KEPT_SQL}"
+READY_SQL = f"SELECT 1 FROM main.message_search_words_state WHERE id = 1 AND ready = 1 AND {_KEPT_SQL}"
 
 
 def run_batch(engine: Engine) -> str:
     """Copy one step of older messages: ``pending`` while there are more, ``busy`` when a writer was first."""
     with engine.connect() as conn:
-        if not _has_table(conn, "message_words_state") or not conn.exec_driver_sql(f"SELECT {_KEPT_SQL}").scalar():
+        if not _has_table(conn, "message_search_words_state") or not conn.exec_driver_sql(f"SELECT {_KEPT_SQL}").scalar():
             return "unsupported"
-        state = conn.exec_driver_sql("SELECT cursor, ready FROM message_words_state WHERE id = 1").first()
+        state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_words_state WHERE id = 1").first()
         if state is not None and state.ready == 1:
             return "idle"
-        cursor = state.cursor if state is not None and state.cursor is not None else ""
+        cursor = state.cursor if state is not None else None
+        after = "id > ?" if cursor is not None else "id >= ?"  # From the very first id.
         # Read from the disk before the lock, so that a writer waits for the writing only.
         ids = [row[0] for row in conn.exec_driver_sql(
-            "SELECT id, length(content_text) FROM messages WHERE id > ? ORDER BY id LIMIT ?", (cursor, BATCH_SIZE)).all()]
+            f"SELECT id, length(content_text) FROM messages WHERE {after} ORDER BY id LIMIT ?", (cursor or "", BATCH_SIZE)).all()]
         with _capped_busy_timeout(conn, _BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS):
             try:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
-                conn.exec_driver_sql("INSERT OR IGNORE INTO message_words_state (id) VALUES (1)")
+                conn.exec_driver_sql("INSERT OR IGNORE INTO message_search_words_state (id) VALUES (1)")
                 # Another process may have worked meanwhile. Only the step that starts where this one read may go on.
                 moved = conn.exec_driver_sql(
-                    "UPDATE message_words_state SET cursor = ?, ready = ? WHERE id = 1 AND ready = 0 AND coalesce(cursor, '') = ?",
+                    "UPDATE message_search_words_state SET cursor = ?, ready = ? WHERE id = 1 AND ready = 0 AND cursor IS ?",
                     (ids[-1] if ids else cursor, int(len(ids) < BATCH_SIZE), cursor)).rowcount
                 if not moved:
                     conn.rollback()
@@ -56,8 +57,8 @@ def run_batch(engine: Engine) -> str:
                 if ids:
                     # The rows as they are now. What was written since stands there already, by the trigger.
                     conn.exec_driver_sql(
-                        "INSERT OR IGNORE INTO message_words (message_id, text) SELECT id, content_text FROM messages"
-                        " WHERE id > ? AND id <= ? AND content_text != '' ORDER BY id", (cursor, ids[-1]))
+                        "INSERT OR IGNORE INTO message_search_words (message_id, text) SELECT id, content_text FROM messages"
+                        f" WHERE {after} AND id <= ? AND content_text != '' ORDER BY id", (cursor or "", ids[-1]))
                 conn.commit()
                 return "pending" if len(ids) == BATCH_SIZE else "idle"
             except OperationalError as exc:

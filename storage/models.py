@@ -1281,15 +1281,15 @@ message_search_state = Table(
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
 )
-# What messages say, and nothing else of them (``storage.message_words``). Triggers on ``messages`` keep it in step.
-message_words = Table(
-    "message_words", metadata,
+# What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
+message_search_words = Table(
+    "message_search_words", metadata,
     Column("id", Integer, primary_key=True, nullable=False),
     Column("message_id", Text, nullable=False, unique=True),
     Column("text", Text, nullable=False),
 )
-message_words_state = Table(
-    "message_words_state", metadata,
+message_search_words_state = Table(
+    "message_search_words_state", metadata,
     Column("id", Integer, primary_key=True, nullable=False),
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),

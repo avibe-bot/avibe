@@ -15,7 +15,7 @@ from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipt
 from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
-from storage.message_words import READY_SQL
+from storage.message_search_words import READY_SQL
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
@@ -37,7 +37,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Topics are owner-only, including titles and previews.
 # state_meta carries Protected Vault root metadata and daemon binding key material;
 # SQLite's authorizer operates per table/column, so closing the table closes all reads.
-_DENIED_TABLES = frozenset({"agent_messages", "message_words", "message_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
+_DENIED_TABLES = frozenset({"agent_messages", "message_search_words", "message_search_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
                             "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
@@ -113,14 +113,22 @@ _TOPIC_ID = re.compile(r"'(top[a-z0-9]{10})'")
 #: ``topic`` compared with something, not only read.
 _TOPIC_TESTED = re.compile(
     r"""\btopic["`\]]?\s*(?:[=<>!]|\b(?:is|in|like|glob|not|between|regexp)\b)|=\s*(?:\w+\s*\.\s*)?["`\[]?topic\b""", re.IGNORECASE)
-#: A Session's or topic's id that a ``session_id`` is compared with, on either side.
+#: The id a ``session_id`` is compared with, on either side, and whose ``session_id`` it is.
 _ASKED_SESSIONS = re.compile(
-    r"""\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')|('[^']*')\s*==?\s*(?:\w+\s*\.\s*)?["`\[]?session_id\b""",
-    re.IGNORECASE)
+    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')"""
+    r"""|('[^']*')\s*==?\s*(?:(\w+)\s*\.\s*)?["`\[]?session_id\b""", re.IGNORECASE)
 
 
 def _asked_ids(statement: str) -> list[str]:
-    return [sid for right, left in _ASKED_SESSIONS.findall(statement) for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
+    """The Sessions and topics ``transcript`` itself is asked for. Other tables have a ``session_id`` too: where no name says
+    whose it is, the statement must read nothing else."""
+    names = {}
+    for table, alias in _TABLE_REFERENCE.findall(statement):
+        names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
+    alone = set(names.values()) == {"transcript"}
+    return [sid for owner, right, left, other in _ASKED_SESSIONS.findall(statement)
+            if (names.get((owner or other).lower()) == "transcript" if owner or other else alone)
+            for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
 def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False) -> str:
@@ -130,15 +138,14 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     the partner's: ``session_id`` is who heard and said it, ``topic`` where, by the address its messages have. The
     copy is left out. A topic ``asked`` for by its own id, as the ``sessions`` view lists it, has its words under that id
     in this statement, unless its partner is asked for as well. They stand there INSTEAD of under the partner's: whatever the
-    statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came after it, also
-    what its topics still show. ``by_words``: read the compact copy of the words first and only then the messages that have them.
+    statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came
+    after it, also what its topics still show, by whichever id they are asked for. ``by_words``: read the compact copy of the words first and only then the messages that have them.
     The rows are the same; without it a search for a word reads every message.
     """
     turn = MESSAGE_TURN_ID_SQL
     ids = ", ".join(f"'{sid}'" for sid in dict.fromkeys(asked))
-    spoken_in = TOPICS_SQL if not _TOPIC_ID.search(ids) else (
-        f"SELECT topic, CAST(CASE WHEN topic IN ({ids}) AND person NOT IN ({ids}) THEN topic ELSE person END AS TEXT) AS person "
-        f"FROM ({TOPICS_SQL})")
+    listed = "r.person" if not _TOPIC_ID.search(ids) else (
+        f"CAST(CASE WHEN r.topic IN ({ids}) AND r.person NOT IN ({ids}) THEN r.topic ELSE r.person END AS TEXT)")
     remembered = f"FROM messages h WHERE {REMEMBERED_SQL}"
     forgotten = f"""AND (r.topic = r.person OR NOT returned(r.person) OR CASE m.author
             WHEN 'agent' THEN EXISTS (SELECT 1 FROM session_turns t WHERE t.id = {turn})
@@ -159,16 +166,17 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
     # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
     main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
-    # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in.
-    said = "main.message_words w CROSS JOIN messages m ON m.id = w.message_id" if by_words else "messages m"
-    in_topic = (f"{said} CROSS JOIN ({spoken_in}) r ON r.topic = m.session_id" if by_words
-                else f"({spoken_in}) r CROSS JOIN messages m ON m.session_id = r.topic")
+    # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in. What the message says decides.
+    said = ("main.message_search_words w CROSS JOIN messages m ON m.id = w.message_id AND m.content_text = w.text"
+            if by_words else "messages m")
+    in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
+                else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", said,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
         words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
               f"{main_chat} AND NOT {IS_COPY_SQL}"),
-        words("r.person", "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
+        words(listed, "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
               in_topic, f"TRUE {forgotten}"),
     ))
 
@@ -191,8 +199,11 @@ def _words_are_ready(conn: sqlite3.Connection) -> bool:
         return False  # A database from before the copy.
 
 
-def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
-    """Said beside the rows of a query that looks for a partner's words where only a part of them, or none, can be."""
+def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | None, str | None]:
+    """Said beside the rows of a query that looks for a partner's words where only a part of them, or none, can be.
+
+    The second line is for a query without rows: it compared a ``session_id`` with a topic's, and not in a way that
+    ``transcript`` answers for certain."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
     by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement))
     # Asked beside its partner, a topic's words come under the partner's id alone. Turns are always the partner's.
@@ -204,14 +215,16 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
             for person in dict.fromkeys(re.findall(r"'(ses_[A-Za-z0-9_-]+)'", statement)):
                 if conn.execute(f"SELECT 1 FROM ({TOPICS_SQL}) WHERE person = ? LIMIT 1", (person,)).fetchone():
                     return (f"messages keeps what {person} says in a topic under the topic's id. "
-                            f"transcript(at, topic, role, text) has all of it under session_id = '{person}'.")
-        if (listed and tables & {"transcript", "turns"} and not by_topic
+                            f"transcript(at, topic, role, text) has all of it under session_id = '{person}'."), None
+        if (tables & {"transcript", "turns"}
                 and conn.execute("SELECT 1 FROM agent_sessions WHERE visibility = 'topic' LIMIT 1").fetchone()):
-            return ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "
+            line = ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "
                     "session_id: join a topic on transcript.topic. Turns are the partner's too.")
+            compared = any(_TOPIC_ID.search(right or left) for _, right, left, _ in _ASKED_SESSIONS.findall(statement))
+            return line if listed and not by_topic else None, line if compared and not (found and tables == {"transcript"}) else None
     except sqlite3.DatabaseError:
         pass  # Beside the point where the tables of a partner are not there.
-    return None
+    return None, None
 
 
 RECALL_VIEWS = {
@@ -416,7 +429,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 select = tool_calls_view(blobs_available=False)
             recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
-        note = _where_words_stand(conn, statement)
+        note, if_none = _where_words_stand(conn, statement)
 
         def authorize(action, arg1, arg2, db_name, source):
             if action == sqlite3.SQLITE_READ and recall.lookup(arg1, db_name, source):
@@ -448,7 +461,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             raw_rows = cursor.fetchmany(page_request.limit + 1)
         rows = [dict(row) for row in raw_rows]
         page = page_result_from_limit_plus_one(rows, page_request)
-        return QueryResult(columns=columns, rows=page.items, pagination=page, note=note)
+        return QueryResult(columns=columns, rows=page.items, pagination=page, note=note or (None if rows else if_none))
     except sqlite3.DatabaseError as exc:
         message = str(exc)
         code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
