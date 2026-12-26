@@ -194,8 +194,8 @@ describe('with Bots', () => {
     expect(peekRow('topic-1').textContent).toContain('Session 1');
     expect(peekRow('session-2').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
     expect(peekRow('session-2').children).toHaveLength(2);
-    // An older server names nobody: no face rather than a wrong one.
-    expect(peekRow('session-3').children).toHaveLength(1);
+    expect(peekRow('session-3').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(peekRow('session-3').children).toHaveLength(2);
   });
 
   it('greys a muted kind count pill on each of its rows, and pictures the mode on the bell', () => {

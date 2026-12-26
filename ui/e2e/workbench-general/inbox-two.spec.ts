@@ -1,5 +1,5 @@
 import type { CDPSession, Page, WebSocketRoute } from '@playwright/test';
-import { expect, test } from '../support/browserTest';
+import { expect, stubVoiceWorklet, test } from '../support/browserTest';
 import en from '../../src/i18n/en.json' with { type: 'json' };
 import zh from '../../src/i18n/zh.json' with { type: 'json' };
 import { DESKTOP, NARROW, open, serveProduct, type Lang } from './support';
@@ -254,6 +254,7 @@ test('on a phone, touch swipe marks an unread row read without opening it', asyn
     hasTouch: true,
     isMobile: true,
   });
+  await stubVoiceWorklet(context);
   const page = await context.newPage();
   try {
     const { denied, markReadCalls } = await serveInboxTwo(page, { lang: 'zh' });

@@ -106,14 +106,14 @@ describe('Inbox page with Bots', () => {
     expect(card('topic1').textContent).toContain('Pricing page · avibe');
     expect(card('sesb2').firstElementChild!.getAttribute('aria-hidden')).toBe('true');
     expect(card('sesb2').querySelector('.bot-avatar')).toBeNull();
-    // An older server names nobody: no face rather than a wrong one.
-    expect(card('sesc3').children).toHaveLength(1);
+    expect(card('sesc3').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(card('sesc3').children).toHaveLength(2);
   });
 
   it('marks everything read from the one button', () => {
     mount();
     fireEvent.click(screen.getByRole('button', { name: 'workbench.inbox.markAllRead' }));
-    expect(feed.markRead.mock.calls.map(([id]) => id).sort()).toEqual(['ses_cso', 'sesa1', 'sesb2']);
+    expect(feed.markAllRead).toHaveBeenCalledTimes(1);
   });
 
   it('shows the mode on its Notifications bell, greys the muted kind count pill, and opens the switches', () => {
