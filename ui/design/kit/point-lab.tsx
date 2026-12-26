@@ -190,10 +190,11 @@ function prepare(emoji: string): Promise<void> {
 }
 const calmly = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 /** While a drawing in it plays, the pill is larger: at 18 px a drawing's own motion is too small to be seen.
- *  It grows out of the bubble's corner, away from the words, and settles as the play ends. */
+ *  It grows away from the bubble's words, by a third: more would reach the time of the message above. It
+ *  settles as the play ends. */
 function grow(pill: Element | null | undefined, ms: number) {
   if (!pill || calmly()) return;
-  pill.animate([{ scale: '1' }, { scale: '1.45', offset: 0.1 }, { scale: '1.45', offset: 0.8 }, { scale: '1' }], { duration: ms, easing: 'ease-in-out' });
+  pill.animate([{ scale: '1' }, { scale: '1.35', offset: 0.1 }, { scale: '1.35', offset: 0.8 }, { scale: '1' }], { duration: ms, easing: 'ease-in-out' });
 }
 /** Puts the drawing into `el` (which shows the system's glyph until then). `once`: it plays, then stands. */
 function dress(el: HTMLElement, emoji: string, once: boolean) {
@@ -331,7 +332,7 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
     pill.className = PILL;
     // Half above the bubble's top edge, half below, on its inner corner; it grows away from the bubble.
     pill.style.top = '-12px';
-    pill.style.transformOrigin = parts.end ? 'right bottom' : 'left bottom';
+    pill.style.transformOrigin = parts.end ? 'right center' : 'left center';
     pill.style[parts.end ? 'right' : 'left'] = 'calc(100% - 14px)';
     bubble.style.position = 'relative';
     bubble.appendChild(pill);
