@@ -326,6 +326,8 @@ export function DesignShell({
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
       topicList: Boolean(fixtures.topicList),
+      // SCRATCH (the changed mark): the rewritten-message parts are drawn when the frame asks.
+      reviseLatest: (fixtures as { reviseLatest?: boolean }).reviseLatest === true,
       letters: fixtures.letters === true,
     }),
     [fixtures],

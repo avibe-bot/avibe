@@ -39,8 +39,20 @@ const ANSWER_MS = 2300;
 
 // ----- The lab's own small server -----
 
+/** The mark of a changed message: as shipped, a word in the line under the bubble, a page's edge, the pencil alone. */
+export type ChangedVariant = 'today' | 'line' | 'edge' | 'pencil';
+export interface Version {
+  text: string;
+  at: string;
+}
+
 export interface LabState {
   variant: SeenVariant;
+  changed: ChangedVariant;
+  /** Every wording a changed message has had, the current one last. */
+  versions: Record<string, Version[]>;
+  /** The changed message whose old and new words stand open in its bubble. */
+  open: string | null;
   busy: boolean;
   messages: WorkbenchMessage[];
   /** His messages the partner has seen. */
@@ -55,6 +67,10 @@ interface LabSetup {
   /** Of his messages, the ones not seen yet; every other one is seen. */
   unseen?: string[];
   variant?: SeenVariant;
+  changed?: ChangedVariant;
+  versions?: Record<string, Version[]>;
+  /** What the partner adds to its last message each time it rewrites it. */
+  tails?: string[];
   busy?: boolean;
   answers: string[];
   makeUser: (text: string, extra?: Partial<WorkbenchMessage>) => WorkbenchMessage;
@@ -66,7 +82,7 @@ export const labTime = () => new Date().toISOString();
 
 function createLab() {
   let setup: LabSetup | null = null;
-  let state: LabState = { variant: 'emoji', busy: false, messages: [], seen: {}, said: '' };
+  let state: LabState = { variant: 'emoji', changed: 'today', versions: {}, open: null, busy: false, messages: [], seen: {}, said: '' };
   const listeners = new Set<() => void>();
   let turnOpen = false;
   let answerNext = true;
@@ -162,7 +178,39 @@ function createLab() {
       const unseen = new Set(next.unseen ?? []);
       const seen: Record<string, true> = {};
       for (const each of next.messages) if (each.author === 'user' && !unseen.has(each.id)) seen[each.id] = true;
-      state = { variant: next.variant ?? 'emoji', busy: next.busy ?? false, messages: next.messages, seen, said: '' };
+      state = {
+        variant: next.variant ?? 'emoji',
+        changed: next.changed ?? 'today',
+        versions: next.versions ?? {},
+        open: null,
+        busy: next.busy ?? false,
+        messages: next.messages,
+        seen,
+        said: '',
+      };
+    },
+    setChanged: (changed: ChangedVariant) => set({ changed, open: null }),
+    toggleOpen: (id: string) => set({ open: state.open === id ? null : id }),
+    /** Only the partner's latest message can be rewritten, and only until he has answered it. */
+    canRewrite() {
+      const last = state.messages[state.messages.length - 1];
+      return Boolean(last && last.author !== 'user' && setup?.tails?.length);
+    },
+    /** The partner rewrites its last message: the same row, new words. */
+    rewrite() {
+      const last = state.messages[state.messages.length - 1];
+      const tails = setup?.tails ?? [];
+      if (!last || last.author === 'user' || tails.length === 0) return false;
+      const had = state.versions[last.id] ?? [{ text: last.text ?? '', at: last.created_at }];
+      const text = `${had[0].text}${tails[(had.length - 1) % tails.length]}`;
+      const at = labTime();
+      const row = { ...last, text, revision: had.length + 1, revised_at: at, updated_at: at };
+      set({
+        messages: state.messages.map((each) => (each.id === last.id ? row : each)),
+        versions: { ...state.versions, [last.id]: [...had, { text, at }] },
+      });
+      emit('message.updated', row);
+      return true;
     },
     setVariant: (variant: SeenVariant) => set({ variant }),
     setBusy(busy: boolean) {
@@ -205,7 +253,7 @@ let hold: number | null = null;
 const calm = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
-function play(el: Element, frames: Keyframe[], ms: number, options: KeyframeAnimationOptions = {}): Animation | null {
+export function play(el: Element, frames: Keyframe[], ms: number, options: KeyframeAnimationOptions = {}): Animation | null {
   if (calm()) return null;
   const run = el.animate(frames, { duration: ms, easing: EASE, fill: 'backwards', ...options });
   if (hold !== null) {
@@ -215,7 +263,7 @@ function play(el: Element, frames: Keyframe[], ms: number, options: KeyframeAnim
   }
   return run;
 }
-const after = (run: Animation | null, then: () => void) => {
+export const after = (run: Animation | null, then: () => void) => {
   if (!run) then();
   else if (hold === null) void run.finished.then(then, then);
 };
@@ -598,7 +646,7 @@ function useSigns(page: RefObject<HTMLDivElement | null>, partner: { name: strin
 
 // ----- The strip above the page -----
 
-const chip = (on: boolean) =>
+export const chip = (on: boolean) =>
   `shrink-0 rounded-full border px-2.5 py-2 text-xs leading-none ${on ? 'border-foreground bg-foreground text-background' : 'border-edge bg-field text-muted'}`;
 
 export interface ReadyMessage {
@@ -677,13 +725,15 @@ function Strip({ state, ready }: { state: LabState; ready: ReadyMessage[] }) {
  * The page with the sign on it. `film`: no strip; the last message of his is seen as soon as the page
  * stands, and the motion is held at `at` ms (null: it runs, and the picture is taken at rest).
  */
-export function SeenLab({ children, partner, ready = [], film, asTouch }: {
+export function SeenLab({ children, partner, ready = [], film, asTouch, strip }: {
   children: ReactNode;
   partner: { name: string; avatar: BotAvatarSpec | null };
   ready?: ReadyMessage[];
   film?: { at: number | null; answer?: string };
   /** Drawn as a phone draws it (the time under a bubble always stands on touch), where the browser is none. */
   asTouch?: boolean;
+  /** Another strip in place of the lab's own. */
+  strip?: ReactNode;
 }) {
   const state = useSyncExternalStore(lab.subscribe, lab.get);
   const page = useRef<HTMLDivElement>(null);
@@ -728,7 +778,7 @@ export function SeenLab({ children, partner, ready = [], film, asTouch }: {
   }, [film]);
   return (
     <div className="fixed inset-0 flex flex-col bg-background text-foreground">
-      {film ? null : <Strip state={state} ready={ready} />}
+      {film ? null : strip ?? <Strip state={state} ready={ready} />}
       {/* What the page fixes to the window (its phone surface) is fixed to this room instead. */}
       <style>{`[data-seen-room] .fixed { max-height: 100%; }${asTouch ? ' [data-seen-room] .pointer-coarse\\:opacity-100 { opacity: 1; }' : ''}`}</style>
       <div ref={page} data-seen-room="" className="relative min-h-0 flex-1 overflow-hidden" style={{ contain: 'layout' }}>

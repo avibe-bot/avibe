@@ -8,7 +8,8 @@ import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
 
 import regionUrl from '../../assets/annotation-region.svg';
 import { frames, type FrameSpec } from '../../frame';
-import { lab, labTime, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant } from '../../kit/seen-lab';
+import { CHANGED_VARIANTS, ChangedLayer, ChangedStrip } from '../../kit/changed-lab';
+import { type ChangedVariant, lab, labTime, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version } from '../../kit/seen-lab';
 import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import type { DesignResponder } from '../../shell/network';
 import { agentsApi } from '../../shell/teamFixtures';
@@ -112,6 +113,49 @@ const now = () => {
 };
 const mine = (text: string, minutesAgo: number, extra: Partial<WorkbenchMessage> = {}) => row('user', text, { ...stamp(minutesAgo), ...extra });
 
+// ----- The same conversation with messages that were changed -----
+
+/** What the partner adds to its last message each time it rewrites it. */
+const TAILS = ['图我再核一遍。', '图核过了，七张都对。', '图核过了，七张都对；链接也都能打开。', '图和链接都核过了，周一上午发。', '图和链接都核过了，周一上午十点发。', '图和链接都核过了，周一上午十点发，发之前我告诉你。'];
+/** Earlier wordings, oldest first, of messages the partner rewrote before he answered them. */
+const REWRITTEN: Record<string, string[]> = {
+  '标题现在是「话题，和一个伙伴聊一件事」。': ['标题现在是「话题：和一个伙伴，聊一件事」。'],
+  '都点过了，没有坏的；错字改了两处。': ['都点过了，没有坏的。', '都点过了，没有坏的；错字改了一处。'],
+};
+/** Edited by him in the context page: the words the partner remembers were changed by a person. */
+const EDITED: Record<string, string> = { '换完了，七张图都是这一版的。': '换完了，六张图都是这一版的。' };
+const HIS_EDITED = '不要砍事实';
+/** Rewritten twenty minutes ago, after he had read it: news to him when he opens the topic. */
+const LAST = { now: '好，最后一版放在这里，周一上午发之前我再对一遍。', was: '好，最后一版放在这里，周一见。' };
+
+function changedHistory(): { messages: WorkbenchMessage[]; versions: Record<string, Version[]> } {
+  const versions: Record<string, Version[]> = {};
+  const rows = history();
+  const after = (iso: string, seconds: number) => new Date(new Date(iso).getTime() + seconds * 1000).toISOString();
+  const messages = rows.map((each, index) => {
+    const text = each.text ?? '';
+    if (each.author === 'user') return text === HIS_EDITED ? { ...each, edited: true } : each;
+    if (REWRITTEN[text]) {
+      const all = [...REWRITTEN[text], text];
+      versions[each.id] = all.map((wording, step) => ({ text: wording, at: after(each.created_at, step * 14) }));
+      const at = versions[each.id][all.length - 1].at;
+      // He was there: every wording has been on his screen.
+      return { ...each, revision: all.length, revised_at: at, updated_at: at, read_at: after(at, 5), seen_revision: all.length };
+    }
+    if (EDITED[text]) {
+      versions[each.id] = [{ text: EDITED[text], at: each.created_at }, { text, at: after(each.created_at, 31 * 60) }];
+      return { ...each, edited: true };
+    }
+    if (index === rows.length - 1) {
+      const at = stamp(20).created_at;
+      versions[each.id] = [{ text: LAST.was, at: each.created_at }, { text: LAST.now, at }];
+      return { ...each, text: LAST.now, revision: 2, revised_at: at, updated_at: at, seen_revision: 1 };
+    }
+    return each;
+  });
+  return { messages, versions };
+}
+
 // ----- What he can send with one tap -----
 
 const LONG =
@@ -170,6 +214,8 @@ function fixtures(): WorkbenchFixtures {
 
 interface Opening {
   variant: SeenVariant;
+  /** The conversation with its changed messages, and which mark they carry. */
+  changed?: ChangedVariant;
   busy?: boolean;
   /** His messages after the history: `seen` false waits for the partner. */
   tail?: { text: string; seen: boolean; extra?: Partial<WorkbenchMessage> }[];
@@ -183,11 +229,15 @@ function begin(opening: Opening) {
   const real = Object.getPrototypeOf(Date) as DateConstructor;
   if (typeof real?.now === 'function') globalThis.Date = real;
   const tail = (opening.tail ?? []).map((each, index, all) => ({ row: mine(each.text, (all.length - index) * 0.4, each.extra), seen: each.seen }));
+  const past = opening.changed ? changedHistory() : { messages: history(), versions: {} };
   lab.begin({
     sessionId: TOPIC_ID,
-    messages: [...history(), ...tail.map((each) => each.row)],
+    messages: [...past.messages, ...tail.map((each) => each.row)],
     unseen: tail.filter((each) => !each.seen).map((each) => each.row.id),
     variant: opening.variant,
+    changed: opening.changed,
+    versions: past.versions,
+    tails: TAILS,
     busy: opening.busy,
     answers: opening.answers ?? [],
     makeUser: (text, extra) => row('user', text, { ...now(), ...extra }),
@@ -212,6 +262,8 @@ const asked = new URLSearchParams(typeof window === 'undefined' ? '' : window.lo
 const isVariant = (value: string | null): value is SeenVariant => SEEN_VARIANTS.some((each) => each.id === value);
 const drawn = fixtures();
 const common = { status: 'proposed' as const, route: chatRoute(TOPIC_ID), fixtures: drawn };
+/** The same page with the shipped rewritten-message parts on (the stamp after the name, the line at the bubble's foot). */
+const revising = { ...common, fixtures: { ...drawn, reviseLatest: true } as WorkbenchFixtures };
 const phone = { width: 390, height: 844 };
 const NAME: Record<SeenVariant, string> = { emoji: '👀', tick: '对勾', face: '头像', bubble: '气泡', eyes: '眼睛' };
 
@@ -257,6 +309,23 @@ const rest = (variant: SeenVariant, size: { width: number; height: number }, nam
   },
 });
 
+const isChanged = (value: string | null): value is ChangedVariant => CHANGED_VARIANTS.some((each) => each.id === value);
+const OWN = '好，就这样';
+const CHANGED_NAME: Record<ChangedVariant, string> = { today: '今天', line: 'A 一行字', edge: 'B 页边', pencil: 'C 只有笔' };
+/** The changed mark at rest, on the end of the conversation; `open`: after one tap on the last message's mark. */
+const changedAt = (changed: ChangedVariant, size: { width: number; height: number }, name: string, open = false): FrameSpec => ({
+  ...revising,
+  ...size,
+  name: `${name}-${changed}${open ? '-open' : ''}`,
+  title: `改过 · ${CHANGED_NAME[changed]}${open ? ' · 点开：旧的和新的在原地' : ' · 停着的样子'}`,
+  wait: 600,
+  ...(open ? { click: [changed === 'edge' ? '[data-changed-edge] >> nth=-1' : '[data-changed-mark] >> nth=-1'] } : {}),
+  render: () => {
+    begin({ variant: 'face', changed });
+    return <SeenLab partner={who} film={{ at: null }} asTouch={size.width < 768}><Page /><ChangedLayer /></SeenLab>;
+  },
+});
+
 const MOMENTS = [60, 140, 220, 300, 380, null];
 const designFrames = frames([
   {
@@ -274,6 +343,26 @@ const designFrames = frames([
   ...[80, 170, 260, 330, null].map(faceAnswer),
   ...SEEN_VARIANTS.map((each) => rest(each.id, { width: 390, height: 1100 }, 'history')),
   ...SEEN_VARIANTS.map((each) => rest(each.id, { width: 1280, height: 800 }, 'desk')),
+  {
+    ...revising,
+    ...phone,
+    name: 'changed-try',
+    title: '改过的标记，拿在手里试：上面换方案，让它改一次、连改五次，点标记看旧的和新的',
+    render: () => {
+      const changed = asked.get('c');
+      const variant = asked.get('v');
+      begin({ variant: isVariant(variant) ? variant : 'face', changed: isChanged(changed) ? changed : 'line', answers: ANSWERS });
+      return (
+        <SeenLab partner={who} strip={<ChangedStrip own={OWN} />} asTouch={asked.get('touch') === '1'}>
+          <Page />
+          <ChangedLayer />
+        </SeenLab>
+      );
+    },
+  },
+  ...CHANGED_VARIANTS.map((each) => changedAt(each.id, phone, 'changed')),
+  ...CHANGED_VARIANTS.filter((each) => each.id !== 'today').map((each) => changedAt(each.id, phone, 'changed', true)),
+  ...CHANGED_VARIANTS.map((each) => changedAt(each.id, { width: 1280, height: 800 }, 'changed-desk')),
 ]);
 
 export default designFrames;
