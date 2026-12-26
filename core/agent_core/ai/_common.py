@@ -27,6 +27,7 @@ from core.agent_core.ai.errors import (
 )
 from core.agent_core.ai.hosted import MAX_HOSTED_COUNTERS
 from core.agent_core.ai.image_limits import LoadedImage, fit_image
+from core.agent_core.ai.image_recovery import ImageTrial, stream_refusal, unreadable
 from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
@@ -62,6 +63,7 @@ from core.agent_core.ai.provider import (
     Done,
     HostedToolRoute,
     MediaLoader,
+    MediaUnavailable,
     MalformedToolCall,
     ModelEndpoint,
     ModelRequest,
@@ -1953,6 +1955,7 @@ async def drive_sse_stream(
     resolver: ServedHopResolver | None,
     gateway: bool,
     translate: WireTranslator,
+    image_trial: ImageTrial | None = None,
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
@@ -1982,6 +1985,18 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
+    trial = image_trial
+    image_error = None
+
+    async def observe_first(events):
+        # Only a terminal on the very first event qualifies. A lifecycle event also spends the opportunity.
+        nonlocal image_error
+        first = True
+        async for event in events:
+            image_error = stream_refusal(json_object(event.data) or {}, event.event) if first else None
+            first = False
+            yield event
+
     unclassified_http_error = False
 
     receipt = None
@@ -2123,6 +2138,10 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
+                            if (trial and trial.sent and 400 <= response.status_code < 500
+                                    and candidate.kind in ("invalid_request", "overflow")):
+                                error = (json_object(body or "") or {}).get("error")
+                                image_error = error if isinstance(error, dict) else {}
                             refused_payloads = opaque_refusal(body or "") if response.status_code == 400 else ()
                             if refused_payloads:
                                 # A replayed opaque payload this account cannot read, refused before any output: the
@@ -2161,7 +2180,8 @@ async def drive_sse_stream(
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)
-                        async for item in translate(iter_sse_events(response, cancel, capture=capture)):
+                        events = iter_sse_events(response, cancel, capture=capture)
+                        async for item in translate(observe_first(events) if trial and trial.sent else events):
                             if isinstance(item, (Done, ProviderError)):
                                 candidate = item
                                 break
@@ -2180,6 +2200,12 @@ async def drive_sse_stream(
                                 if cancel.cancelled
                                 else assembler.incomplete()
                             )
+            if (image_error is not None and isinstance(candidate, ProviderError) and not assembler.streamed
+                    and candidate.refusal is None and candidate.kind != "aborted"):
+                images = await asyncio.to_thread(trial.refused, candidate.message, image_error, request.content, endpoint.protocol)
+                if images:
+                    refusal = Refusal("image", endpoint.source_id, endpoint.source_identity, images=images)
+                    candidate = replace(candidate, retryable=False, continuable=False, refusal=refusal)
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except (OutputBudgetExceeded, SSEParseError, ToolIdentityError) as exc:
@@ -2442,6 +2468,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    image_trial: ImageTrial | None = None,
     speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
@@ -2457,7 +2484,7 @@ async def prepare_messages(
             endpoint=endpoint,
             speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel)
+        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint, image_trial)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2471,7 +2498,16 @@ async def prepare_messages(
             retryable=False,
             continuable=False,
         )
-    return PreparedMessages(transformed.messages, loaded_images, transformed.hosted_render_omitted)
+    # Project before protocol-specific rendering: some tool formats separate text from images.
+    messages = transformed.messages
+    missing = {token: TextBlock(image.note) for token, image in loaded_images.items() if image.data is None and image.note}
+    if missing:
+        def project(message):
+            content = tuple(missing.get(b.media_token, b) if isinstance(b, ImageBlock) else b for b in message.content)
+            return message if content == message.content else replace(message, content=content)
+
+        messages = tuple(project(message) for message in messages)
+    return PreparedMessages(messages, loaded_images, transformed.hosted_render_omitted)
 
 
 def json_object(data: str) -> dict[str, Any] | None:
@@ -2513,22 +2549,38 @@ async def load_images(
     messages: tuple[Any, ...],
     media_loader: MediaLoader | None,
     cancel: CancelToken,
+    endpoint: ModelEndpoint | None = None,
+    trial: ImageTrial | None = None,
 ) -> dict[str, LoadedImage]:
     """Load every image token once for a request, fitted to the providers' per-image size limit (``image_limits``)."""
 
     if media_loader is None:
         return {}
-    tokens: list[str] = []
+    tokens = {}
+    recent = set()
     for message in messages:
-        content = getattr(message, "content", ())
-        for block in content:
-            if isinstance(block, ImageBlock) and block.media_token not in tokens:
-                tokens.append(block.media_token)
+        if isinstance(message, AssistantMessage):
+            recent.clear()
+        for block in getattr(message, "content", ()):
+            if isinstance(block, ImageBlock):
+                tokens[block.media_token] = block
+                recent.add(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    known = set()
+    if tokens and trial and endpoint and endpoint.source_identity:
+        trial.records = getattr(media_loader, "refused_images", None)
+        if trial.records:
+            known = await _await_injected(asyncio.to_thread(trial.remember, endpoint.source_identity), cancel)
     jpeg_deadline = time.monotonic() + 4.0 if tokens else None
-    for token in tokens:
-        raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
+    for token, block in tokens.items():
+        try:
+            raw, mime_type = await _await_injected(media_loader.load(token), cancel)
+        except MediaUnavailable:
+            loaded[token] = unreadable(block)
+            continue
+        task = (asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent)
+                if trial else asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline))
+        loaded[token] = await _await_injected(task, cancel)
     return loaded
 
 

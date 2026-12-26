@@ -75,6 +75,7 @@ from core.agent_core.agent.outcome import OutcomeOwner
 from core.agent_core.agent.preview import ContextTransition, RequestPreview
 from core.agent_core.agent.state import HookStateError, state_representation
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools, portable_endpoint, search_history_endpoint
+from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
     Done,
@@ -273,6 +274,8 @@ class _Refusals:
     then kept (``unsaved`` until the loop persists it). A refusal of a kind already demoted stands as the error.
     """
 
+    image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
+    confirmed_images: dict[tuple, set[str]] = field(default_factory=dict)
     resolves: int = 0
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
@@ -283,6 +286,11 @@ class _Refusals:
 
     def answer(self, refusal: Refusal) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
+        if refusal.kind == "image":
+            if self.image_retries >= 2:
+                return None
+            self.image_retries += 1
+            return "same"
         if refusal.kind == "search_history":
             if refusal.source_identity in self.search_history:
                 return None
@@ -1137,6 +1145,7 @@ class Agent:
             # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
             # context (invariant 4). A second refusal is the Turn's answer.
             refusal_retried = False
+            omitted: dict[tuple, set[str]] = {}
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1208,6 +1217,13 @@ class Agent:
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
+                trial = None
+                identity = request.endpoint.source_identity
+                if request.supports_images:
+                    ep = request.endpoint
+                    source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
+                    trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
+                    request = replace(request, image_trial=trial)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1267,10 +1283,16 @@ class Agent:
                             or (terminal.refusal.kind == "opaque_refused" and terminal.refusal.tool == "web_search")
                         )
                     )
+                    # A provider naming a sent part proves that rejection even on the final attempt.
+                    if (trial and trial.named and isinstance(terminal, ProviderError) and terminal.refusal is not None
+                            and terminal.refusal.kind == "image" and not streamed
+                            and (terminal.partial is None or not terminal.partial.content)):
+                        await trial.confirm(identity, trial.named)
                     rerender = (
                         self._refusals.answer(terminal.refusal)
                         if isinstance(terminal, ProviderError)
                         and terminal.refusal is not None
+                        and (terminal.refusal.kind != "image" or trial is not None)
                         and (
                             search_recovery
                             or (not streamed and (terminal.partial is None or not terminal.partial.content))
@@ -1336,6 +1358,10 @@ class Agent:
                                 self._attempts[-1].request_facts = request_facts(request, measured_tokens=measured_tokens)
                                 if self._carry_projection:
                                     self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
+                        if (trial and trial.skipped and isinstance(terminal, Done)
+                                and terminal.message.stop_reason in ("stop", "tool_use", "length")
+                                and (has_reply(terminal.message) or terminal.message.tool_calls)):
+                            await trial.confirm(identity, trial.skipped)
                         yield terminal, tools
                         return
                 finally:
@@ -1373,6 +1399,8 @@ class Agent:
                 if rerender is not None:
                     await self._save_refusals()
                 if rerender == "same":
+                    if terminal.refusal.kind == "image":
+                        trial.omitted.update(terminal.refusal.images)
                     selected = route
                     continue
                 if rerender == "portable":

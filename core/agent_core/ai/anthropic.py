@@ -272,6 +272,7 @@ class AnthropicAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            image_trial=request.image_trial,
             speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
@@ -1056,6 +1057,7 @@ class AnthropicAdapter(ProviderAdapter):
                     cancel=cancel,
                     assembler=assembler,
                     endpoint=sending.endpoint,
+                    image_trial=sending.image_trial,
                     resolver=self._served_hop_resolver,
                     gateway=self._gateway,
                     translate=translate,
@@ -1109,6 +1111,10 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
+                            if event.refusal is not None and event.refusal.kind == "image":
+                                # A plain replay would send the same refused picture. Let the loop change it.
+                                yield event
+                                return
                             if recovering_thread and event.kind != "aborted":
                                 # No retries at the Agent layer, even if this
                                 # failure ordinarily permits them. Never store
@@ -1363,6 +1369,7 @@ class AnthropicAdapter(ProviderAdapter):
                     media_loader=self._media_loader,
                     cancel=cancel,
                     endpoint=sending.endpoint,
+                    image_trial=sending.image_trial,
                     speaks_by_send=sending.speaks_by_send,
                 )
                 if isinstance(prepared, ProviderError):
