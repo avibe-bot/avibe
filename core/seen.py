@@ -23,7 +23,8 @@ def _record(engine: Engine, inputs: Sequence[str], at: str) -> list[dict]:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         moved = [mid for chat, mid in said.items() if seen_messages.went_out(conn, chat, mid, stamp)]
-        return [row for mid in moved if (row := messages_service.get_message(conn, mid))]
+    with engine.connect() as conn:
+        return [row for mid in moved if (row := messages_service.get_message(conn, mid)) and row.get("seen_at")]
 
 
 def _waited(row: dict) -> float:

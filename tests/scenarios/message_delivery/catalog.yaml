@@ -647,6 +647,7 @@ scenarios:
     layer: contract
     test:
       - tests/test_seen_sign.py::test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_none_before
+      - tests/test_seen_sign.py::test_no_answer_is_older_than_the_sign_of_its_message
       - tests/test_seen_sign.py::test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys

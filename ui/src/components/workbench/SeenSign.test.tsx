@@ -70,6 +70,7 @@ function open(messages: WorkbenchMessage[], over: Partial<TranscriptProps> = {})
   );
   const view = render(page({}));
   return {
+    session: props.session,
     show: (next: WorkbenchMessage[], more: Partial<TranscriptProps> = {}) => view.rerender(page({ messages: next, ...more })),
     signed: () => Array.from(view.container.querySelectorAll('[data-seen-sign]'), (each) => (
       each.closest('[data-message-id]')?.getAttribute('data-message-id'))),
@@ -151,6 +152,27 @@ describe('the sign on the last message that went out to the model', () => {
     const page = open([his('one', 1)], { working: true });
     page.show([his('one', 1, 2)], { working: true });
     expect(page.signed()).toEqual(['one']);
+    expect(page.travelling()).toBe(0);
+  });
+
+  it('has no sign in a window of older messages, where the answer may be missing', () => {
+    const page = open([his('one', 1, 2)], { needsLatestReload: true });
+    expect(page.signed()).toEqual([]);
+    page.show([his('one', 1, 2)], { needsLatestReload: false });
+    expect(page.signed()).toEqual(['one']);
+  });
+
+  it('takes an answer of the very millisecond before for what it is, an answer to something else', () => {
+    const sent = row('two', 3, { seen_at: '2026-12-26T12:00:05.123500Z' });
+    const page = open([sent, { ...its('answer to one', 5), created_at: '2026-12-26T12:00:05.123100Z' }]);
+    expect(page.signed()).toEqual(['two']);
+  });
+
+  it('leaves nothing travelling in the chat he goes on to', () => {
+    const page = open([his('one', 1, 2)]);
+    page.show([his('one', 1, 2), its('answer', 5)]);
+    expect(page.travelling()).toBe(1);
+    page.show([row('other', 1, { session_id: 'ses_other' })], { session: { ...page.session, id: 'ses_other' } });
     expect(page.travelling()).toBe(0);
   });
 

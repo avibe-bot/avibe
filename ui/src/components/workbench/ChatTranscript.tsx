@@ -55,7 +55,7 @@ import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
-import { useSeenSign } from './SeenSign';
+import { useSeenSign } from './useSeenSign';
 
 // Bounded retained transcript window: cap how many message rows stay mounted so a
 // long streaming session (or a deep upward scroll) doesn't keep thousands of full
@@ -716,7 +716,9 @@ export const Transcript = memo(function Transcript({
   const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   // The eyes on the last message that went out to the model, and their way into the face that answers it.
-  const seenSign = useSeenSign({ sessionId: session.id, messages, working: showThinking, isLive: isLiveMessage, columnRef: contentRef });
+  const seenSign = useSeenSign({
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
+  });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
   // to its message a chip is a transcript item of its own, keyed by its group for

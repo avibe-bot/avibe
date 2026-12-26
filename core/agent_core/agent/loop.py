@@ -813,12 +813,17 @@ class Agent:
         self._turn_inputs.add(row.context_seq)
 
     def _inputs_unanswered(self) -> tuple[str, ...]:
-        """The input rows of this Session behind its last response, oldest first."""
+        """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
         ids = []
+        cut: Mapping[str, Any] | None = None  # The latest checkpoint's: what it moved out does not go out any more.
         for row in reversed(self._rows):
             if row.kind == "response" or row.session_id != self.session_id:
                 break
-            if row.kind == "input":
+            if row.kind == "compaction" and cut is None:
+                cut = row.payload
+            elif row.kind == "input" and (
+                cut is None or row.context_seq >= cut["first_kept_seq"] or row.context_seq in cut["kept_inputs"]
+            ):
                 ids.append(row.row_id)
         return tuple(reversed(ids))
 

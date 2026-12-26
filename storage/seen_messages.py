@@ -47,12 +47,11 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
     """Point at this message, unless the chat already points at it or at a later one."""
     r = runtime_records.c
     saved = conn.scalar(select(r.payload_json).where(r.id == _KEY + chat))
-    if saved:
-        held = json.loads(saved)["message_id"]
-        places = {row.id: (row.place, row.id) for row in conn.execute(
-            select(messages.c.id, _place()).where(messages.c.id.in_([held, message_id])))}
-        if held in places and places[held] >= places[message_id]:
-            return False
+    held = json.loads(saved)["message_id"] if saved else message_id
+    places = {row.id: (row.place, row.id) for row in conn.execute(
+        select(messages.c.id, _place()).where(messages.c.id.in_([held, message_id])))}
+    if message_id not in places or saved and held in places and places[held] >= places[message_id]:
+        return False
     conn.exec_driver_sql(
         """INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at)
            VALUES (?, 'seen', ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET

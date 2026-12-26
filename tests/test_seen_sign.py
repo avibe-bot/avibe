@@ -63,7 +63,7 @@ async def test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_non
 
 
 async def test_no_answer_is_older_than_the_sign_of_its_message(engine, session, tmp_path, published, monkeypatch):  # noqa: F811
-    """The page tells an answer by its time. Tools run ahead of a slow adapter, so the moment is the loop's own."""
+    """MESSAGE-DELIVERY-347: The page tells an answer by its time. Tools run ahead of a slow adapter, so the moment is the loop's own."""
     from modules.agents.vibey import agent as adapter
 
     ran = asyncio.Event()
@@ -89,6 +89,7 @@ async def test_no_answer_is_older_than_the_sign_of_its_message(engine, session, 
 
 
 async def test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote(engine, session, tmp_path, published):  # noqa: F811
+    """MESSAGE-DELIVERY-347: The copy that runs again is hidden; a sign on it would be on nothing he sees."""
     entered = asyncio.Event()
 
     async def first(_request, _cancel):
@@ -117,6 +118,7 @@ def chats(partner, management_http):  # noqa: F811
 
 
 async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
+    """MESSAGE-DELIVERY-347: A main chat and each topic, though one person hears them all."""
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:
         rows = [wait_here(conn, chat, words) for chat, words in (
@@ -136,7 +138,7 @@ async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
 
 
 def test_reading_and_moving_the_pointer_use_keys(chats):
-    """Both are on the path of every message: bounded by the work in hand, never by the history."""
+    """MESSAGE-DELIVERY-347: Both are on the path of every message: bounded by the work in hand, never by the history."""
     engine, _topic = chats  # noqa: F811
     statements = []
     from sqlalchemy import event
@@ -148,13 +150,13 @@ def test_reading_and_moving_the_pointer_use_keys(chats):
     try:
         with engine.begin() as conn:
             seen_messages.said(conn, ["msg_a", "msg_b~carry"])
-            seen_messages.went_out(conn, ANA, "msg_a", "2026-01-01T00:00:00Z")
-            seen_messages.went_out(conn, ANA, "msg_b", "2026-01-01T00:00:00Z")
+            # A message that is gone by now gets no sign, and leaves none behind.
+            assert not seen_messages.went_out(conn, ANA, "msg_a", AT)
             seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
     finally:
         event.remove(engine, "before_cursor_execute", note)
     reads = [each for each in statements if each[0].lstrip().upper().startswith("SELECT")]
-    assert len(reads) >= 4
+    assert len(reads) >= 5
     with engine.connect() as conn:
         for statement, parameters in reads:
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
