@@ -9,6 +9,7 @@ from storage import context_return, message_revisions, messages_service, restore
 from storage.db import get_cached_sqlite_engine
 from tests.test_partner_topics import management_http, partner, topic  # noqa: F401
 from tests.test_restore_points import _save
+from tests.test_revision_owner import _post
 
 
 MAIN = 'ses_main'
@@ -37,10 +38,10 @@ def test_versions_follow_the_readers_transcript(topic, management_http, room):
     with get_cached_sqlite_engine().begin() as conn:
         mid = _original(conn, sid)
         _edit(conn, sid, mid, 2, text='', withdrawn=True)
-        _edit(conn, sid, mid, 3, text='original', revision_restored=True, frozen_from=f'{mid}@1',
+        _edit(conn, sid, mid, 3, text='original', references=[{'title': 'stale'}], frozen_from=None,
               attempt_fence='private', attachments=[{'path': '/private'}], tool_calls=['private'])
-        _edit(conn, sid, mid, 4, text='current', citations=[{'url': 'https://example.org'}],
-              references=[{'label': 'here'}], quick_replies=['now'], held_revision=1)
+        _edit(conn, sid, mid, 4, text='current @<bot:research>', citations=[{'url': 'https://example.org'}],
+              quick_replies=['now'], held_revision=1)
     for role in ('owner', 'member', 'viewer'):
         reader = management_http(role)
         rows = reader('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
@@ -69,6 +70,26 @@ def test_versions_follow_the_readers_transcript(topic, management_http, room):
             dict(revision=live['revision'], text=live['text'], withdrawn=live['withdrawn'],
                  content={k: live['content'][k] for k in ('quick_replies', 'references', 'citations')}),
         ]
+
+
+def test_ten_rejected_retries_keep_only_the_partners_words_and_times(topic, management_http, monkeypatch):
+    async def reject(_payload):
+        return {'status_code': 500, 'body': {'error': 'rejected'}}
+
+    monkeypatch.setattr('vibe.internal_client.dispatch_async', reject)
+    engine, owner = get_cached_sqlite_engine(), management_http('owner')
+    with engine.begin() as conn:
+        mid = _original(conn, MAIN)
+        _edit(conn, MAIN, mid, 2, text='second @<bot:research>')
+        _edit(conn, MAIN, mid, 3, text='original')
+    before = _get(owner, MAIN, mid).get_json()['versions']
+    assert [v['text'] for v in before] == ['original', 'second @<bot:research>', 'original']
+    assert before[1]['content']['references'][0]['display_name'] == 'Research'
+    for _ in range(10):
+        assert _post(mid, held=1).status_code == 502
+    assert _get(owner, MAIN, mid).get_json() == {
+        'message_id': mid, 'versions': [*before[:2], {**before[2], 'revision': 23}],
+    }
 
 
 def test_no_mark_or_no_access_has_one_response(topic, management_http):
@@ -164,7 +185,8 @@ def test_only_the_latest_fifty_are_read_in_order(topic, management_http):
         event.remove(engine, 'before_cursor_execute', trace)
     assert result['truncated'] is True
     assert [v['revision'] for v in result['versions']] == list(range(151, 201))
-    (sql, args), = reads
+    lookup, (sql, args) = reads
+    assert 'revision=?' in lookup[0]
     assert 'LIMIT' in sql and args[-1] == 51
     with engine.connect() as conn:
         plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]

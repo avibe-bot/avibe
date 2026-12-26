@@ -41,7 +41,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, message_revisions, revision_display, room_numbers
+from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -1779,25 +1779,36 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
     if number <= 1 or current.get('withdrawn') or current.get('revision_restored'):
         return None
 
+    from core.mention_resolution import enrich_message_rows_in_conn
+    from storage import revision_replies
+
     limit = 50
-    saved = []
-    with message_revisions.optional(conn):
-        saved = conn.exec_driver_sql('''SELECT revision, at, display_json FROM message_revisions
-            WHERE message_id=? AND author_session_id=? AND revision<=?
-            ORDER BY revision DESC LIMIT ?''', (message_id, session_id, number, limit + 1)).all()
-    if len(saved) < 2 or saved[0].revision != number:
+    saved = revision_replies.wordings(conn, session_id, message_id, number, limit + 1)
+    if len(saved) < 2:
         return None
 
-    versions = []
+    rows = []
     for revision, at, display in reversed(saved[:limit]):
-        # Use the live transcript body for the last entry, not a potentially stale receipt.
-        item = current if revision == number else _row_to_payload(
-            dict(id=message_id, session_id=session_id, type='result', content_json=display), revisions=projection,
-        )
-        if item.get('revision') != revision:
-            return None
+        # If a retry brought the latest wording back, keep its original time but the live revision.
+        if revision == saved[0].revision:
+            item = current
+        else:
+            item = _row_to_payload(
+                dict(id=message_id, session_id=session_id, author='agent', type='result', content_json=display),
+                revisions=projection,
+            )
+            if item.get('revision') != revision:
+                return None
+        # Resolve names afresh for this reader. Never serve a saved title or openable flag.
+        item['content'].pop('references', None)
+        item['at'] = at
+        rows.append(item)
+    enrich_message_rows_in_conn(conn, rows, authorization_context=authorization_context)
+    versions = []
+    for item in rows:
         content = {k: item['content'][k] for k in ('quick_replies', 'references', 'citations') if k in item['content']}
-        versions.append(dict(revision=revision, at=at, text=item['text'], content=content, withdrawn=item['withdrawn']))
+        versions.append(dict(revision=item['revision'], at=item['at'], text=item['text'], content=content,
+                             withdrawn=item['withdrawn']))
     result = dict(message_id=message_id, versions=versions)
     if len(saved) > limit:
         result['truncated'] = True
