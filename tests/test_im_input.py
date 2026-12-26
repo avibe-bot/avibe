@@ -208,7 +208,7 @@ async def test_merged_steer_replays_each_sender_without_parsing_body(managers):
         ids = [row["id"] for row in accepted]
         projected = surviving_input(conn, ids[0], ids, {ids[0]}, UserMessage((TextBlock(expected),)))
         assert projected.content[-1].text.endswith("\n<U1> hello\n<U4> next")
-    recovered = VibeyAgent._unconsumed_inputs(SimpleNamespace(_engine=engine), "ses_fsm", turn_id=turn)
+    recovered = VibeyAgent._unconsumed_inputs(SimpleNamespace(_engine=engine), "ses_fsm")
     initial, merged = recovered
     assert initial[1] == "primary" and initial[4] == handoff
     message_id, text, _, delivery, steer_handoff = merged

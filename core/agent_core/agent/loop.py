@@ -468,6 +468,8 @@ class Agent:
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
         self._rows: list[ContextEntry] = []
+        #: The last row of the last request the model began to answer. Later inputs it has not read.
+        self.read_through: int | None = None
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -1239,6 +1241,8 @@ class Agent:
                                 terminal = event
                                 break
                             streamed = True
+                            if purpose == "conversation":
+                                self.read_through = self._rows[-1].context_seq
                             if isinstance(event, TextDelta):
                                 if event.delta and event.delta.strip():
                                     streamed_text = True

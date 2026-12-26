@@ -94,9 +94,9 @@ def accept(conn, tid):
     return store.materialize_start_acceptance(conn, turn_id=tid, evidence={'kind': 'accepted'})
 
 
-def end(engine, tid, outcome='completed', text='final'):
+def end(engine, tid, outcome='completed', text='final', settled_by='done'):
     with run_update_event_transaction(engine) as conn:
-        return store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result',
+        return store.terminalize_turn(conn, tid, outcome=outcome, settled_by=settled_by, evidence_kind='result',
                                       evidence={'result_text': text})['changed']
 
 
