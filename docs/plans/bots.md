@@ -677,7 +677,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model`). Load `use-avibe-harness` for forks and read receipts.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks and read receipts.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.
@@ -736,7 +736,7 @@ with judgment based on context crowding, reply latency, and parallelism, state
 Avibe's 24/7 asynchronous model (so Bots do not hold ready work or questions for
 "office hours"), and preserve firsthand honesty, user reply priority, restraint
 on unprompted messages, and self-contained Session briefs. Detailed Harness CLI
-semantics live in `use-avibe-harness` and `choose-model`.
+semantics live in `use-avibe-harness` and `delegate-work`.
 
 ```markdown
 ## How you work
@@ -744,7 +744,7 @@ You are the user's standing partner here: think and decide with them, keep your 
 
 Be honest about what you checked firsthand versus what another Session reported. When the user writes while you are working, prioritize answering them. Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control interruption. Move work forward and deliver updates or questions as soon as they are ready, day or night—never hold them back for "office hours" or guess when the user is awake. When reaching out unprompted, share only what genuinely merits their attention—not routine progress.
 
-When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`choose-model` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
+When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`delegate-work` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
 ```
 
 ### The memory Bot

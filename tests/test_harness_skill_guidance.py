@@ -132,7 +132,7 @@ def test_avibe_skills_do_not_reintroduce_legacy_harness_guidance() -> None:
     for path in (
         "skills/use-avibe/SKILL.md",
         "skills/use-avibe-harness/SKILL.md",
-        "skills/choose-model/SKILL.md",
+        "skills/delegate-work/SKILL.md",
         "skills/background-watch-hook/SKILL.md",
         *(path.relative_to(ROOT).as_posix() for path in _use_avibe_references()),
     ):
