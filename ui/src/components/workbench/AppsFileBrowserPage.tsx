@@ -233,7 +233,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
           setListing(r);
         })
         .catch((e: unknown) => {
-          if (seq === navSeq.current) setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));
+          if (seq === navSeq.current) {
+            setError((cur) => cur ?? fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));
+          }
         })
         .finally(() => {
           if (seq === navSeq.current) setLoading(false);
@@ -289,7 +291,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   }, [query, searchMode, clearSelection]);
 
   const runSearch = useCallback(
-    (raw: string) => {
+    (raw: string, preserveError = false) => {
       const q = raw.trim();
       searchAbort.current?.abort();
       if (!q || !cwd) {
@@ -317,7 +319,8 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         .catch((e: unknown) => {
           if (seq !== searchSeq.current || (e as { name?: string })?.name === 'AbortError') return;
           setSearchRows([]);
-          setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.searchFailed')));
+          const msg = fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.searchFailed'));
+          setError((cur) => (preserveError && cur ? cur : msg));
         })
         .finally(() => {
           if (seq === searchSeq.current) setSearchBusy(false);
@@ -345,7 +348,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   // After a mutation: re-list the current folder, and re-run the search if one is active.
   const refreshAll = useCallback(() => {
     if (cwd) navigate(cwd);
-    if (query.trim()) runSearch(query);
+    if (query.trim()) runSearch(query, true);
   }, [cwd, navigate, query, runSearch]);
 
   // Open an editable text/code file in the Editor: desktop opens a resizable Editor window; phone —
@@ -560,7 +563,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
           failures.push({ item, error });
         }
       }
-      if (failures.length < entry.items.length) refreshAll();
+      refreshAll();
       if (failures.length === 0) {
         setError(null);
         setUndoEntry((cur) => (cur === entry ? null : cur));
@@ -601,7 +604,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         failures.push({ item, error });
       }
     }
-    if (failures.length < entry.items.length) refreshAll();
+    refreshAll();
     if (failures.length === 0) {
       setError(null);
       setUndoEntry((cur) => (cur === entry ? null : cur));

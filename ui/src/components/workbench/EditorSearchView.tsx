@@ -203,6 +203,7 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       onFilesChanged?.(res.changed.map((c) => c.path));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
+      if (e instanceof FilesApiError && e.code === 'outcome_unknown') setUndo(null);
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.replaceFailed')));
     } finally {
       setBusy(false);

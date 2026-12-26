@@ -74,10 +74,8 @@ export function fileBrowserErrorMessage(error: unknown, t: TFunction, fallback: 
     const translated = t(key, { defaultValue: key, returnObjects: true });
     const base = typeof translated === 'string' && translated !== key ? translated : error.message;
     if (!error.onMacos) return base;
-    const hintKey = 'apps.fileBrowser.errors.on_macos_hint';
-    const hint = t(hintKey, { defaultValue: hintKey, returnObjects: true });
-    if (typeof hint !== 'string' || hint === hintKey) return base;
-    return `${base}${/[。！？]$/.test(base) ? '' : ' '}${hint}`;
+    const hint = t('apps.fileBrowser.errors.on_macos_hint', { defaultValue: '' });
+    return hint ? `${base}${/[。！？]$/.test(base) ? '' : ' '}${hint}` : base;
   }
   return error instanceof Error ? error.message : fallback;
 }
