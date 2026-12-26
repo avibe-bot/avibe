@@ -737,7 +737,7 @@ class CodexAgent(BaseAgent):
             )
             refusal = launch_refusal_copy(self.controller, e)
             if isinstance(e, FolderTimeout):
-                display_text = e.message(self.controller)
+                display_text = None
             elif isinstance(e, CodexThreadReleaseUnavailableError):
                 # Not a source failure: no Hub cooldown. Hold the unwritten
                 # input for an explicit retry.
@@ -896,7 +896,7 @@ class CodexAgent(BaseAgent):
             # A successful replacement consumes no shared pressure evidence.
             # Diagnose only the transport whose failure is actually reported.
             resource_failure = self._resource_failure_for_transport(transport)
-            error_text = e.message(self.controller) if isinstance(e, FolderTimeout) else self._error_display_text(
+            error_text = None if isinstance(e, FolderTimeout) else self._error_display_text(
                 e,
                 resource_failure=resource_failure,
             )

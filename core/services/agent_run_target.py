@@ -894,10 +894,10 @@ def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optio
     if isinstance(metadata, dict) and metadata.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is None:
         return None  # Explicitly unscoped before moving; not a legacy missing snapshot.
     stored = metadata.get(SESSION_PROJECT_BASE_METADATA_KEY) if isinstance(metadata, dict) else None
-    return _project_base_for_workdir(workdir, stored) or _project_base_for_workdir(
-        workdir,
-        row.get("_scope_workdir"),
-    )
+    bases = [base for base in (_normalize_workdir(stored), _normalize_workdir(row.get("_scope_workdir"))) if base]
+    # A stale snapshot must not hide the scope. If neither contains the
+    # lexical path, let the bounded reader check physical containment.
+    return next((base for base in bases if Path(workdir).is_relative_to(base)), bases[0] if bases else None)
 
 
 def _resolve_workdir(

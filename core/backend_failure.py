@@ -18,7 +18,7 @@ from core.delivery_evidence import (
 from core.delivery_target import routed_delivery_context
 from core.folder_health import FolderTimeout
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
-from core.native_dispatch_phase import backend_dispatch_attempted
+from core.native_dispatch_phase import backend_dispatch_attempted, mark_prewrite_recovery_required
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
@@ -505,8 +505,11 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
+    if isinstance(cause, FolderTimeout):
+        mark_prewrite_recovery_required(context, "folder_silent")
+        display_text = cause.message(controller)
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
-    hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    hub_failure = None if isinstance(cause, FolderTimeout) else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
             and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):

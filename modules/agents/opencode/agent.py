@@ -1833,7 +1833,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 self.name,
                 str(e),
                 cause=e,
-                display_text=e.message(self.controller) if isinstance(e, FolderTimeout) else self._server_start_error_display_text(
+                display_text=None if isinstance(e, FolderTimeout) else self._server_start_error_display_text(
                     e,
                     resource_failure=resource_failure,
                 ),
@@ -1885,7 +1885,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 self.name,
                 str(e),
                 cause=e,
-                display_text=e.message(self.controller) if isinstance(e, FolderTimeout) else f"{message}{self._resource_failure_suffix(resource_failure)}",
+                display_text=f"{message}{self._resource_failure_suffix(resource_failure)}",
                 request=request,
             )
             await self._remove_ack_reaction(request)
@@ -2446,9 +2446,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             refusal = launch_refusal_copy(self.controller, e)
             localized = self._localized_opencode_error_text(e)
-            if isinstance(e, FolderTimeout):
-                display_text = e.message(self.controller)
-            elif localized is not None:
+            if localized is not None:
                 display_text = f"❌ {localized}"
             elif refusal is not None:
                 display_text = f"❌ {refusal}"

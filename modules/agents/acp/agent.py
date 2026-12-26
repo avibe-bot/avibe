@@ -130,7 +130,6 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         native = await asyncio.to_thread(
             self._resolve_stored_native_session_id, request, previous_native_session_id=previous
         )
-        env = await asyncio.to_thread(self._launch_env, request, caller)
         from .child_owner import for_controller
 
         from config.workdirs import ensure_workdir
@@ -138,6 +137,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
 
         if request.working_path:
             await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
+        env = await asyncio.to_thread(self._launch_env, request, caller)
         client = AcpClient(self._argv, cwd=request.working_path, env=env,
                            prepare_launch=partial(for_controller(self.controller).prepare, self.name))
         s = _Session(
@@ -333,7 +333,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         output = process_ended(output) if s.client.exited else output
                     await emit_backend_failure(
                         self.controller, request.context, self.name, detail, display_text=display, request=request,
-                        output=output,
+                        output=output, cause=failure,
                     )
                     await self._remove_ack_reaction(request)
                 elif reason == "end_turn":
