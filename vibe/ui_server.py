@@ -12940,7 +12940,14 @@ def sessions_main():
     )
 
 
+def _bot_manager_context():
+    from vibe.authorization import require_instance_role
+
+    return require_instance_role(getattr(g, "authorization_context", None), "member")
+
+
 def _bot_owner_context():
+    """Voice hardware alone, until the switches open (tests/test_owner_only.py)."""
     from vibe.authorization import require_instance_role
 
     return require_instance_role(getattr(g, "authorization_context", None), "owner")

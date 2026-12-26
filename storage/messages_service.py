@@ -453,12 +453,13 @@ def _attach_harness_provenance(
 
 def _marked_trigger(rows):
     # Probe the durable acceptance, not today's switch. A merged Delivery and
-    # a steer both resolve through ix_message_deliveries_message.
+    # a steer both resolve through ix_message_deliveries_message. In a topic every
+    # Turn speaks so, and a mark stands there on its own.
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
         d.join(t, t.c.id == d.c.turn_id)
     ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists())
+            ).correlate(rows).exists()))
 
 
 def _search_visibility(rows, context):

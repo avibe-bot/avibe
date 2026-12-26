@@ -1583,10 +1583,7 @@ def update_session(
     if is_bot_session_id(session_id):
         reserve_write_lock(conn)
     is_bot_session_row = is_bot_session(conn, session_id)
-    authorization = require_instance_role(
-        authorization_context,
-        "owner" if is_bot_session_row else "member",
-    )
+    authorization = require_instance_role(authorization_context, "member")
     requested_fields = {
         name
         for name, value in (

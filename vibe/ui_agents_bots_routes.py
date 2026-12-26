@@ -188,7 +188,7 @@ def _bot_error_response(exc: Exception):
             exc.code, str(exc) if message == key else message, exc.status, details=exc.details
         )
     if isinstance(exc, PermissionError):
-        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
     raise exc
 
 
@@ -251,7 +251,7 @@ def bots_create():
 
     payload = request.json or {}
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.create_bot(
                 display_name=payload.get("display_name"),
@@ -272,7 +272,7 @@ def bots_set():
 
     payload = request.json or {}
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.set_bot(
                 str(payload.get("agent_name") or ""),
@@ -297,7 +297,7 @@ async def bots_handle_suggestion():
     display_name = " ".join(str(payload.get("display_name") or "").split())
     role = str(payload.get("role") or "")
     try:
-        ui_server._bot_owner_context()
+        ui_server._bot_manager_context()
         if not display_name:
             raise BotError("bot_display_name_required", "A Bot needs a display name")
     except Exception as exc:
@@ -329,7 +329,7 @@ def bots_update(handle):
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         if unknown or not fields:
             from core.bots import BotError
 
@@ -346,7 +346,7 @@ def bots_removal_preview(handle):
 
     try:
         with BotService() as service:
-            counts = service.removal_preview(handle, authorization_context=_ui_server()._bot_owner_context())
+            counts = service.removal_preview(handle, authorization_context=_ui_server()._bot_manager_context())
         return jsonify({"ok": True, "counts": counts})
     except Exception as exc:
         return _bot_error_response(exc)
@@ -356,7 +356,7 @@ def bots_remove(handle):
     from core.bots import BotService
 
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.remove_bot(handle, authorization_context=context)
     except Exception as exc:
@@ -372,7 +372,7 @@ async def bots_avatar_upload(handle: str, starlette_request: FastAPIRequest):
         from core.bots import AVATAR_MAX_UPLOAD_BYTES, BotError, BotService
 
         try:
-            context = _ui_server()._bot_owner_context()
+            context = _ui_server()._bot_manager_context()
             length = starlette_request.headers.get("content-length")
             if length is not None and length.isdigit() and int(length) > AVATAR_MAX_UPLOAD_BYTES:
                 raise BotError("bot_avatar_too_large", "The avatar upload is larger than 10 MB", status=413)

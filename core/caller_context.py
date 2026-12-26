@@ -334,16 +334,18 @@ def _harness_resource_context(
 ) -> Optional[dict[str, Any]]:
     """Recover durable remote authority for synthetic Harness turns.
 
-    Avibe Harness authors are synthetic (normally ``scheduled``), so matching
-    ``message.user_id`` cannot identify the Workbench editor who created the
-    definition.  Only the persisted resource snapshot is an authority source;
+    Avibe Harness authors are synthetic (``scheduled``, a definition, a mark on a
+    Show Page, a retry), so matching ``message.user_id`` cannot identify the
+    Workbench editor behind them.  Only the persisted resource snapshot is an
+    authority source, and only who came from afar has one: every entry drops the
+    key from what it is given (``metadata_with_resource_user_context``);
     malformed snapshots become an anonymous remote caller and are rejected by
     the existing ACL checks rather than falling back to local Owner authority.
     """
 
     if (
         platform != "avibe"
-        or user_id != "scheduled"
+        or user_id.startswith("remote:")  # He is named, and his snapshot has to name him too: see the caller.
         or not isinstance(message_metadata, Mapping)
     ):
         return None
