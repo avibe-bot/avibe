@@ -22,6 +22,10 @@ from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visi
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
+#: Asked twice in every Turn of a partner, so by an index over what is open, never by all there ever was.
+TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
+    WHERE t.status = 'active' AND t.visibility = 'topic' AND json_extract(t.metadata_json, '$.partner_agent_id') = ?
+    AND EXISTS (SELECT 1 FROM show_pages p WHERE p.session_id = t.id) ORDER BY t.id"""
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,12 @@ def topics_of(conn: Connection, person: str) -> list[str]:
     return conn.exec_driver_sql(
         """SELECT id FROM agent_sessions WHERE visibility = 'topic'
            AND json_extract(metadata_json, '$.partner_agent_id') = ? ORDER BY id""", (agent,)).scalars().all() if agent else []
+
+
+def topic_pages(conn: Connection, person: str) -> list[str]:
+    """Those of this partner's open topics that have a Show Page. Only a partner is looked up, by what is open now."""
+    agent = visible_bot_session_agent_id(conn, person)
+    return conn.exec_driver_sql(TOPIC_PAGES, (agent,)).scalars().all() if agent else []
 
 
 def topics_of_turn(conn: Connection, turn_id: str) -> list[str]:
