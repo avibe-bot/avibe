@@ -201,3 +201,14 @@ async def test_words_picked_across_cells_or_lines_are_still_his_exact_words(talk
     for key, picked, found in (("cells", "Login\tslow", "Login | slow"), ("lines", "firstsecond", "first second"), ("none", "second first", None)):
         row = _say(owner, here, "This?", key, {"message_id": said["id"], "text": picked})
         assert (row["quote"].get("selection"), bool(row["quote"].get("picked"))) == (found, bool(found))
+
+
+async def test_a_sentence_saved_before_lists_lost_their_marks_is_still_that_sentence(talk, here):  # noqa: F811
+    from storage import message_quotes as quotes
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, "- first\n- second")
+    old = {"message_id": said["id"], "author": "agent", "at": said["created_at"], "version": None, "span": [10, 6]}
+    with engine.connect() as conn:
+        assert quotes.heard(conn, here, {quotes.KEY: old}) == "> second"
+        assert quotes.heard(conn, here, {quotes.KEY: {**old, "span": [6, 6], "form": 2}}) == "> second"

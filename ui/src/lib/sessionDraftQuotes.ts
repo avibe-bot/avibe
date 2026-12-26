@@ -32,6 +32,12 @@ export const sessionDraftQuotes = {
     }
     return quote;
   },
+  /** Whose quotes these are. Another one after a sign-out. */
+  reader: (): object => nothing,
+  /** The message did not leave. Its quote returns to who sent it, unless he has chosen another one. */
+  giveBack(sessionId: string, quote: MessageQuote, reader: object) {
+    if (reader === nothing && !quotes.get(sessionId)?.quote) this.set(sessionId, quote);
+  },
   /** What this page holds now, to tell later whether it is still the same. */
   held: (sessionId: string): Held => quotes.get(sessionId) ?? nothing,
   saved(sessionId: string, held: Held) {
@@ -41,7 +47,8 @@ export const sessionDraftQuotes = {
   read(sessionId: string, before: Held, quote: MessageQuote | null) {
     const held = quotes.get(sessionId) ?? nothing;
     if (sealed || held !== before || held.unsaved || held.quote === quote) return;
-    if (held.quote && quote && JSON.stringify(quoteToSend(held.quote)) === JSON.stringify(quoteToSend(quote))) return;
+    // The same message can read differently by now: taken back, or as the instance shows its first line.
+    if (JSON.stringify(held.quote) === JSON.stringify(quote)) return;
     quotes.set(sessionId, { quote, unsaved: false });
     changed();
   },

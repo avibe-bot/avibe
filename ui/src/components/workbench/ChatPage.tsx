@@ -4907,12 +4907,13 @@ export const ChatPage: React.FC = () => {
       references: Parameters<typeof sendMessage>[3],
       metadata: Parameters<typeof sendMessage>[2],
     ) => {
+      const reader = sessionDraftQuotes.reader();
       const quote = sessionId ? sessionDraftQuotes.take(sessionId) : null;
       const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
       if (!quote) return sent;
       // What did not leave comes back whole: the composer restores the words, and this the quote.
       const giveBack = () => {
-        if (sessionId && !sessionDraftQuotes.get(sessionId)) sessionDraftQuotes.set(sessionId, quote);
+        if (sessionId) sessionDraftQuotes.giveBack(sessionId, quote, reader);
       };
       return sent.then((outcome) => {
         if (outcome === false) giveBack();
