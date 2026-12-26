@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -44,6 +44,8 @@ const mocks = vi.hoisted(() => ({
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
   canManageBots: true,
+  sessionActions: [] as object[],
+  onArchived: (() => {}) as (sessionId: string) => void,
   botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
@@ -140,12 +142,10 @@ vi.mock('../../lib/usePendingVaultRequests', () => ({
 
 // The session actions menu lists what the page says is writable.
 vi.mock('./useSessionActions', () => ({
-  useSessionActions: () => ({
-    actions: [],
-    archiveDialog: null,
-    requestArchive: () => {},
-    canArchive: false,
-  }),
+  useSessionActions: ({ onArchived }: { onArchived: (sessionId: string) => void }) => {
+    mocks.onArchived = onArchived;
+    return { actions: mocks.sessionActions, archiveDialog: null, requestArchive: () => {}, canArchive: false };
+  },
 }));
 
 vi.mock('./SelectionQuoteToolbar', () => ({
@@ -244,7 +244,7 @@ const message = (id: string, session: string, fields: Partial<WorkbenchMessage>)
 
 const Address = () => {
   const { pathname, search } = useLocation();
-  return <output data-testid="address">{pathname + search}</output>;
+  return <><output data-testid="address">{pathname + search}</output><Link to="/elsewhere">on</Link></>;
 };
 
 const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}) => {
@@ -343,6 +343,30 @@ describe('a topic with a partner', () => {
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
     // The menu closes: there was no question to answer.
     expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('is ended from the first entry of its menu', async () => {
+    const entry = { icon: () => null, onSelect: vi.fn() };
+    mocks.sessionActions = [{ ...entry, id: 'end', group: 'end', label: 'topics.menu.end' }, { ...entry, id: 'pin', group: 'organize', label: 'pin' }];
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    mocks.sessionActions = [];
+    const [first] = screen.getByText('chat.find.menuAction').closest('[role="group"]')!.querySelectorAll('button');
+    expect(first.textContent).toContain('topics.menu.end');
+  });
+
+  it('goes back once it is ended, unless he has gone on meanwhile', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    act(() => mocks.onArchived('topanother222'));
+    expect(screen.queryByTestId('address')).toBeNull();
+    const ended = mocks.onArchived;
+    act(() => ended(TOPIC));
+    expect(screen.getByTestId('address').textContent).not.toContain(TOPIC);
+    fireEvent.click(screen.getByText('on'));
+    act(() => ended(TOPIC));
+    expect(screen.getByTestId('address').textContent).toBe('/elsewhere');
   });
 
   it('has no 急停 while the partner rests', async () => {

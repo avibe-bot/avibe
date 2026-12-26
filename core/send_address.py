@@ -118,6 +118,8 @@ def send_arguments(arguments: dict) -> tuple[str, dict]:
         if arguments['later'] is not True or 'queue' in arguments:
             raise ValueError('Invalid Agent Run arguments')
         arguments = {k: v for k, v in arguments.items() if k != 'later'} | {'queue': False}
+    if arguments.get('reopen') is True and 'speech_call' in arguments:
+        arguments = {k: v for k, v in arguments.items() if k != 'reopen'}
     if 'speech_call' in arguments or 'operation_key' in arguments:
         key, call = arguments.get('operation_key'), arguments.get('speech_call')
         if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)

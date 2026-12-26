@@ -35,6 +35,7 @@ export async function serveSidebarProduct(page: Page, lang: Lang = 'en') {
     }
     audit.reads.push(path);
     if (path === '/api/asr/status') return route.fulfill({ json: { available: false } });
+    if (path === '/api/archived-chats') return route.fulfill({ json: { total: 0, rows: [], next: null } });
     if (path === '/api/show-pages') return route.fulfill({ json: { pages: [] } });
     if (path === '/api/dock') return route.fulfill({ json: {
       dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },

@@ -14,7 +14,7 @@ _HELP = {
     "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
 Your topics with the user: address, title, who spoke last and when, what the user has not seen yet.
   --bot HANDLE  another Bot's topics
-  --archived    the archived ones
+  --archived    the ended ones
   --all         more than the latest 30
   read          read one back, with the numbers
   new           open one with its first words
@@ -46,12 +46,12 @@ Take one of your topics out of the list. Its messages stay, and `vibe topic rest
 example: vibe topic archive topk7m2x9qf4c
 """,
     "restore": """usage: vibe topic restore ADDRESS
-Bring an archived topic of yours back into the list.
+Bring an ended topic of yours back into the list.
 example: vibe topic restore topk7m2x9qf4c
 """,
 }
 #: What did not happen. Reading has no such word: nothing was to change.
-_NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "archive": "Not archived", "restore": "Not restored"}
+_NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "archive": "Not ended", "restore": "Not restored"}
 _REFUSED = {
     "not_manager": "only the owner or a Member of this Avibe works with topics, and this Turn runs for somebody who is neither.",
     "not_partner": "only a Bot has topics.",
@@ -108,7 +108,7 @@ def add_topic_parser(subparsers: Any) -> None:
     where = move.add_mutually_exclusive_group()
     where.add_argument("--project", metavar="NAME")
     where.add_argument("--no-project", action="store_true")
-    leaf(verbs, "archive", "Archive one").add_argument("address")
+    leaf(verbs, "archive", "End one").add_argument("address")
     leaf(verbs, "restore", "Bring one back").add_argument("address")
 
 
@@ -147,9 +147,9 @@ def _name(topic: dict, *, own: bool) -> str:
 def _archived(topic: dict, *, own: bool) -> str:
     fact = topic.get("archived") or {}
     if not fact.get("by") or not fact.get("at"):
-        return "archived"
+        return "ended"
     who = "the user" if fact["by"] == "user" else "you" if own else _safe(fact["by"])
-    return f"archived by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
+    return f"ended by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
 
 
 def _list(payload: dict, args: Any) -> str:
@@ -165,11 +165,11 @@ def _list(payload: dict, args: Any) -> str:
             line += f"; {_archived(topic, own=own)}"
         lines.append(line)
     if not lines:
-        return "No archived topics."
+        return "No ended topics."
     if payload["older"]:
         lines.append(f"{payload['older']} older: vibe topic{bot}{' --archived' if args.archived else ''} --all")
     if payload["archived"]:
-        lines.append(f"{payload['archived']} archived: vibe topic{bot} --archived")
+        lines.append(f"{payload['archived']} ended: vibe topic{bot} --archived")
     return "\n".join(lines)
 
 
@@ -228,7 +228,7 @@ def _move(payload: dict, args: Any) -> str:
 
 def _archive(payload: dict, args: Any) -> str:
     unseen = f" {payload['unseen']} of your messages there {'was' if payload['unseen'] == 1 else 'were'} not seen yet." if payload["unseen"] else ""
-    return f"Archived {_called(payload)}.{unseen} Its messages stay; `vibe topic restore {payload['address']}` brings it back."
+    return f"Ended {_called(payload)}.{unseen} Its messages stay; `vibe topic restore {payload['address']}` brings it back."
 
 
 def _restore(payload: dict, args: Any) -> str:

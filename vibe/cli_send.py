@@ -11,7 +11,7 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]
+_HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
   --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody
@@ -21,6 +21,7 @@ Send a message to a Bot or a Session of this Avibe. The text comes from standard
   --when now        joins the running Turn, or starts one (default)
   --when next       waits until the running Turn has ended
   --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody
+  --reopen          into a topic that was ended: it comes back to the user, unread
 example:
   vibe send product <<'MSG_END'
   The build is done.
@@ -47,7 +48,8 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{archived}.{back}",
+    "room_archived": "{ended}. An answer {who} asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
+    "room_archived_with_project": "{ended}, and its Project is archived.",
     "room_nothing_to_show": "the message has no words to show.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
     "room_too_long": "the message is too long; the limit is {limit} characters.",
@@ -139,6 +141,7 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
+    parser.add_argument("--reopen", action="store_true")
 
 
 def _safe(text: str) -> str:
@@ -160,20 +163,21 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
     """One plain fact about a topic that was put away: by whom and when, as far as that is known."""
     address, by, at = _safe(str(topic.get("address") or "")), topic.get("by"), topic.get("at")
     if not by or not at:
-        return f"{address} is archived"
-    return f"{address} was archived by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
+        return f"{address} is ended"
+    return f"{address} was ended by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
 
 
 def way_back(topic: Mapping[str, Any]) -> str:
-    """The end of such a line, where the reader can bring the topic back."""
+    """The end of such a line: how the reader brings the topic back, or why nobody can."""
+    if topic.get("project_archived"):
+        return " Its Project is archived."
     return f" `vibe topic restore {_safe(str(topic.get('address') or ''))}` brings it back." if topic.get("restorable") else ""
 
 
 def print_put_away(payload: Mapping[str, Any]) -> None:
-    """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
+    """After words that were sent: which of the topics they link to are ended."""
     for topic in payload.get("put_away") or ():
-        reader = "they" if topic.get("by") == "user" and topic.get("at") else "the user"
-        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
+        print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
 def _error(line: str, *, unsent: str | None = None) -> int:
@@ -207,8 +211,15 @@ def _room_refusal_text(
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":
-        topic = {**data, "address": addr}
-        return ROOM_REFUSALS["room_archived"].format(archived=archived_fact(topic), back=way_back(topic))
+        by, at = data.get("by"), data.get("at")
+        if not by or not at:
+            ended = "this topic was ended"
+        else:
+            today = _local_dt(at).date() == datetime.now().astimezone().date()
+            ended = f"{'the user' if by == 'user' else 'you'} ended this topic {_local_time(at, 'at %H:%M' if today else 'on %m-%d %H:%M')}"
+        if "restorable" not in data:
+            return f"{ended}."
+        return ROOM_REFUSALS["room_archived" if data["restorable"] else "room_archived_with_project"].format(ended=ended, who="they" if by == "user" and at else "the user")
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:
@@ -571,6 +582,12 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         arguments["operation_key"] = uuid.uuid4().hex
         arguments["speech_call"] = speech_call
     room_target = address.name if _is_own_room_target(address.name, speech_call) else None
+    if args.reopen:
+        from storage.agent_session_rows import is_partner_topic
+
+        if not room_target or not is_partner_topic(room_target):
+            return _error("Not sent: --reopen is for a topic of yours that was ended.")
+        arguments["reopen"] = True
     attempts = 2 if room_target else 1
     response = None
     for attempt in range(attempts):
@@ -644,7 +661,7 @@ _UNCHANGED = {
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",
-    "room_archived": ROOM_REFUSALS["room_archived"],
+    "room_archived": "{archived}.{back}",
     "frozen": "the user has written below it.",
     "superseded": "it is not your latest message there any more.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",

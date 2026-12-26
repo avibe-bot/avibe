@@ -160,16 +160,57 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
         start(engine, [wakes[1]])
 
 
-def test_archiving_a_topic_takes_back_only_what_waits_there(talk):  # noqa: F811
-    engine, owner, _ = talk
-    a, b = create(owner, 'main'), create(owner, 'main')
-    send(owner, a, 'About A', 'one')
-    kept = [send(owner, sid, f'About {sid}', sid)['id'] for sid in (b, PERSON)]
-    assert owner('DELETE', f'/api/sessions/{a}').status_code == 200
-    assert owner('POST', f'/api/sessions/{a}/messages', payload={'text': 'no'}).status_code == 409
-    assert owner('POST', f'/api/sessions/{a}/restore').status_code == 200
-    assert waiting(owner, a) == []
-    assert waiting(owner, b) + waiting(owner, PERSON) == kept
+@pytest.mark.asyncio
+async def test_what_waits_in_a_topic_when_it_ends_is_still_heard(talk):  # noqa: F811
+    """MESSAGE-DELIVERY-345: He ends the topic. That he asked something there before is no less asked."""
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    asked = send(owner, here, 'One thing more', 'one')
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert waiting(owner, here) == [asked['id']]
+    assert await begin(engine, wakes[0])
+    assert shown(owner, here) == [('user', 'One thing more')] and waiting(owner, here) == []
+
+
+def test_who_writes_in_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path):  # noqa: F811
+    """MESSAGE-DELIVERY-345: Its box is open: his next words need no step before them. An archived Project keeps it shut."""
+    from storage import projects_service
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': project['id']}).get_json()['id']
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    owner('PUT', f'/api/sessions/{here}/draft', payload={'text': 'Not sent yet'})
+    assert owner('GET', f'/api/sessions/{here}/draft').get_json()['text'] == 'Not sent yet'
+    told = []
+    monkeypatch.setattr('vibe.sse_broker.broker.publish', lambda kind, data: told.append((kind, data.get('event'))))
+    said = send(owner, here, 'One thing more', 'one')
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active' and waiting(owner, here) == [said['id']]
+    assert ('session.activity', 'restored') in told
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert send(owner, here, 'One thing more', 'one')['id'] == said['id']  # The page asks again whether it arrived: no new word.
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'archived'
+    # A word the service had turned away is taken up again under the same id: it was not heard, so it brings the topic back too.
+    from vibe import internal_client
+
+    async def turned_away(_payload):
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
+    def again(key):
+        return owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'Again', 'metadata': {'client_message_id': key}}).status_code
+    for shut in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(internal_client, 'dispatch_async', turned_away)
+            assert again(str(shut)) == 502
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        if not shut:
+            assert again(str(shut)) == 202 and owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active'
+            continue
+        with engine.begin() as conn:
+            projects_service.archive_project(conn, project['id'])
+        woken = len(wakes)
+        assert again(str(shut)) in (404, 409) and len(wakes) == woken
+    assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code in (404, 409)
 
 
 def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published):  # noqa: F811
@@ -772,6 +813,13 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
     answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
     assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}
+    if here != PERSON:  # An ended topic offers it too: what is forgotten is the partner's.
+        wakes.clear()
+        send(owner, here, 'Last', key='third')
+        assert end(engine, await begin(engine, wakes[0], 'turn_last'), text='ok')
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        assert owner('POST', f'/api/sessions/{here}/reset', payload={}).status_code == 200
+        assert (await reset())['changed'] and len(lines(here)) == 3
 
 
 @pytest.mark.asyncio

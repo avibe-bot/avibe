@@ -5233,7 +5233,7 @@
     },
     "search": {
       "roleYou": "You",
-      "includeArchived": "Include archived",
+      "includeArchived": "Include archived sessions",
       "roleAutomated": "Automated",
       "roleAgent": "Agent",
       "title": "Search",
@@ -7103,7 +7103,6 @@
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed.",
       "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
@@ -10623,7 +10622,10 @@
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
+    "ended": "Topic ended",
+    "endedPlaceholder": "Write here and the topic comes back",
     "menu": {
+      "end": "End topic",
       "move": "Move to…",
       "moveTitle": "Move to…",
       "noProject": "No project",

@@ -17,6 +17,7 @@ import {
   createSessionDraftsController,
   sessionDraftServerState,
 } from '../sessionDrafts';
+import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
   ArchivePreview,
@@ -187,7 +188,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload?.session,
           payload ? chatChromeFromBootstrap(payload) : undefined,
         );
-        if (payload?.session?.status === 'archived') {
+        if (payload?.session?.status === 'archived' && !isPartnerTopicId(sessionId)) {
           drafts.clearSessionDraftCaches(sessionId);
           return payload;
         }

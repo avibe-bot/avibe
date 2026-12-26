@@ -724,6 +724,13 @@ def _reads_room(connection: Connection, session_id: str, context: Any) -> bool:
     return not is_partner_topic(session_id) or project_access_service.can_read_partner_topic(connection, context)
 
 
+def _page_closed(session_id: str, status: str | None) -> bool:
+    """An archived Session takes its page along. A topic is only ended, and its page stays as it is."""
+    from storage.agent_session_rows import is_partner_topic
+
+    return status == "archived" and not is_partner_topic(session_id)
+
+
 def topic_page_shut(connection: Connection, session_id: str) -> bool:
     """With topics off nobody finds the topic, so nobody could take its page back: until they are on again it is offline."""
     from storage import topic_list_setting
@@ -1009,7 +1016,7 @@ class ShowPageStore:
                         .where(agent_sessions.c.id == page_id)
                         .limit(1)
                     ).scalar_one_or_none()
-                    if archived == "archived":
+                    if _page_closed(page_id, archived):
                         return ShowAccessApplyResult(
                             status="invalid",
                             show_access=current,
@@ -1503,7 +1510,7 @@ class ShowPageStore:
                         "Cannot create a Show Page for an unknown session.",
                         code="session_not_found",
                     )
-                if status == "archived":
+                if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot create a Show Page for an archived session.",
                         code="session_archived",
@@ -1551,7 +1558,7 @@ class ShowPageStore:
             status = conn.execute(
                 select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
             ).scalar_one_or_none()
-        return status == "archived"
+        return _page_closed(session_id, status)
 
     def set_offline(
         self,
@@ -1601,7 +1608,7 @@ class ShowPageStore:
                     .where(agent_sessions.c.id == session_id)
                     .limit(1)
                 ).scalar_one_or_none()
-                if status == "archived":
+                if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot bring back the Show Page of an archived session.",
                         code="session_archived",

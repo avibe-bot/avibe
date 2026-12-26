@@ -4466,21 +4466,15 @@ def retire_for_run_cancellation(
     return True
 
 
-def retire_for_archive(conn: Connection, session_id: str, *, room_id: str | None = None) -> dict[str, Any]:
-    """Retire only states proven not written; ambiguity remains reconcilable.
-
-    With ``room_id`` a topic is archived, not the Session that answers in it: only what waits there goes.
-    """
+def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
+    """Retire only states proven not written; ambiguity remains reconcilable."""
 
     query = select(message_deliveries).where(
         message_deliveries.c.session_id == session_id, message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
-    if room_id:
-        query = query.where(message_deliveries.c.room_id == room_id)
     rows = [dict(row) for row in conn.execute(query).mappings()]
-    if not room_id:
-        from storage import quota_episode
+    from storage import quota_episode
 
-        quota_episode.clear(conn, session_id)
+    quota_episode.clear(conn, session_id)
     retired = 0
     retired_delivery_ids: list[str] = []
     # The leader retires its own members; do not let SQLite's scan order

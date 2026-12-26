@@ -461,6 +461,11 @@ def test_who_manages_the_instance_has_in_a_topic_what_the_owner_has(topic, manag
                                ('PATCH', '', {'project_id': pid, 'confirm_shared': True}), ('DELETE', '', {})]:
         answer = manager(verb, url + suffix, payload=data)
         assert answer.status_code in (200, 202), (verb, suffix, answer.text)
+    # He ended it above. His words there bring it back, as the owner's do.
+    ended = manager('GET', url).get_json()
+    assert ended['status'] == 'archived' and ended['restorable'] is True
+    assert manager('POST', url + '/messages', payload={'text': 'One more'}).status_code == 202
+    assert manager('GET', url).get_json()['status'] == 'active' and manager('DELETE', url).status_code == 200
     who_reads = AuthorizationContext(instance_role=role, is_remote=True, subject='manager', instance_access_source=source)
     for kind in ('queue.updated', 'session.activity', 'inbox.session.updated'):
         assert _event(sid, context=who_reads, kind=kind) is not None, kind
