@@ -7689,7 +7689,7 @@ def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellati
         with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
             turn_id = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="codex")
             assert turn_id
-    def deny_remote_delivery(_conn, _delivery, *, web_bot_revision=None):
+    def deny_remote_delivery(_conn, _delivery, *, web_bot_grant=None):
         return "remote_project_access_forbidden"
 
     monkeypatch.setattr(type(manager), "_remote_delivery_execution_denial", staticmethod(deny_remote_delivery))
