@@ -74,7 +74,12 @@ async def _check_project_folder(engine, folder_path, project_id=None):
     # resolving links or other users' home directories on the loop.
     path = Path(folder_path)
     root = path.expanduser() if path.parts[:1] == ("~",) else path
-    return await read_folder(root, lambda: projects_service.CheckedProjectFolder(folder_path))
+    try:
+        return await read_folder(root, lambda: projects_service.CheckedProjectFolder(folder_path))
+    except FolderTimeout as exc:
+        # Another write may hang in this folder. This change has not begun.
+        exc.pending_write = False
+        raise
 
 
 @_folder_route(write=True)

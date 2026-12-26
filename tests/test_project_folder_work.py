@@ -69,6 +69,30 @@ def test_silent_project_never_admits_a_mutation_or_loses_a_neighbour(tmp_path, m
     _wait_for_release(project)
 
 
+def test_another_write_stuck_in_the_folder_does_not_cast_doubt_on_a_project(tmp_path):
+    client, headers = _client()
+    other, target = tmp_path / 'other', tmp_path / 'target'
+    for directory in (other, target):
+        directory.mkdir()
+    project = _create(client, other, headers).get_json()['id']
+    release = threading.Event()
+
+    def write():
+        folder_health.folder_step(publish=True)
+        release.wait(15)
+
+    try:
+        with pytest.raises(folder_health.FolderTimeout):
+            folder_health.read_folder_sync(target, write, timeout=.2)
+        _error(_create(client, target, headers), 'folder_silent_unchanged')
+        change = {'folder_path': str(target), 'display_name': 'must not land'}
+        _error(client.patch(f'/api/projects/{project}', json=change, headers=headers), 'folder_silent_unchanged')
+        assert client.get(f'/api/projects/{project}').get_json()['display_name'] == 'other'
+    finally:
+        release.set()
+    _wait_for_release(target)
+
+
 def _wait_for_release(folder):
     for _ in range(100):
         if folder_health.folder_silence(folder) is None:
