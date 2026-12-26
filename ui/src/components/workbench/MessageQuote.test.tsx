@@ -10,7 +10,7 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
-import { applyMessageUpdateById } from '../../lib/messageRevision';
+import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 import { mergeById } from '../../lib/transcriptOrder';
 
@@ -103,14 +103,63 @@ describe('what a message answers', () => {
     expect(page.quoting()).toEqual(['right below']);
   });
 
+  it('shows none for an answer directly below its question, though a hidden row lies between the two', () => {
+    const hidden = row('task', 2, { author: 'harness', type: 'harness', source: 'harness' });
+    const rows = [his('one', 1), hidden, its('answer', 3, 'one')];
+    expect(open(rows, { showHarnessMessages: false }).quoting()).toEqual([]);
+    cleanup();
+    expect(open(rows, { showHarnessMessages: true }).quoting()).toEqual(['answer']);
+  });
+
+  it('keeps the quote of the first loaded message when the page above it lands, so that nothing moves', () => {
+    const answer = its('answer', 2, 'one');
+    const page = open([answer], { hasOlder: true });
+    expect(page.quoting()).toEqual(['answer']);
+    page.show([his('one', 1), answer], { hasOlder: false });
+    expect(page.quoting()).toEqual(['answer']);
+  });
+
+  /** A tap on the quote, and the jump as the page makes it: under way, then landed. */
+  const jump = (page: ReturnType<typeof open>, rows: WorkbenchMessage[]) => {
+    fireEvent.click(document.querySelector('[data-message-quote]')!);
+    page.show(rows, { jumpTarget: 'one' });
+    page.show(rows, { jumpTarget: null });
+  };
+  const wayBack = () => screen.queryByRole('button', { name: '回到刚才' });
+  const far = () => [his('one', 1), his('two', 2), its('late', 3, 'one')];
+
   it('leads to the message, and one button leads back once', () => {
     const goTo = vi.fn();
-    open([his('one', 1), his('two', 2), its('late', 3, 'one')], { onGoToMessage: goTo });
-    fireEvent.click(document.querySelector('[data-message-quote]')!);
+    const page = open(far(), { onGoToMessage: goTo });
+    jump(page, far());
     expect(goTo).toHaveBeenLastCalledWith('one');
-    fireEvent.click(screen.getByRole('button', { name: '回到刚才' }));
+    fireEvent.click(wayBack()!);
     expect(goTo).toHaveBeenLastCalledWith('late');
-    expect(screen.queryByRole('button', { name: '回到刚才' })).toBeNull();
+    expect(wayBack()).toBeNull();
+  });
+
+  it('offers no way back before the jump has landed, nor when the answer is still in sight', () => {
+    const page = open(far(), { onGoToMessage: vi.fn() });
+    fireEvent.click(document.querySelector('[data-message-quote]')!);
+    expect(wayBack()).toBeNull(); // A message that is gone is never reached.
+    const box = { top: 0, left: 0, right: 100, bottom: 100, width: 100, height: 100, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    const sight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(box);
+    jump(page, far());
+    expect(wayBack()).toBeNull();
+    sight.mockRestore();
+  });
+
+  it('forgets the way back when he sends something or goes to the latest message', () => {
+    const page = open(far(), { onGoToMessage: vi.fn() });
+    jump(page, far());
+    expect(wayBack()).not.toBeNull();
+    page.show(far(), { sentRowFollow: 1 });
+    expect(wayBack()).toBeNull();
+    jump(page, far());
+    page.show(far(), { needsLatestReload: true }); // The window around a far message.
+    expect(wayBack()).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '回到最新' }));
+    expect(wayBack()).toBeNull();
   });
 
   it('says that the message was taken back, and leads nowhere', () => {
@@ -135,11 +184,23 @@ describe('what a message answers', () => {
     expect(applyMessageUpdateById(current, { ...taken, revision: 2 })).toBe(current);
   });
 
-  it('learns it from the next read when the page missed the event, and does not unlearn it from an older one', () => {
+  it('learns it from the next read when the page missed the event, also that the message left the chat', () => {
     const answer = its('late', 3, 'one');
-    const gone = its('late', 3, 'one', { state: 'withdrawn', text: undefined });
-    const after = mergeById([answer], [gone]);
-    expect(after[0].quote?.state).toBe('withdrawn');
-    expect(mergeById(after, [answer])[0].quote?.state).toBe('withdrawn');
+    expect(mergeById([answer], [its('late', 3, 'one', { state: 'withdrawn', text: undefined })])[0].quote?.state).toBe('withdrawn');
+    expect(mergeById([answer], [its('late', 3)])[0].quote).toBeUndefined();
+  });
+
+  it.each([undefined, 1])('does not bring words back that were taken, by whichever road an older copy lands (revision %s)', (revision) => {
+    const answer = { ...its('late', 3, 'one'), ...(revision ? { revision } : {}) };
+    const [held] = applyMessageUpdateById([answer], row('one', 1, { withdrawn: true, text: '' }));
+    const newer = { ...answer, ...(revision ? { revision: revision + 1 } : {}) };
+    for (const [road, after] of [
+      ['a read', mergeById([held], [answer])],
+      ['a read of a newer wording', mergeById([held], [newer])],
+      ['an event', applyMessageUpdateById([held], newer)],
+      ['a window swapped in', fenceWindowAgainstHeld([held], [newer])],
+    ] as const) {
+      expect([road, after[0].quote?.state, after[0].quote?.text]).toEqual([road, 'withdrawn', undefined]);
+    }
   });
 });
