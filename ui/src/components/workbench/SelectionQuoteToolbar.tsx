@@ -55,12 +55,14 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
 
 /** The message whose bubble holds all of the selection. */
 const messageOf = (range: Range): string | null => {
-  const bubble = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest('[data-message-bubble], [data-own-bubble]');
-  const first = bubble(range.startContainer);
-  // A triple click ends at the start of what follows, and has none of it.
-  const last = bubble(range.endContainer) ?? (range.endOffset === 0 ? first : null);
-  const row = first && (first === last || range.endOffset === 0) ? first.closest<HTMLElement>('[data-message-id]') : null;
-  return row?.dataset.messageId ?? null;
+  const start = range.startContainer;
+  const bubble = (start instanceof Element ? start : start.parentElement)?.closest('[data-message-bubble], [data-own-bubble]');
+  if (!bubble) return null;
+  // A triple click ends at the start of what follows, and has none of it: the words decide, not where the range ends.
+  const inside = range.cloneRange();
+  if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
+  if (inside.toString().trim() !== range.toString().trim()) return null;
+  return bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
 };
 
 // A floating toolbar that appears over a text selection inside the chat
