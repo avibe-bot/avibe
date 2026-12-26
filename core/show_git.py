@@ -22,7 +22,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import psutil
 
@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 PRE_TURN = "pre-turn"
 POST_TURN = "post-turn"
 ADOPT = "adopt"
-#: Its time in the Git directory of a kept page: what is newer in the workspace is not saved yet.
-KEPT_PAGE_SAVED = "avibe-saved"
+#: Its time in the Git directory of a topic's page: what is newer in the workspace is not saved yet.
+TOPIC_PAGE_SAVED = "avibe-saved"
 MAX_COMMITS = 500
 MIN_CHECKPOINTS = 5
 MAX_GITDIR_BYTES = 200 * 1024 * 1024
@@ -129,6 +129,8 @@ class _ActiveTurnCheckpoint:
     context: TurnCheckpointContext
     started_at: str
     turn_id: str | None = None
+    #: Pages of topics that were saved at the start. The end asks for them again: only then is a history packed.
+    topic_pages: tuple[str, ...] = ()
 
 
 def _record_checkpoint_service_state(active: bool) -> None:
@@ -1135,15 +1137,15 @@ def _show_workspace_is_checkpointable(session_id: str) -> bool:
     return gitdir.is_dir() or _workspace_has_content(workspace)
 
 
-def _pages_kept_by(session_id: str) -> list[str]:
+def _topic_pages(session_id: str) -> list[str]:
     from storage.db import get_cached_sqlite_engine
-    from storage.rooms import pages_kept_by
+    from storage.rooms import topic_pages
 
     try:
         with get_cached_sqlite_engine().connect() as conn:
-            return pages_kept_by(conn, session_id)
+            return topic_pages(conn, session_id)
     except Exception:
-        logger.exception("Could not tell which other Show Pages session=%s keeps", session_id)
+        logger.exception("Could not tell which topics of session=%s have a Show Page", session_id)
         return []
 
 
@@ -1151,7 +1153,7 @@ def _changed_since_saved(session_id: str) -> bool:
     """A look at the files instead of Git: a partner can have many topics, and each start of a Turn waits for this."""
     workspace = paths.get_show_page_dir(session_id)
     try:
-        since = (paths.get_show_git_dir(session_id) / KEPT_PAGE_SAVED).stat().st_mtime_ns
+        since = (paths.get_show_git_dir(session_id) / TOPIC_PAGE_SAVED).stat().st_mtime_ns
     except OSError:
         return _workspace_has_content(workspace)
     if since > time.time_ns():
@@ -1212,8 +1214,7 @@ class ShowGitCheckpointService:
     snapshot (``wait_for_turn_start``) before the prompt reaches the backend, so
     the snapshot still precedes the agent's first edit.
 
-    A page without Turns of its own (a partner's topic's, one made with ``vibe show new``) is saved at the boundaries of
-    the Session that keeps it, whichever of its rooms the Turn worked for.
+    A topic has no Turns of its own: its page is saved at those of its partner, whichever room the Turn worked for.
     """
 
     def __init__(self, git: ResolvedGit | None | object = _UNSET) -> None:
@@ -1237,8 +1238,8 @@ class ShowGitCheckpointService:
         self._stopping = False
         # Each Session's latest PRE_TURN job, until its dispatch has waited for it.
         self._pre_turn_jobs: dict[str, Future[None]] = {}
-        # Of that job, the snapshots of the other pages its Session keeps. The worker writes it before the job is done.
-        self._kept_pre_turn_jobs: dict[str, list[Future[None]]] = {}
+        # Of that job, the snapshots of its topics' pages. The worker writes it before the job is done.
+        self._topic_pre_turn_jobs: dict[str, list[Future[None]]] = {}
         # The same worker orders inbound linking before checkpoint reads. Its
         # outcome is retained for the dispatch waiter, even without a Show page.
         self._message_link_jobs: dict[str, Future[None]] = {}
@@ -1312,7 +1313,7 @@ class ShowGitCheckpointService:
         self._active_turns.clear()
         self._open_bus_turns.clear()
         self._pre_turn_jobs.clear()
-        self._kept_pre_turn_jobs.clear()
+        self._topic_pre_turn_jobs.clear()
         self._message_link_jobs.clear()
         _record_checkpoint_service_state(False)
         _checkpoint_service_active = None
@@ -1593,7 +1594,7 @@ class ShowGitCheckpointService:
                 # Stop may leave git running, but must not cancel the snapshot
                 # against which the ordered POST_TURN checkpoint is compared.
                 await asyncio.shield(asyncio.wrap_future(job))
-                for kept in self._kept_pre_turn_jobs.pop(session_id, ()):
+                for kept in self._topic_pre_turn_jobs.pop(session_id, ()):
                     await asyncio.shield(asyncio.wrap_future(kept))
             return linked
         finally:
@@ -1636,13 +1637,14 @@ class ShowGitCheckpointService:
                 if turn_id
                 else load_turn_checkpoint_context(session_id)
             )
+            changed = tuple(page for page in _topic_pages(session_id) if _changed_since_saved(page))
             self._active_turns[session_id] = _ActiveTurnCheckpoint(
                 context=context,
                 started_at=started_at,
                 turn_id=turn_id or context.turn_id,
+                topic_pages=changed,
             )
-            self._kept_pre_turn_jobs[session_id] = self._save_kept_pages(
-                _pages_kept_by(session_id), PRE_TURN, run_id=context.run_id)
+            self._topic_pre_turn_jobs[session_id] = self._save_topic_pages(changed, PRE_TURN, run_id=context.run_id)
             self._checkpoint_bot_directory(session_id, PRE_TURN, run_id=context.run_id)
             if _show_workspace_is_checkpointable(session_id):
                 self._repository(session_id).checkpoint(PRE_TURN, run_id=context.run_id)
@@ -1652,8 +1654,7 @@ class ShowGitCheckpointService:
     def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> ShowGitRepository | None:
         try:
             active = self._active_turns.pop(session_id, None)
-            kept = _pages_kept_by(session_id)
-            if active is None and not kept and not _show_checkpoint_source_exists(session_id):
+            if active is None and not _show_checkpoint_source_exists(session_id):
                 return None
             if active is None:
                 context = (
@@ -1679,7 +1680,9 @@ class ShowGitCheckpointService:
                 )
             run_id = start_context.run_id or context.run_id
             message = start_context.message if start_context.message_id is not None else context.message
-            self._save_kept_pages(kept, POST_TURN, message=message, run_id=run_id)
+            saved = active.topic_pages if active else ()
+            changed = [page for page in _topic_pages(session_id) if page in saved or _changed_since_saved(page)]
+            self._save_topic_pages(changed, POST_TURN, message=message, run_id=run_id)
             self._checkpoint_bot_directory(session_id, POST_TURN, message=message, run_id=run_id)
             if _show_workspace_is_checkpointable(session_id):
                 repo = self._repository(session_id)
@@ -1689,20 +1692,20 @@ class ShowGitCheckpointService:
             logger.exception("Show Page checkpoint failed at turn.end for session=%s", session_id)
         return None
 
-    def _save_kept_pages(self, pages: list[str], checkpoint: str, **commit: Any) -> list[Future[None]]:
+    def _save_topic_pages(self, pages: Iterable[str], checkpoint: str, **commit: Any) -> list[Future[None]]:
         """Each as a job of its own page, so that it is in order with the page's maintenance."""
-        return [self._submit(page, self._save_kept_page, page, checkpoint, commit) for page in pages if _changed_since_saved(page)]
+        return [self._submit(page, self._save_topic_page, page, checkpoint, commit) for page in pages]
 
-    def _save_kept_page(self, page: str, checkpoint: str, commit: dict[str, Any]) -> ShowGitRepository | None:
+    def _save_topic_page(self, page: str, checkpoint: str, commit: dict[str, Any]) -> ShowGitRepository | None:
         try:
             repo, began = self._repository(page), time.time_ns()
             repo.checkpoint(checkpoint, **commit)
-            saved = repo.gitdir / KEPT_PAGE_SAVED
+            saved = repo.gitdir / TOPIC_PAGE_SAVED
             saved.touch()
             os.utime(saved, ns=(began, began))
             return repo if checkpoint == POST_TURN else None
         except Exception:
-            logger.exception("Show Page checkpoint failed at %s for the kept page %s", checkpoint, page)
+            logger.exception("Show Page checkpoint failed at %s for the topic page %s", checkpoint, page)
             return None
 
     def _checkpoint_bot_directory(

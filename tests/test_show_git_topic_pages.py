@@ -1,4 +1,4 @@
-"""A page without Turns of its own has the history every page has: the Turns of the Session that keeps it save it."""
+"""The page of a topic has the history every page has, though its Turns are its partner's."""
 import asyncio
 import os
 import subprocess
@@ -10,7 +10,7 @@ from config import paths
 from core import show_git
 from core.inbox_events import InboxEventBus
 from core.show_git import ShowGitCheckpointService, TurnCheckpointContext
-from storage.agent_session_rows import create_agent_session_row
+from storage import rooms
 from tests.fixtures.checkpoint_git import checkpoint_git as resolved_git  # noqa: F401
 from tests.test_partner_topic_talk import create, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -53,7 +53,7 @@ def pages(talk, monkeypatch, resolved_git):  # noqa: F811
         for step in work:
             step()
         bus.publish('turn.end', {'session_id': session_id})
-        for _ in range(2):  # The Turn's own job, then those of the pages it keeps.
+        for _ in range(2):  # The Turn's own job, then those of its topics' pages.
             await asyncio.wrap_future(service._worker.submit(lambda: None))
 
     yield engine, owner, service, page, turn
@@ -105,21 +105,39 @@ async def test_a_page_that_was_not_touched_costs_no_git(pages, monkeypatch):
     assert history(here)[-1][0] == ''
     # The clock was set back after the last save: what is new carries an older time than that save.
     ahead = time.time_ns() + 3600 * 10**9
-    os.utime(paths.get_show_git_dir(here) / show_git.KEPT_PAGE_SAVED, ns=(ahead, ahead))
+    os.utime(paths.get_show_git_dir(here) / show_git.TOPIC_PAGE_SAVED, ns=(ahead, ahead))
     await turn(PERSON, lambda: write(here, 'after the clock'))
     assert history(here)[-1][0] == 'after the clock'
 
 
 @pytest.mark.asyncio
-async def test_a_page_made_for_its_own_sake_is_saved_by_the_session_that_made_it(pages, tmp_path):
-    """``vibe show new``: its Session exists for the page alone. The one that made it need not have a page itself."""
+async def test_a_page_changed_only_between_turns_is_packed_after_the_next(pages, monkeypatch):
+    """Its state is saved at the start, and nothing is new at the end. Without the end's word its history grew without limit."""
     engine, owner, service, page, turn = pages
-    maker, made = 'sesmaker00000', 'sesmade000000'
-    with engine.begin() as conn:
-        for session_id, about in ((maker, {}), (made, {'show_host': {'created_by': maker}})):
-            create_agent_session_row(conn, session_id=session_id, scope_id=None, session_anchor=None, agent_backend='vibey',
-                                     workdir=str(tmp_path), metadata=about)
-    page(made)
-    await turn(maker, lambda: write(made, 'one'))
-    await turn(maker, lambda: write(made, 'two'))
-    assert [text for text, _ in history(made)][-2:] == ['one', 'two'] and history(maker) == []
+    here, packed = page(create(owner, 'main')), []
+    monkeypatch.setattr(show_git.ShowGitRepository, 'maintain', lambda repo: packed.append(repo.session_id))
+    monkeypatch.setattr(show_git, 'MAINTENANCE_QUIET_SECONDS', 0)
+
+    async def packed_in(*work):
+        packed.clear()
+        await turn(PERSON, *work)
+        await asyncio.wait_for(asyncio.wrap_future(service._maintenance.submit(lambda: None)), 20)
+        return packed.count(here)
+
+    await turn(PERSON)
+    await turn(PERSON)
+    assert await packed_in() == 0
+    write(here, 'by hand')
+    assert await packed_in() == 1 and history(here)[-1] == ('by hand', 'out-of-band changes')
+
+
+def test_which_pages_are_asked_for_by_what_is_open_now(pages):
+    """In every Turn of a partner: never by all the topics or pages there have been, and not at all for other Sessions."""
+    engine, owner, service, page, turn = pages
+    here, away, bare = page(create(owner, 'main')), page(create(owner, 'main')), create(owner, 'main')
+    assert owner('DELETE', f'/api/sessions/{away}').get_json()['status'] == 'archived'
+    with engine.connect() as conn:
+        assert rooms.topic_pages(conn, PERSON) == [here] and rooms.topic_pages(conn, 'sesplain00000') == []
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + rooms.TOPIC_PAGES, ('agent',))]
+    assert not [step for step in plan if step.startswith('SCAN')], plan
+    assert any('status=? AND visibility=?' in step for step in plan) and any('session_id=?' in step for step in plan), plan
