@@ -120,3 +120,49 @@ def test_address_and_edge_cases() -> None:
     # CJK text adjacent to a path does not get swallowed into the path atom.
     cjk_path = summarize("看/tmp/a/b.txt就行。")
     assert cjk_path == Summary(text="看…/b.txt就行")
+
+
+def test_stacked_prefixes_task_boxes_grouped_numbers_and_unclosed_wraps() -> None:
+    # 1. Stacked leading marks (heading + number, quote + bullet, etc.) are all stripped.
+    assert summarize("### 1. BNB 价格走势：急跌近 9%") == Summary(text="BNB 价格走势：急跌近 9%")
+    assert summarize("> - 他说可以") == Summary(text="他说可以")
+    assert summarize("> ### 2) **结论**：先发这一版。") == Summary(text="结论：先发这一版")
+    # A bare '>' without space before a number is not a quote marker.
+    assert summarize(">50% 的用户已经升级。") == Summary(text=">50% 的用户已经升级")
+
+    # 2. Task checkboxes are stripped only right after a bullet or a number.
+    assert summarize("- [x] 提纲写完了") == Summary(text="提纲写完了")
+    assert summarize("- [X] 提纲写完了") == Summary(text="提纲写完了")
+    assert summarize("- [ ] 提纲还没写") == Summary(text="提纲还没写")
+    assert summarize("1. [x] 第一步完成") == Summary(text="第一步完成")
+    assert summarize("> - [x] 引用里的任务") == Summary(text="引用里的任务")
+    assert summarize("[x] 不是列表项") == Summary(text="[x] 不是列表项")
+    assert summarize("### [x] 标题里的方括号") == Summary(text="[x] 标题里的方括号")
+
+    # 3. Comma-grouped numbers are kept whole and never cut at an internal thousands comma.
+    btc_short = summarize("BTC | Currently at $79,455.09")
+    assert btc_short == Summary(text="BTC | Currently at $79,455.09")
+    btc_long = summarize("BTC | Currently at $79,455.09, down 3% today.")
+    assert btc_long == Summary(text="BTC | Currently at $79,455.09…")
+    assert summary_width(btc_long.text) <= SUMMARY_CAP
+    btc_tail = summarize("BTC | Currently at $79,455.09 and moving fast.")
+    assert btc_tail == Summary(text="BTC | Currently at $79,455.09…")
+    # Thousands commas without a currency symbol stay intact too; comma lists with 1-2 digits still separate.
+    assert summarize("Total volume reached 1,234,567.89 today, more details below.") == Summary(
+        text="Total volume reached…"
+    )
+    assert summarize("Revenue is 1,234,567.89 in Q4 and rising.") == Summary(
+        text="Revenue is 1,234,567.89 in Q4…"
+    )
+    assert summarize("Items 1,2,3 are ready. More later.") == Summary(text="Items 1,2,3 are ready")
+
+    # 4. Unclosed ** and ~~ (e.g. spanning two lines) are stripped; spaced * like `2 * 3` stays.
+    assert summarize("**跨行加粗的第一行\n第二行才结束**") == Summary(text="跨行加粗的第一行")
+    assert summarize("~~跨行删除线的第一行\n第二行才结束~~") == Summary(text="跨行删除线的第一行")
+    assert summarize("**已闭合** 和 **未闭合") == Summary(text="已闭合 和 未闭合")
+    assert summarize("**2 * 3 = 6\n下一行**") == Summary(text="2 * 3 = 6")
+    assert summarize("结果是 2 * 3 = 6。") == Summary(text="结果是 2 * 3 = 6")
+    # Table lines and short exclamations stay unchanged.
+    assert summarize("你好！今天有什么可以帮你？") == Summary(text="你好！")
+    assert summarize("| 指标 | 数值 |") == Summary(text="| 指标 | 数值 |")
+

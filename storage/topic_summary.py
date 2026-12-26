@@ -12,6 +12,11 @@ Faithful port of the designer's rule (ui/design: topics/row-layouts/rule):
      host, a file path to its last segment); strip markdown; mark a standalone
      picture as ``kind="image"`` with its alt name kept only when the localized
      prefix (「图片：」 / "Image: ") plus the name fits within ``cap``.
+
+Beyond the designer's prototype function, this module also strips stacked
+leading markdown marks, task boxes (``[ ]``/``[x]``/``[X]``) right after a
+bullet or number, unclosed ``**``/``~~`` marks, and keeps comma-grouped numbers
+together.
 """
 from __future__ import annotations
 
@@ -36,11 +41,13 @@ class Summary:
 _WIDE_RE = re.compile(
     r"[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF\U0001F000-\U0001FAFF]"
 )
-# What is never split: a URL, a path, a Latin word or number with internal punctuation.
+# What is never split: a URL, a path, a comma-grouped or currency number,
+# or a Latin word/number with internal punctuation.
 # Explicit ASCII classes match JS `\w` rather than Python's Unicode `\w`.
 _ATOM_RE = re.compile(
     r"https?://[^\s，。！？；、）」』>]+"
     r"|(?:~|\.\.?)?/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?"
+    r"|(?:[$¥€£]\d+(?:,\d{3})*(?!\d)|\d+(?:,\d{3})+(?!\d))[A-Za-z]*(?:[._\-/@#:+%'’~][A-Za-z0-9]+)*"
     r"|[A-Za-z0-9]+(?:[._\-/@#:+%'’~][A-Za-z0-9]+)*"
     r"|\s+|."
 )
@@ -51,8 +58,10 @@ _PICTURE_RE = re.compile(r"^!\[([^\]]*)\]\([^)]*\)$")
 _INLINE_IMG_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_REF_LINK_RE = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
-_MD_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+[.)]\s+)")
+_MD_BLOCK_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|>\s+)")
+_MD_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)(?:\[[ xX]\](?:\s+|$))?")
 _MD_WRAP_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
+_MD_DANGLING_WRAP_RE = re.compile(r"\*\*|~~")
 _MD_ITALIC_RE = re.compile(r"\*([^*\s][^*]*?)\*")
 _MD_CODE_RE = re.compile(r"`([^`]+)`")
 
@@ -106,8 +115,14 @@ def strip_markdown_line(line: str) -> str:
     out = _INLINE_IMG_RE.sub(r"\1", line)
     out = _MD_LINK_RE.sub(r"\1", out)
     out = _MD_REF_LINK_RE.sub(r"\1", out)
-    out = _MD_PREFIX_RE.sub("", out)
+    out = out.lstrip()
+    while True:
+        nxt = _MD_LIST_PREFIX_RE.sub("", _MD_BLOCK_PREFIX_RE.sub("", out))
+        if nxt == out:
+            break
+        out = nxt
     out = _MD_WRAP_RE.sub(r"\2", out)
+    out = _MD_DANGLING_WRAP_RE.sub("", out)
     out = _MD_ITALIC_RE.sub(r"\1", out)
     out = _MD_CODE_RE.sub(r"\1", out)
     return out.strip()
