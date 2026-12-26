@@ -67,7 +67,7 @@ def begin_attempt(scope) -> Path:
         raise MobileError(PAIRING_REQUIRED, 503)
     # Kept on an ordering refusal, including when neither the checkpoint nor
     # the SQLite latch can be updated. A process crash also leaves it in place.
-    write_atomic(path, b"pending\n")
+    write_atomic(path, b"pending\n", require_directory_sync=True)
     return path
 
 
