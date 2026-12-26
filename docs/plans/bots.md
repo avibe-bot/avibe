@@ -57,9 +57,10 @@ own. A Session has none of these; a Bot has all three.
 - Visible, active Bots, including the main Bot, have the same conversation access as
   a Session in a Project the caller can access at their instance role: instance read
   grants roster and conversation reads, and chat grants sending to its fixed Agent.
-  Non-owners get only Bot identity and conversation state, not management or Agent
-  details through the roster. Removed and background system Bots stay hidden. Bot
-  management and main Session initialization remain owner-only; there is no per-Bot sharing.
+  A viewer gets only Bot identity and conversation state, not management or Agent
+  details through the roster. Removed and background system Bots stay hidden. Whoever
+  manages the instance manages its Bots (`vibe/authorization.py::OWNER_ONLY` lists what is
+  the Owner's alone); there is no per-Bot sharing.
 
 ### D2. Identity: display name, handle, Session id
 
@@ -481,7 +482,7 @@ dispatched into it. Avibe creates and enforces no specific subfolder layout.
   earlier shape (the `vibey` Agent, the old workdir) is rewritten in place to
   the new Agent and workdir instead of being refused; the old directory is
   abandoned.
-- Initializing or repairing this Session stays owner-only; instance readers use
+- Initializing or repairing this Session is for who manages the instance; its readers use
   the existing `ses_main` conversation under D1.
 
 ### D10. The memory Bot: the main Bot's subconscious
@@ -762,7 +763,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 ## Web API
 
 The roster and avatar reads require instance read access. Bot writes and
-initialization remain owner-only. Only the owner roster adds role, Agent name,
+initialization are for who manages the instance, and only their roster adds role, Agent name,
 `hide_details`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
 All Bot mutations publish one `bots.changed` invalidation after commit,
