@@ -164,6 +164,8 @@ def test_only_new_words_are_quiet_and_each_message_has_its_own_notification(monk
     first, again, other, web = (call["headers"] for call in calls)
     assert first["Topic"] == again["Topic"] != other["Topic"] and "m1" not in first["Topic"] and len(first["Topic"]) == 32
     assert "Urgency" not in first and again["Urgency"] == "very-low" and web == {}
+    # A phone or a browser that is off keeps the one that rings, not the quiet one that came after it.
+    assert [call["ttl"] == 0 for call in calls] == [False, True, False, True]
 
 
 @pytest.mark.parametrize("endpoint, newest, takes", [

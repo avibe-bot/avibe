@@ -802,7 +802,8 @@ stands in place of `"sound":"default"`: new words for a notification that
 already rang take its place without a sound, and the screen stays dark. It is
 said here so that every App version is quiet. An instance sends it with the
 `Topic` of the message, a hash that is the same for the first notification and
-each change.
+each change, and with `TTL: 0`: a phone that is off keeps the first one, which
+rings, and not the quiet one after it.
 
 It never exposes title, body, URL, badge, account, or instance origin outside
 the ciphertext.
