@@ -64,15 +64,24 @@ describe('readable', () => {
     ['what really stayed, beside them', '编辑测试：第 3 次编辑 ✅✅✅ 没有另发新消息，只替换内容。', '编辑测试：第 4 次编辑 ✅✅✅ 再更新一次，换个说法。', '编辑测试：第 ~3~[4] 次编辑 ✅✅✅ ~没有另发新消息，只替换内容~[再更新一次，换个说法]。'],
     ['a part of a word, not a whole one', 'Send the draft on Monday', 'Send my draft by Friday', 'Send ~the~[my] draft ~on Mon~[by Fri]day'],
     ['a small change', '周一发，三张图', '周一发，四张图', '周一发，~三~[四]张图'],
+    ['the full stop inside a number', 'Upgraded 1.2.3 today.', 'Upgraded 4.5.6 today.', 'Upgraded ~1.2.3~[4.5.6] today.'],
+    ['the full stop inside an abbreviation', 'Try e.g. apples.', 'Try i.e. apples.', 'Try ~e.g~[i.e]. apples.'],
+    ['three dots between two words', 'Wait foo...bar now.', 'Wait baz...qux now.', 'Wait ~foo...bar~[baz...qux] now.'],
   ])('keeps no %s', (_name, before, after, expected) => {
     expect(read(before, after)).toBe(expected);
   });
 
-  it('marks a sentence as a whole when it would carry more marks than anybody reads, and only that one', () => {
-    const before = 'We met on Monday. The red car and the old house and the big tree and the wet road are here. All is well.';
-    const after = 'We met on Monday. The new car and the tall house and the dead tree and the dry road are here. All is well.';
+  it('leaves a few small edits of one sentence where they are', () => {
+    expect(read('Deploy v1.2 to staging on Monday at 3pm with Bob, and check all dashboards.', 'Deploy v1.3 to staging on Sunday at 4pm with Bob, and check all dashboards.')).toBe(
+      'Deploy v1.~2~[3] to staging on ~Mo~[Su]nday at ~3~[4]pm with Bob, and check all dashboards.',
+    );
+  });
+
+  it('marks a sentence as a whole when it would carry more changes than anybody reads, and only that one', () => {
+    const before = 'We met on Monday. The red car and the old house and the big tree and the wet road and the low wall are here. All is well.';
+    const after = 'We met on Monday. The new car and the tall house and the dead tree and the dry road and the high wall are here. All is well.';
     expect(read(before, after)).toBe(
-      'We met on Monday.~ The red car and the old house and the big tree and the wet road are here.~[ The new car and the tall house and the dead tree and the dry road are here.] All is well.',
+      'We met on Monday.~ The red car and the old house and the big tree and the wet road and the low wall are here.~[ The new car and the tall house and the dead tree and the dry road and the high wall are here.] All is well.',
     );
   });
 

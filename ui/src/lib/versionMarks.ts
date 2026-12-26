@@ -97,11 +97,11 @@ export function diffLetters(
 /** A glyph that says something by itself: a Chinese, Japanese or Korean character, an emoji. */
 const GLYPH = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{So}]/gu;
 const WORD = /(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{N}])+/gu;
-const SENTENCE_END = /[。！？；!?;]+|\.(?=\s|$)|\n+/gu;
+const SENTENCE_END = /[。！？；!?;]+|\.+(?=\s|$)|\n+/gu;
 /** Unchanged between two changes, fewer glyphs than this are chance, not something that stayed. */
 const FEWEST_GLYPHS = 4;
-/** More marks than this in one sentence cannot be read: the sentence is marked as a whole. */
-const MOST_MARKS = 4;
+/** More changes than this in one sentence cannot be read: the sentence is marked as a whole. */
+const MOST_CHANGES = 4;
 
 const joined = (parts: Part[], side: 'out' | 'in') => parts.filter((part) => part.kind === 'same' || part.kind === side).map((part) => part.text).join('');
 const asOneChange = (parts: Part[]): Part[] =>
@@ -135,13 +135,14 @@ function readableSentence(parts: Part[]): Part[] {
     change = [];
   }
   out.push(...asOneChange(change));
-  return out.filter((part) => part.kind !== 'same').length > MOST_MARKS ? asOneChange(parts) : out;
+  const changes = out.filter((part, at) => part.kind !== 'same' && (at === 0 || out[at - 1].kind === 'same')).length;
+  return changes > MOST_CHANGES ? asOneChange(parts) : out;
 }
 
 /** The same change, for a reader: no single letters standing between marks, sentence by sentence. */
 export function readable(parts: Part[]): Part[] {
   const sentences: Part[][] = [[]];
-  for (const part of parts) {
+  for (const [index, part] of parts.entries()) {
     if (part.kind !== 'same') {
       sentences[sentences.length - 1].push(part);
       continue;
@@ -149,6 +150,8 @@ export function readable(parts: Part[]): Part[] {
     let from = 0;
     for (const end of part.text.matchAll(SENTENCE_END)) {
       const to = end.index + end[0].length;
+      // A full stop where a change begins may stand inside a number or a word: 3.5, e.g.
+      if (end[0].startsWith('.') && to === part.text.length && [parts[index + 1], parts[index + 2]].some((next) => next && next.kind !== 'same' && /^\S/u.test(next.text))) continue;
       sentences[sentences.length - 1].push({ kind: 'same', text: part.text.slice(from, to) });
       sentences.push([]);
       from = to;
