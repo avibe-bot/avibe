@@ -35,7 +35,6 @@ from storage.agent_session_rows import (
     SESSION_PROJECT_BASE_METADATA_KEY,
     create_agent_session_row,
     get_or_create_agent_session_row,
-    normalize_session_project_base,
     utc_now_iso,
 )
 from storage.configured_assistants import configured_id
@@ -785,16 +784,12 @@ def _authoritative_session_workdir(
         raise RuntimeError(f"agent session {session_id} has invalid workdir") from exc
     if not stored:
         raise RuntimeError(f"agent session {session_id} is missing workdir")
-    ensured = _ensure_workdir(
-        stored,
-        platform=platform,
-        settings_key=settings_key,
-        session_key=session_key,
-        source=source,
-    )
-    if not ensured:
+    # A lookup (including Stop and recovery) must not even stat a person's
+    # folder. The backend prepares this exact directory at launch.
+    from config.home_record import rebase_into_home
+    if rebase_into_home(stored) is not None:
         raise RuntimeError(f"agent session {session_id} workdir is not usable: {stored}")
-    return ensured
+    return stored
 
 
 def _target_from_session_row(
@@ -880,7 +875,9 @@ def _normalize_workdir(value: Any) -> Optional[str]:
 
 
 def _project_base_for_workdir(workdir: str, candidate: Any) -> Optional[str]:
-    return normalize_session_project_base(workdir, candidate)
+    # The live Skill/MCP reader resolves and rechecks physical containment.
+    base = _normalize_workdir(candidate)
+    return base if base and Path(workdir).is_relative_to(base) else None
 
 
 def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optional[str]:

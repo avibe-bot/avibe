@@ -1,4 +1,4 @@
-"""Process-local health of user folders. Never resolve a path to ask about it."""
+"""Process-local health and bounded access. Never resolve a path to ask about it."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -22,8 +23,9 @@ class FolderSilence:
 
 
 class FolderTimeout(TimeoutError):
-    def __init__(self, root: str, *, started: bool):
+    def __init__(self, root: str, *, started: bool, seconds: int = 0):
         super().__init__(root)
+        self.seconds = seconds
         self.started = started
 
 
@@ -65,69 +67,135 @@ def report_folder(root: str | Path, reason: str | None) -> None:
                 logging.getLogger(__name__).exception("Folder change notification failed")
 
 
-async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0) -> _T:
-    """Run only abandonable reads here. Neither cancellation nor timeout frees the slot.
+_worker = threading.local()
 
-    The syscall may never return, even on shutdown. ThreadPoolExecutor workers
-    (including those of a private executor) would be joined at interpreter exit.
+
+@contextmanager
+def shared_root(root: str | Path):
+    """An ancestor or global root can be visited from many different workdirs.
+
+    Reuse the current worker and deadline; do not resolve a symlink to take
+    the slot. Synchronous CLI callers outside a bounded read are unchanged.
     """
-    key = os.path.abspath(root)
-    result: Future[_T] = Future()
-    slot: Future[None] = Future()
-    deadline = time.monotonic() + timeout
-    context = contextvars.copy_context()
-
-    def run() -> None:
-        error = None
-        try:
-            value = context.run(operation)
-        except BaseException as exc:
-            error = exc
-        with _lock:
-            del _reading[key]
-            if error is None:
-                report_folder(key, None)
-            elif isinstance(error, InterruptedError):
-                report_folder(key, "eintr")
-            if not slot.done():
-                slot.set_result(None)
-        if error is None:
-            result.set_result(value)
-        else:
-            result.set_exception(error)
-
-    # Serialize ordinary overlaps without tying up a worker. Once the owner
-    # times out, wake every waiter but keep the slot until the syscall returns.
-    while True:
-        with _lock:
-            previous = _reading.get(key)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or (previous and previous.done()):
-                raise FolderTimeout(key, started=False)
-            if previous is None:
-                _reading[key] = slot
-                break
-        try:
-            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(previous)), remaining)
-        except asyncio.TimeoutError:
-            raise FolderTimeout(key, started=False) from None
+    owner = getattr(_worker, "access", None)
+    if owner is None or owner.key == os.path.abspath(root):
+        yield
+        return
+    access = _Access(root, owner.remaining())
+    while previous := access.acquire():
+        wait([previous], timeout=access.remaining())
     try:
-        threading.Thread(target=run, daemon=True, name="folder-read").start()
-    except BaseException:
-        with _lock:
-            del _reading[key]
-            slot.set_result(None)
-        raise
-    future = asyncio.wrap_future(result)
-    try:
-        done, _ = await asyncio.wait([future], timeout=deadline - time.monotonic())
+        owner.nested = access
+        yield
     finally:
-        if not future.done():
-            future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-    if not done:
         with _lock:
-            if _reading.get(key) is slot:
-                report_folder(key, "hang")
-                slot.set_result(None)
-        raise FolderTimeout(key, started=True)
-    return future.result()
+            owner.nested = None
+            access.release()
+
+
+class _Access:
+    """Wake ordinary overlaps without using a worker; only the syscall frees the slot."""
+
+    def __init__(self, root, timeout):
+        self.key = os.path.abspath(root)
+        self.began = time.monotonic()
+        self.deadline = self.began + timeout
+        self.slot = Future()
+        self.slot.began = self.began
+        self.result = Future()
+        self.nested = None
+
+    def remaining(self):
+        return max(0, self.deadline - time.monotonic())
+
+    def acquire(self):
+        with _lock:
+            previous = _reading.get(self.key)
+            if not self.remaining() or (previous and previous.done()):
+                since = previous.began if previous and previous.done() else self.began
+                raise FolderTimeout(self.key, started=False, seconds=int(time.monotonic() - since))
+            if previous is None:
+                _reading[self.key] = self.slot
+            return previous
+
+    def release(self):
+        with _lock:
+            del _reading[self.key]
+            if not self.slot.done():
+                self.slot.set_result(None)
+
+    def start(self, operation):
+        context = contextvars.copy_context()
+
+        def run():
+            _worker.access = self
+            try:
+                value = context.run(operation)
+            except BaseException as exc:
+                if isinstance(exc, InterruptedError):
+                    report_folder(self.key, "eintr")
+                self.result.set_exception(exc)
+            else:
+                report_folder(self.key, None)
+                self.result.set_result(value)
+            finally:
+                self.release()
+
+        # Even a private ThreadPoolExecutor would join the syscall at interpreter exit.
+        try:
+            threading.Thread(target=run, daemon=True, name="folder-read").start()
+        except BaseException:
+            self.release()
+            raise
+
+    def detach(self, abandon, *, timeout):
+        with _lock:
+            if not self.slot.done():
+                if self.nested is not None:
+                    self.nested.detach(None, timeout=False)
+                if timeout and not self.result.done():
+                    report_folder(self.key, "hang")
+                self.slot.set_result(None)
+        if abandon:
+            def discard(result):
+                if result.exception() is None:
+                    threading.Thread(target=abandon, args=(result.result(),), daemon=True, name="folder-close").start()
+            self.result.add_done_callback(discard)
+
+
+async def _wait(future, timeout):
+    # asyncio.wait does not propagate cancellation into the worker or other waiters.
+    wrapped = asyncio.wrap_future(future)
+    wrapped.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+    done, _ = await asyncio.wait([wrapped], timeout=timeout)
+    return bool(done)
+
+
+async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
+                      abandon: Callable[[_T], None] | None = None) -> _T:
+    """Never put a transaction here. A started operation may land after timeout or cancellation."""
+    access = _Access(root, timeout)
+    while previous := access.acquire():
+        await _wait(previous, access.remaining())
+    access.start(operation)
+    try:
+        if not await _wait(access.result, access.remaining()):
+            access.detach(abandon, timeout=True)
+            raise FolderTimeout(access.key, started=True, seconds=int(time.monotonic() - access.began))
+    except asyncio.CancelledError:
+        access.detach(abandon, timeout=False)
+        raise
+    return access.result.result()
+
+
+def read_folder_sync(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
+                     abandon: Callable[[_T], None] | None = None) -> _T:
+    """For synchronous callers only; never wait on an event loop."""
+    access = _Access(root, timeout)
+    while previous := access.acquire():
+        wait([previous], timeout=access.remaining())
+    access.start(operation)
+    if not wait([access.result], timeout=access.remaining()).done:
+        access.detach(abandon, timeout=True)
+        raise FolderTimeout(access.key, started=True, seconds=int(time.monotonic() - access.began))
+    return access.result.result()

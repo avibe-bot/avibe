@@ -1077,6 +1077,44 @@ async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
+    engine, session, tmp_path, published, monkeypatch,
+) -> None:
+    from modules.agents.vibey import instructions
+    from core.folder_health import folder_silence
+
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))] for _ in range(3)])
+    path = tmp_path / "AGENTS.md"
+    path.write_text("a distinctive local instruction")
+    await h.agent.handle_message(h.request("one"))
+    original = h.provider.requests[0].system
+    assert "a distinctive local instruction" in original
+    release = threading.Event()
+    read = instructions._read_file
+    observed = []
+
+    def blocked(name):
+        if name == str(path):
+            observed.append(name)
+            release.wait(10)
+        return read(name)
+
+    monkeypatch.setattr(instructions, "_read_file", blocked)
+    try:
+        before = time.monotonic()
+        await h.agent.handle_message(h.request("two"))
+        assert 2.8 <= time.monotonic() - before < 5
+        assert observed == [str(path)] and h.provider.requests[1].system == original
+    finally:
+        release.set()
+    for _ in range(100):
+        if folder_silence(tmp_path) is None:
+            break
+        await asyncio.sleep(0.01)
+    await h.agent.handle_message(h.request("three"))
+    assert len(observed) == 2 and h.provider.requests[2].system == original
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()

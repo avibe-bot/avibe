@@ -685,7 +685,14 @@ def _resolved_candidate_directory(
     return _absolute_path(target), source_identity, _directory_identity(target_stat)
 
 
-def _scan_root(
+def _scan_root(root: Path, **kwargs) -> list[ManagedSkill]:
+    from core.folder_health import shared_root
+
+    with shared_root(root):
+        return _scan_entries(root, **kwargs)
+
+
+def _scan_entries(
     root: Path,
     *,
     priority: tuple[int, int, int],
