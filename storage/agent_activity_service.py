@@ -1453,9 +1453,9 @@ def _build_groups(items: list[dict[str, Any]], *, include_rows: bool) -> list[di
 def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None) -> dict[str, Any]:
     """Summary of every activity group in the recent window: one entry per turn
     that produced ≥1 activity row, without the (potentially large) row text."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
-    topics = partner_topic_owner(authorization_context)
+    topics = manages(authorization_context)
     items = _timeline(conn, session_id, include_text=False, topics=topics)
     groups = _build_groups(items, include_rows=False)
     loose = [group for group in groups if group["anchor_message_id"] is None]
@@ -1472,9 +1472,9 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
 
 def private_steps(conn, session_id, context, turn_ids):
     """A marked partner's tool text belongs to the room owner, live and on expand."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
-    if not is_bot_session_id(session_id) or partner_topic_owner(context):
+    if not is_bot_session_id(session_id) or manages(context):
         return False
     ids = {tid for tid in turn_ids if isinstance(tid, str) and tid}
     t = session_turns.c
@@ -1493,10 +1493,10 @@ def get_turn_group(
     """One group's full rows (interim assistant text + tool-call text), for the
     lazy expand. ``group_id`` is the group's first-activity-row id (from the
     summary). Returns ``None`` when no group matches."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     items = _timeline(conn, session_id, include_text=True, authorization_context=authorization_context,
-                      topics=partner_topic_owner(authorization_context))
+                      topics=manages(authorization_context))
     for group in _build_groups(items, include_rows=True):
         if group['id'] == group_id:
             # A retained window may start mid-Turn. Check the actual step origins,

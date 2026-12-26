@@ -1032,10 +1032,27 @@ def admitted_authority(snapshot: Any) -> dict[str, Any] | None:
     spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
     nested = spec.get("message_metadata") if isinstance(spec, Mapping) else None
     for value in (metadata, nested):
-        context = value.get("resource_user_context") if isinstance(value, Mapping) else None
-        if isinstance(context, dict):
-            return context
+        if isinstance(value, Mapping) and "resource_user_context" in value:
+            context = value["resource_user_context"]
+            return context if isinstance(context, dict) else {}  # One that cannot be read is somebody unknown.
     return None
+
+
+def for_same_person(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
+    """Whether an input comes from the person this Turn runs for. Without a snapshot that is the Owner at this machine."""
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
+    from vibe.authorization import AuthorizationContext, instance_owner_context, same_person
+
+    def person(row):
+        snapshot = (message_for_delivery(conn, row) or row["snapshot_json"]) if row else None
+        authority = admitted_authority(snapshot)
+        if snapshot and authority is None:
+            return instance_owner_context()
+        # What is gone, or no longer holds, is nobody, not the Owner.
+        return (resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: authority}) if authority else None
+                ) or AuthorizationContext(is_remote=True)
+
+    return same_person(person(delivery), person(get_delivery(conn, turn["initial_delivery_id"])))
 
 
 def _delegated_authority_merge_identity(metadata: Mapping[str, Any]) -> str:
@@ -4522,10 +4539,9 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
 
 
 def owns_draft(context) -> bool:
-    """A Session stores one unsent text: its Owner's. No context is the Owner at this machine."""
-    from storage.project_access_service import partner_topic_owner
-
-    return context is None or partner_topic_owner(context)
+    """A Session has room for one unsent text. Two people would overwrite each other's, so it is the Owner's; everybody
+    else's stays in his browser. No context is the Owner at this machine."""
+    return context is None or context.owns_instance
 
 
 def get_draft_state(conn: Connection, session_id: str, context=None) -> dict[str, Any] | None:

@@ -26,7 +26,6 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
@@ -455,6 +454,7 @@ def test_session_unread_summary_checks_access_once_before_messages(tmp_path: Pat
 def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypatch) -> None:
     from core import notification_preferences
     from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
 
     path = tmp_path / "delivery.sqlite"
     migrations.run_migrations(path)
@@ -462,7 +462,7 @@ def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypat
     engine = create_sqlite_engine(path)
     monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
     monkeypatch.setattr(notification_preferences, "get_notification_preferences", lambda key: {})
-    monkeypatch.setattr(ui_server, "_accessible_project_scope_ids_for_context", lambda c, ctx: ctx.scopes if ctx else None)
+    monkeypatch.setattr(ui_server, "_accessible_project_scope_ids_for_context", lambda c, ctx: json.loads(ctx.subject) if ctx else None)
     monkeypatch.setattr(ui_server, "_hidden_bot_session_ids", lambda c, ctx: [ids["bot_hidden"]])
     event_type = "inbox.unread.changed"
     payload = json.dumps({"type": event_type, "data": {"delta": -1, "unread_counts": {"stale": 1}}})
@@ -472,13 +472,17 @@ def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypat
         "ses_a_fg": 3, "ses_b_fg": 1, "ses_legacy_orphan": 1, "ses_arch_proj": 1,
         WORKSPACE_NOTICE_SESSION_ID: 1, bot: 1,
     }
+
+    def who(role, scopes):
+        return AuthorizationContext(instance_role=role, is_remote=True, subject=json.dumps(scopes))
+
     cases = [
         (None, all_scopes, all_sessions),
-        (SimpleNamespace(scopes=None, can_read_instance=True), all_scopes, all_sessions),
-        (SimpleNamespace(scopes=[a], can_read_instance=False), {a: 3}, {"ses_a_fg": 3}),
-        (SimpleNamespace(scopes=[b], can_read_instance=True), {b: 2}, {"ses_b_fg": 1, bot: 1}),
-        (SimpleNamespace(scopes=[], can_read_instance=True), {}, {bot: 1}),
-        (SimpleNamespace(scopes=[], can_read_instance=False), {}, {}),
+        (who("member", None), all_scopes, all_sessions),
+        (who(None, [a]), {a: 3}, {"ses_a_fg": 3}),
+        (who("viewer", [b]), {b: 2}, {"ses_b_fg": 1, bot: 1}),
+        (who("viewer", []), {}, {bot: 1}),
+        (who(None, []), {}, {}),
     ]
     snapshots = []
 

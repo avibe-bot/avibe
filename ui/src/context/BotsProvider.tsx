@@ -280,7 +280,7 @@ function useBotManagement({
 export const BotsProvider = ({ children }: { children: ReactNode }) => {
   const { t } = useTranslation();
   const { capabilities } = useInstanceAuthorization();
-  const canManage = capabilities.is_instance_owner === true;
+  const canManage = capabilities.can_manage_instance === true;
   const canRead = capabilities.can_read_instance === true || canManage;
   const canChat = capabilities.can_chat === true || canManage;
   const roster = useReadableBotRoster(canRead, canManage);
@@ -293,8 +293,8 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   });
 
   const mainDefault = t('bots.mainDefaultName');
-  // The Owner sees Bots from first paint; a non-owner waits for GET /api/bots to confirm
-  // the backend serves non-owner Bots (so a 403 on an older server degrades cleanly).
+  // Who manages them sees Bots from first paint; a viewer waits for GET /api/bots to confirm
+  // the backend serves them to viewers (so a 403 on an older server degrades cleanly).
   const enabled = canManage || (canRead && roster.listed && !roster.denied);
   const rosterValue = useMemo<Omit<BotsState, 'statusBySession'>>(() => {
     const bots = !enabled ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;

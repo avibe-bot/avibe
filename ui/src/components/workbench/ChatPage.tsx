@@ -623,7 +623,7 @@ export const ChatPage: React.FC = () => {
   );
   const topicListEnabled = useTopicListEnabled();
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
-  const askedPartner = topicListEnabled && canManageBots
+  const askedPartner = topicListEnabled
     ? (topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined)?.handle ?? null
     : null;
   const askedProjectId = partnerTopic ? session?.project_id ?? null : null;
@@ -4865,10 +4865,9 @@ export const ChatPage: React.FC = () => {
     session
     && conversationBot
     && writable
-    && canManageBots
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),
   );
-  const resetDialogOpen = Boolean(session && conversationBot && writable && canManageBots && resetDialogSessionId === session.id);
+  const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
   const activeResetError = resetError && session && resetError.sessionId === session.id ? resetError.message : null;
 
   const loadedSessionId = session?.id ?? null;
@@ -5044,9 +5043,9 @@ export const ChatPage: React.FC = () => {
   // Not known yet: which Agent the chat runs on, or the partner of a topic.
   const partnerUnread = partnerTopic && !conversationBot && !botsListed;
   const showRoutePickerSkeleton = partnerUnread || Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped, and given its model, by who manages it. A topic is known as one before the list of partners is.
-  const canStop = writable && offlineSessionId !== sessionId && working && !((isBotTarget || partnerTopic) && !canManageBots);
-  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot && !partnerUnread));
+  const canStop = writable && offlineSessionId !== sessionId && working;
+  // A topic is known as one before the list of partners is.
+  const canShowRoutePicker = Boolean(writable && !(partnerTopic && !conversationBot && !partnerUnread));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (

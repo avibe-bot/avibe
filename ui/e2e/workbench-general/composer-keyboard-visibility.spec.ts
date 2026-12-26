@@ -9,64 +9,8 @@ const KEYBOARD_HEIGHT = 347;
 const IPHONE_SHRUNK = { width: 440, height: IPHONE_FULL.height - KEYBOARD_HEIGHT }; // 609
 const SAMPLE_LINE = 'Hello! Please reply with code 123456.';
 
-type Surface = 'member-home' | 'owner-home' | 'chat';
+type Surface = 'home' | 'chat';
 type ViewportMode = 'native-resize' | 'safari-visual-viewport' | 'browser-resize';
-
-const MEMBER_SESSION = {
-  remote: true,
-  authenticated: true,
-  authorization_state: 'current',
-  instance_kind: 'organization',
-  instance_role: 'member',
-  email: 'demo@avibe.bot',
-  capabilities: {
-    can_chat: true,
-    can_use_agents: true,
-    can_use_skills: true,
-    can_use_vault_secrets: true,
-    can_use_show_pages: true,
-    can_read_instance: false,
-    can_manage_instance: false,
-    is_instance_owner: false,
-    can_create_project: true,
-  },
-};
-
-const MEMBER_PROJECTS = {
-  projects: [
-    {
-      id: 'proj-mem',
-      scope_id: 'scope-mem',
-      display_name: 'mem',
-      folder_path: '/fixture/mem',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T10:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-    {
-      id: 'proj-play',
-      scope_id: 'scope-play',
-      display_name: 'play',
-      folder_path: '/fixture/play',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T09:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-    {
-      id: 'proj-work',
-      scope_id: 'scope-work',
-      display_name: 'work',
-      folder_path: '/fixture/work',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T08:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-  ],
-  sessions: {},
-};
 
 const CHAT_SESSION = {
   id: 'ses_demo_chat',
@@ -176,12 +120,7 @@ async function setupSurface(page: Page, surface: Surface) {
   await page.route('**/api/asr/status**', (route) =>
     route.fulfill({ json: { available: true, max_file_bytes: 26214400 } }));
 
-  if (surface === 'member-home') {
-    await page.route('**/api/session', (route) => route.fulfill({ json: MEMBER_SESSION }));
-    await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [] } }));
-    await page.route('**/api/projects**', (route) => route.fulfill({ json: MEMBER_PROJECTS }));
-    await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: MEMBER_PROJECTS }));
-  } else if (surface === 'owner-home') {
+  if (surface === 'home') {
     await page.route('**/api/sessions/ses_main', (route) => route.fulfill({
       json: { ok: true, session: { ...CHAT_SESSION, id: 'ses_main', title: null, agent_name: 'main' } },
     }));
@@ -309,47 +248,44 @@ async function expectComposerAboveKeyboard(page: Page, surface: Surface, mode: V
   }).toBe(true);
 }
 
-const HOME_SURFACES: Array<'member-home' | 'owner-home'> = ['member-home', 'owner-home'];
 const MODES: ViewportMode[] = ['native-resize', 'safari-visual-viewport', 'browser-resize'];
 
 test.describe('composer action row stays above the soft keyboard', () => {
-  for (const surface of HOME_SURFACES) {
-    for (const mode of MODES) {
-      test(`${surface} (${mode}) keeps the whole composer box visible above the keyboard`, async ({ page }) => {
-        const denied = await setupSurface(page, surface);
-        await page.setViewportSize(IPHONE_FULL);
-        await installKeyboardEnv(page, mode);
+  for (const mode of MODES) {
+    test(`home (${mode}) keeps the whole composer box visible above the keyboard`, async ({ page }) => {
+      const denied = await setupSurface(page, 'home');
+      await page.setViewportSize(IPHONE_FULL);
+      await installKeyboardEnv(page, mode);
 
-        await open(page, '/', { theme: 'light', lang: 'en' });
+      await open(page, '/', { theme: 'light', lang: 'en' });
+      await setSimulatedViewport(page, IPHONE_FULL.height, mode);
+      await expect(page.locator('[data-composer-root]')).toBeVisible();
+
+      // Direct tap into the composer input and type one line.
+      const input = page.locator('[data-composer-root] textarea');
+      await expect(input).toBeVisible();
+      await input.click();
+      await expect(input).toBeFocused();
+      await page.keyboard.type(SAMPLE_LINE);
+
+      // Shrink the visible viewport by 347pt to simulate the docked soft keyboard.
+      await setSimulatedViewport(page, IPHONE_SHRUNK.height, mode);
+      await expectComposerAboveKeyboard(page, 'home', mode);
+
+      if (mode === 'safari-visual-viewport') {
+        await input.evaluate((node) => (node as HTMLElement).blur());
         await setSimulatedViewport(page, IPHONE_FULL.height, mode);
-        await expect(page.locator('[data-composer-root]')).toBeVisible();
+        await expect.poll(() =>
+          page.locator('main#app-shell-scroll').evaluate((node) => (node as HTMLElement).style.paddingBottom),
+        ).toBe('');
+      }
 
-        // Direct tap into the composer input and type one line.
-        const input = page.locator('[data-composer-root] textarea');
-        await expect(input).toBeVisible();
-        await input.click();
-        await expect(input).toBeFocused();
-        await page.keyboard.type(SAMPLE_LINE);
-
-        // Shrink the visible viewport by 347pt to simulate the docked soft keyboard.
-        await setSimulatedViewport(page, IPHONE_SHRUNK.height, mode);
-        await expectComposerAboveKeyboard(page, surface, mode);
-
-        if (mode === 'safari-visual-viewport') {
-          await input.evaluate((node) => (node as HTMLElement).blur());
-          await setSimulatedViewport(page, IPHONE_FULL.height, mode);
-          await expect.poll(() =>
-            page.locator('main#app-shell-scroll').evaluate((node) => (node as HTMLElement).style.paddingBottom),
-          ).toBe('');
-        }
-
-        expect(denied).toEqual([]);
-      });
-    }
+      expect(denied).toEqual([]);
+    });
   }
 
-  test('member-home (native-resize) keeps the action row visible as multiline typing grows the textarea', async ({ page }) => {
-    const denied = await setupSurface(page, 'member-home');
+  test('home (native-resize) keeps the action row visible as multiline typing grows the textarea', async ({ page }) => {
+    const denied = await setupSurface(page, 'home');
     await page.setViewportSize(IPHONE_FULL);
     await installKeyboardEnv(page, 'native-resize');
 
@@ -361,7 +297,7 @@ test.describe('composer action row stays above the soft keyboard', () => {
     await page.keyboard.type(SAMPLE_LINE);
 
     await setSimulatedViewport(page, IPHONE_SHRUNK.height, 'native-resize');
-    await expectComposerAboveKeyboard(page, 'member-home', 'native-resize');
+    await expectComposerAboveKeyboard(page, 'home', 'native-resize');
     const singleLineHeight = await page.locator('[data-composer-root]').evaluate((el) => el.getBoundingClientRect().height);
 
     // Type additional lines so the textarea auto-grows and triggers ResizeObserver.
@@ -375,12 +311,12 @@ test.describe('composer action row stays above the soft keyboard', () => {
     await expect.poll(() =>
       page.locator('[data-composer-root]').evaluate((el) => el.getBoundingClientRect().height),
     ).toBeGreaterThan(singleLineHeight);
-    await expectComposerAboveKeyboard(page, 'member-home', 'native-resize');
+    await expectComposerAboveKeyboard(page, 'home', 'native-resize');
     expect(denied).toEqual([]);
   });
 
-  test('member-home (safari-visual-viewport) keeps the composer visible when visualViewport is panned (offsetTop > 0)', async ({ page }) => {
-    const denied = await setupSurface(page, 'member-home');
+  test('home (safari-visual-viewport) keeps the composer visible when visualViewport is panned (offsetTop > 0)', async ({ page }) => {
+    const denied = await setupSurface(page, 'home');
     await page.setViewportSize(IPHONE_FULL);
     await installKeyboardEnv(page, 'safari-visual-viewport');
 
@@ -393,7 +329,7 @@ test.describe('composer action row stays above the soft keyboard', () => {
 
     // Simulate Safari panning the visual viewport while the keyboard is up.
     await setSimulatedViewport(page, 520, 'safari-visual-viewport', 60);
-    await expectComposerAboveKeyboard(page, 'member-home', 'safari-visual-viewport');
+    await expectComposerAboveKeyboard(page, 'home', 'safari-visual-viewport');
     expect(denied).toEqual([]);
   });
 

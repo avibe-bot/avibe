@@ -316,7 +316,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, botForHandle, canManage: canManageBots, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, botForHandle, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -341,7 +341,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // What the partner's main chat offers about the partner, every topic with it offers, but for what decides
   // how much of its work is shown: that stands in the main chat alone.
   const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
-  const botActions: SessionActionDescriptor[] = partner && writable && canManageBots
+  const botActions: SessionActionDescriptor[] = partner && writable
     ? [
         {
           id: 'profile',

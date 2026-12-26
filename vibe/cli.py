@@ -1512,7 +1512,7 @@ def _control_command(operation: str, args) -> int:
 
 
 _BOT_SPEAKING_REFUSALS = {
-    "owner_only": "Refused: only the instance owner can see or change this setting.",
+    "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
     "not_found": 'Refused: there is no partner "{handle}".',
     "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
@@ -19432,12 +19432,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
-    ("bot", "list"): "owner",
-    ("bot", "show"): "owner",
-    ("bot", "create"): "owner",
-    ("bot", "set"): "owner",
-    ("bot", "update"): "owner",
-    ("bot", "remove"): "owner",
+    ("bot", "list"): "member",
+    ("bot", "show"): "member",
+    ("bot", "create"): "member",
+    ("bot", "set"): "member",
+    ("bot", "update"): "member",
+    ("bot", "remove"): "member",
     ("bot", "speaking"): None,
     # Harness: one instance-wide Member floor for reads and ordinary control.
     ("runs", "list"): "member",
@@ -19471,7 +19471,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "models"): "member",
     ("session", "update"): "member",
     ("session", "send-now"): "member",
-    ("session", "reset"): "owner",
+    ("session", "reset"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -19670,11 +19670,11 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     from core.bots import bot_session_id
     from storage import agent_session_rows as sessions, message_deliveries, turn_speech
     from storage.models import agent_sessions, agents
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
     from vibe.authorization import current_invocation_authority, instance_owner_context
 
     authority = current_invocation_authority() or instance_owner_context()
-    if not partner_topic_owner(authority):
+    if not manages(authority):
         return dict(ok=False, code='owner_only')
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):

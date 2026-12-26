@@ -441,28 +441,29 @@ def _attach_harness_provenance(
 
 def _marked_trigger(rows):
     # Probe the durable acceptance, not today's switch. A merged Delivery and
-    # a steer both resolve through ix_message_deliveries_message.
+    # a steer both resolve through ix_message_deliveries_message. In a topic every
+    # Turn speaks so, and a mark stands there on its own.
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
         d.join(t, t.c.id == d.c.turn_id)
     ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists())
+            ).correlate(rows).exists()))
 
 
 def _search_visibility(rows, context):
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
-    if partner_topic_owner(context):
+    if manages(context):
         return ()
     return (~_marked_trigger(rows),)
 
 
 def project_triggers(conn, rows, context):
     """One projection for every history window and both live message frames."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
-    if not candidates or partner_topic_owner(context):
+    if not candidates or manages(context):
         return False
     ids = set(conn.scalars(select(messages.c.id).where(
         messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
@@ -810,10 +811,8 @@ def search_messages(
     from storage import project_access_service, topic_list_setting
     context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
     visibility = project_access_service.history_visibility(context)
-    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
-        from storage.models import scopes
-        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
-        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
+    if context and not project_access_service.manages(context) and scope_ids is None:
+        visibility &= agent_sessions.c.visibility != 'topic'
     access = [
         visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),

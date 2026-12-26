@@ -53,7 +53,7 @@ example: vibe topic restore topk7m2x9qf4c
 #: What did not happen. Reading has no such word: nothing was to change.
 _NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "archive": "Not ended", "restore": "Not restored"}
 _REFUSED = {
-    "not_owner": "topics belong to the owner of this Avibe, and this Turn runs for somebody else.",
+    "not_manager": "only the owner or a Member of this Avibe works with topics, and this Turn runs for somebody who is neither.",
     "not_partner": "only a Bot has topics.",
     "name_a_bot": "only a Bot has topics. Name one: vibe topic --bot HANDLE",
     "topics_off": "topics are turned off in this Avibe.",

@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import type { LucideIcon } from 'lucide-react';
-import { BookmarkPlus, CalendarClock, FolderKanban, Rocket, UserPlus } from 'lucide-react';
+import { CalendarClock, FolderKanban, Rocket, UserPlus } from 'lucide-react';
 
 import type { TipId } from './tips';
 
@@ -17,16 +17,13 @@ export const timeOfDay = (date: Date): TimeOfDay => {
 export type HomeAsk = { key: string; icon: LucideIcon; label: string; ask: string };
 
 /** The four things to say (ui/design: home/home/*): a short label, and the whole ask it puts in
- *  the composer. The Owner's first asks the main Bot for a new Bot; a member, who has no Bots,
- *  asks to remember something instead. The project ask is the one that depends on the user: it
+ *  the composer. The project ask is the one that depends on the user: it
  *  only starts the sentence, in `project` (the most recent one) or by asking for a new project,
  *  and the user writes the task. */
-export function useHomeAsks({ member, project }: { member: boolean; project: string | null }): HomeAsk[] {
+export function useHomeAsks(project: string | null): HomeAsk[] {
   const { t } = useTranslation();
   return [
-    member
-      ? { key: 'remember', icon: BookmarkPlus, label: t('workbench.home.asks.remember'), ask: t('workbench.home.asks.rememberAsk') }
-      : { key: 'addBot', icon: UserPlus, label: t('workbench.home.asks.addBot'), ask: t('workbench.home.asks.addBotAsk') },
+    { key: 'addBot', icon: UserPlus, label: t('workbench.home.asks.addBot'), ask: t('workbench.home.asks.addBotAsk') },
     { key: 'projectStatus', icon: FolderKanban, label: t('workbench.home.asks.projectStatus'), ask: t('workbench.home.asks.projectStatusAsk') },
     {
       key: 'startInProject',
