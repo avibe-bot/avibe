@@ -6,6 +6,7 @@ to ``transcript`` by its own id, so its promises in a topic have to stand there.
 import json
 import re
 import shlex
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from storage.pagination import PageRequest
 from storage.read_only_query import run_read_only_query
 from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
-from tests.two_rooms import begin, hear, step
+from tests.two_rooms import begin, hear, said_before_the_one_road, step
 
 PERSON = 'ses_main'
 
@@ -64,9 +65,28 @@ async def test_a_partner_finds_all_it_heard_and_said_under_its_own_id(talk, ask,
     topic = [word for word in whole if word[0] == here]
     for one in (f"topic='{here}'", f"session_id='{here}'", f"\"session_id\" IN ('{here}')", f"session_id='{PERSON}' AND topic='{here}'"):
         assert said(ask('SELECT * ' + by_time.format('AND ' + one))) == topic, one
+    # Asked for beside its partner, it adds nothing that is not there already.
+    assert said(ask('SELECT * ' + by_time.format(f"AND session_id IN ('{PERSON}', '{here}')"))) == whole
     assert said(ask('SELECT * ' + by_time.format("AND topic='main'"))) == [word for word in whole if word[0] == 'main']
     for number in {row['number'] for row in rows}:
         assert len(ask(f'SELECT text FROM transcript WHERE number={number}')) == 1
+
+
+@pytest.mark.asyncio
+async def test_what_it_wrote_down_between_two_steps_is_part_of_its_past(talk, ask):  # noqa: F811
+    """In a Turn that a topic began, its own notes carry the same mark as the copy of the question. They are no copy."""
+    from core.agent_core.messages import ToolCallBlock
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.test_tool_activity_projection import _mark
+    from tests.two_rooms import assistant
+
+    engine, owner, wakes = talk
+    send(owner, create(owner, 'main'), 'Quagga question')
+    tid = await begin(engine, wakes[0])
+    note = await SQLiteTranscriptStore(engine).append_response(
+        PERSON, assistant('Quagga: look first', calls=(ToolCallBlock('a', 'bash', {'command': 'ls'}),)), final=False, turn_id=tid, metadata=_mark())
+    assert note.row_id.startswith('topic:')
+    assert [row['topic'] for row in ask("SELECT topic FROM transcript WHERE text='Quagga: look first'")] == ['main']
 
 
 @pytest.mark.asyncio
@@ -92,10 +112,10 @@ async def test_a_topic_that_ended_keeps_its_words_in_the_past(talk, partner, ask
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['user', 'annotation', 'harness'])
+@pytest.mark.parametrize('kind', ['user', 'annotation', 'harness', 'before the one road'])
 async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask, monkeypatch, kind):  # noqa: F811
     """The topic still shows the words, with a line that says so. By its own id the partner is not given them back."""
-    from storage import context_return, message_deliveries, restore_points
+    from storage import context_return, message_deliveries, messages_service, restore_points
     from tests.test_restore_points import _save
 
     engine, owner, wakes = talk
@@ -106,6 +126,11 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     for n, word in enumerate(('kept', 'forgotten')):
         if kind == 'user':
             send(owner, here, f'Quagga {word} question', key=word)
+        elif kind == 'before the one road':  # His first topics: the copy came as a chat app's message, with an id of its own.
+            with engine.begin() as conn:
+                wakes.append(old := said_before_the_one_road(conn, PERSON, here, f'Quagga {word} question'))
+                messages_service.append(conn, scope_id=None, session_id=here, platform='avibe', author='user',
+                                        text=f'Quagga {word} question', native_message_id=old['dedupe_key'].rpartition(':')[2])
         else:  # A mark on the topic's Show Page, or a Task that speaks there.
             snapshot = message_deliveries.message_snapshot(
                 scope_id=None, session_id=PERSON, platform='avibe', author='harness', source='harness', message_type=kind,
@@ -119,6 +144,8 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
         assert end(engine, tid)
         if not n:
             point = _save(engine, PERSON)
+    everything = ask("SELECT session_id, topic, role, text FROM transcript WHERE text LIKE '%Quagga%'")
+    assert len(everything) == 4 and {(row['session_id'], row['topic']) for row in everything} == {(PERSON, here)}, everything
     context_return.switch(engine, PERSON, point, save_present=False)
     words = "SELECT text FROM transcript WHERE text LIKE 'Quagga%' AND {} ORDER BY at"
     kept = [{'text': f'Quagga kept {side}'} for side in ('question', 'promise')]
@@ -181,7 +208,28 @@ def test_a_partners_past_is_read_through_indexes(talk, ask):  # noqa: F811
     for one in (f"session_id='{PERSON}'", "session_id='ses01J8XK5M8T'", "session_id='topaaaaaaaaaa'"):
         steps = plan(f'SELECT at, topic, text FROM transcript WHERE {one} ORDER BY at DESC')
         assert steps[0] == 'MERGE (UNION ALL)' and not [s for s in steps if re.match(r'SCAN (?!a\b|r\b|CONSTANT)', s)], steps
-        assert sum('ix_messages_session_transcript_id (session_id=?)' in s for s in steps) == 3, steps
+        words = [s for s in steps if s.startswith('SEARCH m ')]
+        assert len(words) >= 3 and all(re.search(r'INDEX ix_messages_session_\w+ \(session_id=\?', s) for s in words), steps
+
+
+def test_who_has_no_topics_does_not_pay_for_those_there_are(talk):  # noqa: F811
+    from storage import read_only_query
+
+    engine, owner, _ = talk
+
+    def work():
+        statement, count = "SELECT text FROM transcript WHERE session_id='ses01J8XK5M8T' ORDER BY at DESC LIMIT 50", [0]
+        with sqlite3.connect(engine.url.database) as conn:
+            conn.execute(f'CREATE TEMP VIEW transcript AS {read_only_query.transcript_view()}')
+            conn.set_progress_handler(lambda: count.__setitem__(0, count[0] + 1), 1)
+            conn.execute(statement).fetchall()
+        return count[0]
+
+    create(owner, 'main')
+    few = work()
+    for _ in range(20):
+        create(owner, 'main')
+    assert work() == few
 
 
 @pytest.mark.asyncio
@@ -198,12 +246,19 @@ async def test_after_a_checkpoint_the_hint_leads_to_its_own_words(talk, ask, spo
     assert argv[:4] == ['vibe', 'data', 'query', '--sql'] and argv[5:] == ['--format', 'text']
     assert said(ask(argv[4])) == [(other, 'agent', 'Quagga elsewhere'), ('main', 'agent', 'Quagga aside answered'),
                                   (here, 'agent', 'Quagga promise: Friday'), ('main', 'user', 'Quagga aside'), (here, 'user', 'Quagga question')]
-    # What still stands in its context is not looked up again.
+    # What was said after the first message it still has is not looked up again.
     send(owner, here, 'Quagga later', key='later')
     await begin(engine, wakes[2], 'turn_later')
     with engine.connect() as conn:
         heard = conn.exec_driver_sql("SELECT max(context_seq) FROM messages WHERE session_id=? AND content_text='Quagga later'", (PERSON,)).scalar()
     query = shlex.split(host.earlier_record(PERSON, heard - 1).splitlines()[-1])[4]
-    assert 'Quagga later' not in str(ask(query)) and len(ask(query)) == 5
+    assert said(ask(query))[:2] == [(here, 'user', 'Quagga later'), (other, 'agent', 'Quagga elsewhere')]
+    await step(engine, 'turn_later', 'd', address=here, words='Quagga in its context')
+    assert 'Quagga in its context' not in str(ask(query)) and len(ask(query)) == 6
+    # The last input that went out of it may have come in the same instant as the first that stayed.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET delivered_at='2026-12-26T08:00:00Z' WHERE content_text IN ('Quagga aside', 'Quagga later')")
+    query = shlex.split(host.earlier_record(PERSON, heard - 1).splitlines()[-1])[4]
+    assert "at <= '2026-12-26T08:00:00Z'" in query and ('main', 'user', 'Quagga aside') in said(ask(query))
     # An ordinary Session is told what it was told before.
     assert "Avibe's messages table, session_id = 'sesk8m4q2p7x'. Tool outputs" in host.earlier_record('sesk8m4q2p7x', 7)

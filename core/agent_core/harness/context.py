@@ -669,14 +669,14 @@ def record_place(session_id: str, *, partner: bool = False) -> str:
 
 
 def example_query(
-    session_id: str, through_seq: int, *, partner: bool = False, before: Optional[str] = None,
+    session_id: str, through_seq: int, *, partner: bool = False, until: Optional[str] = None,
 ) -> Optional[str]:
     """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
-    not quote as it is. A partner's: the latest that was said on both sides, in any topic, ``before`` that time."""
+    not quote as it is. A partner's: the latest that was said on both sides, in any topic, ``until`` that time."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
         return None
     if partner:
-        until = f" AND at < '{before}'" if before else ""
+        until = f" AND at <= '{until}'" if until else ""
         sql = (
             "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript"
             f" WHERE session_id='{session_id}' AND kind IN ('user','result'){until} ORDER BY at DESC LIMIT 50"

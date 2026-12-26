@@ -30,9 +30,15 @@ TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
 _HANDLE = "json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.bot.handle')"
 #: For a read over the rooms of many partners, removed ones too. One room is resolved by ``place`` and ``person_of``.
 MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT 'ses_' || {_HANDLE} FROM agents a WHERE {_HANDLE} IS NOT NULL"
-TOPICS_SQL = f"""SELECT t.id AS topic, coalesce('ses_' || {_HANDLE}, t.id) AS person FROM agent_sessions t LEFT JOIN agents a
-    ON a.id = json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')
-    WHERE t.visibility = 'topic'"""
+_PARTNER_OF = "json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')"
+#: The few partners first, so that who is none pays nothing for all the topics there are.
+TOPICS_SQL = f"""SELECT t.id AS topic, CAST('ses_' || {_HANDLE} AS TEXT) AS person FROM agents a CROSS JOIN agent_sessions t
+    ON t.visibility = 'topic' AND {_PARTNER_OF} = a.id WHERE {_HANDLE} IS NOT NULL
+    UNION ALL SELECT t.id, t.id FROM agent_sessions t WHERE t.visibility = 'topic'
+    AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = {_PARTNER_OF} AND {_HANDLE} IS NOT NULL)"""
+#: The partner's own copy ``h`` of the user's words ``m`` in a topic. Older ones are found by the key ``topic_of`` reads.
+REMEMBERED_SQL = f"""h.id IN ('{TOPIC_INPUT}' || m.id, (SELECT d.message_id FROM message_deliveries d WHERE d.dedupe_key =
+    'avibe:avibe:scope:' || length('avibe::channel::' || m.session_id) || ':avibe::channel::' || m.session_id || ':' || m.native_message_id))"""
 
 
 @dataclass(frozen=True)

@@ -101,7 +101,7 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     reset_time = format_harness_time(datetime.fromisoformat(reset_at).astimezone())
     example = (
         ' For example:\nvibe data query --sql "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript'
-        f" WHERE session_id='{bot_id}' AND kind IN ('user','result') AND at < '{reset_at}'"
+        f" WHERE session_id='{bot_id}' AND kind IN ('user','result') AND at <= '{reset_at}'"
         ' ORDER BY at DESC LIMIT 50" --format text'
     ) if has_example else ""
     notice = (

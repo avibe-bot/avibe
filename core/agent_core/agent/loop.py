@@ -2107,7 +2107,7 @@ class Agent:
                 and reset.session_id == self.session_id and not view.reset_answered):
             instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc)
             example = example_query(  # Only a partner is reset.
-                self.session_id, reset.context_seq, partner=True, before=instant.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                self.session_id, reset.context_seq, partner=True, until=instant.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             )
             example_hint = f" For example:\n{example}" if example is not None else ""
             line = (

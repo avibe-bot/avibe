@@ -91,7 +91,7 @@ class VibeyContextHost:
         kept = None
         with self._engine.connect() as conn:
             link = fork_link(conn, session_id)
-            if partner := is_bot_session(conn, session_id):  # What it said has no place in its context, so the example ends where the kept part begins.
+            if partner := is_bot_session(conn, session_id):  # What it said has no place in its context, so the example ends with the first kept message.
                 kept = conn.execute(
                     select(func.coalesce(messages.c.delivered_at, messages.c.created_at))
                     .where(messages.c.session_id == session_id, messages.c.context_seq > int(through_seq))
@@ -111,7 +111,7 @@ class VibeyContextHost:
             " Tool outputs are not stored there; re-run a tool if you need its output again. When you are unsure of"
             f" the mission, {look} a memo entry's #number is its context_seq."
         )
-        example = example_query(session_id, through_seq, partner=partner, before=kept)
+        example = example_query(session_id, through_seq, partner=partner, until=kept)
         if example is not None:
             hint += f" For example{which}:\n{example}"
         if link is not None:

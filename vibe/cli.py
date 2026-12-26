@@ -1259,11 +1259,11 @@ MODEL_HUB_TOOL_NAMES = ("web_search", "x_search", "web_fetch", "image_generate")
 
 
 def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
-    parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
+    parser.add_argument("--page", type=int, help="Page number (default 1).")
     parser.add_argument(
         "--limit",
         type=int,
-        help=f"Rows per page. Defaults to {limit_default}; values above {MAX_PAGE_LIMIT} read {MAX_PAGE_LIMIT}.",
+        help=f"Rows per page (default {limit_default}, at most {MAX_PAGE_LIMIT}).",
     )
     parser.error_help_command = help_command
 
@@ -18403,14 +18403,14 @@ def build_parser(*, account_browser: bool = False):
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one guarded read-only SQL query against local SQLite state.",
+        description="Run one read-only SQL query against local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
+            "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq)   role: user, agent, harness; number: 50431 in product/50431\n"
-            "    A Bot's session_id covers all its topics; topic says which: top... or, for its main one, its handle\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431\n"
+            "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
             "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
@@ -18419,7 +18419,7 @@ def build_parser(*, account_browser: bool = False):
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover schema before guessing:\n"
+            "Discover the schema first:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
             f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
             "Tasks and Watches are rows of run_definitions."
