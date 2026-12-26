@@ -6,8 +6,8 @@ from typing import Any
 import uuid
 
 from vibe.cli_send import (
-    _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away, refusal_text,
-    way_back,
+    _CONTENT_REFUSAL_CODES, _UNSENT_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away,
+    refusal_text, way_back,
 )
 
 _HELP = {
@@ -112,11 +112,11 @@ def add_topic_parser(subparsers: Any) -> None:
     leaf(verbs, "restore", "Bring one back").add_argument("address")
 
 
-def _refuse(verb: str, reason: str) -> int:
-    return _error(f"{_NOT[verb]}: {reason}" if verb in _NOT else reason[:1].upper() + reason[1:])
+def _refuse(verb: str, reason: str, *, unsent: str | None = None) -> int:
+    return _error(f"{_NOT[verb]}: {reason}" if verb in _NOT else reason[:1].upper() + reason[1:], unsent=unsent)
 
 
-def _refusal(verb: str, payload: dict) -> int:
+def _refusal(verb: str, payload: dict, *, unsent: str | None = None) -> int:
     code = str(payload.get("code") or "")
     if code in _UNKNOWN_YET:
         code = "unsupported_operation"
@@ -125,7 +125,7 @@ def _refusal(verb: str, payload: dict) -> int:
         return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload), back=way_back(payload)))
     # What refuses first words refuses any words. The topic they were for does not exist.
     reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
-    return _refuse(verb, reason or "the request failed.")
+    return _refuse(verb, reason or "the request failed.", unsent=unsent if code in _UNSENT_CODES else None)
 
 
 def _time(value: Any) -> str:
@@ -285,7 +285,7 @@ def cmd_topic(args: Any) -> int:
         return _error(f"Not certain: no clear answer came from the service. `vibe topic{'' if verb == 'new' else ' --all'}` shows how it stands.")
     payload = response["payload"]
     if response["exit_code"]:
-        return _refusal(verb, payload)
+        return _refusal(verb, payload, unsent=arguments.get("message"))
     print(_LINES[verb](payload, args))
     print_put_away(payload)
     return 0
