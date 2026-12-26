@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -166,9 +166,9 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     const nameEl = head.children[1];
     expect(nameEl.className).not.toContain('min-w-0');
     expect(nameEl.className).not.toContain('truncate');
-    const editedTag = container.querySelector('[data-message-edited]')!;
-    expect(editedTag.className).not.toContain('shrink-0');
-
+    // Edited in the context page is another matter, and is said with the switch off too.
+    expect(container.querySelector('[data-message-edited]')).not.toBeNull();
+    expect(container.querySelector('[data-message-rewritten]')).toBeNull();
     expect(container.querySelector('[data-head-stamp]')).toBeNull();
     expect(container.querySelector('[data-since-line]')).toBeNull();
     expect(container.querySelector('[data-message-bubble]')).not.toBeNull();
@@ -178,7 +178,7 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect(onQuickReply).toHaveBeenCalledWith('msg_bot_1', 'Option A');
   });
 
-  it('shows no head stamp for plain revision 1, while keeping head truncation classes steady before a stamp appears', () => {
+  it('marks nothing on plain revision 1, and keeps the truncation classes of the head', () => {
     const { container } = renderRow(makeBotMessage({ revision: 1, revised_at: null, edited: true }), {
       lng: 'zh',
     });
@@ -186,7 +186,7 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect(head.className).toContain('max-w-full');
     expect(head.children[1].className).toContain('min-w-0');
     expect(head.children[1].className).toContain('truncate');
-    expect(container.querySelector('[data-message-edited]')?.className).toContain('shrink-0');
+    expect(container.querySelector('[data-message-rewritten]')).toBeNull();
     expect(container.querySelector('[data-head-stamp]')).toBeNull();
     expect(container.querySelector('[data-since-line]')).toBeNull();
   });
@@ -194,50 +194,48 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
   it('marks nothing on a message put back to the words he had read, and marks it again once it is really rewritten', () => {
     const revisedAt = new Date(2026, 11, 22, 15, 42, 0).toISOString();
     const back = renderRow(makeBotMessage({ revision: 3, revised_at: revisedAt, revision_restored: true, seen_revision: 1, read_at: new Date(2026, 11, 22, 15, 0, 0).toISOString() }), { lng: 'zh' });
-    expect(back.container.querySelector('[data-head-stamp]')).toBeNull();
+    expect(back.container.querySelector('[data-message-rewritten]')).toBeNull();
     // Nor does it say so to a device that has not shown this version yet.
     expect(back.container.querySelector('[data-since-line]')).toBeNull();
     back.unmount();
     const rewritten = renderRow(makeBotMessage({ revision: 4, revised_at: revisedAt, seen_revision: 4 }), { lng: 'zh' });
-    expect(rewritten.container.querySelector('[data-head-stamp]')?.textContent).toBe('15:42 改写');
+    expect(rewritten.container.querySelector('[data-message-rewritten]')?.textContent).toBe('改过');
   });
 
-  it('renders same-day and other-day rewritten head stamps in zh and en', () => {
-    const sameDay = new Date(2026, 11, 22, 15, 42, 0).toISOString();
-    const otherDay = new Date(2026, 9, 31, 17, 40, 0).toISOString();
+  it.each([['zh', '改过'], ['en', 'Rewritten']] as const)('says %s that it was rewritten in the line under the bubble, before the time, and nothing in the head', (lng, word) => {
+    const revisedAt = new Date(2026, 11, 22, 15, 42, 7).toISOString();
+    const { container } = renderRow(makeBotMessage({ revision: 2, revised_at: revisedAt, seen_revision: 2 }), { lng });
+    const mark = container.querySelector('[data-message-rewritten]')!;
+    expect(mark.textContent).toBe(word);
+    // When the last change was, for a mouse that rests on it.
+    expect(mark.getAttribute('title')).toBe('2026-12-22 15:42:07');
+    expect(mark.className).toContain('text-foreground/80');
+    const line = mark.parentElement!;
+    expect(line.hasAttribute('data-message-time')).toBe(true);
+    expect(line.previousElementSibling?.hasAttribute('data-message-bubble')).toBe(true);
+    // The mark always stands; the time after it comes with the pointer, as on every message.
+    expect(mark.className).not.toContain('opacity-0');
+    expect(mark.nextElementSibling?.className).toContain('opacity-0');
+    const head = container.querySelector('[data-transcript-head]')!;
+    expect(head.children).toHaveLength(2);
+    expect(head.querySelector('[data-head-stamp]')).toBeNull();
+  });
 
-    const zhSame = renderRow(
-      makeBotMessage({ revision: 2, revised_at: sameDay, seen_revision: 2 }),
-      { lng: 'zh' },
-    );
-    expect(zhSame.container.querySelector('[data-head-stamp]')?.textContent).toBe('15:42 改写');
-    zhSame.unmount();
-
-    const zhOther = renderRow(
-      makeBotMessage({ revision: 2, revised_at: otherDay, seen_revision: 2 }),
-      { lng: 'zh' },
-    );
-    expect(zhOther.container.querySelector('[data-head-stamp]')?.textContent).toBe(
-      '10-31 17:40 改写',
-    );
-    zhOther.unmount();
-
-    const enSame = renderRow(
-      makeBotMessage({ revision: 2, revised_at: sameDay, seen_revision: 2 }),
-      { lng: 'en', replyBotName: 'Product lead' },
-    );
-    expect(enSame.container.querySelector('[data-head-stamp]')?.textContent).toBe(
-      'Rewritten 15:42',
-    );
-    enSame.unmount();
-
-    const enOther = renderRow(
-      makeBotMessage({ revision: 2, revised_at: otherDay, seen_revision: 2 }),
-      { lng: 'en', replyBotName: 'Product lead' },
-    );
-    expect(enOther.container.querySelector('[data-head-stamp]')?.textContent).toBe(
-      'Rewritten 10-31 17:40',
-    );
+  it('stays one still element through five changes in a row', () => {
+    const at = (second: number) => new Date(2026, 11, 22, 15, 42, second).toISOString();
+    const changed = (revision: number) => makeBotMessage({ revision, revised_at: at(revision), seen_revision: revision, text: `Version ${revision}` });
+    const view = renderRow(changed(2), { lng: 'zh' });
+    const mark = view.container.querySelector('[data-message-rewritten]')!;
+    const { className } = mark;
+    const seen: string[] = [];
+    const observer = new MutationObserver((records) => seen.push(...records.map((record) => record.type)));
+    observer.observe(mark, { childList: true, characterData: true, subtree: true });
+    for (const revision of [3, 4, 5, 6]) view.rerenderMessage(changed(revision));
+    seen.push(...observer.takeRecords().map((record) => record.type));
+    observer.disconnect();
+    expect(view.container.querySelector('[data-message-rewritten]')).toBe(mark);
+    expect(mark.className).toBe(className);
+    expect(seen).toEqual([]);
   });
 
   it('ignores any extra legacy in-flight field from a server and keeps buttons interactive', () => {
@@ -288,42 +286,39 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect(enView.container.querySelector('[data-message-bubble]')).toBeNull();
   });
 
-  it('orders the head as name -> rewrite stamp -> context-edit tag with truncation only on the name', () => {
-    const otherDay = new Date(2026, 9, 31, 17, 40, 0).toISOString();
-    const bothMarks = makeBotMessage({
-      revision: 2,
-      revised_at: otherDay,
-      seen_revision: 2,
-      edited: true,
-    });
-
-    const zhView = renderRow(bothMarks, {
-      lng: 'zh',
-      replyBotName: '一个非常非常长的产品经理名字用来验证截断顺序',
-    });
-    const head = zhView.container.querySelector('[data-transcript-head]')!;
-    const children = Array.from(head.children);
-    // [0]: avatar, [1]: name, [2]: HeadStamp, [3]: context-edit tag
-    expect(children).toHaveLength(4);
-    expect(children[1].className).toContain('min-w-0');
-    expect(children[1].className).toContain('truncate');
-    expect(children[2].hasAttribute('data-head-stamp')).toBe(true);
-    expect(children[2].className).toContain('shrink-0');
-    expect(children[2].className).toContain('whitespace-nowrap');
-    expect(children[2].textContent).toBe('10-31 17:40 改写');
-    expect(children[3].hasAttribute('data-message-edited')).toBe(true);
-    expect(children[3].className).toContain('shrink-0');
-    expect(children[3].textContent).toBe('已编辑');
-    zhView.unmount();
-
-    const enView = renderRow(bothMarks, { lng: 'en', replyBotName: 'Product lead' });
-    expect(enView.container.querySelector('[data-head-stamp]')?.textContent).toBe(
-      'Rewritten 10-31 17:40',
-    );
-    expect(enView.container.querySelector('[data-message-edited]')?.textContent).toBe('Edited');
+  it('says both where both are true, rewritten first, in one form; the head keeps the name alone', () => {
+    const { container } = renderRow(makeBotMessage({
+      revision: 2, revised_at: new Date(2026, 9, 31, 17, 40, 0).toISOString(), seen_revision: 2, edited: true,
+    }), { lng: 'zh', replyBotName: '一个非常非常长的产品经理名字用来验证截断顺序' });
+    const head = container.querySelector('[data-transcript-head]')!;
+    expect(head.children).toHaveLength(2);
+    expect(head.children[1].className).toContain('truncate');
+    const [rewritten, edited, time] = Array.from(container.querySelector('[data-message-time]')!.children);
+    expect(rewritten.hasAttribute('data-message-rewritten')).toBe(true);
+    expect(edited.hasAttribute('data-message-edited')).toBe(true);
+    expect([rewritten.textContent, edited.textContent]).toEqual(['改过', '已编辑']);
+    expect(edited.className).toBe(rewritten.className);
+    expect(time.className).toContain('font-mono');
+    // Marks are not words of the conversation: a selection across bubbles leaves them out.
+    for (const mark of [rewritten, edited]) expect(mark.className).toContain('select-none');
   });
 
-  it('renders the since-line as the LAST child inside the bubble in zh and en, and keeps it for the visit after seen_revision catches up', () => {
+  it('says nothing under a withdrawn message, also when it was edited before', () => {
+    const { container } = renderRow(makeBotMessage({ revision: 3, revised_at: new Date(2026, 11, 22, 15, 48, 0).toISOString(), withdrawn: true, text: '', edited: true }), { lng: 'zh' });
+    expect(container.querySelector('[data-head-stamp]')?.textContent).toBe('15:48 撤回');
+    expect(container.querySelector('[data-message-edited], [data-message-rewritten]')).toBeNull();
+  });
+
+  it('gives his own edited message the same mark, after the time', () => {
+    const { container } = renderRow(makeBotMessage({ author: 'user', source: 'user', type: 'user', edited: true, revision: undefined }), { lng: 'zh' });
+    const mark = container.querySelector('[data-message-edited]')!;
+    expect(mark.textContent).toBe('已编辑');
+    expect(mark.querySelector('svg')).not.toBeNull();
+    expect(mark.className).toContain('text-foreground/80');
+    expect(mark.parentElement!.lastElementChild).toBe(mark);
+  });
+
+  it('turns the mark mint with a dot while the change is news to him, in words for a screen reader, for the whole visit after seen_revision catches up', () => {
     const revisedAt = new Date(2026, 11, 22, 15, 42, 0).toISOString();
     const rewritten = makeBotMessage({
       revision: 2,
@@ -336,9 +331,15 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     const zhView = renderRow(rewritten, { lng: 'zh', visitRevisions: visit1 });
     const bubble = zhView.container.querySelector('[data-message-bubble]')!;
     const sinceLine = zhView.container.querySelector('[data-since-line]')!;
-    expect(sinceLine).not.toBeNull();
-    expect(bubble.lastElementChild).toBe(sinceLine);
+    // It has left the bubble: the eye gets the colour and the dot, a screen reader the sentence instead of the word.
+    expect(bubble.contains(sinceLine)).toBe(false);
     expect(sinceLine.textContent).toBe('你上次看过之后改写过');
+    expect(sinceLine.className).toBe('sr-only');
+    const mark = zhView.container.querySelector('[data-message-rewritten]')!;
+    expect(mark.contains(sinceLine)).toBe(true);
+    expect(mark.className).toContain('text-mint-ink');
+    expect(mark.querySelector('.bg-mint')).not.toBeNull();
+    expect(within(mark as HTMLElement).getByText('改过').getAttribute('aria-hidden')).toBe('true');
 
     // Same visit: seen_revision catches up from a later fetch -> line STAYS.
     zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, { visitRevisions: visit1 });
@@ -350,6 +351,8 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     const visit2 = createVisitRevisionTracker();
     zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, { visitRevisions: visit2 });
     expect(zhView.container.querySelector('[data-since-line]')).toBeNull();
+    expect(zhView.container.querySelector('[data-message-rewritten]')).toBe(mark);
+    expect(mark.className).toContain('text-foreground/80');
     zhView.unmount();
 
     // English copy check
@@ -474,10 +477,10 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     });
     expect(onRevisionShown).not.toHaveBeenCalled();
 
-    // User returns -> observer attaches to [data-since-line].
+    // User returns -> the observer attaches to the end of the bubble.
     view1.rerenderMessage(dueMsg, { surfaceVisible: true });
     expect(observed).toHaveLength(1);
-    expect(observed[0].target.hasAttribute('data-since-line')).toBe(true);
+    expect(observed[0].target.hasAttribute('data-revision-end-sentinel')).toBe(true);
 
     // A 100 ms passing scroll is cancelled on leave and NOT reported.
     act(() => {
@@ -731,9 +734,8 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     });
     expect(view.container.querySelector('[data-since-line]')?.textContent).toBe('你上次看过之后改写过');
 
-    // User's reply arrives below it -> latched since-line disappears immediately,
-    // while sentinel still observes and reports shown revision after 500 ms dwell.
-    observed.length = 0;
+    // User's reply arrives below it -> the latched news disappears immediately,
+    // while the same sentinel goes on and reports the shown revision after 500 ms dwell.
     view.rerenderMessage(msg, {
       visitRevisions: visit,
       onRevisionShown,

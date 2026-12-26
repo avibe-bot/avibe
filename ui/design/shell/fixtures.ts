@@ -53,6 +53,8 @@ export interface WorkbenchFixtures {
   topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
+  /** `/api/session` says a partner may rewrite its latest message (`revise_latest`); off when omitted. */
+  reviseLatest?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
    *  `/api/session` answers. Unnamed unless a frame draws what that store decides: a chat opened on what
    *  its lists already know (`chat/skeleton/*`). */
