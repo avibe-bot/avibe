@@ -20,6 +20,14 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
     await page.route('**/api/sessions/ses_fixture**', (route) => route.fulfill({
       json: { id: 'ses_fixture', title: 'Fixture', status: 'active', project_id: null, metadata: {} },
     }));
+    // The Model Hub before its first provider.
+    await page.route('**/api/models/sources', (route) => route.fulfill({ json: { sources: [] } }));
+    await page.route('**/api/models/agents**', (route) => route.fulfill({ json: { agents: [] } }));
+    await page.route('**/api/models/runtime/status', (route) => route.fulfill({ json: {
+      contract_version: 23, enabled: true,
+      manifest: { name: 'cliproxyapi', resolution: 'resolved', version: 'fixture', source_sha: 'f'.repeat(40), assets: [] },
+      status: { installed_version: 'fixture', verified: true, listening: { host: '127.0.0.1', port: 43123 }, health: 'ok' },
+    } }));
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: STATUS_BAR, bottom: HOME_INDICATOR, left: 0, right: 0 } });
     await page.setViewportSize(NARROW);
@@ -30,8 +38,9 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
     await expect.poll(() => main.evaluate((root) => {
       const body = root.cloneNode(true) as HTMLElement;
       for (const each of body.querySelectorAll('header, .sr-only, style, script')) each.remove();
-      return body.querySelector('iframe') !== null || (!/loading/i.test(body.textContent ?? '') && Boolean(body.textContent?.trim()));
+      return body.querySelector('iframe') !== null || (!/\bloading\b/i.test(body.textContent ?? '') && Boolean(body.textContent?.trim()));
     })).toBe(true);
+    await expect(main.getByText('Something went wrong')).toHaveCount(0);
     expect(new URL(page.url()).pathname).toBe(path);
     const under = await main.evaluate((root, statusBar) => {
       const words = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
