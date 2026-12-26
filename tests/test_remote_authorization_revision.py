@@ -873,36 +873,78 @@ def test_stale_denied_response_does_not_recreate_revoked_row(monkeypatch, tmp_pa
         assert stored.get("authorization_state") != "revoked"
 
 
-def test_personal_revision_hint_refreshes_in_background_without_blocking(
-    monkeypatch,
-    tmp_path,
-):
-    config = _paired_config(tmp_path)
+def _personal_cookie(config, *, role, source):
     config.remote_access.vibe_cloud.instance_kind = "personal"
-    cookie = _organization_cookie(config)
-    identity = remote_access.parse_session_identity(config, cookie)
-    assert identity is not None
-    monkeypatch.setattr(remote_access, "current_authorization_revision", lambda *args, **kwargs: 42)
+    config.save()
+    return remote_access.make_session_cookie(
+        config,
+        "user@example.com",
+        "user-1",
+        session_claims={
+            "vibe_instance_id": "inst_123",
+            "vibe_instance_role": role,
+            "vibe_instance_access_source": source,
+            "vibe_instance_authorization_revision": 41,
+        },
+    )
+
+
+@pytest.mark.parametrize("entry", ["http", "terminal"])
+async def test_personal_owner_keeps_access_during_a_failed_background_refresh(monkeypatch, tmp_path, entry):
+    from vibe.show_live_authority import InstanceStreamFence
+
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role="owner", source="owner")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()
+    attempts = []
 
-    def unavailable(*args, **kwargs):
+    def unavailable(_config, method, suffix, *args, **kwargs):
+        attempts.append((method, suffix, threading.current_thread()))
         entered.set()
-        release.wait(timeout=1)
+        release.wait(timeout=3)
         finished.set()
         raise remote_access.BackendRequestError(503, {"error": "unavailable"})
 
     monkeypatch.setattr(remote_access, "_device_json_request", unavailable)
+    if entry == "terminal":
+        fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+    else:
+        client = app.test_client()
+        client.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
 
-    result = remote_access.resolve_current_authorization(config, identity)
+    async def check_owner():
+        if entry == "terminal":
+            await fence.check()
+            assert fence.resolution.current and fence.resolution.policy == "personal"
+            assert fence.resolution.payload["vibe_instance_role"] == "owner"
+        else:
+            session = client.get("/api/session", base_url="https://alex.avibe.bot").get_json()
+            assert session["authorization_state"] == "current"
+            assert session["instance_role"] == "owner"
+            assert session["authorization_policy"] == "personal"
 
-    assert result.current is True
-    assert result.policy == "personal"
-    assert entered.wait(timeout=1)
-    assert finished.is_set() is False
-    release.set()
-    assert finished.wait(timeout=1)
+    now += 13 * 3600
+    remote_access._replace_authorization_revision(config, 41)
+    await check_owner()
+    assert attempts == []  # Age alone does not trigger an owner refresh.
+    remote_access._replace_authorization_revision(config, 42)
+    try:
+        await check_owner()
+        assert entered.wait(timeout=2)
+        assert not finished.is_set()  # The caller returned before the issuer answered.
+        ((method, suffix, worker),) = attempts
+        assert (method, suffix) == ("POST", "authorization-context")
+    finally:
+        release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    now += 6 * 3600 + 1
+    await check_owner()
+    assert len(attempts) == 1
 
 
 def test_organization_scheduled_refresh_does_not_block_when_revision_matches(
