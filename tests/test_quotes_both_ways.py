@@ -203,6 +203,20 @@ async def test_words_picked_across_cells_or_lines_are_still_his_exact_words(talk
         assert (row["quote"].get("selection"), bool(row["quote"].get("picked"))) == (found, bool(found))
 
 
+@pytest.mark.parametrize("picked", [
+    "- second", "- first - second", "# not a heading", "def __init__(self, *args):", "[a](b)", "__all__", "third - fourth", "after it",
+])
+def test_words_picked_in_code_keep_every_letter(picked):
+    from storage import message_quotes as quotes
+
+    text = ("Example:\n\n```yaml\n- first\n- second\n# not a heading\n```\n\n1. item\n\n   ~~~python\n   def __init__(self, *args):\n"
+            "       [a](b)\n   ~~~\n- **after** it stands `__all__`\n\n````\n```\nthird\n- fourth")
+    shown = quotes._fold(quotes._display({"content_text": text}, {})[0])
+    start, size = quotes._place(shown, picked)
+    assert shown[start:start + size] == picked
+    assert "- after" not in shown and "**" not in shown and "yaml" not in shown
+
+
 async def test_a_sentence_saved_before_lists_lost_their_marks_is_still_that_sentence(talk, here):  # noqa: F811
     from storage import message_quotes as quotes
 
