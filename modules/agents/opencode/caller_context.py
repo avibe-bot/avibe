@@ -203,6 +203,7 @@ def bind_session(
     *,
     base_env: Mapping[str, str],
     working_dir: Path | str | None,
+    tool_env: Mapping[str, str] | None = None,
     ttl_hours: int = BINDING_TTL_HOURS,
     extra_env: Mapping[str, str] | None = None,
     binding_token: str | None = None,
@@ -237,11 +238,10 @@ def bind_session(
             for key, value in extra_env.items()
             if str(key) and (str(value) or str(key) == "AVIBE_BUILTIN_SKILLS_ROOT")
         )
-    prepend_managed_tools_to_path(
-        env,
-        base_env=base_env,
-        working_dir=working_dir,
-    )
+    if tool_env is None:
+        prepend_managed_tools_to_path(env, base_env=base_env, working_dir=working_dir)
+    else:
+        env.update(tool_env)
     path = Path(path) if path is not None else binding_path()
     now = _utc_now()
     token = binding_token or secrets.token_hex(16)

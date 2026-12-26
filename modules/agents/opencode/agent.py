@@ -70,6 +70,7 @@ from core.services.agent_steering import (
 )
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
@@ -171,6 +172,22 @@ def _caller_context_path_for_server(server: object) -> str | None:
     except (TypeError, OSError):
         return None
     return value or None
+
+
+async def _bind_caller_context(session_id, payload, *, base_env, working_dir, **kwargs):
+    """Only prepare PATH on the folder worker. A late read must never publish a binding."""
+    from core.agent_path import prepend_managed_tools_to_path
+
+    def tool_path():
+        env = {}
+        prepend_managed_tools_to_path(env, base_env=base_env, working_dir=working_dir)
+        return env
+
+    tools = await read_folder(working_dir or ".", tool_path)
+    return await asyncio.to_thread(
+        bind_caller_context_session, session_id, payload, base_env=base_env, working_dir=working_dir,
+        tool_env=tools, **kwargs,
+    )
 
 
 def _binding_path_kwargs(path: str | None) -> dict[str, str]:
@@ -1210,8 +1227,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     continue
             try:
                 bound = bool(
-                    await asyncio.to_thread(
-                        bind_caller_context_session,
+                    await _bind_caller_context(
                         session_id,
                         payload,
                         base_env=os.environ,
@@ -2086,8 +2102,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             binding_payload = request.context.platform_specific or {}
             binding_bound = False
             try:
-                binding_bound = await asyncio.to_thread(
-                    bind_caller_context_session,
+                binding_bound = await _bind_caller_context(
                     session_id,
                     binding_payload,
                     base_env=os.environ,
@@ -2134,8 +2149,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 context=request.context,
                 fallback_platform=platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
-                skills_cwd=request.working_path if binding_bound else None,
-                skills_project_base=project_base,
+                **await native_prompt_folder(request.working_path if binding_bound else None, project_base),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model_str,
             )
@@ -3566,8 +3580,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     restored_bind_attempted = True
                     for attempt in range(3):
                         try:
-                            restored_bound = await asyncio.to_thread(
-                                bind_caller_context_session,
+                            restored_bound = await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,
@@ -3750,8 +3763,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     active_binding_generation_id = resolved_generation_id
                     try:
                         active_binding_initially_bound = bool(
-                            await asyncio.to_thread(
-                                bind_caller_context_session,
+                            await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,

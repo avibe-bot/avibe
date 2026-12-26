@@ -644,11 +644,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = await asyncio.to_thread(
-                                load_antigravity_subagent,
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_antigravity_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model
@@ -676,11 +674,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = await asyncio.to_thread(
-                                load_antigravity_subagent,
-                                normalize_subagent_name(routing_agent),
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_antigravity_subagent(
+                                normalize_subagent_name(routing_agent), project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_model = subagent_def.model
                                 subagent_reasoning_effort = subagent_def.reasoning_effort
