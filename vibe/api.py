@@ -8282,7 +8282,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
     expanded = Path(binary).expanduser() if binary else None
     explicit = bool(binary) and (os.path.isabs(binary) or os.sep in binary or (os.altsep and os.altsep in binary))
     if explicit and expanded is not None:
-        if expanded.is_file():
+        if os.path.isfile(expanded):
             return backend, str(expanded.absolute())
         if backend is not None:
             return backend, None
@@ -8295,7 +8295,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
             include_npm_global=True,
             candidate_paths=_candidate_cli_paths,
         )
-        path = next((str(p.absolute()) for p in candidates if p.is_file()), None)
+        path = next((str(p.absolute()) for p in candidates if os.path.isfile(p)), None)
     return backend, path
 
 

@@ -88,7 +88,10 @@ def _ordered_cli_candidates(
 
 
 def _is_executable_file(path: Path) -> bool:
-    return path.exists() and path.is_file() and os.access(path, os.X_OK)
+    try:
+        return path.exists() and path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
 
 
 _NVM_VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
