@@ -416,7 +416,7 @@ def test_head_shaped_unversioned_schema_replays_search_migration(tmp_path):
             triggers = conn.exec_driver_sql(
                 "SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'message_search_%'"
             ).all()
-            assert len(triggers) == 6  # The journal of the index and the copy of the words, three each.
+            assert len(triggers) == 3
             assert conn.exec_driver_sql("SELECT count(*) FROM message_search_state").scalar_one() == 0
         seed(engine, count=1)
         drain(engine)

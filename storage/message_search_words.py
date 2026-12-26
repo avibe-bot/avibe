@@ -7,7 +7,8 @@ this module only fills in what was there before. Until that is done, and whereve
 """
 from __future__ import annotations
 
-import logging
+from pathlib import Path
+from shutil import disk_usage
 import time
 from threading import Event
 
@@ -20,10 +21,10 @@ from storage.message_search_index import (
     _BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS, _BATCH_YIELD_SECONDS, _capped_busy_timeout, _compute_contention_backoff, _has_table,
 )
 
-logger = logging.getLogger(__name__)
-
 BATCH_SIZE = 64
 PASS_SECONDS = 5.0
+#: The copy is as large as all that was ever said. It is made only where that much is no matter, and stops before it is.
+ROOM_BYTES = 2 * 1024 ** 3
 #: The copy is worth nothing without the triggers that keep it in step.
 _KEPT_SQL = "(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'messages' AND name GLOB 'message_search_words_*') = 3"
 #: Whether the copy holds every word. Asked in the reader's own transaction.
@@ -31,13 +32,16 @@ READY_SQL = f"SELECT 1 FROM main.message_search_words_state WHERE id = 1 AND rea
 
 
 def run_batch(engine: Engine) -> str:
-    """Copy one step of older messages: ``pending`` while there are more, ``busy`` when a writer was first."""
+    """Copy one step of older messages: ``pending`` while there are more, ``busy`` when a writer was first, ``no_room``
+    while the disk is short."""
     with engine.connect() as conn:
         if not _has_table(conn, "message_search_words_state") or not conn.exec_driver_sql(f"SELECT {_KEPT_SQL}").scalar():
             return "unsupported"
         state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_words_state WHERE id = 1").first()
         if state is not None and state.ready == 1:
             return "idle"
+        if disk_usage(Path(engine.url.database).parent).free < ROOM_BYTES:
+            return "no_room"
         cursor = state.cursor if state is not None else None
         after = "id > ?" if cursor is not None else "id >= ?"  # From the very first id.
         # Read from the disk before the lock, so that a writer waits for the writing only.

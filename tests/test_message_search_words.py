@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 
 from alembic import command
 import pytest
@@ -38,6 +39,14 @@ def engine(monkeypatch, tmp_path):
     result = create_sqlite_engine()
     yield result
     result.dispose()
+
+
+@pytest.fixture(autouse=True)
+def room(monkeypatch):
+    """As much of the disk as a test says, whatever the machine has."""
+    free = SimpleNamespace(free=message_search_words.ROOM_BYTES)
+    monkeypatch.setattr(message_search_words, "disk_usage", lambda _: free)
+    return free
 
 
 def fill(engine):
@@ -153,6 +162,23 @@ def test_the_filling_gives_way_and_stops(engine, monkeypatch):
     assert message_search_words.run_pass(engine, cancel_event=stop) == "cancelled"
     monkeypatch.setattr(message_search_words, "PASS_SECONDS", 5.0)
     assert message_search_words.run_pass(engine) == "idle"
+
+
+def test_a_short_disk_is_left_alone(engine, room):
+    """The rehearsal with an older version, on a volume with 272 MB left, was filled up by the copy."""
+    with engine.begin() as conn:
+        for n in range(message_search_words.BATCH_SIZE * 2):
+            conn.exec_driver_sql(INSERT, (f"m{n:04d}", "word"))
+        conn.exec_driver_sql("DELETE FROM message_search_words")
+    assert message_search_words.run_batch(engine) == "pending"
+    room.free -= 1
+    assert message_search_words.run_pass(engine) == "no_room"
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_words").scalar() == message_search_words.BATCH_SIZE
+        assert conn.exec_driver_sql(message_search_words.READY_SQL).first() is None
+    room.free += 1
+    assert message_search_words.run_pass(engine) == "idle"
+    in_step(engine)
 
 
 def test_without_its_triggers_the_copy_is_not_used(engine):
