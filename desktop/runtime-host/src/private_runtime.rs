@@ -778,28 +778,32 @@ fn remove_pruned_candidate(path: &Path) -> Result<bool, PrivateRuntimeError> {
         let is_locked = |err: &io::Error| {
             err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
         };
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            let is_dir = meta.file_type().is_dir() && !is_windows_reparse_point(&meta);
-            let already_discarded = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.starts_with(PRUNE_DISCARD_PREFIX));
-            if is_dir && !already_discarded {
-                if let Some(parent) = path.parent() {
-                    let seq = INSTALL_SEQUENCE.fetch_add(1, Ordering::SeqCst);
-                    let discarded = parent.join(format!("{PRUNE_DISCARD_PREFIX}{}-{seq}", std::process::id()));
-                    match fs::rename(path, &discarded) {
-                        Ok(()) => {
-                            return match remove_path_no_follow(&discarded) {
-                                Ok(()) => Ok(true),
-                                Err(err) if is_locked(&err) => Ok(false),
-                                Err(err) => Err(PrivateRuntimeError::Install(err)),
-                            };
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
-                        Err(err) if is_locked(&err) => return Ok(false),
-                        Err(err) => return Err(PrivateRuntimeError::Install(err)),
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(err) if is_locked(&err) => return Ok(false),
+            Err(err) => return Err(PrivateRuntimeError::Install(err)),
+        };
+        let is_dir = meta.file_type().is_dir() && !is_windows_reparse_point(&meta);
+        let already_discarded = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with(PRUNE_DISCARD_PREFIX));
+        if is_dir && !already_discarded {
+            if let Some(parent) = path.parent() {
+                let seq = INSTALL_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+                let discarded = parent.join(format!("{PRUNE_DISCARD_PREFIX}{}-{seq}", std::process::id()));
+                match fs::rename(path, &discarded) {
+                    Ok(()) => {
+                        return match remove_path_no_follow(&discarded) {
+                            Ok(()) => Ok(true),
+                            Err(err) if is_locked(&err) => Ok(false),
+                            Err(err) => Err(PrivateRuntimeError::Install(err)),
+                        };
                     }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+                    Err(err) if is_locked(&err) => return Ok(false),
+                    Err(err) => return Err(PrivateRuntimeError::Install(err)),
                 }
             }
         }

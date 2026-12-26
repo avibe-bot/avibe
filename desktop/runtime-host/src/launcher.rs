@@ -1262,20 +1262,22 @@ const MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES: u64 = 1024 * 1024;
 const LIVE_RUNTIME_TREES_SCRIPT: &str = concat!(
     "import json, sys\n",
     "from vibe.install_generations import live_runtime_trees\n",
-    "candidates = json.load(sys.stdin)\n",
+    "candidates = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n",
     "if not isinstance(candidates, list) or not all(isinstance(p, str) for p in candidates):\n",
     "    sys.exit(2)\n",
-    "json.dump(live_runtime_trees(candidates), sys.stdout)\n",
+    "sys.stdout.buffer.write(json.dumps(live_runtime_trees(candidates), ensure_ascii=False).encode('utf-8'))\n",
+    "sys.stdout.buffer.flush()\n",
 );
 
-fn executable_inside_root(executable: &Path, root: &Path) -> bool {
-    if executable.starts_with(root) {
-        return true;
-    }
+fn executable_physically_inside_root(executable: &Path, root: &Path) -> bool {
     match (std::fs::canonicalize(executable), std::fs::canonicalize(root)) {
         (Ok(exe), Ok(canon_root)) => exe.starts_with(&canon_root),
         _ => false,
     }
+}
+
+fn executable_touches_candidate(executable: &Path, candidate: &Path) -> bool {
+    executable.starts_with(candidate) || executable_physically_inside_root(executable, candidate)
 }
 
 /// Runs `vibe.install_generations.live_runtime_trees` with the ACTIVE bundle's
@@ -1290,13 +1292,16 @@ fn run_live_runtime_tree_check(
 ) -> Result<std::collections::HashSet<PathBuf>, &'static str> {
     use std::io::Write;
 
-    if !executable_inside_root(&runtime.executable, active_root)
+    if !executable_physically_inside_root(&runtime.executable, active_root)
         || candidates
             .iter()
-            .any(|candidate| executable_inside_root(&runtime.executable, candidate))
+            .any(|candidate| executable_touches_candidate(&runtime.executable, candidate))
     {
         return Err("inactive_helper");
     }
+    let resolved_home =
+        avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref()).ok_or("home_unresolved")?;
+    let abs_home = std::path::absolute(&resolved_home).map_err(|_| "home_unresolved")?;
     let candidate_strings: Vec<String> = candidates
         .iter()
         .map(|p| p.to_str().map(str::to_owned))
@@ -1320,6 +1325,7 @@ fn run_live_runtime_tree_check(
     }
     runtime.apply_environment(&mut command, env::vars_os());
     command
+        .env(AVIBE_HOME_ENV, &abs_home)
         .current_dir(active_root)
         .args(["-c", LIVE_RUNTIME_TREES_SCRIPT])
         .stdin(Stdio::piped())
@@ -1332,26 +1338,24 @@ fn run_live_runtime_tree_check(
     }
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn().map_err(|_| "spawn_failed")?;
+    let mut stdin = child.stdin.take().ok_or("stdin_unavailable")?;
     let stdout = child.stdout.take().ok_or("stdout_unavailable")?;
-    let (tx, rx) = mpsc::channel();
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = stdin.write_all(&payload);
+        drop(stdin);
+        let _ = stdin_tx.send(res);
+    });
+    let (stdout_tx, stdout_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let res = stdout
             .take(MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES + 1)
             .read_to_end(&mut out)
             .map(|_| out);
-        let _ = tx.send(res);
+        let _ = stdout_tx.send(res);
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(&payload) {
-            if err.kind() != std::io::ErrorKind::BrokenPipe {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("stdin_failed");
-            }
-        }
-    }
-    let out = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let out = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) if bytes.len() <= MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES as usize => bytes,
         Ok(Ok(_)) => {
             let _ = child.kill();
@@ -1387,6 +1391,10 @@ fn run_live_runtime_tree_check(
     };
     if !status.success() {
         return Err("scan_failed");
+    }
+    match stdin_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(())) => {}
+        _ => return Err("stdin_failed"),
     }
     let returned: Vec<String> = serde_json::from_slice(&out).map_err(|_| "invalid_output")?;
     let mut kept = std::collections::HashSet::with_capacity(returned.len());
@@ -5048,23 +5056,72 @@ mod tests {
         );
 
         // 3. Malformed / unexpected JSON path keeps all trees and logs one line.
-        write_helper("printf '[\"/unrelated/tree\"]'");
+        write_helper("cat >/dev/null\nprintf '[\"/unrelated/tree\"]'");
         make_resolved(active_helper.clone()).prune_superseded();
         assert!(
             live_old.exists() && idle_old.exists(),
             "invalid helper output must keep every tree"
         );
 
-        // 4. Timeout keeps all trees and kills/reaps the helper.
+        // 4. Timeout with a payload larger than pipe capacity must not block stdin write_all.
         write_helper("sleep 5");
+        let huge_candidates: Vec<PathBuf> = (0..4000)
+            .map(|i| trees_root.join(format!("3.2.15rc{i:04}-{}", "x".repeat(64))))
+            .collect();
+        let started = Instant::now();
         let err = run_live_runtime_tree_check(
             &RuntimeCommand::installed(active_helper.clone()),
             &active_root,
-            &[live_old.clone(), idle_old.clone()],
-            Duration::from_millis(120),
+            &huge_candidates,
+            Duration::from_millis(150),
         );
         assert_eq!(err, Err("timeout"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized stdin must not stall past deadline"
+        );
         assert!(live_old.exists() && idle_old.exists());
+
+        // 4b. Helper that exits 0 without reading an oversized stdin payload fails stdin delivery.
+        write_helper("printf '[]'");
+        let err = run_live_runtime_tree_check(
+            &RuntimeCommand::installed(active_helper.clone()),
+            &active_root,
+            &huge_candidates,
+            Duration::from_secs(2),
+        );
+        assert_eq!(err, Err("stdin_failed"));
+
+        // 4c. Symlink inside active_root pointing into a candidate tree is rejected physically.
+        let escaped_link = active_root.join("python/bin/escaped-python");
+        std::os::unix::fs::symlink(live_old.join("bbbbbbbbbbbbbbbb").join("python3"), &escaped_link).unwrap();
+        let err = run_live_runtime_tree_check(
+            &RuntimeCommand::installed(escaped_link),
+            &active_root,
+            std::slice::from_ref(&live_old),
+            Duration::from_secs(2),
+        );
+        assert_eq!(err, Err("inactive_helper"));
+
+        // 4d. Helper always receives an absolute AVIBE_HOME (never resolved inside active_root).
+        let env_capture = root.join("captured-home.txt");
+        write_helper(&format!(
+            "cat >/dev/null\nprintf '%s' \"$AVIBE_HOME\" > '{}'\nprintf '[]'",
+            env_capture.display()
+        ));
+        let ok = run_live_runtime_tree_check(
+            &RuntimeCommand::installed(active_helper.clone()),
+            &active_root,
+            std::slice::from_ref(&live_old),
+            Duration::from_secs(2),
+        );
+        assert!(ok.is_ok(), "helper with absolute AVIBE_HOME succeeds: {ok:?}");
+        let seen_home = PathBuf::from(std::fs::read_to_string(&env_capture).unwrap());
+        assert!(seen_home.is_absolute(), "AVIBE_HOME must be absolute: {seen_home:?}");
+        assert!(
+            !seen_home.starts_with(&active_root),
+            "AVIBE_HOME must never resolve inside active_root: {seen_home:?}"
+        );
 
         // 5. Active helper reports live_old as busy -> live_old stays, idle_old goes.
         let live_json = serde_json::to_string(&vec![live_old.to_string_lossy().into_owned()]).unwrap();

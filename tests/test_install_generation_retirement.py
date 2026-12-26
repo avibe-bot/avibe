@@ -2057,3 +2057,62 @@ def test_path_key_strips_windows_extended_prefix(monkeypatch):
         "c:/users/alex/appdata/local/avibe/trees.noindex/3.2.15rc22"
     )
     assert retention._path_key(r"\\?\UNC\server\share\Avibe") == "//server/share/avibe"
+
+
+def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_non_utf8_locale(tmp_path):
+    """Exact protocol from launcher.rs LIVE_RUNTIME_TREES_SCRIPT must decode UTF-8 bytes
+    via sys.stdin.buffer and emit UTF-8 bytes via sys.stdout.buffer regardless of locale."""
+    repo_root = Path(__file__).resolve().parents[1]
+    launcher_rs = (repo_root / "desktop" / "runtime-host" / "src" / "launcher.rs").read_text(encoding="utf-8")
+    assert "sys.stdin.buffer.read().decode('utf-8')" in launcher_rs
+    assert "sys.stdout.buffer.write(" in launcher_rs
+
+    profile = tmp_path / "José 中文"
+    live_tree = profile / "trees.noindex" / "3.2.15rc22"
+    idle_tree = profile / "trees.noindex" / "3.2.15rc16"
+    live_tree.mkdir(parents=True)
+    idle_tree.mkdir(parents=True)
+    script = live_tree / "job_wrapper.py"
+    script.write_text("# marker\n", encoding="utf-8")
+
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()", str(script)],
+        cwd=str(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        probe_code = (
+            "import json, os, sys\n"
+            "import vibe.install_generations as ig\n"
+            f"ig.psutil.pids = lambda: [os.getpid(), {worker.pid}]\n"
+            "candidates = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
+            "sys.stdout.buffer.write(json.dumps(ig.live_runtime_trees(candidates), ensure_ascii=False).encode('utf-8'))\n"
+            "sys.stdout.buffer.flush()\n"
+        )
+        env = {
+            **os.environ,
+            "AVIBE_HOME": str(tmp_path / "home"),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONPATH": str(repo_root),
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            input=json.dumps([str(live_tree), str(idle_tree)], ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        assert json.loads(result.stdout.decode("utf-8")) == [str(live_tree)]
+    finally:
+        if worker.stdin and not worker.stdin.closed:
+            worker.stdin.close()
+        if worker.poll() is None:
+            worker.terminate()
+            worker.wait(timeout=5)
