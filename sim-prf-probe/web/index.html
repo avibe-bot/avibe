@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PRF Probe</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      margin: 24px 16px;
+      background: #f5f5f7;
+      color: #111;
+    }
+    #run-btn {
+      display: block;
+      width: 100%;
+      padding: 24px 16px;
+      font-size: 22px;
+      font-weight: 700;
+      background: #007aff;
+      color: #fff;
+      border: 0;
+      border-radius: 14px;
+    }
+    pre {
+      margin-top: 16px;
+      padding: 12px;
+      background: #fff;
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <h1 id="title">PRF Probe</h1>
+  <button id="run-btn" type="button" aria-label="RUN_PROBE">RUN_PROBE</button>
+  <pre id="output">STATUS=READY</pre>
+
+  <script>
+    const enc = new TextEncoder();
+    const outEl = document.getElementById("output");
+    const btnEl = document.getElementById("run-btn");
+
+    const params = new URLSearchParams(location.search);
+    const mode = params.get("mode") || "create";
+    const variant = params.get("variant") || "v0";
+    const caseName = params.get("case") || "q1";
+    const seq = params.get("seq") || "1";
+    const userHandle = params.get("handle") || "probe-handle-1";
+    const handleMode = params.get("handleMode") || "ascii";
+    const userName = params.get("name") || "probe-user";
+    const displayName = params.get("display") || userName;
+
+    // SHA-256("avibe passkey fingerprint test v1"), ready synchronously on byte 0.
+    const INPUT_A = new Uint8Array([
+      91, 191, 91, 19, 123, 149, 176, 56,
+      182, 81, 106, 197, 211, 185, 144, 186,
+      170, 76, 82, 29, 253, 110, 6, 150,
+      58, 185, 203, 51, 127, 139, 69, 96,
+    ]);
+
+    function parseHashId() {
+      const h = location.hash || "";
+      const m = /^#id=([A-Za-z0-9_-]+)$/.exec(h);
+      return m ? m[1] : "";
+    }
+
+    function toB64Url(buf) {
+      const bytes = new Uint8Array(buf);
+      let s = "";
+      for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+      return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function fromB64Url(str) {
+      const std = str.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = std + "=".repeat((4 - (std.length % 4)) % 4);
+      const bin = atob(padded);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function joinBytes(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0);
+      out.set(b, a.length);
+      return out;
+    }
+
+    async function sha256(bytes) {
+      return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    }
+
+    async function hex8(bytes) {
+      const d = await sha256(bytes);
+      return [...d.slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+    }
+
+    async function fingerprint(buf) {
+      const bytes = ArrayBuffer.isView(buf)
+        ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+        : new Uint8Array(buf);
+      return hex8(joinBytes(enc.encode("avibe fingerprint\0"), bytes));
+    }
+
+    let CRED_ID_BYTES = null;
+    const hashId = parseHashId();
+    if (hashId) {
+      try {
+        CRED_ID_BYTES = fromB64Url(hashId);
+      } catch (_) {
+        CRED_ID_BYTES = null;
+      }
+    }
+
+    function setOutput(line) {
+      outEl.textContent = line;
+    }
+
+    async function postReport(payload) {
+      try {
+        await fetch("/api/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (_) {}
+    }
+
+    async function handleCreatePromise(promise) {
+      try {
+        const made = await promise;
+        if (!made) {
+          const payload = { seq, case: caseName, mode, ok: false, errName: "NullCredential" };
+          setOutput("DONE ok=false mode=create errName=NullCredential");
+          await postReport(payload);
+          return;
+        }
+        const rawBytes = new Uint8Array(made.rawId);
+        const credIdB64Url = toB64Url(made.rawId);
+        const idTag = await hex8(rawBytes);
+        const ext = made.getClientExtensionResults ? made.getClientExtensionResults() : {};
+        const prfEnabled = Boolean(ext && ext.prf && ext.prf.enabled);
+        const transports =
+          made.response && typeof made.response.getTransports === "function"
+            ? made.response.getTransports().join(",")
+            : "";
+        location.hash = "id=" + credIdB64Url;
+        const summary = `DONE ok=true mode=create idLen=${rawBytes.length} idTag=${idTag} prfEnabled=${prfEnabled}`;
+        setOutput(summary);
+        await postReport({
+          seq,
+          case: caseName,
+          mode,
+          ok: true,
+          idLen: rawBytes.length,
+          idTag,
+          prfEnabled,
+          transports,
+          credIdB64Url,
+        });
+      } catch (err) {
+        const errName = (err && err.name) ? String(err.name) : "Error";
+        const errMessage = (err && err.message) ? String(err.message).slice(0, 200) : "";
+        setOutput(`DONE ok=false mode=create errName=${errName}`);
+        await postReport({ seq, case: caseName, mode, ok: false, errName, errMessage });
+      }
+    }
+
+    async function handleGetPromise(promise) {
+      try {
+        const got = await promise;
+        if (!got) {
+          const payload = { seq, case: caseName, mode, variant, ok: false, errName: "NullCredential" };
+          setOutput("DONE ok=false mode=get errName=NullCredential");
+          await postReport(payload);
+          return;
+        }
+        const rawBytes = new Uint8Array(got.rawId);
+        const credIdB64Url = toB64Url(got.rawId);
+        const idTag = await hex8(rawBytes);
+        const authData = new Uint8Array(got.response.authenticatorData);
+        const uv = (authData[32] & 4) !== 0;
+        const ext = got.getClientExtensionResults ? got.getClientExtensionResults() : {};
+        const first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
+        const second = ext && ext.prf && ext.prf.results && ext.prf.results.second;
+        if (!first) {
+          setOutput(`DONE ok=false mode=get variant=${variant} errName=NoPrfResult idLen=${rawBytes.length} idTag=${idTag} uv=${uv}`);
+          await postReport({
+            seq,
+            case: caseName,
+            mode,
+            variant,
+            ok: false,
+            errName: "NoPrfResult",
+            idLen: rawBytes.length,
+            idTag,
+            uv,
+            credIdB64Url,
+          });
+          return;
+        }
+        const fp = await fingerprint(first);
+        const fp2 = second ? await fingerprint(second) : "";
+        const fp2Part = fp2 ? ` fp2=${fp2}` : "";
+        setOutput(`DONE ok=true mode=get variant=${variant} idLen=${rawBytes.length} idTag=${idTag} uv=${uv} fp=${fp}${fp2Part}`);
+        await postReport({
+          seq,
+          case: caseName,
+          mode,
+          variant,
+          ok: true,
+          idLen: rawBytes.length,
+          idTag,
+          uv,
+          fp,
+          fp2,
+          credIdB64Url,
+        });
+      } catch (err) {
+        const errName = (err && err.name) ? String(err.name) : "Error";
+        const errMessage = (err && err.message) ? String(err.message).slice(0, 200) : "";
+        setOutput(`DONE ok=false mode=get variant=${variant} errName=${errName}`);
+        await postReport({ seq, case: caseName, mode, variant, ok: false, errName, errMessage });
+      }
+    }
+
+    btnEl.addEventListener("click", () => {
+      // Call WebAuthn synchronously inside the click handler before any await.
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      if (mode === "create") {
+        setOutput("STATUS=RUNNING_CREATE");
+        const userIdBytes =
+          handleMode === "random32"
+            ? crypto.getRandomValues(new Uint8Array(32))
+            : enc.encode(userHandle);
+        const p = navigator.credentials.create({
+          publicKey: {
+            rp: { id: location.hostname, name: "PRF Probe" },
+            user: {
+              id: userIdBytes,
+              name: userName,
+              displayName: displayName,
+            },
+            challenge,
+            pubKeyCredParams: [
+              { type: "public-key", alg: -7 },
+              { type: "public-key", alg: -257 },
+            ],
+            authenticatorSelection: {
+              residentKey: "required",
+              userVerification: "required",
+            },
+            extensions: { prf: {} },
+          },
+        });
+        void handleCreatePromise(p);
+      } else {
+        setOutput(`STATUS=RUNNING_GET variant=${variant}`);
+        const uvPolicy = variant === "v2" ? "discouraged" : "required";
+        let prfExt;
+        if (variant === "v1" && hashId) {
+          prfExt = { evalByCredential: { [hashId]: { first: INPUT_A } } };
+        } else if (variant === "v3") {
+          prfExt = { eval: { first: INPUT_A, second: INPUT_A } };
+        } else {
+          prfExt = { eval: { first: INPUT_A } };
+        }
+        const publicKey = {
+          rpId: location.hostname,
+          challenge,
+          userVerification: uvPolicy,
+          extensions: { prf: prfExt },
+        };
+        if (variant !== "v4" && CRED_ID_BYTES) {
+          publicKey.allowCredentials = [{ type: "public-key", id: CRED_ID_BYTES }];
+        }
+        const p = navigator.credentials.get({ publicKey });
+        void handleGetPromise(p);
+      }
+    });
+
+    setOutput(`STATUS=READY mode=${mode} variant=${variant} case=${caseName} seq=${seq}`);
+  </script>
+</body>
+</html>

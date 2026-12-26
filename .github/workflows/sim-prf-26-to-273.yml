@@ -1,0 +1,482 @@
+name: sim-prf-26-to-273
+
+on:
+  push:
+    branches: [probe/sim-prf-26-to-273]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sim-prf-26-to-273
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  make-on-26:
+    runs-on: macos-26
+    timeout-minutes: 35
+    outputs:
+      road1_done: ${{ steps.road1.outputs.road1_done }}
+      packed: ${{ steps.pack.outputs.packed }}
+      old_os: ${{ steps.stage1.outputs.old_os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Stage 1 - Inspect macos-26 Xcodes/runtimes, create keys A, B, D2 on iOS 26.x
+        id: stage1
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          xcrun simctl list runtimes
+          df -h /
+
+          xcrun simctl list runtimes --json > "$RUNNER_TEMP/runtimes-26.json"
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/devices-26.json"
+          python3 - "$RUNNER_TEMP/runtimes-26.json" "$RUNNER_TEMP/devices-26.json" > "$RUNNER_TEMP/sim26.env" <<'PY'
+          import json, re, sys
+          rts_doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          devs_doc = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          rts = []
+          for r in rts_doc.get("runtimes", []):
+              ident = str(r.get("identifier", ""))
+              if not r.get("isAvailable"):
+                  continue
+              if not ident.startswith("com.apple.CoreSimulator.SimRuntime.iOS-26"):
+                  continue
+              if re.search(r"iPhone", ident):
+                  continue
+              ver = str(r.get("version", "0"))
+              parts = tuple(int(x) for x in re.findall(r"\d+", ver))
+              rts.append((parts, ver, str(r.get("buildversion", "")), ident))
+          if not rts:
+              raise SystemExit("No available iOS 26.x runtime on macos-26")
+          rts.sort()
+          chosen = rts[-1]
+          rt_id = chosen[3]
+          devs = [d for d in devs_doc.get("devices", {}).get(rt_id, []) if d.get("isAvailable")]
+          # Pick iPhone 16 Pro (supported on both iOS 26.x and iOS 27.3), else any iPhone
+          dev = next((d for d in devs if d.get("name") == "iPhone 16 Pro"), None)
+          if dev is None:
+              dev = next((d for d in devs if "iPhone" in d.get("name", "")), None)
+          if dev is None:
+              raise SystemExit(f"No available iPhone for {rt_id}")
+          print(f"OLD_RUNTIME_ID={rt_id}")
+          print(f"OLD_OS={chosen[1]}-{chosen[2]}")
+          print(f"SIM_UDID={dev['udid']}")
+          PY
+          cat "$RUNNER_TEMP/sim26.env"
+          cat "$RUNNER_TEMP/sim26.env" >> "$GITHUB_ENV"
+          source "$RUNNER_TEMP/sim26.env"
+          echo "old_os=$OLD_OS" >> "$GITHUB_OUTPUT"
+
+          xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true
+          xcrun simctl erase "$SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          sleep 3
+
+          enrolled=0
+          for i in $(seq 1 30); do
+            xcrun simctl spawn "$SIM_UDID" notifyutil -s com.apple.BiometricKit.enrollmentChanged 1 || true
+            xcrun simctl spawn "$SIM_UDID" notifyutil -p com.apple.BiometricKit.enrollmentChanged || true
+            state="$(xcrun simctl spawn "$SIM_UDID" notifyutil -g com.apple.BiometricKit.enrollmentChanged || true)"
+            if [[ "$state" == *" 1" ]]; then
+              enrolled=1
+              echo "[stage1-biometrics] enrolled on attempt=$i"
+              break
+            fi
+            sleep 1
+          done
+          [ "$enrolled" = 1 ]
+
+          xcodebuild \
+            -project sim-prf-probe/ios/SimProbe.xcodeproj \
+            -scheme SimProbe \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/DD-26" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build-for-testing
+
+          mkdir -p "$RUNNER_TEMP/probe-state" "$RUNNER_TEMP/probe-shots"
+          python3 -u sim-prf-probe/server.py \
+            --port 18765 \
+            --udid "$SIM_UDID" \
+            --web-dir sim-prf-probe/web \
+            --state-dir "$RUNNER_TEMP/probe-state" \
+            --shot-dir "$RUNNER_TEMP/probe-shots" </dev/null >"$RUNNER_TEMP/server-s1.log" 2>&1 &
+          SERVER_PID=$!
+          stop_server() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap stop_server EXIT
+
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:18765/health >/dev/null && break
+            sleep 0.5
+          done
+          xcrun simctl openurl "$SIM_UDID" "http://localhost:18765/health" || true
+          sleep 3
+
+          xctestrun="$(ls "$RUNNER_TEMP/DD-26/Build/Products"/SimProbe_*.xctestrun | head -n 1)"
+          set +e
+          TEST_RUNNER_PROBE_PORT=18765 python3 - 660 xcodebuild test-without-building \
+            -xctestrun "$xctestrun" \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            -only-testing:ProbeUITests/PasskeyProbeUITests/testStage1CrossMajor265 \
+            >"$RUNNER_TEMP/xcodebuild-s1.log" 2>&1 <<'BOUNDED'
+          import os, signal, subprocess, sys
+          timeout = int(sys.argv[1])
+          cmd = sys.argv[2:]
+          with subprocess.Popen(cmd, start_new_session=True) as p:
+              try:
+                  sys.exit(p.wait(timeout=timeout))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  sys.exit(124)
+          BOUNDED
+          rc=$?
+          set -e
+          stop_server
+          trap - EXIT
+          echo "[stage1-exit] rc=$rc"
+          echo "=== server-s1.log ==="
+          cat "$RUNNER_TEMP/server-s1.log"
+          if [ "$rc" != 0 ]; then
+            tail -n 60 "$RUNNER_TEMP/xcodebuild-s1.log" || true
+            exit "$rc"
+          fi
+          grep -E "(Test Case|passed|failed|Executed)" "$RUNNER_TEMP/xcodebuild-s1.log" | tail -n 20 || true
+
+      - name: Shutdown simulator and pack closed-box device folder for Road 2 fallback
+        id: pack
+        run: |
+          set -euo pipefail
+          xcrun simctl shutdown "$SIM_UDID" || true
+          # Wait until state is Shutdown
+          for i in $(seq 1 30); do
+            st="$(xcrun simctl list devices --json | python3 -c '
+          import json, sys
+          udid = sys.argv[1]
+          data = json.load(sys.stdin)
+          for devs in data.get("devices", {}).values():
+              for d in devs:
+                  if d.get("udid") == udid:
+                      print(d.get("state", ""))
+          ' "$SIM_UDID")"
+            echo "[shutdown-wait] attempt=$i state=$st"
+            if [ "$st" = "Shutdown" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          mkdir -p "$RUNNER_TEMP/sim-pack"
+          # Closed-box pack: never list or inspect keychain contents inside the simulator folder.
+          tar -C "$HOME/Library/Developer/CoreSimulator/Devices" -czf "$RUNNER_TEMP/sim-pack/device.tar.gz" "$SIM_UDID"
+          cp "$RUNNER_TEMP/probe-state/kv.json" "$RUNNER_TEMP/sim-pack/kv.json"
+          python3 - "$RUNNER_TEMP/sim-pack/meta.json" "$SIM_UDID" "$OLD_RUNTIME_ID" "$OLD_OS" <<'PY'
+          import json, sys
+          from pathlib import Path
+          Path(sys.argv[1]).write_text(json.dumps({
+              "udid": sys.argv[2],
+              "old_runtime_id": sys.argv[3],
+              "old_os": sys.argv[4],
+          }, indent=2), encoding="utf-8")
+          PY
+          ls -lh "$RUNNER_TEMP/sim-pack/device.tar.gz"
+          echo "packed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload closed-box 26.x device folder (1-day retention)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-device-26
+          path: ${{ runner.temp }}/sim-pack
+          retention-days: 1
+          compression-level: 0
+
+      - name: Road 1 - Try downloading and upgrading to iOS 27.3 on macos-26 itself
+        id: road1
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          newest_xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || echo /Applications/Xcode.app)"
+          echo "[road1] newest_xcode=$newest_xcode"
+          export DEVELOPER_DIR="$newest_xcode/Contents/Developer"
+          xcodebuild -version || true
+
+          set +e
+          xcodebuild -downloadPlatform iOS -buildVersion 27.3
+          dl_rc=$?
+          set -e
+          echo "[road1] downloadPlatform 27.3 rc=$dl_rc"
+          xcrun simctl list runtimes
+
+          has_273="$(xcrun simctl list runtimes --json | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          ok = any(r.get("isAvailable") and str(r.get("identifier", "")) == "com.apple.CoreSimulator.SimRuntime.iOS-27-3" for r in doc.get("runtimes", []))
+          print("true" if ok else "false")
+          ')"
+          echo "[road1] has_273=$has_273"
+          if [ "$has_273" != "true" ]; then
+            echo "ROAD1_UNAVAILABLE_ON_MACOS_26"
+            echo "road1_done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Road 1 succeeded in obtaining 27.3 on macos-26! Upgrade and test right here.
+          xcrun simctl upgrade "$SIM_UDID" com.apple.CoreSimulator.SimRuntime.iOS-27-3
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          sleep 3
+          for i in $(seq 1 30); do
+            xcrun simctl spawn "$SIM_UDID" notifyutil -s com.apple.BiometricKit.enrollmentChanged 1 || true
+            xcrun simctl spawn "$SIM_UDID" notifyutil -p com.apple.BiometricKit.enrollmentChanged || true
+            state="$(xcrun simctl spawn "$SIM_UDID" notifyutil -g com.apple.BiometricKit.enrollmentChanged || true)"
+            if [[ "$state" == *" 1" ]]; then
+              break
+            fi
+            sleep 1
+          done
+
+          python3 -u sim-prf-probe/server.py \
+            --port 18765 \
+            --udid "$SIM_UDID" \
+            --web-dir sim-prf-probe/web \
+            --state-dir "$RUNNER_TEMP/probe-state" \
+            --shot-dir "$RUNNER_TEMP/probe-shots" </dev/null >"$RUNNER_TEMP/server-r1.log" 2>&1 &
+          SERVER_PID=$!
+          stop_server() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap stop_server EXIT
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:18765/health >/dev/null && break
+            sleep 0.5
+          done
+          xcrun simctl openurl "$SIM_UDID" "http://localhost:18765/health" || true
+          sleep 3
+
+          xctestrun="$(ls "$RUNNER_TEMP/DD-26/Build/Products"/SimProbe_*.xctestrun | head -n 1)"
+          set +e
+          TEST_RUNNER_PROBE_PORT=18765 python3 - 540 xcodebuild test-without-building \
+            -xctestrun "$xctestrun" \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            -only-testing:ProbeUITests/PasskeyProbeUITests/testStage2CrossMajor273Only \
+            >"$RUNNER_TEMP/xcodebuild-r1.log" 2>&1 <<'BOUNDED'
+          import os, signal, subprocess, sys
+          timeout = int(sys.argv[1])
+          cmd = sys.argv[2:]
+          with subprocess.Popen(cmd, start_new_session=True) as p:
+              try:
+                  sys.exit(p.wait(timeout=timeout))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  sys.exit(124)
+          BOUNDED
+          rc=$?
+          set -e
+          stop_server
+          trap - EXIT
+          echo "[road1-stage2-exit] rc=$rc"
+          cat "$RUNNER_TEMP/server-r1.log"
+          echo "road1_done=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Stage 1 screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-prf-26-stage1-shots
+          path: ${{ runner.temp }}/probe-shots/*.png
+          retention-days: 3
+          if-no-files-found: ignore
+
+  upgrade-on-27:
+    needs: make-on-26
+    if: needs.make-on-26.outputs.road1_done != 'true' && needs.make-on-26.outputs.packed == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download closed-box 26.x device folder
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sim-device-26
+          path: ${{ runner.temp }}/sim-pack
+
+      - name: Road 2 - Download iOS 27.3, unpack closed-box 26.x device, simctl upgrade to 27.3, boot and read
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
+          sudo xcodebuild -runFirstLaunch
+          xcodebuild -version
+
+          echo "=== Download iOS 27.3 runtime ==="
+          xcodebuild -downloadPlatform iOS
+          xcrun simctl list runtimes
+
+          SIM_UDID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["udid"])' "$RUNNER_TEMP/sim-pack/meta.json")"
+          OLD_OS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["old_os"])' "$RUNNER_TEMP/sim-pack/meta.json")"
+          echo "[road2] carried_udid=$SIM_UDID old_os=$OLD_OS"
+
+          mkdir -p "$HOME/Library/Developer/CoreSimulator/Devices"
+          # Unpack as a closed box without listing or inspecting any keychain inside it
+          tar -C "$HOME/Library/Developer/CoreSimulator/Devices" -xzf "$RUNNER_TEMP/sim-pack/device.tar.gz"
+
+          # Let CoreSimulator pick up the unpacked device
+          check_seen() {
+            xcrun simctl list devices --json > "$RUNNER_TEMP/road2-devices.json"
+            python3 - "$RUNNER_TEMP/road2-devices.json" "$SIM_UDID" <<'PY'
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          udid = sys.argv[2]
+          for rt, devs in data.get("devices", {}).items():
+              for d in devs:
+                  if d.get("udid") == udid:
+                      print(f"FOUND runtime={rt} state={d.get('state')} avail={d.get('isAvailable')}")
+                      sys.exit(0)
+          print("NOT_FOUND")
+          PY
+          }
+
+          seen="$(check_seen)"
+          echo "[road2] initial_check=$seen"
+          if [ "$seen" = "NOT_FOUND" ]; then
+            killall -9 com.apple.CoreSimulator.CoreSimulatorService 2>/dev/null || true
+            sleep 4
+            seen="$(check_seen)"
+            echo "[road2] after_restart_check=$seen"
+          fi
+
+          if [ "$seen" = "NOT_FOUND" ]; then
+            echo "ROAD2_CORESIMULATOR_DID_NOT_PICK_UP_DEVICE"
+            exit 1
+          fi
+
+          echo "[road2] upgrading $SIM_UDID to com.apple.CoreSimulator.SimRuntime.iOS-27-3"
+          xcrun simctl upgrade "$SIM_UDID" com.apple.CoreSimulator.SimRuntime.iOS-27-3
+          echo "[road2] after_upgrade=$(check_seen)"
+
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          sleep 3
+
+          enrolled=0
+          for i in $(seq 1 30); do
+            xcrun simctl spawn "$SIM_UDID" notifyutil -s com.apple.BiometricKit.enrollmentChanged 1 || true
+            xcrun simctl spawn "$SIM_UDID" notifyutil -p com.apple.BiometricKit.enrollmentChanged || true
+            state="$(xcrun simctl spawn "$SIM_UDID" notifyutil -g com.apple.BiometricKit.enrollmentChanged || true)"
+            if [[ "$state" == *" 1" ]]; then
+              enrolled=1
+              echo "[road2-biometrics] enrolled on attempt=$i"
+              break
+            fi
+            sleep 1
+          done
+          [ "$enrolled" = 1 ]
+
+          xcodebuild \
+            -project sim-prf-probe/ios/SimProbe.xcodeproj \
+            -scheme SimProbe \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/DD-273" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build-for-testing
+
+          mkdir -p "$RUNNER_TEMP/probe-state" "$RUNNER_TEMP/probe-shots"
+          cp "$RUNNER_TEMP/sim-pack/kv.json" "$RUNNER_TEMP/probe-state/kv.json"
+
+          python3 -u sim-prf-probe/server.py \
+            --port 18765 \
+            --udid "$SIM_UDID" \
+            --web-dir sim-prf-probe/web \
+            --state-dir "$RUNNER_TEMP/probe-state" \
+            --shot-dir "$RUNNER_TEMP/probe-shots" </dev/null >"$RUNNER_TEMP/server-s2.log" 2>&1 &
+          SERVER_PID=$!
+          stop_server() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap stop_server EXIT
+
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:18765/health >/dev/null && break
+            sleep 0.5
+          done
+          xcrun simctl openurl "$SIM_UDID" "http://localhost:18765/health" || true
+          sleep 3
+
+          xctestrun="$(ls "$RUNNER_TEMP/DD-273/Build/Products"/SimProbe_*.xctestrun | head -n 1)"
+          set +e
+          TEST_RUNNER_PROBE_PORT=18765 python3 - 660 xcodebuild test-without-building \
+            -xctestrun "$xctestrun" \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            -only-testing:ProbeUITests/PasskeyProbeUITests/testStage2CrossMajor273Only \
+            >"$RUNNER_TEMP/xcodebuild-s2.log" 2>&1 <<'BOUNDED'
+          import os, signal, subprocess, sys
+          timeout = int(sys.argv[1])
+          cmd = sys.argv[2:]
+          with subprocess.Popen(cmd, start_new_session=True) as p:
+              try:
+                  sys.exit(p.wait(timeout=timeout))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  sys.exit(124)
+          BOUNDED
+          rc=$?
+          set -e
+          stop_server
+          trap - EXIT
+          echo "[road2-stage2-exit] rc=$rc"
+          echo "=== server-s2.log ==="
+          cat "$RUNNER_TEMP/server-s2.log"
+          if [ "$rc" != 0 ]; then
+            tail -n 60 "$RUNNER_TEMP/xcodebuild-s2.log" || true
+          fi
+          grep -E "(Test Case|passed|failed|Executed)" "$RUNNER_TEMP/xcodebuild-s2.log" | tail -n 20 || true
+          ls -la "$RUNNER_TEMP/probe-shots" || true
+
+      - name: Upload Stage 2 screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-prf-26-stage2-shots
+          path: ${{ runner.temp }}/probe-shots/*.png
+          retention-days: 3
+          if-no-files-found: ignore
