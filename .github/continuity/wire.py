@@ -82,7 +82,7 @@ def decide(request, received):
                 break
             if k == 'S1' and 'S2' not in fresh and 'S3' not in fresh:
                 event['action'] = 'anchor'
-                command = 'sleep 8'
+                command = 'sleep 3'
                 break
             if k in ('E1', 'J1', 'K1', 'L1', 'D1'):
                 event['action'] = 'launch-' + k
@@ -96,7 +96,7 @@ def decide(request, received):
                 else:
                     final = 'receipt ' + k + tail
                 break
-    print('request', round(received, 3), 'new', fresh, 'action', event['action'], 'handoffs', list(handoffs.values()),
+    print('request', round(received, 3), 'after-last-assistant', fresh, 'action', event['action'], 'handoffs', list(handoffs.values()),
           'new outputs', [(s[4:6], 'call' if c else 'watch') for s, c in new_payloads], flush=True)
     # Journal duplicate attempts but never execute a second workload or send a second receipt intentionally.
     if command and any(w['action'] == event['action'] for w in WIRE[:-1]):
@@ -114,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             call, command, final = decide(request, received)
             hold = 'S2' in WIRE[-1]['new'] and not HELD.is_set() and 'S3' not in WIRE[-1]['new']
+            if hold:
+                final = 'partial-spruce-before-stop'
         block = dict(type='tool_use', id=call, name='bash', input={}) if command else dict(type='text', text='')
         delta = dict(type='input_json_delta', partial_json=json.dumps(dict(command=command))) if command else dict(type='text_delta', text=final)
         events = [

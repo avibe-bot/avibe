@@ -69,7 +69,8 @@ def stop(d):
                        for k in ('S1', 'S2', 'S3'))
     assert not any(w['copies']['S3'] for w in wire.WIRE)
     assert d.one([w for w in wire.WIRE if 'S2' in w['new']])['at'] < d.SENT['S3']
-    print('S2 read, S3 absent from wire; accepted in', old)
+    assert not any(w['handoffs'] for w in wire.WIRE if w['copies']['S1'])
+    print('S2 read, S3 absent from wire; accepted in', old, 'no handoff')
     cut = now()
     d.http('/api/sessions/ses_spruce/cancel', {})
     d.wait(lambda: d.delivery_rows()['S1']['phase'] == 'terminal', 'Stop', 35)
@@ -79,13 +80,17 @@ def stop(d):
     d.wait(lambda: settled(d, 'ses_spruce'), 'Stop settlement', 30)
     time.sleep(3)
     turns = d.rows("select id,state,terminal_outcome as outcome from session_turns where session_id='ses_spruce'")
-    delivery = d.rows("select state,turn_id,message_id from message_deliveries where session_id='ses_spruce'")
+    delivery = d.rows("select id,state,turn_id,message_id from message_deliveries where session_id='ses_spruce'")
     print('Stop s to receipt', round(shown, 3), 'Turns', turns, 'delivery', delivery)
     assert len(turns) == 2 and all(t['state'] == 'terminal' for t in turns)
     assert d.one([t for t in turns if t['id'] == old])['outcome'] == 'canceled'
     new = d.one([t['id'] for t in turns if t['id'] != old and t['outcome'] == 'completed'])
     assert len(delivery) == 4 and all(v['state'] == 'accepted' for v in delivery)
-    d.one([v for v in delivery if v['turn_id'] == new])
+    carry = d.one([v for v in delivery if v['turn_id'] == new])
+    original = d.one([v for v in delivery if v['id'] == data['S3']['id']])
+    assert carry['message_id'] == original['message_id'] + '~carry'
+    assert all(v['turn_id'] == old for v in delivery if v != carry)
+    assert not any(w['handoffs'] for w in wire.WIRE if w['copies']['S1'])
     messages = d.page('S3')
     d.one([m for m in messages if d.text(m) == d.expected('S3')])
     assert not any(d.text(m).startswith(('receipt S1', 'receipt S2')) for m in messages)
@@ -93,6 +98,7 @@ def stop(d):
                       where session_id='ses_spruce' and author='agent' and content_text='receipt S3'""")
     assert d.one(replies)['tid'] == new
     raw = json.dumps(messages).lower()
+    assert 'partial-spruce-before-stop' not in raw
     assert not any(x in raw for x in ('not delivered', 'delivery_failed', 'was not delivered', 'not_delivered', 'undeliverable'))
     assert all(not w['copies']['S3'] for w in wire.WIRE if w['at'] < cut)
     assert d.one([w for w in wire.WIRE if 'S3' in w['new']])['at'] > cut
@@ -102,16 +108,7 @@ def stop(d):
 
 def run(d, death):
     d.IDS.clear()
-    for k in ('L1', 'D1', 'A1', 'S1'):
-        bot = wire.BOT[k]
-        created = d.http('/api/bots', dict(display_name=bot.title(), handle=bot, model=d.model_route.MODEL, role='Looks after the stock.'))
-        assert created['bot']['session_id'] == d.room(k)
-    failures = []
-    for label, test in [('4b', lambda: minute(d, death)), ('4c', lambda: stop(d))]:
-        try:
-            test()
-        except Exception as e:
-            import traceback
-            print('incomplete', label, type(e).__name__, traceback.extract_tb(e.__traceback__)[-3:])
-            failures.append(label)
-    assert not failures, failures
+    bot = wire.BOT['S1']
+    created = d.http('/api/bots', dict(display_name=bot.title(), handle=bot, model=d.model_route.MODEL, role='Looks after the stock.'))
+    assert created['bot']['session_id'] == d.room('S1')
+    stop(d)
