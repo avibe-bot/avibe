@@ -5271,9 +5271,7 @@
       "loadError": "收件箱加载失败。",
       "allClearBody": "当前没有未读的 Agent 消息。切到\"全部\"可以浏览历史。",
       "backToCanvas": "回到画布",
-      "agent": "Agent",
       "you": "我",
-      "replied": "已回复",
       "loadMore": "加载更多",
       "moreUnreadBeyond": "还有未读会话在后面的分页里,点击「加载更多」查看。",
       "moreUnreadInFull": "有未读会话不在这个预览里,打开完整收件箱查看。",
@@ -5309,12 +5307,6 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "sections": {
-        "bots": "伙伴",
-        "sessions": "会话",
-        "muted": "免打扰",
-        "markRead": "本组全部已读"
-      },
       "navQuiet": "收件箱：有未读，通知已关闭"
     },
     "modules": {
@@ -6484,7 +6476,6 @@
     "mainDefaultName": "歪比",
     "mainBadge": "主伙伴",
     "mainRole": "你的第一联系人：和你商量，替你分派和跟进",
-    "tag": "伙伴",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "代号：命令行用它找到这位伙伴，创建后不变",

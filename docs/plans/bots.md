@@ -275,8 +275,8 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   the cancel hint.
 - **Inbox.** The Inbox stays the one total of everything unread, Bot
   conversations included; the icon's count is that total. A Bot row shows the
-  Bot's avatar and name with a small Bot tag; other Sessions keep their
-  "project · title" rows.
+  Bot's avatar and name; other Sessions keep their "project · title" rows, led by
+  the face of who answers there.
 - **Adding a Bot.** "Add" opens a dialog with two tabs:
   - *New*: name (any language), avatar, and role. The handle is generated in
     the background after the name is entered (D2) and shown as a muted

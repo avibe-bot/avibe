@@ -996,7 +996,7 @@ describe('ChatPage opened with no cached copy', () => {
     title: 'Inbox title',
     last_activity_at: '2026-11-01T08:00:09Z',
     last_message_author: 'agent',
-    replied: true,
+   
     preview_text: 'the latest reply',
     preview_at: '2026-11-01T08:00:09Z',
     unread_count: 1,

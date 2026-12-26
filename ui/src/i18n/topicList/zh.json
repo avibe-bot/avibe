@@ -88,9 +88,6 @@
       "newChat": "新建话题"
     },
     "inbox": {
-      "sections": {
-        "sessions": "话题"
-      },
       "emptyBody": "Agent 有新回复时，会显示在这里。",
       "moreUnreadBeyond": "还有未读对话在后面的分页里，点击「加载更多」查看。",
       "moreUnreadInFull": "有未读对话不在这个预览里，打开完整收件箱查看。"

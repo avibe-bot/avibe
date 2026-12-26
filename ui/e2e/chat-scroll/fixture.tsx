@@ -176,7 +176,7 @@ const fixtures = chatFixtures({
             title: botNameParam ?? sessionTitleParam ?? 'Scroll lab',
             last_activity_at: latest.created_at,
             last_message_author: latest.author === 'agent' ? 'agent' : 'user',
-            replied: true,
+           
             preview_text: latest.text,
             preview_at: latest.created_at,
             unread_count: viewerMode ? 0 : initialUnreadCount,

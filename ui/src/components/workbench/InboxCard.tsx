@@ -1,7 +1,7 @@
 import { memo, type Ref } from 'react';
 import { Link } from 'react-router-dom';
 import type { TFunction } from 'i18next';
-import { CheckCheck, MessageSquareReply } from 'lucide-react';
+import { CheckCheck } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { InboxSession } from '../../context/ApiContext';
@@ -12,8 +12,8 @@ import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { Presence } from '../ui/presence';
-import { BotTag } from './bots/BotTag';
 import { InboxPreview } from './InboxPreview';
+import { TopicFace } from './topics/TopicFace';
 import { chatHref, useCardOpen } from './useCardOpen';
 import { useCardSwipe } from './useCardSwipe';
 
@@ -22,8 +22,6 @@ type Props = {
   unread: number;
   /** In a muted category: still marked unread, without the mint that asks for attention. */
   quiet: boolean;
-  /** Inside the Bots section, whose header already says Bot. */
-  inBotSection: boolean;
   bot: Bot | undefined;
   botLabel: string;
   canChat: boolean;
@@ -46,7 +44,8 @@ const sameRow = (a: InboxSession, b: InboxSession) => {
  * One conversation card on the Inbox page. Drawn again only when what it shows changed, so a live update
  * re-renders the card it is about and not the whole list (with #3256's per-preview memo, that keeps one
  * reply's cost to one card, including the motion each card carries). A Bot's conversation reads as the
- * Bot: avatar, name, and a small Bot tag in place of "project · title" (docs/plans/bots.md D5).
+ * Bot: avatar and name in place of "project · title" (docs/plans/bots.md D5); any other shows who answers
+ * there before it, as the list of topics does.
  *
  * The card itself opens the conversation (`useCardOpen` has the rule): its title is the link, and a press
  * anywhere on it that is not on 「Mark read」 or a drag follows that link. The unread count sits in the
@@ -58,7 +57,6 @@ export const InboxCard = memo(function InboxCard({
   session: s,
   unread,
   quiet,
-  inBotSection,
   bot,
   botLabel,
   canChat,
@@ -109,11 +107,11 @@ export const InboxCard = memo(function InboxCard({
                 <Link to={href} {...opens.link} className="min-w-0 truncate text-[13px] font-semibold text-foreground focus-visible:outline-none">
                   {botLabel}
                 </Link>
-                {!inBotSection && <BotTag />}
                 <span className="flex-1" />
               </>
             ) : (
               <>
+                {(s.partner || s.agent_backend) && <TopicFace topic={{ partner: s.partner ?? null, agent_backend: s.agent_backend ?? null }} size={24} />}
                 {projectLabel && (
                   <>
                     <span className="inline-flex max-w-[40%] items-center gap-1 truncate rounded-md border border-edge bg-surface-2 px-2 py-0.5 font-semibold text-cyan-ink shadow-elevation-0">
@@ -126,12 +124,6 @@ export const InboxCard = memo(function InboxCard({
                   {sessionLabel}
                 </Link>
               </>
-            )}
-            {s.replied && (
-              <span className="inline-flex items-center gap-1 rounded-md border border-cyan/30 bg-cyan/[0.08] px-1.5 py-0.5 text-[10px] font-semibold text-cyan-ink">
-                <MessageSquareReply className="size-2.5" />
-                {t('workbench.inbox.replied')}
-              </span>
             )}
             {/* Read: the count shrinks away (M7). */}
             <Presence show={unread > 0} value={unread}>
@@ -150,27 +142,22 @@ export const InboxCard = memo(function InboxCard({
             <span className="shrink-0 font-mono text-muted">{formatRelativeTime(s.last_activity_at, t)}</span>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-mint-ink">
-              {t('workbench.inbox.agent')}
-            </div>
-            {/* A row read before its newest reply shows no older message in its place (``inboxRowStale``). */}
-            {inboxRowStale(s, unread) ? (
-              <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-1 rounded-md">
-                <Skeleton className="h-[1lh] w-11/12 text-[13px]" />
-              </SkeletonShimmer>
-            ) : s.preview_text ? (
-              <InboxPreview
-                text={s.preview_text}
-                className={clsx(
-                  'line-clamp-3 text-[13px] leading-relaxed transition-colors duration-(--motion-duration-fast) ease-(--motion-ease-exit)',
-                  unread > 0 ? 'text-foreground' : 'text-muted',
-                )}
-              />
-            ) : (
-              <p className="text-[13px] leading-relaxed text-muted">—</p>
-            )}
-          </div>
+          {/* A row read before its newest reply shows no older message in its place (``inboxRowStale``). */}
+          {inboxRowStale(s, unread) ? (
+            <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-1 rounded-md">
+              <Skeleton className="h-[1lh] w-11/12 text-[13px]" />
+            </SkeletonShimmer>
+          ) : s.preview_text ? (
+            <InboxPreview
+              text={s.preview_text}
+              className={clsx(
+                'line-clamp-3 text-[13px] leading-relaxed transition-colors duration-(--motion-duration-fast) ease-(--motion-ease-exit)',
+                unread > 0 ? 'text-foreground' : 'text-muted',
+              )}
+            />
+          ) : (
+            <p className="text-[13px] leading-relaxed text-muted">—</p>
+          )}
 
           {/* Only while there is something to mark: the row goes in the same change, so the list's
               motion closes the room (M7) instead of a fade leaving it empty first. */}

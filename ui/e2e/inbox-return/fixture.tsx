@@ -20,7 +20,7 @@ const activateFeed = () => noop;
 const makeRow = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Conversation ${id}`, scope_id: null,
   project_id: 'fixture', project_name: 'Regression', last_activity_at: '2026-09-06T00:00:00Z',
-  last_message_author: 'agent', replied: false,
+  last_message_author: 'agent',
   preview_text: `Completed review ${id}.\nThe conversation is ready to read.`,
   preview_at: null, unread_count: 1, unread: true,
 });
@@ -79,7 +79,7 @@ export function Fixture() {
   return <WorkbenchInboxContext.Provider value={{
     inboxSessions: sessions, unreadBySession: unread, totalUnread: Object.keys(unread).length,
     unreadSessions: Object.keys(unread).length,
-    unreadByCategory: { bot: 0, session: Object.keys(unread).length }, badgeTotal: Object.keys(unread).length,
+    badgeTotal: Object.keys(unread).length,
     nextCursor: sessions.length < 90 ? 'next' : null,
     feedStatus: 'loaded',
     loading: false, loadingMore: false, refresh: async () => {},

@@ -27,7 +27,7 @@ const row = (id: number, minutesAgo: number): InboxSession => ({
   session_id: `session-${id}`, title: `Session ${id}`, scope_id: null,
   project_id: null, project_name: null,
   last_activity_at: new Date(NOW - minutesAgo * 60_000).toISOString(),
-  last_message_author: 'agent', replied: false, preview_text: `Preview ${id}`,
+  last_message_author: 'agent', preview_text: `Preview ${id}`,
   preview_at: null, unread_count: 0, unread: false,
 });
 
@@ -86,33 +86,18 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('stacks unread sessions above read ones', () => {
-  const sessions = [0, 1, 2, 3].map((id) => row(id, id * 10));
-  expect(mount(sessions, { 'session-2': 1, 'session-3': 4 })).toEqual([
-    'Session 2', 'Session 3', 'Session 0', 'Session 1',
-  ]);
-});
-
-it('keeps the feed order inside each group', () => {
-  const sessions = [0, 1, 2, 3].map((id) => row(id, id * 10));
-  expect(mount(sessions, { 'session-0': 1, 'session-3': 1 })).toEqual([
-    'Session 0', 'Session 3', 'Session 1', 'Session 2',
-  ]);
-});
-
-it('shows an unread session the chronological five would have buried', () => {
-  // Five read sessions are newer than the only unread one, so a plain slice of
-  // the feed's first five never reaches it — which is the case the popover exists
-  // to serve.
+it('shows the newest five in the order of the feed, whether read or not', () => {
   const sessions = [0, 1, 2, 3, 4, 5].map((id) => row(id, id * 10));
-  const shown = mount(sessions, { 'session-5': 2 });
-  expect(shown).toHaveLength(5);
-  expect(shown[0]).toBe('Session 5');
+  expect(mount(sessions, { 'session-2': 1, 'session-3': 4 })).toEqual([
+    'Session 0', 'Session 1', 'Session 2', 'Session 3', 'Session 4',
+  ]);
+  expect(screen.queryByText('workbench.inbox.moreUnreadInFull')).toBeNull();
 });
 
-it('leaves the order alone when nothing is unread', () => {
-  const sessions = [0, 1, 2].map((id) => row(id, id * 10));
-  expect(mount(sessions, {})).toEqual(['Session 0', 'Session 1', 'Session 2']);
+it('says so when an unread session is older than the five', () => {
+  const sessions = [0, 1, 2, 3, 4, 5].map((id) => row(id, id * 10));
+  expect(mount(sessions, { 'session-5': 2 })).not.toContain('Session 5');
+  expect(screen.getByRole('button', { name: 'workbench.inbox.moreUnreadInFull' })).toBeTruthy();
 });
 
 it('says so when an unread session sits outside the loaded pages', () => {
@@ -153,6 +138,7 @@ describe('with Bots', () => {
     enabled: true,
     bots,
     botForSession: (id: string | null | undefined) => bots.find((bot) => bot.session_id === id),
+    botForHandle: (handle: string | null | undefined) => bots.find((bot) => bot.handle === handle),
     displayName: (bot: Bot) => bot.display_name,
   } as unknown as BotsState;
   const botRow = (sessionId: string, minutesAgo: number): InboxSession => ({ ...row(0, minutesAgo), session_id: sessionId, title: null });
@@ -193,36 +179,42 @@ describe('with Bots', () => {
     .map((text) => text.match(/Session \d+|Vibey|CSO/)?.[0])
     .filter(Boolean);
 
-  it('puts Bots above Sessions, three rows each and unread first', () => {
+  const peekRow = (id: string) => document.querySelector<HTMLElement>(`[data-inbox-peek-id="${id}"]`)!;
+
+  it('files Bots and Sessions in one list, the newest first, with no head over them', () => {
     const sessions = [botRow('ses_main', 1), row(1, 2), row(2, 3), botRow('ses_cso', 4), row(3, 5), row(4, 6)];
     mountWithBots(sessions, { ses_cso: 2, 'session-4': 1 });
-
-    const headers = screen.getAllByText(/workbench\.inbox\.sections\.(bots|sessions)/).map((node) => node.textContent);
-    expect(headers).toEqual(['workbench.inbox.sections.bots', 'workbench.inbox.sections.sessions']);
-    expect(rowNames()).toEqual(['CSO', 'Vibey', 'Session 4', 'Session 1', 'Session 2']);
-    // The section says Bot already; its rows carry no Bot tag.
-    expect(screen.queryByText('bots.tag')).toBeNull();
+    expect(rowNames()).toEqual(['Vibey', 'Session 1', 'Session 2', 'CSO', 'Session 3']);
+    expect(document.querySelector('section')).toBeNull();
   });
 
-  it('files a Session that is not on the Bot list with the Sessions, whatever its id', () => {
-    // The live list decides, as on the server; an id pattern does not.
-    mountWithBots([botRow('ses_cso', 1), { ...row(7, 2), session_id: 'ses_ordinary' }], { ses_cso: 1, ses_ordinary: 4 });
-    const sessionsSection = screen.getByText('workbench.inbox.sections.sessions').closest('section')!;
-    expect(sessionsSection.textContent).toContain('Session 7');
-    const botsSection = screen.getByText('workbench.inbox.sections.bots').closest('section')!;
-    expect(botsSection.textContent).not.toContain('Session 7');
+  it('leads a row with the face of who answers there: a topic with its partner, a Session with its Agent', () => {
+    mountWithBots([
+      { ...row(1, 1), session_id: 'topic-1', partner: 'cso', agent_backend: 'vibey' },
+      { ...row(2, 2), agent_backend: 'codex' },
+      row(3, 3),
+    ], {});
+    const partner = peekRow('topic-1').firstElementChild!;
+    expect(partner.getAttribute('aria-hidden')).toBe('true');
+    expect(partner.querySelector('.bot-avatar')).not.toBeNull();
+    // The project and the title stay as they were.
+    expect(peekRow('topic-1').textContent).toContain('Session 1');
+    expect(peekRow('session-2').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(peekRow('session-2').children).toHaveLength(2);
+    // An older server names nobody: no face rather than a wrong one.
+    expect(peekRow('session-3').children).toHaveLength(1);
   });
 
-  it('leaves the Bots section out until a Bot has spoken', () => {
-    mountWithBots([row(1, 1), row(2, 2)], {});
-    expect(screen.queryByText('workbench.inbox.sections.bots')).toBeNull();
-    expect(screen.getByText('workbench.inbox.sections.sessions')).toBeTruthy();
-  });
-
-  it('marks the muted category and pictures the mode on the bell', () => {
-    mountWithBots([botRow('ses_cso', 1), row(1, 2)], { ses_cso: 1, 'session-1': 3 }, { enabled: true, bots: true, sessions: false });
-
-    expect(screen.getAllByText('workbench.inbox.sections.muted')).toHaveLength(1);
+  it('greys a muted kind on each of its rows, and pictures the mode on the bell', () => {
+    // The live Bot list decides the kind, as on the server; an id pattern does not.
+    mountWithBots(
+      [botRow('ses_cso', 1), { ...row(7, 2), session_id: 'ses_ordinary' }],
+      { ses_cso: 1, ses_ordinary: 3 },
+      { enabled: true, bots: true, sessions: false },
+    );
+    expect(peekRow('ses_cso').className).toContain('bg-mint');
+    expect(peekRow('ses_ordinary').className).not.toContain('bg-mint');
+    expect(peekRow('ses_ordinary').className).toContain('bg-foreground');
     expect(screen.getByRole('button', { name: 'workbench.notifications.open' }).textContent).toContain('workbench.notifications.mode.bots');
   });
 
