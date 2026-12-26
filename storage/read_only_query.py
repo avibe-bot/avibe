@@ -112,26 +112,14 @@ _TOPIC_ID = re.compile(r"'(top[a-z0-9]{10})'")
 #: ``topic`` compared with something, not only read.
 _TOPIC_TESTED = re.compile(
     r"""\btopic["`\]]?\s*(?:[=<>!]|\b(?:is|in|like|glob|not|between|regexp)\b)|=\s*(?:\w+\s*\.\s*)?["`\[]?topic\b""", re.IGNORECASE)
-#: A Session's id in the statement itself, and whose: ``t.session_id = 'top...'`` or ``session_id IN (...)``.
+#: A Session's or topic's id that a ``session_id`` is compared with, on either side.
 _ASKED_SESSIONS = re.compile(
-    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')""", re.IGNORECASE)
+    r"""\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')|('[^']*')\s*==?\s*(?:\w+\s*\.\s*)?["`\[]?session_id\b""",
+    re.IGNORECASE)
 
 
 def _asked_ids(statement: str) -> list[str]:
-    """The Sessions and topics ``transcript`` itself is asked for, by a plain lookup: it is read once, and no ``OR`` lets
-    other words in beside that condition. ``sessions`` and ``digests`` have a ``session_id`` too; where no name says
-    whose it is, the statement must read nothing else. An id not seen here costs a ``note``, one seen wrongly gives
-    words twice."""
-    bare = re.sub(r"'[^']*'", "''", statement).lower()
-    if len(re.findall(r"\btranscript\b(?!\s*\.)", bare)) != 1 or re.search(r"\bor\b", bare):
-        return []
-    names = {}
-    for table, alias in _TABLE_REFERENCE.findall(statement):
-        names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
-    alone = set(names.values()) == {"transcript"}
-    return [sid for owner, ids in _ASKED_SESSIONS.findall(statement)
-            if (names.get(owner.lower()) == "transcript" if owner else alone)
-            for sid in re.findall(r"'([A-Za-z0-9_-]+)'", ids)]
+    return [sid for right, left in _ASKED_SESSIONS.findall(statement) for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
 def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = ()) -> str:
@@ -140,13 +128,15 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     What is said in a topic stands in the topic; the partner remembers its user's words in a copy of its own. Here all of it is
     the partner's: ``session_id`` is who heard and said it, ``topic`` where, by the address its messages have. The
     copy is left out. A topic ``asked`` for by its own id, as the ``sessions`` view lists it, has its words under that id
-    too, for this statement and where its partner's id is not asked for as well. ``returned``: a partner back at a save point forgot what came after it, also
+    in this statement, unless its partner is asked for as well. They stand there INSTEAD of under the partner's: whatever the
+    statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came after it, also
     what its topics still show.
     """
     turn = MESSAGE_TURN_ID_SQL
     ids = ", ".join(f"'{sid}'" for sid in dict.fromkeys(asked))
-    by_topic = (f" UNION SELECT topic, topic FROM ({TOPICS_SQL}) WHERE topic IN ({ids}) AND person NOT IN ({ids})"
-                if _TOPIC_ID.search(ids) else "")
+    spoken_in = TOPICS_SQL if not _TOPIC_ID.search(ids) else (
+        f"SELECT topic, CAST(CASE WHEN topic IN ({ids}) AND person NOT IN ({ids}) THEN topic ELSE person END AS TEXT) AS person "
+        f"FROM ({TOPICS_SQL})")
     remembered = f"FROM messages h WHERE {REMEMBERED_SQL}"
     forgotten = f"""AND (r.topic = r.person OR NOT returned(r.person) OR CASE m.author
             WHEN 'agent' THEN EXISTS (SELECT 1 FROM session_turns t WHERE t.id = {turn})
@@ -173,16 +163,16 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
         words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", "messages m",
               f"{main_chat} AND NOT {IS_COPY_SQL}"),
         words("r.person", "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
-              f"({TOPICS_SQL}{by_topic}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
+              f"({spoken_in}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
     ))
 
 
 def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
     """Said beside the rows of a query that looks for a partner's words where only a part of them, or none, can be."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
-    by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement)) if "transcript" in tables else set()
-    # Asked beside its partner, a topic's words come under the partner's id alone.
-    found = by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
+    by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement))
+    # Asked beside its partner, a topic's words come under the partner's id alone. Turns are always the partner's.
+    found = "turns" not in tables and by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
     listed = (tables & {"sessions", "digests"} or by_id) and not found
     by_topic = _TOPIC_TESTED.search(re.sub(r"'[^']*'", "''", statement))
     try:
