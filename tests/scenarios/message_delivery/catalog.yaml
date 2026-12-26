@@ -46,7 +46,6 @@ scenarios:
     test:
       - tests/test_computer_script_interactions.py::test_script_words_carry_the_event_the_web_draws_as_an_agent_message
       - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [ordinary] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
-      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [topic] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
   - id: MESSAGE-DELIVERY-001
     name: Scheduled result finalizes its delivery anchor
     status: covered
@@ -620,7 +619,7 @@ scenarios:
     test:
       - tests/test_rooms.py::test_a_message_waits_is_heard_and_answered_where_it_was_said
       - tests/test_rooms.py::test_one_turn_takes_words_from_two_topics
-      - tests/test_rooms.py::test_other_readers_of_a_project_see_the_words_not_the_steps
+      - tests/test_rooms.py::test_the_steps_are_for_the_partners_owner_in_its_main_chat
       - tests/test_rooms.py::test_a_reset_draws_one_line_in_every_room
       - tests/test_rooms.py::test_a_reset_puts_back_unread_words_in_their_room
       - tests/test_rooms.py::test_words_in_a_topic_are_not_words_in_the_main_chat

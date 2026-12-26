@@ -43,30 +43,50 @@ fn set_discovery_phase(app: &AppHandle, request: &ControlRequest, phase: Phase) 
     }
 }
 
-fn status_for_action(
+fn status_for_action_reconciled(
     state: &State,
     current: &str,
     now: SystemTime,
     previous: Option<UpdateStatusRecord>,
+    defer_reconcile: bool,
 ) -> Option<UpdateStatusRecord> {
     if state
         .control_request
         .as_ref()
         .is_some_and(|request| request.action == ControlAction::AutoUpdate)
     {
-        previous
+        previous.map(|record| {
+            if defer_reconcile {
+                record
+            } else {
+                record.reconcile_running_version(current)
+            }
+        })
     } else {
-        status_for_publish(state, current, previous, now)
+        status_for_publish_reconciled(state, current, previous, now, defer_reconcile)
     }
+}
+
+#[cfg(test)]
+fn status_for_action(
+    state: &State,
+    current: &str,
+    now: SystemTime,
+    previous: Option<UpdateStatusRecord>,
+) -> Option<UpdateStatusRecord> {
+    status_for_action_reconciled(state, current, now, previous, false)
 }
 
 fn write_status(app: &AppHandle, state: &State) -> bool {
     let updater = app.state::<Updater>();
-    let Some(record) = status_for_action(
+    let current = app.package_info().version.to_string();
+    let defer_reconcile = should_defer_reconcile(app, &updater, state, &current);
+    let Some(record) = status_for_action_reconciled(
         state,
-        &app.package_info().version.to_string(),
+        &current,
         SystemTime::now(),
         updater.status.read().ok().flatten(),
+        defer_reconcile,
     ) else {
         return false;
     };

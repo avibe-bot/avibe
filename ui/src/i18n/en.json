@@ -6609,7 +6609,6 @@
       "delivering": "Delivering · {{count}}",
       "notDelivered": "Not delivered yet · {{count}}",
       "undelivered": "Not delivered yet",
-      "busy": "{{name}} is busy…",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
       "cancelSend": "Don't send",

@@ -1230,6 +1230,9 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
         if sum(1 for n in rc8._wait_for_workbench_ax(new_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError("updated_workbench_not_hydrated", "product_failure")
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=False)
+        post_status = _read_json(status_path)
+        if not isinstance(post_status, dict) or post_status.get("current") != target_spec.desktop_version:
+            raise GateError("update_status_current_mismatch", "product_failure", {"expected": target_spec.desktop_version, "actual": post_status.get("current") if isinstance(post_status, dict) else post_status})
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         if ipc:
             extra["ipc_continuity"] = {"wheel_sha256": base.sha256_file(wheel), **ipc.finish(ps_after["service"], target_spec.package_version)}

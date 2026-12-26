@@ -247,26 +247,6 @@ def publish_inbox_answer(appended_row, inbox_row, presentation=None):
             logger.debug("web push notification scheduling failed", exc_info=True)
 
 
-#: How the live stream types a Turn's steps: its interim words and its tool calls.
-_STEP_ROW_TYPES = frozenset({"assistant", "tool_call"})
-
-
-def _in_its_rooms(row: dict) -> list[dict]:
-    """A partner's step, addressed to each room whose words its Turn took. Any other row stands where it is.
-
-    A Turn that has heard only topics marks its steps private, so they never reach the main chat's readers.
-    """
-    sid = row["session_id"]
-    if row.get("type") not in _STEP_ROW_TYPES or not is_bot_session_id(sid):
-        return [row]
-    metadata = row.get("metadata") or {}
-    source = metadata.get(SOURCE_KEY) or {}
-    with get_cached_sqlite_engine().connect() as conn:
-        topics = rooms.topics_of_turn(conn, metadata.get("turn_id")) if metadata.get("turn_id") else []
-    private = any(str(mid or "").startswith(rooms.TOPIC_INPUT) for mid in (row.get("id"), source.get("response_id")))
-    return [*([] if private else [row]), *({**row, "session_id": topic} for topic in topics)]
-
-
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -282,8 +262,7 @@ def _publish_session_message(row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        for copy in _in_its_rooms(row):
-            bus.publish("message.new", copy)
+        bus.publish("message.new", row)
     except Exception:
         logger.debug("message_mirror: message.new publish failed", exc_info=True)
 
@@ -358,8 +337,7 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        for copy in _in_its_rooms(payload):
-            bus.publish("message.new", copy)
+        bus.publish("message.new", payload)
     except Exception:
         logger.debug("message_mirror: activity tool_call publish failed", exc_info=True)
 

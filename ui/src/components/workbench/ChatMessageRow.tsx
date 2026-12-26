@@ -149,9 +149,8 @@ export const ThinkingBubble: React.FC<{
     if (!node || !onDepart) return undefined;
     return () => onDepart(node, 'working');
   }, [onDepart]);
-  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
-  const topicPartner = session.visibility === 'topic' ? botForHandle(session.partner) : undefined;
-  const replyBot = botForSession(session.id) ?? topicPartner;
+  const { botForSession, displayName: botDisplayName } = useBots();
+  const replyBot = botForSession(session.id);
   const dots = (
     <div className="flex items-center gap-1 py-0.5">
       <span className="vr-typing-dot size-1.5 rounded-full bg-mint" />
@@ -170,7 +169,6 @@ export const ThinkingBubble: React.FC<{
           )}
           <span className="text-[11px] font-medium text-muted">
             {statusLabel
-              || (topicPartner ? t('bots.conversation.busy', { name: botDisplayName(topicPartner) }) : null)
               || (replyBot ? botDisplayName(replyBot) : null)
               || agentDisplayName
               || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)

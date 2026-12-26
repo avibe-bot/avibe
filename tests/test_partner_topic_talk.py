@@ -1,6 +1,7 @@
 """A topic is a private transcript; its Bot's one Session owns every Turn."""
 import asyncio
 import gc
+import json
 
 import pytest
 from sqlalchemy import create_engine, select, text
@@ -523,7 +524,13 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["during the private answer", "during the narration before a tool"])
-async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, management_http, tmp_path, published, when):
+async def test_main_steer_keeps_inflight_topic_response_private(
+    talk, partner, management_http, tmp_path, published, when, monkeypatch,
+):
+    from vibe.authorization import AuthorizationContext
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
     engine, owner, wakes = talk
     bot, _ = partner
     sid = create(owner)
@@ -539,11 +546,16 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
     assert seen.status_code == acts.status_code == 200
     assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
-    # Final messages are shown nowhere. In the topic, the owner sees every step of the Turn.
+    # Final messages are shown nowhere. In the main chat, the owner sees every step of the Turn.
     assert "Public answer" not in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
-    groups = owner("GET", f"/api/sessions/{sid}/activity").get_json()["groups"]
+    groups = owner("GET", f"/api/sessions/{bot.session_id}/activity").get_json()["groups"]
     assert bool(groups) == bool(calls)
-    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+    # Live, too: in the main chat, for its owner alone.
+    live = [json.dumps({'type': event, 'data': data}) for event, data in published
+            if event == 'message.new' and data.get('type') in ('assistant', 'tool_call') and 'Zebrafink' in str(data)]
+    told = {role: [json.loads(told)['data']['session_id'] for payload in live if (told := _workbench_payload_for_delivery(
+        AuthorizationContext(instance_role=role), 'message.new', payload))] for role in ('owner', 'viewer')}
+    assert set(told['owner']) == ({bot.session_id} if calls else set()) and told['viewer'] == []
 
 
 async def steer_main_into_topic(engine, partner, tmp_path, wakes, initial, final):

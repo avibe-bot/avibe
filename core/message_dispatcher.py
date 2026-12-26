@@ -3077,7 +3077,7 @@ class ConsolidatedMessageDispatcher:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
     def _topic_private(self, context, output):
-        """Whether this Turn has heard only topics, so that nothing of it belongs in the main chat."""
+        """Whether this Turn has heard only topics, so that nothing it says belongs in the main chat."""
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
@@ -3218,7 +3218,7 @@ class ConsolidatedMessageDispatcher:
         if speech_end:
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
-            return None  # A step goes on: the mirror addresses it to the Turn's topics alone.
+            return None  # A step goes on: it stands in the main chat, for the partner's owner.
 
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It

@@ -7585,9 +7585,10 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
         conn, operation=rotation.REGISTER, webauthn_user_handle=handle, rp_id=state["rp_id"], origin=state["origin"],
         expires_at=state["expires_at"], requires_existing_factor=False,
     )
-    options["webauthn"]["excludeCredentials"] = [
-        {"type": "public-key", "id": credential_id} for credential_id in state["old_credentials"]
-    ]
+    # Omit excludeCredentials on replacement: the user typically changes keys on a device
+    # whose keychain still holds the old passkey (which WebAuthn rejects with InvalidStateError
+    # when excluded). The fresh 32-byte user.id keeps the old passkey intact, and _stage_rotation
+    # still rejects any reused old credential_id.
     state.update(state="authorized", server_nonce=secrets.token_urlsafe(32),
                  new_user_handle=options["webauthn"]["user"]["id"], registration_challenge_id=options["challenge_id"])
     _save_rotation_meta(conn, rotation.META_KEY, state)

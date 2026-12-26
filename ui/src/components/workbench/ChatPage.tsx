@@ -432,9 +432,9 @@ export const ChatPage: React.FC = () => {
   const readOnly = isSessionReadOnly(session);
   const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
   const writable = canChat && !readOnly;
-  // A partner is one person with many rooms: its main chat, and its topics. A conversation with it is the
-  // same in each, by the same code. A topic only differs as a room: it has a title of its own, and can be
-  // moved and archived.
+  // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
+  // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
+  // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
@@ -4776,6 +4776,7 @@ export const ChatPage: React.FC = () => {
   const details = botConversation
     ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
+  const shownWorking = working && !partnerTopic;
   const handleLoadFindAroundWindow = useCallback(
     (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
       // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
@@ -4996,15 +4997,16 @@ export const ChatPage: React.FC = () => {
           },
     [heardByName, heardByAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
+  // Not known yet: which Agent the chat runs on, or the partner of a topic.
+  const partnerUnread = partnerTopic && !conversationBot && !botsListed;
+  const showRoutePickerSkeleton = partnerUnread || Boolean(chatSnapshotView && !session?.agent_name);
   const canStop = writable && offlineSessionId !== sessionId && working;
   // A topic is known as one before the list of partners is.
-  const canShowRoutePicker = Boolean(writable && !(partnerTopic && !conversationBot));
+  const canShowRoutePicker = Boolean(writable && !(partnerTopic && !conversationBot && !partnerUnread));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (
-        // Opened from a list that does not say which Agent the chat runs on:
-        // the picker's place holds a block until the bootstrap names it.
+        // The picker's place holds a block until its route is known.
         <Skeleton data-route-picker-skeleton className="h-6 w-36 rounded-full" />
       ) : (
         <ChatRoutePicker
@@ -5098,7 +5100,7 @@ export const ChatPage: React.FC = () => {
   }, [session, appendMessage, reloadLatestMessages, syncTurnState, t]);
 
   const observationAgentName = conversationBotName ?? agentDisplayName;
-  useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
+  useLiveActivityObservation(routeSurfaceActive && !partnerTopic && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
     sessionId: session.id,
     agentName: observationAgentName,
     sessionTitle: mainChat ? null : session.title || t('chat.untitled'),
@@ -5341,7 +5343,7 @@ export const ChatPage: React.FC = () => {
           agentDisplayName={agentDisplayName}
           agentBackend={agentBackend}
           agents={agents}
-          working={working}
+          working={shownWorking}
           modelRecovery={runtimeState.model_recovery}
           hasOlder={!!olderCursor}
           historyGap={historyGap}
@@ -5382,7 +5384,7 @@ export const ChatPage: React.FC = () => {
         <ActivityStrip
           state={runtimeState}
           sessionId={sessionId ?? ''}
-          enabled={bannerEnabled === true && details.backgroundTasks}
+          enabled={bannerEnabled === true && details.backgroundTasks && !partnerTopic}
           inBotConversation={botConversation}
         />
         {writable && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
@@ -5431,7 +5433,7 @@ export const ChatPage: React.FC = () => {
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
-          busy={working}
+          busy={shownWorking}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
