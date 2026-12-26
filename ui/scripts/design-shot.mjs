@@ -90,10 +90,23 @@ async function shoot(frame, t) {
     }
     // Real pointer clicks, so components that open on pointerdown open, and a focus a click moves
     // draws no keyboard ring.
-    // A step may type instead (`{ fill, text }`) or hover (`{ hover }`, e.g. to reveal a row's ⋯ before clicking it).
+    // A step may type instead (`{ fill, text }`), hover (`{ hover }`, e.g. to reveal a row's ⋯ before clicking it),
+    // or right-click (`{ rightClick }`, e.g. to open a phone row's long-press/context sheet).
     for (const step of frame.click ?? []) {
-      const action = typeof step === 'string' ? 'click' : 'fill' in step ? 'fill' : 'hover';
-      const spec = typeof step === 'string' ? step : 'fill' in step ? step.fill : step.hover;
+      const action = typeof step === 'string'
+        ? 'click'
+        : 'fill' in step
+          ? 'fill'
+          : 'rightClick' in step
+            ? 'rightClick'
+            : 'hover';
+      const spec = typeof step === 'string'
+        ? step
+        : 'fill' in step
+          ? step.fill
+          : 'rightClick' in step
+            ? step.rightClick
+            : step.hover;
       // `{t:<key>}` is copy in the frame's language, resolved by the page.
       let target = spec;
       for (const [token, key] of spec.matchAll(/\{t:([^}]+)\}/g)) {
@@ -101,9 +114,11 @@ async function shoot(frame, t) {
       }
       const acted = await (action === 'click'
         ? page.click(target, { timeout: 5_000 })
-        : action === 'fill'
-          ? page.fill(target, step.text, { timeout: 5_000 })
-          : page.hover(target, { timeout: 5_000 })).then(() => true, () => false);
+        : action === 'rightClick'
+          ? page.click(target, { button: 'right', timeout: 5_000 })
+          : action === 'fill'
+            ? page.fill(target, step.text, { timeout: 5_000 })
+            : page.hover(target, { timeout: 5_000 })).then(() => true, () => false);
       if (!acted) return failure(`nothing to ${action} for ${target}`);
       await page.waitForTimeout(action === 'hover' ? 150 : 300);
       await page.evaluate(() => window.__DESIGN__.quiet());
