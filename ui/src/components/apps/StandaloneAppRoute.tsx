@@ -43,11 +43,10 @@ export function StandaloneAppRoute({ appId, children }: { appId: AppId; children
     return <NativeWindowCloseScope windowId={windowId}><StandaloneShowBody key={sessionId} windowId={windowId} params={params} /></NativeWindowCloseScope>;
   }
   const windowId = launch?.windowId ?? `route-${appId}`;
-  const body = <Body windowId={windowId} params={params} />;
   return <NativeWindowCloseScope windowId={windowId}>
-    {!standalone && !isDesktop
-      ? <PhoneAppPage appId={appId}>{body}</PhoneAppPage>
-      : <div className="h-full min-h-0 w-full overflow-hidden bg-surface" data-theme={definition.lockTheme}>{body}</div>}
+    <PhoneAppPage appId={appId} phone={!standalone && !isDesktop}>
+      <Body windowId={windowId} params={params} />
+    </PhoneAppPage>
   </NativeWindowCloseScope>;
 }
 

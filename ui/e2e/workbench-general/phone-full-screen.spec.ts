@@ -13,6 +13,10 @@ const HOME_INDICATOR = 34;
 for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/search', '/settings']) {
   test(`${path} keeps the status bar clear and leads back`, async ({ page }) => {
     await serveProduct(page);
+    // Topics are on: without them a new topic has no page.
+    await page.route('**/api/session', (route) => route.fulfill({ json: {
+      remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner', topic_list: true,
+    } }));
     await page.route('**/api/sessions/ses_fixture**', (route) => route.fulfill({
       json: { id: 'ses_fixture', title: 'Fixture', status: 'active', project_id: null, metadata: {} },
     }));
@@ -22,8 +26,13 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
     await open(page, path);
 
     const main = page.locator('main#app-shell-scroll');
-    await expect(main.getByRole('button').or(main.getByRole('link')).first()).toBeVisible();
-    await expect(page).toHaveURL(new RegExp(`${path}(\\?|$)`));
+    // The page itself, not its frame while the body is still on its way.
+    await expect.poll(() => main.evaluate((root) => {
+      const body = root.cloneNode(true) as HTMLElement;
+      for (const each of body.querySelectorAll('header, .sr-only, style, script')) each.remove();
+      return body.querySelector('iframe') !== null || (!/loading/i.test(body.textContent ?? '') && Boolean(body.textContent?.trim()));
+    })).toBe(true);
+    expect(new URL(page.url()).pathname).toBe(path);
     const under = await main.evaluate((root, statusBar) => {
       const words = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const found: string[] = [];
