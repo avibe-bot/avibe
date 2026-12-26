@@ -1950,6 +1950,15 @@ pre,
 }
 .vr-pdf-links > a:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
 
+/* lib/fingerHold: while a finger holds something that opens under it. A field stays as it is,
+   because iOS gives no focus to one whose text cannot be selected. */
+html[data-finger-held],
+html[data-finger-held] *:not(input, textarea, [contenteditable], [contenteditable] *) {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
 /* The project header remains a scroll/tap target until a touch hold activates. */
 .project-drag-header {
   cursor: pointer;

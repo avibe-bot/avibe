@@ -10,6 +10,7 @@ import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
+import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
 
@@ -179,6 +180,7 @@ export const TopicRow = memo(function TopicRow({
     cancelLongPress();
     longPressFiredRef.current = false;
     startRef.current = { x: event.clientX, y: event.clientY };
+    selectNothingWhileHeld(event.pointerType);
 
     const onAnyScroll = () => cancelLongPress();
     window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });

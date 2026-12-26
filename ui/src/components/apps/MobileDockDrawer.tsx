@@ -8,6 +8,7 @@ import { showPageAvatar, showPageIconUrl } from '../../apps/showPageAvatar';
 import { ShowPageAvatarContent } from '../../apps/showPageAvatarTile';
 import { useDock } from '../../context/DockContext';
 import { dockIdToSession } from '../../context/dockDoc';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { useSheetDrag } from '../../lib/sheetDrag';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { useShowPageInventory } from '../useShowPages';
@@ -106,9 +107,10 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
     onClose();
   };
 
-  const onTilePointerDown = (item: ResidentTile, label: string) => {
+  const onTilePointerDown = (pointerType: string, item: ResidentTile, label: string) => {
     if (!canEditDock) return;
     clearTimer();
+    selectNothingWhileHeld(pointerType);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       suppressClickRef.current = true;
@@ -197,7 +199,7 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
                   type="button"
                   aria-label={label}
                   onClick={() => onTileClick(item)}
-                  onPointerDown={() => onTilePointerDown(item, label)}
+                  onPointerDown={(event) => onTilePointerDown(event.pointerType, item, label)}
                   onPointerUp={clearTimer}
                   onPointerMove={clearTimer}
                   onPointerLeave={clearTimer}
