@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from core.agent_core.agent.loop import Agent
 from core.agent_core.ai._common import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, portable_endpoint
 from core.agent_core.ai.hosted import anthropic_hosted_block
 from core.agent_core.ai.provider import Done
@@ -18,7 +19,7 @@ from core.handlers.model_hub.hosted_admission import hosted_content
 from tests.agent_core.ai import test_hosted_replay as replay
 from tests.agent_core.ai._wire import build_wire_request
 from tests.agent_core.ai.test_search_history_recovery import PREFILL
-from tests.agent_core.fakes import FakeTool
+from tests.agent_core.fakes import FakeJobHost, FakeTool, InMemoryTranscriptStore, input_row
 from tests.agent_core.ai.test_hosted_pause_turn import (
     MODEL, SOURCE, RESULT, _request, _response, _served, _stream, _text,
 )
@@ -119,8 +120,15 @@ async def test_failed_portable_send_cannot_bind_a_search_or_change_a_previously_
     rebuilt = await build_wire_request(portable, gateway=True)
     assert rebuilt.body["messages"] == json.loads(sent[0].content)["messages"]
     assert rebuilt.body["messages"][1]["content"] == _blocks("C")
-    # An existing epoch-2 signed answer without the exact predecessor's id still binds the old rendering.
+    # This partial is skipped on the wire but belongs to another Source, not to the native exchange.
+    partial = replace(request.messages[1], content=(TextBlock("partial"),), stop_reason="error",
+                      source_identity="elsewhere", transcript_row_id="cut", hosted_summary=None)
+    resumed = replace(portable, messages=(*portable.messages, partial))
     signed = _sse([{"type": "thinking", "thinking": "plan", "signature": "old"}, {**CLIENT, "id": "next"}])
+    resumed, bound = await _append(resumed, signed, "success")
+    assert bound.hosted_render_omitted == ("pending",)
+    assert (await build_wire_request(resumed, gateway=True)).body["messages"][:3] == rebuilt.body["messages"]
+    # An existing epoch-2 signed answer without the exact predecessor's id still binds the old rendering.
     history, successor = await _append(request, signed, "old")
     assert not successor.hosted_render_omitted
     old = await build_wire_request(replace(history, endpoint=portable.endpoint), gateway=True)
@@ -137,12 +145,15 @@ async def test_portable_mixed_group_does_not_discard_results_errors_or_assistant
     assert "max_uses_exceeded" in error["text"] and own["text"] == "checking"
 
 
-async def test_chained_search_pin_handback_finishes_without_repeating_client_calls():
+@pytest.mark.parametrize("cut", [False, True])
+async def test_chained_search_pin_handback_finishes_without_repeating_client_calls(cut):
     first, pending = _exchange("SSC", 1, [])
     second, _ = _exchange("CS", 2, pending)
-    read = FakeTool("read")
+    read, sent = FakeTool("read"), []
 
-    def answer(number, body):
+    def gateway(wire):
+        sent.append(wire)
+        number, body = len(sent), json.loads(wire.content)
         if number <= 2:
             return httpx.Response(200, headers=_served(), text=first if number == 1 else second)
         if hosted_content(body, "anthropic", pinned=True).replays:
@@ -150,13 +161,24 @@ async def test_chained_search_pin_handback_finishes_without_repeating_client_cal
         assistant, user = body["messages"][-2:]
         if assistant["content"][-1]["type"] == "text" and all(b["type"] == "tool_result" for b in user["content"]):
             return httpx.Response(400, json=replay._anthropic_refusal(PREFILL, via_gateway=True))
+        if cut and number == 4:
+            stream = _response(_text("partial"), stop_reason="end_turn", input_tokens=7, output_tokens=2)
+            return httpx.Response(200, headers=_served(source=OTHER), text=stream.rsplit("data: ", 2)[0])
         return httpx.Response(200, headers=_served(), text=_sse([{"type": "text", "text": "done"}], stop="end_turn"))
 
-    sent, ended, _ = await replay._turn(
-        answer, replay._endpoint("anthropic", replay=False), tools=(replay._hosted_tool("web_search"), read),
-    )
-    assert ended.reason == "completed"
-    assert len(read.calls) == 2 and len(sent) == 4
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        router = replay._Hops(client, (replay._endpoint("anthropic", replay=False),))
+        agent = Agent(
+            session_id="session", models=router, tools=(replay._hosted_tool("web_search"), read),
+            hooks=(), store=InMemoryTranscriptStore(), jobs=FakeJobHost(), cwd="/test-owned",
+        )
+        row = input_row("input", "search")
+        events = [event async for event in agent.run(row, turn_id="turn")]
+        if cut:
+            assert events[-1].reason == "error"
+            events = [event async for event in agent.resume(row, turn_id="turn")]
+    assert events[-1].reason == "completed"
+    assert len(read.calls) == 2 and len(sent) == (5 if cut else 4)
     assert PIN_SOURCE_HEADER in sent[2].headers and PIN_SOURCE_HEADER not in sent[3].headers
 
 

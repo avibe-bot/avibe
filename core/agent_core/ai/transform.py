@@ -161,11 +161,15 @@ def transform_messages(
         mixed = (
             not verbatim and target_protocol == "anthropic" and endpoint is not None
             and (message.hosted_render_epoch == HOSTED_RENDER_EPOCH or message.transcript_row_id is None)
+            and position + 1 < len(messages) and isinstance(messages[position + 1], ToolResultMessage)
             and bool(pending_hosted(message)) and bool(message.tool_calls)
         )
-        omit_group = mixed and (
-            (in_flight and isinstance(messages[-1], ToolResultMessage))
-            or _omitted_on_successor(message, messages, position)
+        successor = _next_replayed_message(messages, position) if mixed else None
+        bind_group = mixed and successor is None
+        omit_group = bind_group or (
+            isinstance(successor, AssistantMessage) and successor.hosted_render_epoch == HOSTED_RENDER_EPOCH
+            and successor.hosted_render_rule == HOSTED_RENDER_RULE
+            and message.transcript_row_id in successor.hosted_render_omitted
         )
         hosted = {} if verbatim else portable_hosted(
             message,
@@ -261,7 +265,7 @@ def transform_messages(
             suppressed_tool_result_ids.update(turn_tool_ids)
             continue
         if (
-            (message.hosted_render_epoch is None or (in_flight and omit_group)) and message.transcript_row_id is not None
+            (message.hosted_render_epoch is None or bind_group) and message.transcript_row_id is not None
             and any(portable.kind == "omit" for portable in hosted.values())
         ):
             omitted_rows.append(message.transcript_row_id)
@@ -374,18 +378,17 @@ def _has_signed_thinking(message: AssistantMessage) -> bool:
     return any(isinstance(block, ThinkingBlock) and block.signature is not None for block in message.content)
 
 
-def _omitted_on_successor(message: AssistantMessage, messages: tuple[Message, ...], position: int) -> bool:
-    """Only a committed answer to this group can bind its portable rendering, even after a hop change."""
+def _next_replayed_message(messages: tuple[Message, ...], position: int) -> Message | None:
+    """Look past results and discarded attempts even from another Source. They cannot bind the
+    portable prefix or close it on the wire; this does not authorize a native continuation."""
     for i in range(position + 1, len(messages)):
-        successor = messages[i]
-        if isinstance(successor, ToolResultMessage):
+        later = messages[i]
+        if isinstance(later, ToolResultMessage):
             continue
-        return (
-            isinstance(successor, AssistantMessage) and successor.stop_reason not in {"error", "aborted"}
-            and successor.hosted_render_epoch == HOSTED_RENDER_EPOCH and successor.hosted_render_rule == HOSTED_RENDER_RULE
-            and message.transcript_row_id in successor.hosted_render_omitted
-        )
-    return False
+        if isinstance(later, AssistantMessage) and later.stop_reason in {"error", "aborted"}:
+            continue
+        return later
+    return None
 
 
 def _omit_refused_pending(
