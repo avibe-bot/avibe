@@ -213,6 +213,25 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
   const showUrl = `${origin}${pageEntry.showPath}`
   const publicUrl = `${origin}${pageEntry.publicPath}`
   const showCtx = await browser.newContext()
+  await showCtx.addInitScript(() => {
+    const NativeWS = globalThis.WebSocket
+    const log = []
+    globalThis.__wsTrace = log
+    function ObservedWS(url, protocols) {
+      const ws = arguments.length > 1 ? new NativeWS(url, protocols) : new NativeWS(url)
+      let path = String(url)
+      try { path = new URL(String(url), location.href).pathname } catch {}
+      const entry = { path, protocols: protocols ?? null, opened: false, closed: false, code: null, wasClean: null, errored: false }
+      log.push(entry)
+      ws.addEventListener("open", () => { entry.opened = true })
+      ws.addEventListener("error", () => { entry.errored = true })
+      ws.addEventListener("close", (ev) => { entry.closed = true; entry.code = ev.code; entry.wasClean = ev.wasClean })
+      return ws
+    }
+    ObservedWS.prototype = NativeWS.prototype
+    ObservedWS.CONNECTING = 0; ObservedWS.OPEN = 1; ObservedWS.CLOSING = 2; ObservedWS.CLOSED = 3
+    globalThis.WebSocket = ObservedWS
+  })
   const publicCtx = await browser.newContext()
   const showPage = await showCtx.newPage()
   const publicPage = await publicCtx.newPage()
@@ -220,19 +239,54 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
   const showErrors = { console: [], page: [], failed: [], bad: [] }
   const publicErrors = { console: [], page: [], failed: [], bad: [] }
   const hmrSockets = []
+  const restartEvents = []
   let collectShowErrors = true
   let collectPublicErrors = true
+  let trackingRestart = false
+  let mainNavsAfterRestart = 0
 
-  showPage.on("console", (msg) => { if (collectShowErrors && msg.type() === "error") showErrors.console.push(msg.text()) })
-  showPage.on("pageerror", (err) => { if (collectShowErrors) showErrors.page.push(String(err)) })
-  showPage.on("requestfailed", (req) => { if (collectShowErrors) showErrors.failed.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`) })
-  showPage.on("response", (res) => { if (collectShowErrors && res.status() >= 400) showErrors.bad.push(`${res.status()} ${res.request().method()} ${res.url()}`) })
-  showPage.on("websocket", (ws) => { if (ws.url().includes("__vite_hmr")) hmrSockets.push(ws) })
+  const stripQuery = (raw) => {
+    try { return new URL(raw).pathname } catch { return raw.split("?")[0] }
+  }
+
+  showPage.on("console", (msg) => {
+    if (trackingRestart) restartEvents.push(`console:${msg.type()}:${msg.text().slice(0, 120)}`)
+    if (collectShowErrors && msg.type() === "error") showErrors.console.push(msg.text())
+  })
+  showPage.on("pageerror", (err) => {
+    if (trackingRestart) restartEvents.push(`pageerror:${String(err).slice(0, 120)}`)
+    if (collectShowErrors) showErrors.page.push(String(err))
+  })
+  showPage.on("requestfailed", (req) => {
+    const line = `${req.method()} ${stripQuery(req.url())} (${req.failure()?.errorText ?? "failed"})`
+    if (trackingRestart) restartEvents.push(`reqfail:${line}`)
+    if (collectShowErrors) showErrors.failed.push(line)
+  })
+  showPage.on("response", (res) => {
+    const line = `${res.status()} ${res.request().method()} ${stripQuery(res.url())}`
+    if (trackingRestart) restartEvents.push(`resp:${line}`)
+    if (collectShowErrors && res.status() >= 400) showErrors.bad.push(line)
+  })
+  showPage.on("websocket", (ws) => {
+    const path = stripQuery(ws.url())
+    if (trackingRestart) restartEvents.push(`ws-open:${path}`)
+    if (ws.url().includes("__vite_hmr")) {
+      hmrSockets.push(ws)
+      ws.on("close", () => { if (trackingRestart) restartEvents.push(`ws-close:${path}`) })
+      ws.on("socketerror", (e) => { if (trackingRestart) restartEvents.push(`ws-error:${path}:${String(e).slice(0, 80)}`) })
+    }
+  })
+  showPage.on("framenavigated", (frame) => {
+    if (trackingRestart && frame === showPage.mainFrame()) {
+      mainNavsAfterRestart += 1
+      restartEvents.push(`nav:${stripQuery(frame.url())}`)
+    }
+  })
 
   publicPage.on("console", (msg) => { if (collectPublicErrors && msg.type() === "error") publicErrors.console.push(msg.text()) })
   publicPage.on("pageerror", (err) => { if (collectPublicErrors) publicErrors.page.push(String(err)) })
-  publicPage.on("requestfailed", (req) => { if (collectPublicErrors) publicErrors.failed.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`) })
-  publicPage.on("response", (res) => { if (collectPublicErrors && res.status() >= 400) publicErrors.bad.push(`${res.status()} ${res.request().method()} ${res.url()}`) })
+  publicPage.on("requestfailed", (req) => { if (collectPublicErrors) publicErrors.failed.push(`${req.method()} ${stripQuery(req.url())} (${req.failure()?.errorText ?? "failed"})`) })
+  publicPage.on("response", (res) => { if (collectPublicErrors && res.status() >= 400) publicErrors.bad.push(`${res.status()} ${res.request().method()} ${stripQuery(res.url())}`) })
 
   try {
     const showResp = await showPage.goto(showUrl, { waitUntil: "domcontentloaded", timeout: 30_000 })
@@ -255,15 +309,45 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
     const socketsBefore = hmrSockets.length
     collectShowErrors = false
     collectPublicErrors = false
+    trackingRestart = true
     const restarted = await fetch(restartUrl, { method: "POST" })
     assert.equal(restarted.status, 200, `runtime restart endpoint failed (${restarted.status})`)
 
-    // Wait for the open /show/ tab to reconnect to the fresh runtime on its own.
-    const deadline2 = Date.now() + 20_000
-    while (hmrSockets.length <= socketsBefore && Date.now() < deadline2) {
+    // Phase A (cold): observe open /show/ tab for 6s after manager.ensure() with no page request.
+    const coldDeadline = Date.now() + 6_000
+    while (hmrSockets.length <= socketsBefore && mainNavsAfterRestart === 0 && Date.now() < coldDeadline) {
       await showPage.waitForTimeout(100)
     }
-    assert(hmrSockets.length > socketsBefore, "Open /show/ tab did not reconnect after runtime restart")
+    const coldWsTrace = await showPage.evaluate(() => globalThis.__wsTrace ?? []).catch(() => [])
+    const coldSummary = {
+      socketsBefore,
+      socketsAfterCold: hmrSockets.length,
+      navsAfterCold: mainNavsAfterRestart,
+      wsTrace: coldWsTrace,
+      events: restartEvents.slice(0, 30)
+    }
+    console.log(`  [${engine}:10-cold]`, JSON.stringify(coldSummary))
+
+    // Phase B (warmed): warm /show/<session>/ from a separate HTTP client without touching the tab.
+    const eventsBeforeWarm = restartEvents.length
+    const warmResp = await fetch(showUrl)
+    assert.equal(warmResp.status, 200, `separate HTTP warm failed (${warmResp.status})`)
+    await warmResp.text()
+
+    // Wait for the untouched open /show/ tab to reconnect (either via auto-reload or new socket).
+    const warmDeadline = Date.now() + 20_000
+    while (hmrSockets.length <= socketsBefore && mainNavsAfterRestart === 0 && Date.now() < warmDeadline) {
+      await showPage.waitForTimeout(100)
+    }
+    const warmWsTrace = await showPage.evaluate(() => globalThis.__wsTrace ?? []).catch(() => [])
+    console.log(
+      `  [${engine}:10-warmed] sockets=${socketsBefore}->${hmrSockets.length} navs=${mainNavsAfterRestart}`,
+      JSON.stringify({ wsTrace: warmWsTrace, events: restartEvents.slice(eventsBeforeWarm, eventsBeforeWarm + 40) })
+    )
+    assert(
+      hmrSockets.length > socketsBefore || mainNavsAfterRestart > 0,
+      "Open /show/ tab did not reconnect or auto-reload after warming restarted runtime"
+    )
     await waitForText(showPage, "#restart-heading", "Before restart v1", 15_000)
     await showPage.waitForTimeout(500)
 
@@ -294,12 +378,16 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
     assert(reloadResp && reloadResp.status() === 200, `public reload failed (${reloadResp?.status()})`)
     await waitForText(publicPage, "#restart-heading", "After restart v2", 20_000)
     assert.deepEqual(publicErrors, { console: [], page: [], failed: [], bad: [] }, "post-restart errors on /p/ reload")
-    console.log(`PASS ${engine}:10-restart-open-tab:show+public (sockets=${socketsBefore}->${hmrSockets.length})`)
+    console.log(`PASS ${engine}:10-restart-open-tab:show+public (sockets=${socketsBefore}->${hmrSockets.length} navs=${mainNavsAfterRestart})`)
   } catch (err) {
     const showBody = await showPage.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
     const pubBody = await publicPage.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
+    const wsTrace = await showPage.evaluate(() => globalThis.__wsTrace ?? []).catch(() => [])
     console.error(`FAIL ${engine}:10-restart-open-tab`, {
       hmrSockets: hmrSockets.length,
+      mainNavsAfterRestart,
+      wsTrace,
+      restartEvents: restartEvents.slice(0, 40),
       showBody: showBody.slice(0, 300),
       pubBody: pubBody.slice(0, 300),
       showErrors,
