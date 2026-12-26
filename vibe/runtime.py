@@ -37,6 +37,7 @@ from core import device_channel_release
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
+from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
 
 
 logger = logging.getLogger(__name__)
@@ -1814,7 +1815,7 @@ _STOP_PID_POLL_INTERVAL_SECONDS = 0.025
 
 def stop_pid(
     pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid", process: psutil.Process | None = None,
-    pidfd: int | None = None,
+    pidfd: int | None = None, on_signaled: Callable[[], None] | None = None,
 ) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -1851,6 +1852,8 @@ def stop_pid(
     except (PermissionError, psutil.AccessDenied):
         return False
     deadline = time.monotonic() + timeout
+    if on_signaled is not None:
+        on_signaled()
     while True:
         if not pid_alive(pid):
             return True
@@ -2091,6 +2094,7 @@ def _spawn_owned_process(
     *,
     hand_over: Callable[[subprocess.Popen], None] | None = None,
     withdraw: Callable[[int], None] | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.Popen:
     """Start a process the caller owns, or leave no process at all.
 
@@ -2118,12 +2122,13 @@ def _spawn_owned_process(
     stderr_path = _log_path(stderr_name)
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     stdout_sink, stderr_sink = _spawn_runtime_log_sinks(stdout_path, stderr_path)
-    stdin = open(os.devnull, "rb")
     # The child holds its own copies of these once it starts; the parent's must
     # still close, or a log sink never sees end-of-file.
-    parent_handles = [stdin, stdout_sink.stdin, stderr_sink.stdin]
+    parent_handles = [stdout_sink.stdin, stderr_sink.stdin]
     process: subprocess.Popen | None = None
     try:
+        stdin = open(os.devnull, "rb")
+        parent_handles.append(stdin)
         process = subprocess.Popen(
             args,
             stdin=stdin,
@@ -2131,6 +2136,7 @@ def _spawn_owned_process(
             stderr=stderr_sink.stdin,
             cwd=str(get_working_dir()),
             close_fds=True,
+            **({"pass_fds": pass_fds} if pass_fds else {}),
             **_owned_python_options(args, independent_process_env(env)),
             **isolated_subprocess_kwargs(console=False),
         )
@@ -2490,7 +2496,7 @@ def _linux_has_lock_descriptor(pid: int, lock_stat: os.stat_result) -> bool | No
 
 def _stop_linux_legacy_service(
     pid: int, record: _RuntimePidRecord | None, timeout: float, shutdown_reason: str, runtime_ids: frozenset[str],
-    *, refuse_desktop_managed: bool,
+    *, refuse_desktop_managed: bool, on_signaled: Callable[[], None] | None = None,
 ) -> bool:
     """A numeric-only service selection must prove role, home and generation before signalling."""
     def refuse(reason: str) -> bool:
@@ -2563,7 +2569,10 @@ def _stop_linux_legacy_service(
             if refuse_desktop_managed:
                 refuse_desktop_managed_process(pid, "service", require_managed_flag=bool(runtime_ids))
             reason = "signal_unavailable"
-            return stop_pid(pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason) or refuse(reason)
+            return stop_pid(
+                pid, timeout=timeout, pidfd=fd, shutdown_reason=shutdown_reason,
+                **({"on_signaled": on_signaled} if on_signaled else {}),
+            ) or refuse(reason)
     except (OSError, ValueError, psutil.Error):
         return refuse(reason)
 
@@ -2571,20 +2580,24 @@ def _stop_linux_legacy_service(
 def _stop_runtime_pid(
     pid: int, role: str, record: _RuntimePidRecord | None, *, timeout: float = 5,
     shutdown_reason: str = "stop_pid", runtime_ids: frozenset[str] = frozenset(),
-    refuse_desktop_managed: bool = False,
+    refuse_desktop_managed: bool = False, on_signaled: Callable[[], None] | None = None,
 ) -> bool:
     try:
         target = _runtime_stop_target(pid, role, record)
         if target is None:
             stopped = _stop_linux_legacy_service(
                 pid, record, timeout, shutdown_reason, runtime_ids, refuse_desktop_managed=refuse_desktop_managed,
+                on_signaled=on_signaled,
             )
         else:
             part = "service" if role in {"service-owner", "service-extra"} else role
             refuse_foreign_desktop_process(pid, part, runtime_ids)
             if refuse_desktop_managed:
                 refuse_desktop_managed_process(pid, part, require_managed_flag=bool(runtime_ids))
-            stopped = stop_pid(pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason)
+            stopped = stop_pid(
+                pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason,
+                **({"on_signaled": on_signaled} if on_signaled else {}),
+            )
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
@@ -3117,6 +3130,25 @@ def _systemd_run_self_test_ok(timeout: float = 5.0) -> bool:
     return result.returncode == 0
 
 
+def systemd_scope_possible() -> bool:
+    """Read-only prerequisites shared by stop-window prewarm and launch.
+
+    A possible scope is enough to skip prewarm. Only the actual launch may
+    load governance configuration, change linger or run a user-manager probe.
+    """
+    if not sys.platform.startswith("linux") or shutil.which("systemd-run") is None:
+        return False
+    getuid = getattr(os, "getuid", None)
+    if getuid is None or not Path(f"/run/user/{getuid()}/systemd/private").is_socket():
+        return False
+    try:
+        from core.resource_governance import detect_cgroup_root
+
+        return detect_cgroup_root() is not None
+    except Exception:
+        return False
+
+
 def maybe_systemd_scope_prefix() -> list[str]:
     """Return the ``systemd-run --user --scope`` argv prefix to launch the
     service inside a delegated user cgroup, or ``[]`` to start unwrapped.
@@ -3128,21 +3160,7 @@ def maybe_systemd_scope_prefix() -> list[str]:
     ``vibe restart`` — landing the restarted service inside the old
     memory-capped, ``oom.group`` agent cgroup.
     """
-    if not sys.platform.startswith("linux"):
-        return []
-    if shutil.which("systemd-run") is None:
-        return []
-    getuid = getattr(os, "getuid", None)
-    if getuid is None:
-        return []
-    if not Path(f"/run/user/{getuid()}/systemd/private").is_socket():
-        return []
-    try:
-        from core.resource_governance import detect_cgroup_root
-
-        if detect_cgroup_root() is None:
-            return []
-    except Exception:
+    if not systemd_scope_possible():
         return []
     governance_mode = _resource_governance_mode()
     if governance_mode == "disabled":
@@ -3318,8 +3336,17 @@ def _start_scoped_service_result(
     return spawn_pid
 
 
+def service_environment(base: Mapping[str, str]) -> dict[str, str]:
+    """Use the same daemon markers on both sides of a restart handoff."""
+    env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
+    env.pop(GO_FD_ENV, None)
+    env.pop(ACK_FD_ENV, None)
+    return env
+
+
 def start_service(
     *,
+    prewarm: ServicePrewarm | None = None,
     wait_for_ready: bool = True,
     initial_ready_timeout: float = SERVICE_LOCK_READY_TIMEOUT_SECONDS,
     start_info: ProcessStartInfo | None = None,
@@ -3359,6 +3386,7 @@ def start_service(
 
     deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
     pid = _resolve_service_pid(
+        prewarm=prewarm,
         wait_for_ready=wait_for_ready,
         initial_ready_timeout=initial_ready_timeout,
         launcher=launcher,
@@ -3380,6 +3408,7 @@ def start_service(
 
 def _resolve_service_pid(
     *,
+    prewarm: ServicePrewarm | None = None,
     wait_for_ready: bool,
     initial_ready_timeout: float,
     launcher: ServiceLauncher | None,
@@ -3399,6 +3428,8 @@ def _resolve_service_pid(
         # A process this call did not start is reused only when it is the
         # caller's own desktop Runtime's; see claim_desktop_runtime_process.
         if reused:
+            if prewarm is not None:
+                prewarm.abort()
             claim_desktop_runtime_process(pid, "service")
         return start_info.capture(pid, reused=reused) if start_info is not None else pid
 
@@ -3421,6 +3452,10 @@ def _resolve_service_pid(
             try:
                 existing_pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
             except Exception:
+                existing_pid = 0
+            # A stale numeric reservation could have been recycled for our
+            # parked child. It is not a reusable, already-started service.
+            if prewarm is not None and existing_pid == prewarm.pid:
                 existing_pid = 0
             if existing_pid and pid_alive(existing_pid):
                 if not _pid_mismatches_service(existing_pid):
@@ -3460,7 +3495,8 @@ def _resolve_service_pid(
                 return result(lock_holder_pid, reused=True)
             raise already_running(lock_holder_pid)
 
-        extra_pids = extra_service_process_pids()
+        parked_pid = prewarm.pid if prewarm is not None else None
+        extra_pids = [pid for pid in extra_service_process_pids() if pid != parked_pid]
         if extra_pids:
             raise already_running(*extra_pids)
 
@@ -3485,18 +3521,22 @@ def _resolve_service_pid(
             _record_service_pid_reservation(process.pid)
             result(process.pid, reused=False)
 
-        process = spawn_service_background_process(
-            [*scope_prefix, launcher.python, launcher.main],
-            "service_stdout.log",
-            "service_stderr.log",
-            env={
-                **runtime_environment(),
-                "VIBE_DISABLE_STDOUT_LOGGING": "1",
-                SHUTDOWN_INTENT_ENV: "1",
-            },
-            hand_over=hand_over,
-            withdraw=_clear_service_pid_reservation,
-        )
+        env = service_environment(runtime_environment())
+        process = None
+        if prewarm is not None:
+            if scope_prefix:
+                prewarm.abort()  # Scope admission changed while the old service drained.
+            else:
+                process = prewarm.adopt(independent_process_env(env), hand_over, _clear_service_pid_reservation)
+        if process is None:
+            process = spawn_service_background_process(
+                [*scope_prefix, launcher.python, launcher.main],
+                "service_stdout.log",
+                "service_stderr.log",
+                env=env,
+                hand_over=hand_over,
+                withdraw=_clear_service_pid_reservation,
+            )
         pid = process.pid
         if scope_prefix:
             # Scoped launches resolve their pid via the authoritative lock holder
@@ -4173,6 +4213,7 @@ def stop_service(
     runtime_ids: frozenset[str] = frozenset(),
     shutdown_reason: str = "stop_service",
     refuse_desktop_managed: bool = False,
+    on_signaled: Callable[[], None] | None = None,
 ):
     """Stop every service process; with ``runtime_ids``, only when all are that Runtime's.
 
@@ -4225,6 +4266,8 @@ def stop_service(
                 shutdown_reason="stop_pid" if shutdown_reason == "stop_service" else shutdown_reason,
                 runtime_ids=runtime_ids,
                 refuse_desktop_managed=refuse_desktop_managed,
+                # All targets are fixed. Only overlap a single, unambiguous stop.
+                on_signaled=on_signaled if len(target_pids) == 1 else None,
             )
             if stopped:
                 _reap_service_start_process(pid)

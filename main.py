@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import gc
 import os
+import time
+
+# The wheel installs this same entry as vibe/service_main.py. Take private
+# descriptors out of the inheritable launch environment before any heavy imports.
+from vibe.service_prewarm import take_barrier, wait_for_release
+
+_prewarm = take_barrier() if __name__ == "__main__" and os.name == "posix" else None
+if _prewarm is not None:
+    _import_started_at = time.monotonic()
+
+import gc
 import signal
 import sys
 import logging
-import time
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -123,7 +132,7 @@ def _shipping_preparation():
     with ordinary_missing_registry(registry) if missing else nullcontext():
         def prepare(config):
             report = prepare_sqlite_state(config)
-            # Device staging must finish before controller or credential imports.
+            # Device staging must finish before controller construction or credential resolution.
             # Warm only the independent ASGI libraries on the main thread while
             # the bounded child is running. No app, routes, listener or server
             # task here; Controller.run still owns scheduling and failure policy.
@@ -335,6 +344,13 @@ def main():
     process_started_at = time.monotonic()
     observe_service_startup()
     configure_service_gc()
+    if _prewarm is not None:
+        raise_open_file_limit()
+        parked = wait_for_release(*_prewarm)
+        released = time.monotonic()
+        prewarm_ms = round((parked - _import_started_at) * 1000)
+        wait_ms = round((released - parked) * 1000)
+        process_started_at = released
     lock_acquired = False
     macos_session_diagnostics = None
     controller = None
@@ -343,7 +359,8 @@ def main():
     shutdown_diagnostics = ShutdownDiagnostics(get_logs_dir())
     try:
         # Before anything opens files, and inherited by every Agent and worker.
-        raise_open_file_limit()
+        if _prewarm is None:
+            raise_open_file_limit()
         if device_channel_release.SHIPS_V1:
             storage_start = _shipping_preparation()
         else:
@@ -357,6 +374,8 @@ def main():
             config = load_config()
             setup_logging(config.runtime.log_level)
             logger = logging.getLogger(__name__)
+            if _prewarm is not None:
+                logger.info("Startup phase=prewarm_released prewarm_ms=%d wait_ms=%d", prewarm_ms, wait_ms)
 
             from core.managed_skills import (
                 BUILTIN_SKILLS_ROOT_ENV,
@@ -412,8 +431,8 @@ def main():
             round((time.monotonic() - process_started_at) * 1000),
         )
 
-        # Neither importing the controller nor resolving credentials precedes
-        # storage preparation. Construction consumes the joined result once.
+        # Even with code prewarmed, resolve credentials and construct the
+        # controller only after storage preparation.
         controller_started_at = time.monotonic()
         Controller, app_config = _load_controller(config, logger)
         controller = Controller(app_config)

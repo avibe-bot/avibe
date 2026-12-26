@@ -475,13 +475,16 @@ def _carry_desktop_identity() -> str:
     return f"as desktop Runtime {runtime_id}"
 
 
-def _remaining_service_pids_after_stop() -> list[int]:
+def _remaining_service_pids_after_stop(*, prewarm: runtime.ServicePrewarm | None = None) -> list[int]:
+    # Snapshot before scanning. A child exiting mid-scan cannot have its PID
+    # recycled until we poll/wait again, but can still be in the scan result.
+    parked = prewarm.pid if prewarm is not None else None
     owner_pid = runtime.service_occupant_pid()
     pids: list[int] = []
     if owner_pid:
         pids.append(owner_pid)
     pids.extend(runtime.extra_service_process_pids(owner_pid=owner_pid))
-    return sorted(set(pids))
+    return sorted(pid for pid in set(pids) if pid != parked)
 
 
 def _read_starting_service_status() -> dict | None:
@@ -526,6 +529,7 @@ def _start_runtime_processes(
     *,
     service_start: runtime.ProcessStartInfo | None = None,
     ui_start: runtime.ProcessStartInfo | None = None,
+    prewarm: runtime.ServicePrewarm | None = None,
 ) -> StartedRuntime:
     """Start the service, and the UI when this job owns it.
 
@@ -555,6 +559,7 @@ def _start_runtime_processes(
         wait_for_ready=False,
         initial_ready_timeout=0,
         start_info=service_start,
+        prewarm=prewarm,
     )
     if start_ui:
         bind_host = runtime.effective_ui_bind_host(config)
@@ -596,15 +601,18 @@ def _stop_service_for_restart(
     runtime_ids: frozenset[str],
     *,
     shutdown_reason: str = "restart",
+    on_signaled: Callable[[], None] | None = None,
 ) -> tuple[bool, float]:
     started_at = time.monotonic()
-    stopped = runtime.stop_service(runtime_ids=runtime_ids, shutdown_reason=shutdown_reason)
+    stopped = runtime.stop_service(runtime_ids=runtime_ids, shutdown_reason=shutdown_reason, on_signaled=on_signaled)
     return bool(stopped), _rounded_seconds(time.monotonic() - started_at)
 
 
 def _stop_runtime_for_restart(
     stop_ui: bool = True,
     runtime_ids: frozenset[str] = frozenset(),
+    *,
+    on_signaled: Callable[[], None] | None = None,
 ) -> tuple[bool, dict[str, float | bool], float, int | None, bool, float]:
     if not stop_ui:
         # Service-only restart: leave the UI process untouched so the open Web
@@ -613,11 +621,12 @@ def _stop_runtime_for_restart(
         service_stopped, stop_service_seconds = _stop_service_for_restart(
             runtime_ids,
             shutdown_reason="service_restart",
+            on_signaled=on_signaled,
         )
         return True, {}, 0.0, _read_recorded_ui_pid(), service_stopped, stop_service_seconds
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="avibe-restart-stop") as executor:
         ui_future = executor.submit(_stop_ui_for_restart, runtime_ids)
-        service_future = executor.submit(_stop_service_for_restart, runtime_ids)
+        service_future = executor.submit(_stop_service_for_restart, runtime_ids, on_signaled=on_signaled)
         ui_stopped, ui_timings, stop_ui_seconds, ui_pid = ui_future.result()
         service_stopped, stop_service_seconds = service_future.result()
     return ui_stopped, ui_timings, stop_ui_seconds, ui_pid, service_stopped, stop_service_seconds
@@ -765,17 +774,26 @@ def _run_restart_job(
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:
             stack.callback(env_prewarm.join)
+        prewarm = None
+        if os.name == "posix" and validated_offline_action is None:
+            prewarm = runtime.ServicePrewarm()
+            # Registered before dispatch; the stop executor joins even if UI
+            # stop raises. Only successful service publication transfers ownership.
+            stack.callback(prewarm.abort)
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
             ui_stopped, ui_timings, stop_ui_seconds, ui_pid, stopped, stop_service_seconds = _stop_runtime_for_restart(
                 stop_ui=restart_ui,
                 runtime_ids=provenance,
+                on_signaled=prewarm.start if prewarm else None,
             )
         except runtime.DesktopRuntimeClaimRefused as exc:
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
         except Exception as exc:
             return fail(f"stop runtime failed: {exc}", 2, started_at=restart_started_at)
+        if prewarm is not None and prewarm.process is None:
+            prewarm = None  # No signal, scoped launch or spawn failure: ordinary start.
         stage_durations.update(ui_timings)
         record_duration("stop_ui_total_seconds", stop_ui_seconds)
         record_duration("stop_service_seconds", stop_service_seconds)
@@ -792,7 +810,7 @@ def _run_restart_job(
             if len(provenance) < 2 and not reap_abandoned_desktop_backend_installs(*provenance):
                 return fail("desktop backend installer processes did not stop", 2, started_at=restart_started_at)
         if stopped is False:
-            remaining_service_pids = _remaining_service_pids_after_stop()
+            remaining_service_pids = _remaining_service_pids_after_stop(prewarm=prewarm)
             if remaining_service_pids:
                 payload["remaining_service_pids"] = remaining_service_pids
                 pid_list = ",".join(str(pid) for pid in remaining_service_pids)
@@ -851,7 +869,9 @@ def _run_restart_job(
                 env_prewarm.join()
             mark_duration("login_path_join_seconds", join_started_at)
             start_runtime_started_at = time.monotonic()
-            started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start)
+            started = _start_runtime_processes(
+                start_ui=restart_ui, service_start=service_start, ui_start=ui_start, prewarm=prewarm,
+            )
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:
             return refuse_start(exc)

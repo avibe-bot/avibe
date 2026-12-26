@@ -906,7 +906,7 @@ def test_restart_job_aborts_when_stop_fails(monkeypatch, tmp_path):
         "_stop_runtime_for_restart",
         lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls, service_stopped=False),
     )
-    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda: [111])
+    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda **kwargs: [111])
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
     monkeypatch.setattr(restart_supervisor.subprocess, "run", lambda *args, **kwargs: calls.append("run"))
 
@@ -934,7 +934,7 @@ def test_restart_job_continues_when_old_pid_already_exited(monkeypatch, tmp_path
     )
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
-    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda: [])
+    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda **kwargs: [])
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
@@ -977,7 +977,7 @@ def test_restart_job_aborts_when_extra_service_survives_stop(monkeypatch, tmp_pa
         "_stop_runtime_for_restart",
         lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls, service_stopped=False),
     )
-    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda: [333])
+    monkeypatch.setattr(restart_supervisor, "_remaining_service_pids_after_stop", lambda **kwargs: [333])
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
 
@@ -1222,6 +1222,7 @@ def test_service_only_restart_marks_shutdown_to_preserve_ui(monkeypatch):
     assert captured == {
         "runtime_ids": frozenset({"runtime-a"}),
         "shutdown_reason": "service_restart",
+        "on_signaled": None,
     }
 
 
@@ -1663,7 +1664,8 @@ def test_run_restart_job_storage_compact_order_and_vacuum_upgrade(monkeypatch, t
 
     events: list[str] = []
 
-    def fake_stop_runtime(stop_ui=True, runtime_ids=frozenset()):
+    def fake_stop_runtime(stop_ui=True, runtime_ids=frozenset(), *, on_signaled=None):
+        assert on_signaled is None  # Offline maintenance cannot tolerate a parked service.
         assert stop_ui is True
         events.append("stop_runtime")
         return True, {}, 0.01, None, True, 0.01

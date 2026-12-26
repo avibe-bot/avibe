@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -283,6 +284,29 @@ def _marked_service(tmp_path: Path, monkeypatch) -> runtime.ServiceLauncher:
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **kwargs: [])
     monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: [])
     return runtime.ServiceLauncher(python=sys.executable, main=str(script))
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX restart barrier')
+def test_aborting_parked_service_reaps_the_child_and_releases_both_sinks(spawned, tmp_path, monkeypatch):
+    # Ordinary spawn rollback does not exercise the longer lifetime between
+    # spawning a parked child and abandoning it after a failed stop.
+    launcher = _marked_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime, 'current_service_launcher', lambda: launcher)
+    monkeypatch.setattr(runtime, 'systemd_scope_possible', lambda: False)
+    parked = runtime.ServicePrewarm()
+    try:
+        parked.start()
+        assert parked.pid == spawned[0].pid
+        parent_fds = parked.go, parked.ack
+        assert not any(os.get_inheritable(fd) for fd in parent_fds)
+    finally:
+        parked.abort()
+    for fd in parent_fds:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
+    _assert_killed_and_reaped(spawned)
+    _assert_log_sinks_released(spawned)
 
 
 def test_a_service_interrupted_between_its_reservation_and_its_capture_does_not_survive(
