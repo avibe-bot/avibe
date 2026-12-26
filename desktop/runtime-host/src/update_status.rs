@@ -294,14 +294,16 @@ impl UpdateStatusRecord {
         let running_ver = Version::parse(running).ok();
         if self.phase == UpdateStatusPhase::Available || self.has_update {
             let offer_ver = self.latest.as_deref().and_then(|v| Version::parse(v.trim()).ok());
-            let offer_is_newer = matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer > cur);
+            let offer_is_newer =
+                matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer.cmp_precedence(cur).is_gt());
             if offer_is_newer {
                 self.phase = UpdateStatusPhase::Available;
                 self.has_update = true;
             } else {
                 self.phase = UpdateStatusPhase::Current;
                 self.has_update = false;
-                if !matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer == cur) {
+                if !matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer.cmp_precedence(cur).is_eq())
+                {
                     self.latest = None;
                 }
             }
@@ -311,7 +313,7 @@ impl UpdateStatusRecord {
                 .as_deref()
                 .and_then(|v| Version::parse(v.trim()).ok())
                 .zip(running_ver.as_ref())
-                .is_some_and(|(latest, cur)| &latest == cur);
+                .is_some_and(|(latest, cur)| latest.cmp_precedence(cur).is_eq());
             if !latest_matches {
                 self.latest = None;
             }
