@@ -3218,14 +3218,20 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
   });
 
   it('goes to a quoted message, twice too, in a chat that a notification opened', async () => {
-    Element.prototype.scrollIntoView = vi.fn();
+    const reached: string[] = [];
+    Element.prototype.scrollIntoView = function reach(this: Element) {
+      reached.push(this.closest('[data-message-id]')?.getAttribute('data-message-id') ?? '');
+    };
+    const asked = projectedMessage('msg-asked', 'Which picture?', 'session-new');
+    const between = projectedMessage('msg-between', 'And the headings.', 'session-new');
     const answer = {
       ...projectedMessage('msg-answer', 'The third one.', 'session-new'),
       author: 'agent', type: 'result', source: 'agent',
-      quote: { message_id: 'msg-asked', number: 7, author: 'user', author_name: null, at: '2026-01-01T00:00:00Z', state: 'ok', text: 'Which picture?', answers: true },
+      quote: { message_id: 'msg-asked', number: 7, author: 'user', author_name: null, at: asked.created_at, state: 'ok', text: 'Which picture?', answers: true },
     };
-    mocks.api.getSessionBootstrap.mockResolvedValue({ ...bootstrapPayload('session-new'), messages: [answer] });
-    mocks.api.listSessionMessages.mockResolvedValue({ messages: [answer], next_before_id: null, next_after_id: null });
+    const inOrder = [asked, between, answer].map((row, n) => ({ ...row, created_at: `2026-01-01T00:00:0${n}Z` }));
+    mocks.api.getSessionBootstrap.mockResolvedValue({ ...bootstrapPayload('session-new'), messages: inOrder.slice(2) });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: inOrder, next_before_id: null, next_after_id: null });
     // The real address bar: the page reads it, and a notification's mark stays in it after the first jump.
     window.history.replaceState(null, '', '/chat/session-new?msg=msg-answer&from=notification');
     render(
@@ -3235,12 +3241,14 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
         </Routes>
       </BrowserRouter>,
     );
-    const around = () => mocks.api.listSessionMessages.mock.calls.filter(([, options]) => options?.aroundId === 'msg-asked').length;
     fireEvent.click(await screen.findByRole('button', { name: 'Which picture?' }));
-    await waitFor(() => expect(around()).toBe(1));
-    await waitFor(() => expect(window.location.search).toBe('')); // The first jump is over.
+    await screen.findByText('And the headings.');
+    await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(1));
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', { aroundId: 'msg-asked', cache: false });
+    // A jump lets go of its target two frames after it scrolled. A finger is slower than that.
+    await act(async () => { await new Promise((done) => { setTimeout(done, 100); }); });
     fireEvent.click(screen.getByRole('button', { name: 'Which picture?' }));
-    await waitFor(() => expect(around()).toBe(2));
+    await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(2));
     cleanup();
     window.history.replaceState(null, '', '/');
   });
