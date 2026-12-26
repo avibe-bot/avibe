@@ -194,10 +194,9 @@ class FolderMonitor:
             finally:
                 self.known.add(path)  # Inconclusive probes never gate ordinary work.
             if folder_silence(path) is previous:
-                if not reason:
-                    self.alerted.pop(path, None)
                 report_folder(path, reason)
-                self.wake.set()
+                if not folder_silence(path) and self.alerted.pop(path, None) is not None:
+                    self.wake.set()
                 return bool(reason)
 
     async def run(self):
@@ -237,14 +236,14 @@ class FolderMonitor:
             for job in self.probes.values():
                 job.cancel()
 
+    def row(self, path, state):
+        reason = state.reason
+        if sys.platform == 'darwin' and reason in ('hang', 'eintr'):
+            reason = 'macos_prompt_possible'
+        return dict(folder=path, since=self.alerted.get(path, state.since), reason=reason)
+
     async def publish(self):
-        rows = []
-        for path, state in self.silent.items():
-            if path in self.live:
-                reason = state.reason
-                if sys.platform == 'darwin' and reason in ('hang', 'eintr'):
-                    reason = 'macos_prompt_possible'
-                rows.append(dict(folder=path, since=self.alerted.get(path, state.since), reason=reason))
+        rows = [self.row(path, state) for path, state in self.silent.items() if path in self.live]
         if self.snapshot != rows:
             self.snapshot = rows
             bus.publish('folders.changed', {'silent_folders': rows})
@@ -254,13 +253,15 @@ class FolderMonitor:
         if time.time() >= max(r['since'] for r in due) + 10:
             # A drive may have returned during the grace period without another reader.
             confirmed = await asyncio.gather(*(asyncio.shield(self.probe(r['folder'])) for r in due))
-            if all(confirmed) and all(self.current(r) for r in due):
+            due = [r for r, failed in zip(due, confirmed) if failed and self.current(r)]
+            self.next_alert = self.loop.time() + 15
+            if due:
                 self.sending = True
                 threading.Thread(target=self.notify, args=(due,), daemon=True).start()
 
     def current(self, row):
         state = folder_silence(row['folder'])
-        return state and state.since == row['since'] and row in self.snapshot
+        return state and row in self.snapshot and row == self.row(row['folder'], state)
 
     def notify(self, rows):
         from core.web_push_notifications import push_folder_alert

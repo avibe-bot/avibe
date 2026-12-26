@@ -242,6 +242,32 @@ async def test_folder_nested_tool_failure_only_counts_if_project_probe_confirms(
 
 
 @pytest.mark.asyncio
+async def test_folder_long_read_does_not_hide_a_disconnected_neighbour(start, tmp_path, monkeypatch):
+    import threading
+
+    # An unfinished A1 read still owns its hang after a successful root probe.
+    # It must neither join the push nor veto a different, confirmed outage.
+    release = threading.Event()
+    missing = tmp_path / 'disk'
+    sent = []
+    monkeypatch.setattr('core.web_push_notifications.push_folder_alert', lambda text, pending: pending() and not sent.append(text))
+    async with start(tmp_path, missing, detached=(missing,)) as service:
+        await until(lambda: len(service.snapshot) == 1 and not service.probes)
+        try:
+            with pytest.raises(TimeoutError):
+                await fm.read_folder(tmp_path, lambda: release.wait(10), timeout=.05)
+            await until(lambda: len(service.snapshot) == 2 and not service.probes)
+            monkeypatch.setattr(fm, 'time', SimpleNamespace(time=lambda: 10**11))
+            service.wake.set()
+            await until(lambda: str(missing) in service.alerted)
+            assert sent == ["Avibe can't read “disk” right now."]
+            assert folder_silence(tmp_path) and service.next_alert > service.loop.time()
+        finally:
+            release.set()
+            await until(lambda: not folder_silence(tmp_path))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('result', ['denied', 'launch_failed'])
 async def test_folder_report_alone_cannot_authorize_a_push(start, tmp_path, monkeypatch, result):
     attempts = []
