@@ -235,22 +235,8 @@ fn status_for_publish(
     if state.install.is_some() {
         return previous;
     }
-    check_record(state, current, checked_at).or_else(|| {
-        previous.map(|mut record| {
-            // On startup the running app itself confirms its old offer was installed.
-            // Keep the original check time; a rollback still has that offer.
-            if record.install.as_ref().is_some_and(|install| {
-                install.restarting_at.is_some()
-                    && install.target == current
-                    && record.latest.as_deref() == Some(current)
-            }) {
-                record.current = current.to_owned();
-                record.has_update = false;
-                record.phase = UpdateStatusPhase::Current;
-            }
-            record
-        })
-    })
+    check_record(state, current, checked_at)
+        .or_else(|| previous.map(|record| record.reconcile_running_version(current)))
 }
 
 fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
@@ -1760,7 +1746,10 @@ fn set_auto_update(app: &AppHandle, enabled: bool) -> Result<bool, String> {
         // A policy save is not a check. Keep the offer and its original time;
         // before the first check there is still no conclusion to publish.
         if let Some(record) = updater.status.read().ok().flatten() {
-            if let Err(error) = updater.status.write(&record.with_auto_update(Some(enabled))) {
+            let record = record
+                .reconcile_running_version(&app.package_info().version.to_string())
+                .with_auto_update(Some(enabled));
+            if let Err(error) = updater.status.write(&record) {
                 eprintln!("desktop automatic-update policy status: {error}");
             }
         }
@@ -3769,5 +3758,92 @@ mod tests {
         assert!(crate::update_install::install_fs_lock().try_lock().is_ok());
         assert!(mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
         assert!(store.read().unwrap().unwrap().notified_at.is_some());
+    }
+
+    #[test]
+    fn startup_publish_reconciles_remote_update_newer_offer_and_way_back() {
+        let checked_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_232_913);
+        let completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_232_974);
+        let idle_state = |remote_request| State {
+            phase: Phase::Idle,
+            latest: None,
+            channel: Channel::Test,
+            manifest: None,
+            availability_interactive: false,
+            auto_update: false,
+            install: None,
+            remote_request,
+            active_request: None,
+            control_request: None,
+            update_hold: None,
+            rolled_back_from: None,
+        };
+
+        // 1. Page-driven update (no LocalInstall) from rc.24 to rc.25: new rc.25 App updates
+        //    `current`, clears the consumed rc.25 offer, and keeps the completed remote receipt.
+        let completed = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Completed,
+            None,
+            None,
+            completed_at,
+        );
+        let stale_rc24 = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.25".to_owned()),
+            Channel::Test,
+            checked_at,
+        )
+        .with_remote(true, Some(completed.clone()));
+        let state = idle_state(Some(completed.clone()));
+        let published = overlay_status(
+            status_for_publish(&state, "3.2.15-rc.25", Some(stale_rc24.clone()), completed_at).unwrap(),
+            &state,
+        );
+        assert_eq!(published.current, "3.2.15-rc.25");
+        assert_eq!(published.phase, UpdateStatusPhase::Current);
+        assert!(!published.has_update);
+        assert_eq!(published.checked_at, stale_rc24.checked_at);
+        assert_eq!(published.remote_request, Some(completed));
+
+        // 2. A newer offer (rc.26) stays Available when the running App is rc.25.
+        let newer = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.26".to_owned()),
+            Channel::Test,
+            checked_at,
+        );
+        let state_none = idle_state(None);
+        let published_newer = overlay_status(
+            status_for_publish(&state_none, "3.2.15-rc.25", Some(newer), completed_at).unwrap(),
+            &state_none,
+        );
+        assert_eq!(published_newer.current, "3.2.15-rc.25");
+        assert_eq!(published_newer.phase, UpdateStatusPhase::Available);
+        assert!(published_newer.has_update);
+        assert_eq!(published_newer.latest.as_deref(), Some("3.2.15-rc.26"));
+
+        // 3. Way back: restored rc.24 replaces rc.25 in `current` and preserves rolled_back receipt.
+        let rolled_back = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Failed,
+            None,
+            Some("rolled_back".to_owned()),
+            completed_at,
+        );
+        let state_rolled_back = idle_state(Some(rolled_back.clone()));
+        let published_way_back = overlay_status(
+            status_for_publish(&state_rolled_back, "3.2.15-rc.24", Some(published), completed_at).unwrap(),
+            &state_rolled_back,
+        );
+        assert_eq!(published_way_back.current, "3.2.15-rc.24");
+        assert_eq!(published_way_back.phase, UpdateStatusPhase::Current);
+        assert!(!published_way_back.has_update);
+        assert_eq!(published_way_back.latest, None);
+        assert_eq!(published_way_back.remote_request, Some(rolled_back));
     }
 }

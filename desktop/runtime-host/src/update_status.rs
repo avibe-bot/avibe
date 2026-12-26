@@ -281,6 +281,44 @@ impl UpdateStatusRecord {
         self
     }
 
+    /// Reconciles a persisted check record with the version of the app that is
+    /// actually running (after a remote, local, or manual update, or after a
+    /// rollback). Keeps `checked_at` and any terminal `remote_request` intact so
+    /// the page still shows when the last check ran and what finished.
+    pub fn reconcile_running_version(mut self, running: &str) -> Self {
+        let running = running.trim();
+        if running.is_empty() {
+            return self;
+        }
+        self.current = running.to_owned();
+        let running_ver = Version::parse(running).ok();
+        if self.phase == UpdateStatusPhase::Available || self.has_update {
+            let offer_ver = self.latest.as_deref().and_then(|v| Version::parse(v.trim()).ok());
+            let offer_is_newer = matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer > cur);
+            if offer_is_newer {
+                self.phase = UpdateStatusPhase::Available;
+                self.has_update = true;
+            } else {
+                self.phase = UpdateStatusPhase::Current;
+                self.has_update = false;
+                if !matches!((&offer_ver, &running_ver), (Some(offer), Some(cur)) if offer == cur) {
+                    self.latest = None;
+                }
+            }
+        } else if self.phase == UpdateStatusPhase::Current {
+            let latest_matches = self
+                .latest
+                .as_deref()
+                .and_then(|v| Version::parse(v.trim()).ok())
+                .zip(running_ver.as_ref())
+                .is_some_and(|(latest, cur)| &latest == cur);
+            if !latest_matches {
+                self.latest = None;
+            }
+        }
+        self
+    }
+
     /// What the Runtime rejects (`vibe/desktop_update_status.py`), refused before writing.
     fn validate(&self) -> Result<(), String> {
         if self.schema_version != UPDATE_STATUS_SCHEMA_VERSION {
@@ -849,5 +887,104 @@ mod tests {
             "temporary files left behind"
         );
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn reconcile_running_version_updates_current_clears_stale_offer_and_keeps_completed_request() {
+        let dir = scratch_dir("reconcile-rc25");
+        let store = UpdateStatusStore::new(dir.join(UPDATE_STATUS_FILE));
+        let completed = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Completed,
+            None,
+            None,
+            at(1_798_232_974),
+        );
+        let old_record = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.25".to_owned()),
+            Channel::Test,
+            at(1_798_232_913),
+        )
+        .with_remote(true, Some(completed.clone()));
+        store.write(&old_record).expect("write old status");
+
+        let reconciled = store
+            .read()
+            .expect("read")
+            .expect("record")
+            .reconcile_running_version("3.2.15-rc.25");
+        store.write(&reconciled).expect("write reconciled");
+        let saved = store.read().expect("read back").expect("saved");
+
+        assert_eq!(saved.current, "3.2.15-rc.25");
+        assert_eq!(saved.phase, UpdateStatusPhase::Current);
+        assert!(!saved.has_update);
+        assert_eq!(saved.latest.as_deref(), Some("3.2.15-rc.25"));
+        assert_eq!(saved.checked_at, old_record.checked_at);
+        assert_eq!(saved.remote_request, Some(completed));
+
+        // Running an even newer version than the persisted offer clears stale `latest`.
+        let jumped = old_record.reconcile_running_version("3.2.15-rc.26");
+        assert_eq!(jumped.current, "3.2.15-rc.26");
+        assert_eq!(jumped.phase, UpdateStatusPhase::Current);
+        assert!(!jumped.has_update);
+        assert_eq!(jumped.latest, None);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn reconcile_running_version_keeps_newer_offer_and_handles_way_back() {
+        let newer_offer = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.26".to_owned()),
+            Channel::Test,
+            at(1_798_232_913),
+        );
+        let kept = newer_offer.reconcile_running_version("3.2.15-rc.25");
+        assert_eq!(kept.current, "3.2.15-rc.25");
+        assert_eq!(kept.phase, UpdateStatusPhase::Available);
+        assert!(kept.has_update);
+        assert_eq!(kept.latest.as_deref(), Some("3.2.15-rc.26"));
+
+        // Way back after the failed rc.25 had already reconciled update-status.json to Current:
+        // restored rc.24 writes its own version as current, keeps the rolled_back receipt, and
+        // clears the contradictory latest=rc.25 on a Current record.
+        let rolled_back_receipt = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Failed,
+            None,
+            Some("rolled_back".to_owned()),
+            at(1_798_232_990),
+        );
+        let failed_rc25 = UpdateStatusRecord::new(
+            UpdateStatusPhase::Current,
+            "3.2.15-rc.25",
+            Some("3.2.15-rc.25".to_owned()),
+            Channel::Test,
+            at(1_798_232_913),
+        )
+        .with_remote(true, Some(rolled_back_receipt.clone()));
+        let restored = failed_rc25.reconcile_running_version("3.2.15-rc.24");
+        assert_eq!(restored.current, "3.2.15-rc.24");
+        assert_eq!(restored.phase, UpdateStatusPhase::Current);
+        assert!(!restored.has_update);
+        assert_eq!(restored.latest, None);
+        assert_eq!(restored.remote_request, Some(rolled_back_receipt));
+
+        // Persisted Error / Disabled also update `current` without fabricating a check.
+        for phase in [UpdateStatusPhase::Error, UpdateStatusPhase::Disabled] {
+            let previous = UpdateStatusRecord::new(phase, "3.2.15-rc.24", None, Channel::Test, at(1_798_232_913));
+            let reconciled = previous.reconcile_running_version("3.2.15-rc.25");
+            assert_eq!(reconciled.current, "3.2.15-rc.25");
+            assert_eq!(reconciled.phase, phase);
+            assert!(!reconciled.has_update);
+            assert_eq!(reconciled.latest, None);
+        }
     }
 }
