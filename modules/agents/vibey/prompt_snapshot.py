@@ -237,7 +237,10 @@ def decide(
     if previous is None:
         return Decision(State(Snapshot(candidate, now, route, checkpoint_seq), observed_checkpoint_seq=checkpoint_seq), "session_start")
     if previous.snapshot.route == route and previous.snapshot.prefix.revision == candidate.revision:
-        return Decision(replace(previous, pending=(), observed_checkpoint_seq=checkpoint_seq), None)
+        snapshot = previous.snapshot
+        if candidate.folder != snapshot.prefix.folder:
+            snapshot = replace(snapshot, prefix=replace(snapshot.prefix, folder=candidate.folder))
+        return Decision(replace(previous, snapshot=snapshot, pending=(), observed_checkpoint_seq=checkpoint_seq), None)
     old = {item.id: item for item in previous.snapshot.prefix.components}
     fresh = {item.id: item for item in candidate.components}
     prior = {item.component: item for item in previous.pending}
@@ -354,6 +357,20 @@ def candidate_prefix(
     start = system.index(context)
     folder = {"key": folder_key, "span": [start, start + len(context)]} if folder_key else None
     return Prefix(system, tuple(components), specs, hosted, catalog, folder)
+
+
+def with_folder(prefix: Prefix, cwd: str, key: list[str]) -> Prefix | None:
+    """A snapshot from before ``folder`` was kept: the paths of its own files say whose folder it read."""
+    if prefix.folder:
+        return prefix if prefix.folder["key"] == key else None
+    opening, closing = "<project_context>\n", "\n</project_context>"
+    own = [os.path.dirname(item.path) for item in prefix.components if item.path and not item.global_file]
+    if not own or not all(Path(cwd).is_relative_to(directory) for directory in own):
+        return None
+    if prefix.system.count(opening) != 1 or prefix.system.count(closing) != 1:
+        return None
+    span = [prefix.system.index(opening), prefix.system.index(closing) + len(closing)]
+    return replace(prefix, folder={"key": key, "span": span}) if span[0] < span[1] else None
 
 
 def hosted_declarations(endpoint: ModelEndpoint) -> dict[str, Any]:
@@ -505,8 +522,11 @@ class SnapshotStore:
         try:
             directory = self.directory(session_id)
             if snapshot:
+                data = asdict(state.snapshot)
+                if state.snapshot.prefix.folder is None:
+                    data["prefix"].pop("folder")
                 self._write(directory / "snapshot.json", {
-                    "version": VERSION, **asdict(state.snapshot), "revision": state.snapshot.prefix.revision,
+                    "version": VERSION, **data, "revision": state.snapshot.prefix.revision,
                 })
             self._write(directory / "pending.json", {
                 "version": VERSION, "snapshot_revision": state.snapshot.prefix.revision,

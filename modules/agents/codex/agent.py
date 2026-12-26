@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequ
 
 from config import paths
 from config.workdirs import ensure_workdir
-from core.folder_health import read_folder
+from core.folder_health import FolderTimeout, read_folder
 from config.v2_config import (
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -505,7 +505,7 @@ class CodexAgent(BaseAgent):
             if getattr(self, "_registered_runtime", True):
                 # Never start or promote a process just to probe: that would
                 # change which generation serves this directory's turns.
-                generation = self._direct_probe_generation(cwd)
+                generation = await read_folder(cwd, lambda: self._direct_probe_generation(cwd))
                 if generation is None:
                     raise CodexConnectionProbeRuntimeMismatchError(
                         "No live direct Codex generation is available for the probe"
@@ -736,7 +736,9 @@ class CodexAgent(BaseAgent):
                 or "en"
             )
             refusal = launch_refusal_copy(self.controller, e)
-            if isinstance(e, CodexThreadReleaseUnavailableError):
+            if isinstance(e, FolderTimeout):
+                display_text = e.message(self.controller)
+            elif isinstance(e, CodexThreadReleaseUnavailableError):
                 # Not a source failure: no Hub cooldown. Hold the unwritten
                 # input for an explicit retry.
                 mark_prewrite_recovery_required(request.context, e.reason)
@@ -889,11 +891,12 @@ class CodexAgent(BaseAgent):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
-            await self._record_model_hub_native_failure(request.context, str(e))
+            if not isinstance(e, FolderTimeout):
+                await self._record_model_hub_native_failure(request.context, str(e))
             # A successful replacement consumes no shared pressure evidence.
             # Diagnose only the transport whose failure is actually reported.
             resource_failure = self._resource_failure_for_transport(transport)
-            error_text = self._error_display_text(
+            error_text = e.message(self.controller) if isinstance(e, FolderTimeout) else self._error_display_text(
                 e,
                 resource_failure=resource_failure,
             )
@@ -907,6 +910,7 @@ class CodexAgent(BaseAgent):
                 str(e),
                 display_text=error_text,
                 request=request,
+                cause=e,
                 output=output,
             )
             await self._remove_ack_reaction(request)
@@ -3140,7 +3144,7 @@ class CodexAgent(BaseAgent):
         return max(idle_timeout * multiplier, floor)
 
     def _is_recoverable_transport_error(self, error: Exception) -> bool:
-        if isinstance(error, CodexResponseTooLargeError):
+        if isinstance(error, (CodexResponseTooLargeError, FolderTimeout)):
             return False
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
@@ -3938,7 +3942,7 @@ class CodexAgent(BaseAgent):
                     if isinstance(thread_obj, dict):
                         thread_id = thread_obj.get("id", "")
             except Exception as e:
-                if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError)):
+                if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer

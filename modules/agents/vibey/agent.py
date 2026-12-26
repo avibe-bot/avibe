@@ -118,7 +118,7 @@ from core.folder_health import FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
 from modules.agents.vibey.prompt_snapshot import (
-    Prefix, State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity,
+    with_folder, Prefix, State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity,
 )
 from modules.agents.vibey.media import MediaSnapshots
 from modules.agents.vibey.models import HubModelRouter, ProviderFactory, registry_providers, selection_from_hop
@@ -209,7 +209,7 @@ class _FolderInputs:
     reuse: Prefix | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _PreparedPrompt:
     state: PromptState
     candidate: Prefix
@@ -1499,7 +1499,8 @@ class VibeyAgent(BaseAgent):
                 ),
             )
             if persist and decision.state != previous:
-                if not self.prompt_snapshots.save(agent.session_id, decision.state, snapshot=decision.reason is not None):
+                publish = decision.reason is not None or previous is None or decision.state.snapshot != previous.snapshot
+                if not self.prompt_snapshots.save(agent.session_id, decision.state, snapshot=publish):
                     # Without a durable first-seen time, retaining a warm prefix could
                     # reset a tier-2 deadline forever. Lose the optimization, not freshness.
                     failed = decision
@@ -2422,43 +2423,57 @@ class VibeyAgent(BaseAgent):
     ) -> _FolderInputs:
         """One budget for all folder reads. Publish neither late results nor stale caller identity."""
         from config.workdirs import ensure_workdir
-        from core.managed_skills import managed_skill_project_base
+        from core.managed_skills import discover_skills, managed_skill_project_base
+        from core.mcp_hub.prompt import build_mcp_prompt_blocks
 
-        key = [cwd, managed_skill_project_base(request.context) or "", request.vibe_agent_id or ""]
+        base = managed_skill_project_base(request.context)
+        key = [cwd, base or "", request.vibe_agent_id or ""]
 
         def read():
             if preview and not Path(cwd).is_dir():
                 raise ValueError("request_preview_workdir_unavailable")
             if cwd and not preview:
                 ensure_workdir(cwd, refuse_former=True)
-            sections, catalog = self._avibe_sections(request, cwd, model=model, speaks_by_send=speaks_by_send)
+            candidates = discover_skills(cwd, project_base=base) if cwd else None
+            mcp = build_mcp_prompt_blocks(cwd or None, base)
             environment = self._turn_environment(request, cwd)
             files = load_instruction_files(cwd, paths.get_global_instructions_path(), include_empty=True)
             rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
-            return _FolderInputs(sections, catalog, files, environment, rg, key)
+            return candidates, mcp, environment, files, rg, os.path.realpath(cwd) if cwd else ""
 
-        def fallback():
+        def render(result, unavailable):
+            if result is not None:
+                candidates, mcp, environment, files, rg, resolved = result
+                sections, catalog = self._avibe_sections(
+                    request, resolved, model=model, speaks_by_send=speaks_by_send, folder_blocks=mcp,
+                    skill_candidates=candidates,
+                )
+                return _FolderInputs(sections, catalog, files, environment, rg, key)
             previous = self.prompt_snapshots.load(session_id)
-            prefix = previous.snapshot.prefix if previous else None
-            if not prefix or not prefix.folder or prefix.folder["key"] != key:
-                prefix = None
+            prefix = with_folder(previous.snapshot.prefix, cwd, key) if previous else None
             saved = [RenderedPromptBlock(item.id, item.content) for item in prefix.components
                      if item.id.startswith(("skills-", "mcp-")) or item.id == "vault-routing-prompt"] if prefix else []
             sections, _ = self._avibe_sections(
                 request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
-                notice="" if prefix else f"[The folder {cwd} does not answer. Its AGENTS.md and Skills could not be read.]",
+                notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
             return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
                                  key if prefix else None, prefix)
 
+        unavailable = cwd
         try:
-            return await read_folder(cwd, read)
-        except (FolderTimeout, InterruptedError):
-            return await asyncio.to_thread(fallback)
+            result = await read_folder(cwd, read)
+        except (FolderTimeout, InterruptedError) as exc:
+            result = None
+            if isinstance(exc, FolderTimeout):
+                unavailable = exc.args[0]
+        # Bot, Agent roster, topic policy, Skill switches and previous
+        # snapshots belong to Avibe, not the folder's health or deadline.
+        return await asyncio.to_thread(render, result, unavailable)
 
     def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
-        folder_blocks: list[RenderedPromptBlock] | None = None, notice: str = "",
+        folder_blocks: list[RenderedPromptBlock] | None = None, notice: str = "", skill_candidates=None,
     ) -> tuple[list[RenderedPromptBlock], Optional[dict]]:
         """Avibe's injected prompt sections, for the model the Turn's route resolved, and the skill catalog they offered.
 
@@ -2489,7 +2504,7 @@ class VibeyAgent(BaseAgent):
             return build_system_prompt_blocks(
                 bot=bot,
                 agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
-                folder_blocks=folder_blocks,
+                folder_blocks=folder_blocks, skill_candidates=skill_candidates,
                 backend=BACKEND,
                 include_quick_replies=getattr(self.config, "reply_enhancements", True)
                 and context.platform != "wechat",

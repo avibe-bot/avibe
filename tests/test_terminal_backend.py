@@ -1962,6 +1962,10 @@ async def _new_session_applies_initial_cwd_plain_shell(monkeypatch, tmp_path):
     # The loop must not enter the directory, even during pre-exec child setup.
     assert captured['cwd'] is None
     assert captured['cmd'][-3:] == [str(workdir.resolve()), '/bin/sh', '-l']
+    import subprocess
+    # The extra exec must not leave Python's ignored SIGPIPE in the shell.
+    proc = await asyncio.to_thread(subprocess.run, [*captured['cmd'][:-1], '-c', 'kill -PIPE $$; exit 0'], timeout=5)
+    assert proc.returncode == -signal.SIGPIPE
 
 
 def test_invalid_initial_cwd_falls_back_to_home_plain_shell(monkeypatch, tmp_path):
@@ -2023,6 +2027,7 @@ async def _tmux_reattach_ignores_initial_cwd(monkeypatch, tmp_path):
     # falls back to home, so the session keeps its own cwd — reattach semantics are unchanged.
     workdir = tmp_path / "proj"
     workdir.mkdir()
+    monkeypatch.setattr(terminal_service, '_resolve_initial_cwd', lambda _: pytest.fail('reattach touched cwd'))
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=True, has_session=True, initial_cwd=str(workdir)
     )

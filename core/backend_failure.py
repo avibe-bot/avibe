@@ -16,6 +16,7 @@ from core.delivery_evidence import (
     DeliveryEvidence,
 )
 from core.delivery_target import routed_delivery_context
+from core.folder_health import FolderTimeout
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.native_dispatch_phase import backend_dispatch_attempted
 from storage.agent_session_rows import is_bot_session_id
@@ -621,7 +622,8 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if (not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)
+    if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
+            and not is_model_hub_refusal(cause)
             and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(

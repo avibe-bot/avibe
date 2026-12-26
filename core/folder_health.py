@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -22,7 +23,19 @@ class FolderSilence:
     reason: str
 
 
+def folder_message(root: str | Path, language: str) -> str:
+    from vibe.i18n import t
+
+    message = t("error.folderSilent", language, folder=Path(root).name or Path(root).anchor)
+    if sys.platform == "darwin":
+        message += ("" if language.startswith("zh") else " ") + t("error.folderMacQuestion", language)
+    return message
+
+
 class FolderTimeout(TimeoutError):
+    def message(self, controller) -> str:
+        return folder_message(self.args[0], getattr(getattr(controller, "config", None), "language", None) or "en")
+
     def __init__(self, root: str, *, started: bool, seconds: int = 0):
         super().__init__(root)
         self.seconds = seconds
@@ -33,7 +46,8 @@ _T = TypeVar("_T")
 _Listener = Callable[[str, FolderSilence | None], None]
 _listener: _Listener | None = None
 _silent: dict[str, FolderSilence] = {}
-_reading: dict[str, Future[None]] = {}
+_reading: dict[str, _Access] = {}
+_hung: set[str] = set()
 _lock = threading.RLock()
 
 
@@ -67,6 +81,21 @@ def report_folder(root: str | Path, reason: str | None) -> None:
                 logging.getLogger(__name__).exception("Folder change notification failed")
 
 
+def _silent_area(key: str) -> bool:
+    """Four children of one parent hang: that parent is silent, so no further thread is spent below it.
+
+    Four in one child say nothing about its siblings (a mount inside a project). Never inferred for the
+    home folder or anything above it: one silent disk must not close another.
+    """
+    home = Path.home()
+    for parent in Path(key).parents:
+        if home.is_relative_to(parent):
+            return False
+        if len({Path(hung).relative_to(parent).parts[:1] for hung in _hung if Path(hung).is_relative_to(parent)}) >= 4:
+            return True
+    return False
+
+
 _worker = threading.local()
 
 
@@ -81,9 +110,13 @@ def shared_root(root: str | Path):
     if owner is None or owner.key == os.path.abspath(root):
         yield
         return
-    access = _Access(root, owner.remaining())
+    if not owner.remaining():
+        raise FolderTimeout(owner.key, started=True, seconds=int(owner.timeout))
+    access = _Access(root, owner.timeout)
     while previous := access.acquire():
-        wait([previous], timeout=access.remaining())
+        wait([previous.slot], timeout=min(owner.remaining(), previous.remaining()))
+        if not owner.remaining():
+            raise previous.refusal()
     try:
         owner.nested = access
         yield
@@ -98,29 +131,40 @@ class _Access:
 
     def __init__(self, root, timeout):
         self.key = os.path.abspath(root)
-        self.began = time.monotonic()
-        self.deadline = self.began + timeout
+        self.timeout = timeout
         self.slot = Future()
-        self.slot.began = self.began
         self.result = Future()
         self.nested = None
+        self.silent_key = self.key
 
     def remaining(self):
-        return max(0, self.deadline - time.monotonic())
+        return max(0, self.began + self.timeout - time.monotonic())
 
     def acquire(self):
         with _lock:
             previous = _reading.get(self.key)
-            if not self.remaining() or (previous and previous.done()):
-                since = previous.began if previous and previous.done() else self.began
-                raise FolderTimeout(self.key, started=False, seconds=int(time.monotonic() - since))
+            # Only the active operation has a deadline. A queue of many
+            # healthy readers is not evidence of an unresponsive disk.
             if previous is None:
-                _reading[self.key] = self.slot
+                if _hung:
+                    for parent in Path(self.key).parents:
+                        if str(parent) in _hung:
+                            raise _reading[str(parent)].refusal()
+                    if _silent_area(self.key):
+                        raise FolderTimeout(self.key, started=False, seconds=int(self.timeout))
+                self.began = time.monotonic()
+                _reading[self.key] = self
+            elif previous.slot.done() or not previous.remaining():
+                raise previous.refusal()
             return previous
+
+    def refusal(self):
+        return FolderTimeout(self.silent_key, started=False, seconds=int(time.monotonic() - self.began))
 
     def release(self):
         with _lock:
             del _reading[self.key]
+            _hung.discard(self.key)
             if not self.slot.done():
                 self.slot.set_result(None)
 
@@ -129,17 +173,23 @@ class _Access:
 
         def run():
             _worker.access = self
+            error = None
             try:
                 value = context.run(operation)
             except BaseException as exc:
-                if isinstance(exc, InterruptedError):
+                error = exc
+            with _lock:
+                if isinstance(error, InterruptedError):
                     report_folder(self.key, "eintr")
-                self.result.set_exception(exc)
-            else:
-                report_folder(self.key, None)
-                self.result.set_result(value)
-            finally:
+                elif not isinstance(error, FolderTimeout) or self.slot.done():
+                    report_folder(self.silent_key, None)
                 self.release()
+            # Publish only after release. A recipient may immediately start
+            # another access, including in the late-result cleanup callback.
+            if error is None:
+                self.result.set_result(value)
+            else:
+                self.result.set_exception(error)
 
         # Even a private ThreadPoolExecutor would join the syscall at interpreter exit.
         try:
@@ -148,14 +198,21 @@ class _Access:
             self.release()
             raise
 
-    def detach(self, abandon, *, timeout):
+    def expired(self):
         with _lock:
-            if not self.slot.done():
-                if self.nested is not None:
-                    self.nested.detach(None, timeout=False)
-                if timeout and not self.result.done():
-                    report_folder(self.key, "hang")
+            if not self.slot.done() and not self.result.done():
+                _hung.add(self.key)
+                if self.nested and not Path(self.nested.key).is_relative_to(self.key):
+                    self.silent_key = self.nested.key
+                report_folder(self.silent_key, "hang")
                 self.slot.set_result(None)
+
+    def detach(self, abandon, *, timeout):
+        if timeout:
+            self.expired()
+        else:
+            # Stop abandons the result, not the worker or its original limit.
+            asyncio.get_running_loop().call_later(self.remaining(), self.expired)
         if abandon:
             def discard(result):
                 if result.exception() is None:
@@ -176,12 +233,12 @@ async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
     while previous := access.acquire():
-        await _wait(previous, access.remaining())
+        await _wait(previous.slot, previous.remaining())
     access.start(operation)
     try:
         if not await _wait(access.result, access.remaining()):
             access.detach(abandon, timeout=True)
-            raise FolderTimeout(access.key, started=True, seconds=int(time.monotonic() - access.began))
+            raise FolderTimeout(access.silent_key, started=True, seconds=int(time.monotonic() - access.began))
     except asyncio.CancelledError:
         access.detach(abandon, timeout=False)
         raise
@@ -193,9 +250,9 @@ def read_folder_sync(root: str | Path, operation: Callable[[], _T], *, timeout: 
     """For synchronous callers only; never wait on an event loop."""
     access = _Access(root, timeout)
     while previous := access.acquire():
-        wait([previous], timeout=access.remaining())
+        wait([previous.slot], timeout=previous.remaining())
     access.start(operation)
     if not wait([access.result], timeout=access.remaining()).done:
         access.detach(abandon, timeout=True)
-        raise FolderTimeout(access.key, started=True, seconds=int(time.monotonic() - access.began))
+        raise FolderTimeout(access.silent_key, started=True, seconds=int(time.monotonic() - access.began))
     return access.result.result()
