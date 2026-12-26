@@ -288,17 +288,17 @@ function Get-UvPythonInstallMirror {
     if ((Test-Path Env:UV_PYTHON_INSTALL_MIRROR) -or (Test-Path Env:UV_PYTHON_DOWNLOADS_JSON_URL)) {
         return $null
     }
-    $version = try { (& uv --version 2>$null) -join " " } catch { "" }
-    if (-not ($version -match '^uv (\d+)\.(\d+)\.(\d+)') -or
+    $version = Invoke-NativeCommand -FilePath "uv" -Arguments @("--version")
+    if (-not $version.Success -or -not ($version.Stdout -match '^uv (\d+)\.(\d+)\.(\d+)') -or
         [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -ge [version]"0.10.8") {
         return $null
     }
 
     # uv resolves its own config files, so a Python source the user chose there
     # is kept. A config uv cannot load keeps uv's default too.
-    $settings = try { (& uv tool install --show-settings $PACKAGE_NAME 2>$null) -join "`n" } catch { "" }
-    if (-not $settings -or $LASTEXITCODE -ne 0 -or
-        $settings -match 'python_(install_mirror|downloads_json_url): Some\(') {
+    $settings = Invoke-NativeCommand -FilePath "uv" -Arguments @("tool", "install", "--show-settings", $PACKAGE_NAME)
+    if (-not $settings.Success -or -not $settings.Stdout -or
+        $settings.Stdout -match 'python_(install_mirror|downloads_json_url): Some\(') {
         return $null
     }
     return $ASTRAL_PYTHON_INSTALL_MIRROR
@@ -310,67 +310,36 @@ function Invoke-NativeCommand {
         [string[]]$Arguments
     )
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-
+    # Windows PowerShell 5.1 turns redirected native stderr into ErrorRecords.
+    # Under Stop even a retention notice aborts an otherwise successful activation.
+    # Keep the call operator's argument boundaries and separate protocol stdout
+    # from diagnostics. Only the child exit code decides success.
+    $stdout = [System.Text.StringBuilder]::new()
+    $stderr = [System.Text.StringBuilder]::new()
+    $PSNativeCommandUseErrorActionPreference = $false
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 1  # A failed start must not reuse a previous zero.
     try {
-        # PowerShell's call operator preserves the argument vector. In
-        # contrast, Start-Process joins ArgumentList with spaces and loses the
-        # boundaries around paths containing whitespace.
-        & $FilePath @Arguments 1> $stdoutPath 2> $stderrPath
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                [void]$stderr.AppendLine($_.ToString())
+            } else {
+                [void]$stdout.AppendLine([string]$_)
+            }
+        }
         $exitCode = $LASTEXITCODE
-
-        $stdout = if (Test-Path $stdoutPath) { [System.IO.File]::ReadAllText($stdoutPath) } else { "" }
-        $stderr = if (Test-Path $stderrPath) { [System.IO.File]::ReadAllText($stderrPath) } else { "" }
-        $capturedOutput = @()
-
-        foreach ($streamOutput in @($stdout, $stderr)) {
-            $trimmedOutput = $streamOutput.Trim()
-            if ($trimmedOutput) {
-                $capturedOutput += $trimmedOutput
-            }
-        }
-
-        return @{
-            Success = ($exitCode -eq 0)
-            ExitCode = $exitCode
-            Stdout = $stdout.Trim()
-            Stderr = $stderr.Trim()
-            Output = ($capturedOutput -join [System.Environment]::NewLine).Trim()
-        }
     } catch {
-        $capturedOutput = @()
-        $stdout = ""
-        $stderr = ""
-
-        if (Test-Path $stdoutPath) {
-            $stdout = [System.IO.File]::ReadAllText($stdoutPath).Trim()
-            if ($stdout) { $capturedOutput += $stdout }
-        }
-        if (Test-Path $stderrPath) {
-            $stderr = [System.IO.File]::ReadAllText($stderrPath).Trim()
-            if ($stderr) { $capturedOutput += $stderr }
-        }
-
-        $errorText = ($_ | Out-String).Trim()
-        if ($errorText) {
-            $capturedOutput += $errorText
-        }
-        $capturedStderr = (($stderr, $errorText) | Where-Object { $_ }) -join [System.Environment]::NewLine
-
-        return @{
-            Success = $false
-            ExitCode = 1
-            Stdout = $stdout
-            Stderr = $capturedStderr
-            Output = ($capturedOutput -join [System.Environment]::NewLine).Trim()
-        }
-    } finally {
-        foreach ($path in @($stdoutPath, $stderrPath)) {
-            if (Test-Path $path) {
-                Remove-Item $path -Force -ErrorAction SilentlyContinue
-            }
-        }
+        [void]$stderr.AppendLine($_.ToString())
+        $exitCode = 1
+    }
+    $stdout = $stdout.ToString()
+    $stderr = $stderr.ToString()
+    return @{
+        Success = ($exitCode -eq 0)
+        ExitCode = $exitCode
+        Stdout = $stdout.Trim()
+        Stderr = $stderr.Trim()
+        Output = ($stdout + $stderr).Trim()
     }
 }
 
