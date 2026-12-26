@@ -1076,7 +1076,12 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         const layout = await line.evaluate((element) => {
           const [first, second, time] = Array.from(element.children, (child) => child.getBoundingClientRect());
           return {
-            clipped: Array.from(element.children).some((child) => child.scrollWidth > child.clientWidth + 1),
+            // The words themselves: the mark's target reaches past them on purpose.
+            clipped: Array.from(element.children).some((child) => {
+              const words = document.createRange();
+              words.selectNodeContents(child);
+              return words.getBoundingClientRect().right > child.getBoundingClientRect().right + 1;
+            }),
             inOrder: first.right <= second.left && second.right <= time.left,
             fits: time.right <= window.innerWidth,
             height: element.getBoundingClientRect().height,
@@ -1171,7 +1176,7 @@ test.describe('the earlier versions behind the mark (a finger, 390x844)', () => 
     await page.screenshot({ path: join(SHOTS_DIR, `versions-${name}.png`) });
   }
 
-  test('the mark is a 44 px target that takes nothing from the buttons above it', async ({ page }) => {
+  test('the mark is a 40 px target that takes nothing from the buttons above it or the row below', async ({ page }) => {
     await serve(page);
     const reach = async (id: string) => {
       await expect(async () => {
@@ -1191,15 +1196,16 @@ test.describe('the earlier versions behind the mark (a finger, 390x844)', () => 
           const own = each.getBoundingClientRect();
           return [own.top + 1, own.bottom - 1].some((y) => !each.contains(document.elementFromPoint(own.left + 12, y)));
         });
-        return { height: Math.round(bottom - top), line: box.height, buttons: buttons.length, covered: covered.length };
+        const next = element.closest('[data-message-id]')!.nextElementSibling?.getBoundingClientRect().top ?? Infinity;
+        return { below: bottom - next, height: Math.round(bottom - top), line: box.height, buttons: buttons.length, covered: covered.length };
       });
     };
     const plain = await reach('short');
-    expect(plain.height).toBeGreaterThanOrEqual(43);
+    expect(plain.height).toBeGreaterThanOrEqual(39);
+    expect(plain.below).toBeLessThanOrEqual(0.5);
     expect(plain.line).toBeLessThanOrEqual(15);
     const asking = await reach('ask');
-    // It reaches down, away from the buttons; under the newest message the composer begins a little sooner.
-    expect(asking.height).toBeGreaterThanOrEqual(35);
+    expect(asking.height).toBeGreaterThanOrEqual(27);
     expect(asking.buttons).toBeGreaterThanOrEqual(2);
     expect(asking.covered).toBe(0);
   });

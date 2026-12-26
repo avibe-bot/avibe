@@ -51,13 +51,17 @@ describe('the earlier versions of a rewritten message', () => {
     expect(getMessageVersions).toHaveBeenCalledExactlyOnceWith('ses_1', 'm1');
     expect(title()).toBe('第 3 版，共 3 版2026-12-20 15:44:03');
     expect([page().querySelector('del')?.textContent, page().querySelector('ins')?.textContent]).toEqual(['四', '五']);
-    expect((screen.getByRole('button', { name: '下一版' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: '下一版' }).getAttribute('aria-disabled')).toBe('true');
 
-    fireEvent.click(screen.getByRole('button', { name: '上一版' }));
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowLeft' });
+    const older = screen.getByRole('button', { name: '上一版' }) as HTMLButtonElement;
+    fireEvent.click(older);
     expect(title()).toContain('第 1 版，共 3 版');
     expect(page().textContent).toBe(WORDS[0]);
-    expect((screen.getByRole('button', { name: '上一版' }) as HTMLButtonElement).disabled).toBe(true);
+    // At the end it says so and stays focusable: a disabled button would take the arrow keys with it.
+    expect([older.getAttribute('aria-disabled'), older.disabled]).toEqual(['true', false]);
+    fireEvent.click(older);
+    expect(title()).toContain('第 1 版，共 3 版');
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' });
     expect(title()).toContain('第 2 版，共 3 版');
   });
@@ -90,6 +94,20 @@ describe('the earlier versions of a rewritten message', () => {
     // 50 is all the server sends: the count still says which version of how many this is.
     expect(title()).toContain('第 2 版，共 4 版');
     expect(segments()).toEqual(['here', 'new', 'new']);
+  });
+
+  it('stays where he is when the newest wording only gets another number, and tells two of one moment apart', async () => {
+    const same = version(1).at;
+    getMessageVersions.mockResolvedValueOnce(answer([version(1), version(2, { at: same }), version(3)]));
+    const view = await open();
+    getMessageVersions.mockResolvedValueOnce(answer([version(1), version(2, { at: same }), version(3, { revision: 23 })]));
+    await act(async () => view.rerender(mark(23)));
+    expect(title()).toContain('第 3 版，共 3 版');
+    expect(segments()).toEqual(['', '', 'here']);
+    fireEvent.click(screen.getByRole('button', { name: '上一版' }));
+    expect(title()).toContain('第 2 版，共 3 版');
+    fireEvent.click(screen.getByRole('button', { name: '上一版' }));
+    expect(title()).toContain('第 1 版，共 3 版');
   });
 
   it('starts over on the newest at each opening', async () => {
@@ -155,12 +173,13 @@ describe('the earlier versions of a rewritten message', () => {
 });
 
 describe('the mark as a target', () => {
-  it('reaches down instead of up when buttons stand right above it', () => {
+  it('keeps clear of buttons right above it, and of the next row', () => {
     const view = render(mark(2));
     const target = () => screen.getByRole('button', { name: '改过' }).className;
-    expect(target()).toContain('after:-inset-y-4');
+    expect(target()).toContain('after:-top-[15px]');
+    expect(target()).toContain('after:-bottom-[13px]');
     view.rerender(mark(2, true));
     expect(target()).toContain('after:-top-1');
-    expect(target()).not.toContain('after:-inset-y-4');
+    expect(target()).not.toContain('after:-top-[15px]');
   });
 });

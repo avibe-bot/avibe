@@ -63,9 +63,9 @@ export function ChangedMark({ kind, news = false, title, className, onOpen, open
 }
 
 /**
- * 「改过」 under a partner's bubble: a tap opens the earlier versions. Its target is 44 px high and lies over
- * the line, which grows no taller; with buttons right above (`belowButtons`) it reaches down instead, so that
- * a finger meant for a button never opens this.
+ * 「改过」 under a partner's bubble: a tap opens the earlier versions. Its target lies over the line, which
+ * grows no taller: 40 px, from the bubble's empty edge to the end of the gap below, never into the next row.
+ * With buttons right above (`belowButtons`) it keeps clear of them too.
  */
 export function RewrittenMark({ sessionId, messageId, revision, news, title, fontSize, belowButtons }: {
   sessionId: string;
@@ -90,7 +90,7 @@ export function RewrittenMark({ sessionId, messageId, revision, news, title, fon
           setOpening((had) => had + 1);
           setOpen(true);
         }}
-        className={clsx('relative pl-1 after:absolute after:-inset-x-2', belowButtons ? 'after:-bottom-7 after:-top-1' : 'after:-inset-y-4')}
+        className={clsx('relative pl-1 after:absolute after:-bottom-[13px] after:-inset-x-3', belowButtons ? 'after:-top-1' : 'after:-top-[15px]')}
       />
       {opening > 0 && (
         <MessageVersionsSheet key={opening} open={open} onOpenChange={setOpen} sessionId={sessionId} messageId={messageId} revision={revision} fontSize={fontSize} />

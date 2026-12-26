@@ -38,7 +38,7 @@ function Rendered({ version }: { version: MessageVersion }) {
 function OfferedButtons({ now, was }: { now: string[]; was: string[] | null }) {
   const gone = (was ?? []).filter((each) => !now.includes(each));
   if (now.length + gone.length === 0) return null;
-  const pill = 'rounded-full border border-edge px-3 py-1 text-xs';
+  const pill = 'rounded-full border border-border-strong px-3 py-1 text-xs';
   return (
     <div data-version-buttons="" className="mt-3 flex flex-wrap gap-1.5">
       {now.map((each) => {
@@ -71,10 +71,10 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
   const [read, setRead] = useState<MessageVersions | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  // A version is told by when it was written: its place in the list moves as more are written. `here` is
-  // the one in the sheet, `known` the newest one he has stood on.
-  const [here, setHere] = useState<string | null>(null);
-  const [known, setKnown] = useState<string | null>(null);
+  // `here` is the version in the sheet, `known` the newest one he has stood on: held as versions, because a
+  // place in the list moves as more are written.
+  const [here, setHere] = useState<MessageVersion | null>(null);
+  const [known, setKnown] = useState<MessageVersion | null>(null);
 
   // Several rewrites in a row start several reads: the newest answer counts, whichever comes last.
   const reads = useRef({ started: 0, applied: 0 });
@@ -85,11 +85,11 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
       (answer) => {
         if (mine < reads.current.applied || answer.versions.length === 0) return;
         reads.current.applied = mine;
-        const newest = answer.versions[answer.versions.length - 1].at;
+        const newest = answer.versions[answer.versions.length - 1];
         setFailed(false);
         setRead(answer);
-        setHere((at) => at ?? newest);
-        setKnown((at) => at ?? newest);
+        setHere((held) => held ?? newest);
+        setKnown((held) => held ?? newest);
       },
       () => {
         if (mine === reads.current.started) setFailed(true);
@@ -99,7 +99,12 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
 
   const versions = read?.versions ?? [];
   const count = versions.length;
-  const placeOf = (at: string | null) => versions.findIndex((each) => each.at === at);
+  // The newest wording can get a new number without being rewritten (a reply that could not be sent puts it
+  // back): then the moment it was written tells it.
+  const placeOf = (version: MessageVersion | null) => {
+    const byNumber = versions.findIndex((each) => each.revision === version?.revision);
+    return byNumber >= 0 ? byNumber : versions.findIndex((each) => each.at === version?.at);
+  };
   const at = Math.max(0, placeOf(here));
   const seen = placeOf(known);
   const shown = count > 0 ? versions[at] : null;
@@ -108,8 +113,8 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
   const go = (to: number) => {
     const next = versions[Math.max(0, Math.min(count - 1, to))];
     if (!next) return;
-    setHere(next.at);
-    if (next === versions[count - 1]) setKnown(next.at);
+    setHere(next);
+    if (next === versions[count - 1]) setKnown(next);
   };
 
   const nowRef = useRef<HTMLDivElement>(null);
@@ -120,14 +125,17 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
   const [anew, setAnew] = useState(false);
   // The sheet never gets shorter while he goes through the versions: nothing jumps under the finger.
   const [floor, setFloor] = useState(0);
+  // What the drawing is made of: a read that brings the same words again draws nothing and scrolls nothing.
+  const isFirst = before === null;
+  const drawn = JSON.stringify([shown?.text, shown?.content, shown?.at, before?.text, before?.content]);
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     if (!page || !scroller || !nowRef.current) return;
-    const drawn = drawVersion(page, nowRef.current, before ? wasRef.current : null);
-    setAnew(drawn.anew);
+    const { anew: plain } = drawVersion(page, nowRef.current, isFirst ? null : wasRef.current);
+    setAnew(plain);
     const height = scroller.closest<HTMLElement>('[role="dialog"]')?.offsetHeight ?? 0;
     setFloor((had) => Math.max(had, height));
-    const first = drawn.anew ? null : firstChange(scroller);
+    const first = plain ? null : firstChange(scroller);
     if (!first) {
       scroller.scrollTop = 0;
       return;
@@ -136,7 +144,7 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
     if (top < scroller.scrollTop || top > scroller.scrollTop + scroller.clientHeight - 48) {
       scroller.scrollTop = Math.max(0, top - scroller.clientHeight / 3);
     }
-  }, [page, shown?.at, shown?.text, before?.at, before?.text]);
+  }, [page, drawn]);
 
   // A swipe goes through time: towards the right, the version before. The sheet's own drag down reads the
   // same first moves the other way round (lib/sheetDrag), so one gesture is never both.
@@ -177,7 +185,8 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
   };
 
   const place = t('chat.versions.place', { at: earlier + at + 1, total: read?.total ?? 0 });
-  const arrow = 'relative grid size-11 shrink-0 place-items-center rounded-full text-foreground disabled:text-muted disabled:opacity-40';
+  // At either end the arrow only says so: a disabled button would lose the focus, and with it the arrow keys.
+  const arrow = 'relative grid size-11 shrink-0 place-items-center rounded-full text-foreground aria-disabled:text-muted aria-disabled:opacity-40';
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -196,7 +205,7 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
       >
         <DialogHeader>
           <DialogTitle asChild>
-            <div className="flex min-h-5 flex-wrap items-baseline gap-x-2 gap-y-1 pr-8 text-sm" aria-live="polite">
+            <div className="flex min-h-5 flex-wrap items-baseline gap-x-2 gap-y-1 pr-8 text-sm" aria-live="polite" aria-atomic="true">
               {shown ? (
                 <>
                   <span className="font-semibold tabular-nums text-foreground">{place}</span>
@@ -234,13 +243,14 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
               <OfferedButtons now={shown.content.quick_replies ?? []} was={before ? (before.content.quick_replies ?? []) : null} />
             </div>
             <div className="-mx-2 -mb-2 flex items-center gap-1" data-sheet-no-drag="">
-              <button type="button" className={arrow} aria-label={t('chat.versions.older')} disabled={at === 0} onClick={() => go(at - 1)}>
+              <button type="button" className={arrow} aria-label={t('chat.versions.older')} aria-disabled={at === 0} onClick={() => go(at - 1)}>
                 <ChevronLeft className="size-5" aria-hidden="true" />
               </button>
               <div
                 role="slider"
                 tabIndex={0}
-                aria-label={place}
+                aria-label={t('chat.rewrittenMark')}
+                aria-valuetext={place}
                 aria-valuemin={earlier + 1}
                 aria-valuemax={read?.total}
                 aria-valuenow={earlier + at + 1}
@@ -255,13 +265,13 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
               >
                 {versions.map((each, index) => (
                   <span
-                    key={each.at}
+                    key={each.revision}
                     data-version-segment={index === at ? 'here' : index > seen ? 'new' : ''}
                     className={clsx('h-1 min-w-0 flex-1 rounded-full', index === at ? 'bg-foreground' : index > seen ? 'bg-mint' : 'bg-border-strong')}
                   />
                 ))}
               </div>
-              <button type="button" className={arrow} aria-label={t('chat.versions.newer')} disabled={at >= count - 1} onClick={() => go(at + 1)}>
+              <button type="button" className={arrow} aria-label={t('chat.versions.newer')} aria-disabled={at >= count - 1} onClick={() => go(at + 1)}>
                 <ChevronRight className="size-5" aria-hidden="true" />
                 {seen < count - 1 && <span data-version-news="" className="absolute right-2 top-2 size-1.5 rounded-full bg-mint" aria-hidden="true" />}
               </button>

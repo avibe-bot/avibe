@@ -19,14 +19,24 @@ function draw(before: string | null, after: string) {
   const page = document.createElement('div');
   const { anew } = drawVersion(page, now, before === null ? null : was);
   const of = (selector: string) => Array.from(page.querySelectorAll(selector)).map((each) => each.textContent);
-  return { page, anew, out: of('del, [data-changed-piece="out"]'), in: of('ins, [data-changed-piece="in"]:not(input)') };
+  return { page, anew, out: of('[data-changed-piece="out"]'), in: of('[data-changed-piece="in"]:not(input)') };
 }
 
 /** The page's words without what was taken out: exactly the new version, whatever was marked. */
 function newWords(page: HTMLElement) {
   const copy = page.cloneNode(true) as HTMLElement;
-  for (const gone of copy.querySelectorAll('del, [data-changed-piece="out"]')) gone.remove();
+  for (const gone of copy.querySelectorAll('[data-changed-piece="out"]')) gone.remove();
   return (copy.textContent ?? '').replace(/\s+/g, '');
+}
+
+/** The page as nested brackets: what went out as -…-, what came in as +…+. */
+function outline(node: Node): string {
+  if (node instanceof Text) return node.data.trim();
+  if (!(node instanceof HTMLElement)) return '';
+  const inside = Array.from(node.childNodes, outline).filter(Boolean).join(' ');
+  const mark = node.dataset.changedPiece === 'out' ? '-' : node.dataset.changedPiece === 'in' ? '+' : '';
+  const name = /^(UL|OL|LI|BLOCKQUOTE|TABLE|THEAD|TBODY|TR|TD|TH|PRE)$/.test(node.tagName) ? node.tagName.toLowerCase() : '';
+  return `${mark}${name ? `${name}(${inside})` : inside}${mark}`;
 }
 
 describe('diffLetters', () => {
@@ -87,6 +97,89 @@ describe('drawVersion', () => {
     expect(table.page.querySelectorAll('table [data-changed-piece="out"]')).toHaveLength(2);
   });
 
+  it.each<[string, string, string, string]>([
+    ['a line inside a loose list', '- parent\n\n  - child\n\n- sibling', '- parent\n\n- sibling', 'ul(li(parent ul(-li(child)-)) li(sibling))'],
+    ['a code block inside a line', '- parent\n\n  ```\n  x = 1\n  ```\n\n- sibling', '- parent\n\n- sibling', 'ul(li(parent -pre(x = 1)-) li(sibling))'],
+    ['a list inside a quote', '> p one\n>\n> - item\n>\n> p two', '> p one\n>\n> p two', 'blockquote(p one ul(-li(item)-) p two)'],
+    ['paragraph, list, paragraph before a list', 'Start here\n\nPara A\n\n1. bullet\n\nPara B\n\n- kept', 'Start here\n\n- kept', 'Start here -Para A- ol(-li(bullet)-) -Para B- ul(li(kept))'],
+    ['the first line of a loose list', '- first\n\n- second\n\n- third', '- second\n\n- third', 'ul(-li(first)- li(second) li(third))'],
+    ['the last numbered line before a list', '1. one\n2. two\n\n- kept\n- also', '1. one\n\n- kept\n- also', 'ol(li(one) -li(two)-) ul(li(kept) li(also))'],
+    ['a list inside a line', '- parent\n  - child', '- parent', 'ul(li(parent ul(-li(child)-)))'],
+    ['the last paragraph of a quote', '> one\n>\n> two\n\noutside', '> one\n\noutside', 'blockquote(one -two-) outside'],
+    ['a whole quote', 'before\n\n> said\n\nafter', 'before\n\nafter', 'before blockquote(-said-) after'],
+    ['a whole table', 'before it all\n\n| a | b |\n|---|---|\n| c | d |\n| e | f |\n\nafter it all', 'before it all\n\nafter it all',
+      'before it all table(thead(-tr(th(a) th(b))-) tbody(-tr(td(c) td(d))- -tr(td(e) td(f))-)) after it all'],
+    ['two lines for one paragraph', 'Kept words here\n\n- one\n- two', 'Kept words here\n\nother', 'Kept words here ul(-li(one)- -li(two)-) +other+'],
+  ])('leaves %s where it stood', (_name, before, after, expected) => {
+    const { page, anew } = draw(before, after);
+    expect([anew, outline(page).replace(/\s+/g, ' ')]).toEqual([false, expected]);
+  });
+
+  it('takes out the paragraph that went, and marks the letters in the one that was edited', () => {
+    const { page, out } = draw('gone for good\n\nThe launch is on Monday', 'The launch is on Friday');
+    expect(out[0]).toBe('gone for good');
+    expect(page.querySelectorAll('p')).toHaveLength(2);
+    expect(page.querySelectorAll('p')[1].querySelector('ins')).not.toBeNull();
+  });
+
+  it('holds both versions whole, whatever was changed', () => {
+    // A fixed row of numbers: the same cases on every run.
+    let seed = 7;
+    const roll = (n: number) => (seed = (seed * 16807) % 2147483647) % n;
+    const word = () => ['plan', 'Monday', '周一', '发布', 'x = 1', '**bold**', '🧭', '`code`', 'three'][roll(9)];
+    const words = () => Array.from({ length: 2 + roll(5) }, word).join(' ');
+    const block: (() => string)[] = [
+      words, words, () => `## ${words()}`,
+      () => Array.from({ length: 1 + roll(4) }, () => `- ${words()}`).join('\n'),
+      () => Array.from({ length: 1 + roll(3) }, () => `- ${words()}`).join('\n\n'),
+      () => Array.from({ length: 1 + roll(4) }, (_, n) => `${n + 1}. ${words()}`).join('\n'),
+      () => Array.from({ length: 1 + roll(4) }, () => `- [${roll(2) ? 'x' : ' '}] ${words()}`).join('\n'),
+      () => `- ${words()}\n  - ${words()}\n  - ${words()}\n- ${words()}`,
+      () => `> ${words()}\n>\n> - ${words()}\n>\n> ${words()}`,
+      () => `| ${word()} | ${word()} |\n|---|---|\n| ${words()} | ${word()} |\n| ${word()} | ${word()} |`,
+      () => `\`\`\`\n${words()}\n${words()}\n\`\`\``,
+    ];
+    const squeeze = (root: HTMLElement, without?: 'in' | 'out') => {
+      const copy = root.cloneNode(true) as HTMLElement;
+      if (without) for (const each of copy.querySelectorAll(`[data-changed-piece="${without}"]:not(input)`)) each.remove();
+      return (copy.textContent ?? '').replace(/\s+/g, '');
+    };
+    let marked = 0;
+    for (let round = 0; round < 250; round += 1) {
+      const before = Array.from({ length: 2 + roll(5) }, () => block[roll(block.length)]());
+      const after = before.flatMap((each) => [[each], [each], [], [block[roll(block.length)]()], [each, words()], [each.replace(/plan|周一/, word)]][roll(6)]);
+      const { page, anew } = draw(before.join('\n\n'), after.join('\n\n'));
+      const plain = [before, after].map((text) => squeeze(draw(null, text.join('\n\n')).page));
+      cleanup();
+      expect(squeeze(page, 'out'), `${before.join('\n\n')}\n=====\n${after.join('\n\n')}`).toBe(plain[1]);
+      if (anew) continue;
+      marked += 1;
+      expect(squeeze(page, 'in'), `${before.join('\n\n')}\n=====\n${after.join('\n\n')}`).toBe(plain[0]);
+      for (const line of page.querySelectorAll('li')) expect(line.parentElement?.tagName).toMatch(/^[UO]L$/);
+      for (const row of page.querySelectorAll('tr')) expect(row.parentElement?.tagName).toMatch(/^T(HEAD|BODY)$/);
+    }
+    expect(marked).toBeGreaterThan(100);
+  }, 30_000);
+
+  it('keeps the numbers of the new version when a numbered line went out', () => {
+    const { page } = draw('3. one\n4. two\n5. three', '3. two\n4. three');
+    expect(Array.from(page.querySelectorAll('li'), (line) => [line.getAttribute('value'), line.textContent])).toEqual([['3', 'one'], ['3', 'two'], ['4', 'three']]);
+  });
+
+  it('shows a table that lost a column as another table, never a cell glued to its neighbour', () => {
+    const { page, anew } = draw('| Name | Age | City |\n|---|---|---|\n| Alice | 30 | Paris |', '| Name | Age |\n|---|---|\n| Alice | 30 |');
+    expect(anew).toBe(false);
+    expect(outline(page)).toBe(
+      'table(thead(-tr(th(Name) th(Age) th(City))-) tbody(-tr(td(Alice) td(30) td(Paris))-)) table(thead(+tr(th(Name) th(Age))+) tbody(+tr(td(Alice) td(30))+))',
+    );
+    expect(page.querySelectorAll('.vr-table-scroll')).toHaveLength(2);
+  });
+
+  it('marks nothing when a list only gets blank lines between its lines', () => {
+    const { out, in: come } = draw('- one\n- two', '- one\n\n- two');
+    expect([out, come]).toEqual([[], []]);
+  });
+
   it('sees a change in a line that holds a list of its own, and marks nothing when it only gets one', () => {
     const changed = draw('- prepare notes\n  - one', '- prepare the notes\n  - one');
     expect(newWords(changed.page)).toBe('preparethenotesone');
@@ -106,6 +199,37 @@ describe('drawVersion', () => {
     expect(page.querySelector('pre ins')?.textContent).toContain('vibe status');
     expect(page.querySelectorAll('pre')).toHaveLength(1);
   });
+
+  it('takes a message\'s own strikethrough for no change', () => {
+    const { page, out, in: come } = draw('~~old plan~~ stays\n\nsent on Monday', '~~old plan~~ stays\n\nsent on Mondays');
+    expect([out, come]).toEqual([[], ['s']]);
+    expect(page.querySelector('del')?.textContent).toBe('old plan');
+    expect(firstChange(page)?.textContent).toBe('s');
+  });
+
+  it('stays quick on very long lists and on long texts that share little', () => {
+    const plainList = (from: number, count: number) => {
+      const root = document.createElement('div');
+      root.innerHTML = `<div class="vr-markdown"><ul>${Array.from({ length: count }, (_, n) => `<li>line ${from + n}</li>`).join('')}</ul></div>`;
+      return root;
+    };
+    const page = document.createElement('div');
+    const started = performance.now();
+    // One line of 6000 changed; then every line another one; then twenty long paragraphs wholly different.
+    const other = plainList(0, 6000);
+    other.querySelectorAll('li')[3000].textContent = 'line 3000 and more';
+    expect(drawVersion(page, other, plainList(0, 6000)).anew).toBe(false);
+    expect(Array.from(page.querySelectorAll('[data-changed-piece]')).map((each) => each.textContent)).toEqual([' and more']);
+    drawVersion(page, plainList(9000, 3000), plainList(0, 3000));
+    expect(page.querySelectorAll('li:not([data-changed-piece="out"])')).toHaveLength(3000);
+    const paragraphs = (letters: string) => {
+      const root = document.createElement('div');
+      root.innerHTML = Array.from({ length: 20 }, () => `<p>${letters.repeat(500)}</p>`).join('');
+      return root;
+    };
+    expect(drawVersion(page, paragraphs('cd'), paragraphs('ab')).anew).toBe(true);
+    expect(performance.now() - started).toBeLessThan(6000);
+  }, 15_000);
 
   it('stands plain when almost everything is new', () => {
     const { anew, out, in: come, page } = draw('一二三四五六七八九十', '完全不同的另外一句话。');
