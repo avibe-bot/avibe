@@ -1173,16 +1173,17 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
             assert store.active_turn(conn, sid)["id"] == turn_id
         if change == "reset":
             assert saved["state"] == ("claimed" if path == "start" else "queued")
+        elif change == "stop" and path == "steer":
+            assert saved["state"] == "queued" and saved["snapshot_json"] == queued["snapshot_json"]
+            assert store.last_history_event(saved)["outcome"] == "not_active"
         elif not allowed:
             assert saved["state"] == "retired" and saved["snapshot_json"] == queued["snapshot_json"]
             event = store.last_history_event(saved)
             assert event["web_unsent"] is True
             if change == "withdrawn":
                 assert event["outcome"] == "canceled" and event["receipt"] == {}
-            elif change == "stop" and path == "start":
-                assert event["outcome"] == "canceled" and event["receipt"]["kind"] == "user_stop_before_native_write"
             elif change == "stop":
-                assert event["outcome"] == "refused" and event["receipt"]["reason"] == "prewrite_canceled"
+                assert event["outcome"] == "canceled" and event["receipt"]["kind"] == "user_stop_before_native_write"
             else:
                 assert event["outcome"] == ("invalid_input" if path == "start" else "refused")
             item = next(item for item in store.list_queued(conn, sid, include_steering=True) if item["id"] == key)
@@ -1195,10 +1196,22 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
                 assert authority["vibe_group_ids"] == ["first", "second"]
 
 
+def _finish_bot_start(engine, turn_id):
+    from storage import message_deliveries as store
+
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, turn_id, expected_version=store.get_turn(conn, turn_id)["version"],
+                                       runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
+        accepted = store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={})
+        assert store.terminalize_turn(conn, turn_id, outcome="completed", settled_by="test", evidence_kind="test")["changed"]
+        return [row["id"] for row in accepted]
+
+
+@pytest.mark.parametrize("control", ["person_stop", "agent_stop", "replace"])
 @pytest.mark.parametrize("mixed", [False, True])
-def test_stop_before_bot_steer_keeps_local_and_remote_inputs_unsent(installed_state, monkeypatch, mixed):
+def test_stop_before_bot_steer_returns_inputs_to_fifo(installed_state, monkeypatch, mixed, control):
     from core.services.agent_steering import SteerOutcome, result
-    from core.session_turns import SessionTurnManager
+    from core.session_turns import DeliveryRequest, SessionTurnManager
     from storage import message_deliveries as store
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -1218,28 +1231,96 @@ def test_stop_before_bot_steer_keeps_local_and_remote_inputs_unsent(installed_st
         if mixed:
             assert store.web_bot_conversation_identity(inputs[1])
         initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
-        store.insert_turn(conn, turn_id=turn, session_id=sid, initial_delivery_id=initial["id"], state="active", backend="vibey")
+        store.claim_start_batch(conn, turn_id=turn, session_id=sid, backend="vibey", deliveries=[initial],
+                                dispatch_text="active")
+        assert store.bind_native_start(conn, turn, expected_version=store.get_turn(conn, turn)["version"],
+                                       runtime_key="test", runtime_turn_id=turn, native_turn_id="native-1")
+        assert store.materialize_start_acceptance(conn, turn_id=turn, evidence={})
         claimed = store.open_steer_attempt_batch(conn, deliveries=inputs, turn_id=turn, attempt_id=attempt,
                                                 expected_native_turn_id="native-1")
-        target = store.get_turn(conn, turn)
-        assert store.cas_turn(conn, turn, expected_version=target["version"], expected_states=("active",), values={
-            "control_state": "interrupting", "control_mode": "stop_only", "control_attempt_id": store.new_attempt_id(),
-            "control_receipt_json": '{"origin":"person_stop"}',
-        })
     manager = SessionTurnManager(build_context=_bot_context)
-    native = AsyncMock(return_value=result(SteerOutcome.ACCEPTED))
+    # Local-only batches reach the native target check, as on an ordinary Session.
+    native = AsyncMock(return_value=result(SteerOutcome.NOT_ACTIVE))
     monkeypatch.setattr(manager, "_steer", native)
-    asyncio.run(manager._dispatch_steer_batch(
-        "vibey", claimed, logical_turn_id=turn, native_turn_id="native-1", attempt_id=attempt, context=None,
-    ))
-    native.assert_not_awaited()
-    with engine.connect() as conn:
-        for row in inputs:
-            saved = store.get_delivery(conn, row["id"])
-            event = store.last_history_event(saved)
-            assert saved["state"] == "retired" and saved["snapshot_json"] == row["snapshot_json"]
-            assert event["web_unsent"] and event["outcome"] == "refused"
-            assert event["receipt"]["reason"] == "prewrite_canceled"
+    monkeypatch.setattr(manager, "_interrupt_durable_turn", AsyncMock(return_value={"state": "interrupt_waiting"}))
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+    resolve = Mock(wraps=remote_access.resolve_current_authorization)
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
+
+    async def exercise():
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", person_stop=control == "person_stop",
+                                              content="instead" if control == "replace" else None))
+        await manager._dispatch_steer_batch(
+            "vibey", claimed, logical_turn_id=turn, native_turn_id="native-1", attempt_id=attempt, context=None,
+        )
+        assert native.await_count == int(not mixed)
+        with engine.connect() as conn:
+            for row in inputs:
+                saved = store.get_delivery(conn, row["id"])
+                event = store.last_history_event(saved)
+                assert saved["state"] == "queued" and saved["snapshot_json"] == row["snapshot_json"]
+                assert not event.get("web_unsent") and event["outcome"] == "not_active"
+        terminal = await manager._terminalize_durable_turn_async(
+            turn, "canceled", settled_by="stopped", evidence_kind="test",
+        )
+        if control == "replace":
+            successor = terminal["successor_turn_id"]
+            await manager._start_persisted_turn(successor)
+            assert starts.await_args.args[2] == "instead"
+            _finish_bot_start(engine, successor)
+        resolve.reset_mock()
+        accepted = []
+        for _ in inputs:
+            with engine.connect() as conn:
+                current = store.active_turn(conn, sid)
+            if current:
+                assert await manager._start_persisted_turn(current["id"])
+            elif not await manager.drain_delivery_queue(sid):
+                break
+            accepted.extend(_finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]))
+        assert accepted == [row["id"] for row in inputs]
+        assert resolve.call_count == int(mixed)
+        assert not await manager.drain_delivery_queue(sid)
+
+    asyncio.run(exercise())
+
+
+def test_replaced_bot_start_replays_opening_message_after_successor(installed_state, monkeypatch):
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import message_deliveries as store
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    sid = "ses_visible"
+    client = signed_client(installed_state, "member")
+    assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "first"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    turn = store.new_turn_id()
+    with engine.begin() as conn:
+        row = store.get_delivery(conn, key)
+        store.claim_start_batch(conn, turn_id=turn, session_id=sid, backend="vibey", deliveries=[row],
+                                dispatch_text=row["dispatch_text"])
+    manager = SessionTurnManager(build_context=_bot_context)
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+
+    async def exercise():
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", content="instead"))
+        await manager._start_persisted_turn(turn)
+        with engine.connect() as conn:
+            saved = store.get_delivery(conn, key)
+            assert saved["state"] == "queued" and saved["snapshot_json"] == row["snapshot_json"]
+        starts.assert_awaited_once()
+        assert starts.await_args.args[2] == "instead"
+        _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"])
+        assert await manager.drain_delivery_queue(sid)
+        assert [entry.args[2] for entry in starts.await_args_list] == ["instead", "first"]
+        assert _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]) == [key]
+        assert not await manager.drain_delivery_queue(sid)
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("restart", [False, True])

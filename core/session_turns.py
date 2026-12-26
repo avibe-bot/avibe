@@ -4319,7 +4319,6 @@ class SessionTurnManager:
         # read-only pending row while the native write is in flight.
         self._publish_queue_update(str(deliveries[0]["session_id"]))
         denied_ids: set[str] | None = set()
-        refusal = None
         try:
             from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
@@ -4356,38 +4355,33 @@ class SessionTurnManager:
                 if delivery_store.web_bot_conversation_identity(row) is not None
                 or self._is_remote_person_input(row)
             ]
-            web_input = any(delivery_store.is_web_composer_input(row) for row in deliveries)
-            if remote_inputs or web_input:
-                def check_steer() -> tuple[set[str] | None, str | None]:
-                    from storage.agent_session_rows import is_bot_session
-
+            if remote_inputs:
+                def check_steer() -> set[str] | None:
                     grants = {
                         row["id"]: self._resolve_web_bot_delivery(row) for row in remote_inputs
                         if delivery_store.web_bot_conversation_identity(row) is not None
                     }
                     with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
-                        if grants or (web_input and is_bot_session(conn, request.target_session_id)):
+                        if grants:
                             # Recovery or a withdrawal can retire the attempt while the
                             # issuer is answering. Never write an obsolete attempt.
                             pending = delivery_store.attempt_deliveries(conn, attempt_id)
                             if {row["id"]: row["version"] for row in pending} != {
                                 row["id"]: row["version"] for row in deliveries
                             }:
-                                return None, None
+                                return None
                             target = delivery_store.get_turn(conn, logical_turn_id)
-                            if not target or target["state"] != "active":
-                                return None, None
-                            if target["control_state"] in {"pending", "interrupting", "waiting_terminal"}:
-                                # Stop applies to the whole unwritten insertion, not just
-                                # the senders who needed a browser authorization check.
-                                return {row["id"] for row in deliveries}, "prewrite_canceled"
-                        denied = {
+                            # A stopped Turn cannot take this addition. Keep it in
+                            # FIFO for the next start, with a fresh access check.
+                            if (not target or target["state"] != "active"
+                                    or target["control_state"] in {"pending", "interrupting", "waiting_terminal"}):
+                                return None
+                        return {
                             str(row["id"]) for row in remote_inputs
                             if self._remote_delivery_execution_denial(conn, row, web_bot_grant=grants.get(row["id"]))
                         }
-                        return denied, "remote_chat_access_forbidden" if denied else None
 
-                denied_ids, refusal = await self._run_off_loop(check_steer)
+                denied_ids = await self._run_off_loop(check_steer)
         except asyncio.CancelledError:
             await self._finish_steer(
                 delivery_id,
@@ -4404,7 +4398,7 @@ class SessionTurnManager:
                 error_type=type(exc).__name__,
             )
         else:
-            if denied_ids is None or ((remote_inputs or web_input) and request.target_session_id in self._resetting_conversations):
+            if denied_ids is None or (remote_inputs and request.target_session_id in self._resetting_conversations):
                 return await self._finish_steer(
                     delivery_id, steer_result(SteerOutcome.NOT_ACTIVE),
                     context=context, expected_attempt_id=attempt_id,
@@ -4412,7 +4406,7 @@ class SessionTurnManager:
             # In a mixed batch a refusal retires only the denied inputs.
             if denied_ids:
                 return await self._finish_steer(
-                    delivery_id, steer_result(SteerOutcome.REFUSED, reason=refusal),
+                    delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden"),
                     context=context, expected_attempt_id=attempt_id, retire_delivery_ids=denied_ids,
                 )
             receipt = await self._attempt_steer(backend, request)
