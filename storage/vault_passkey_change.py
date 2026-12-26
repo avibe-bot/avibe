@@ -7,7 +7,7 @@ import re
 import secrets
 from typing import Any
 
-from storage import vault_policy, vault_protected_hd, vault_setup, vault_webauthn
+from storage import vault_policy, vault_protected_hd, vault_recovery, vault_setup, vault_webauthn
 
 META_KEY = "vault.passkey_change_staged.v1"
 AUTHORIZE = "vault-passkey-rotate-authorize"
@@ -76,7 +76,11 @@ def fresh_handle(old_scope: str | None, current: bytes | None) -> bytes:
 
 def validate_base(base: dict, rp_id: str) -> None:
     # The shared projection allows extensions and multiple copies. Rotation does not.
-    if (set(base) - {"v", "copies", "rp_id", "vault_user_handle", "root_meta"}
+    if "recovery" in base:
+        vault_recovery.validate_recovery(base)
+    elif "root_meta" in base:
+        vault_recovery.validate_root_box(base["root_meta"])
+    if (set(base) - {"v", "copies", "rp_id", "vault_user_handle", "root_meta", "recovery"}
             or base.get("rp_id", rp_id) != rp_id or len(base["copies"]) != 1
             or set(base["copies"][0]) != {"kind", "kdf", "credential_id", "prf_salt", "nonce", "wrapped"}):
         raise ValueError("unsupported rotation root")
@@ -84,16 +88,6 @@ def validate_base(base: dict, rp_id: str) -> None:
     if (not isinstance(handle, str) or not 1 <= len(handle) <= 256
             or re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", handle)):
         raise ValueError("invalid scope")
-    if "root_meta" in base:
-        box = base["root_meta"]
-        if (not isinstance(box, dict) or set(box) != {"v", "nonce", "ciphertext"}
-                or type(box["v"]) is not int or box["v"] != 1):
-            raise ValueError("invalid root box")
-        for field in ("nonce", "ciphertext"):
-            raw = base64.b64decode(box[field], validate=True)
-            if (vault_webauthn.b64encode(raw) != box[field]
-                    or (len(raw) != 12 if field == "nonce" else len(raw) < 16)):
-                raise ValueError("invalid root box encoding")
 
 
 def replacement_base(raw: str, parsed: dict, state: dict) -> dict:
@@ -102,6 +96,7 @@ def replacement_base(raw: str, parsed: dict, state: dict) -> dict:
     validate_base(base, state["rp_id"])
     if (base != parsed or base.get("rp_id") != state["rp_id"]
             or base.get("vault_user_handle") != state["new_user_handle"]
+            or base.get("recovery") != state.get("old_recovery")
             or ("root_meta" in base) != state["had_root_meta"]
             or vault_policy.identity_hash(base) == state["old_root_sha256"]):
         raise ValueError("invalid replacement root")

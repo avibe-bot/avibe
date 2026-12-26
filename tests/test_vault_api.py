@@ -1926,7 +1926,9 @@ def test_protected_create_establishing_vmk_rejects_second_init(monkeypatch, seco
 def test_get_vault_vmk_returns_latest_protected_wrap_meta(monkeypatch):
     from unittest.mock import Mock
 
-    assert api.get_vault_vmk() == {"ok": True, "exists": False, "wrap_meta": None}
+    assert api.get_vault_vmk() == {
+        "ok": True, "exists": False, "wrap_meta": None, "has_recovery_code": False, "recovery_sheet_id": None,
+    }
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("standard")))
     api.create_vault_secret(
@@ -1935,7 +1937,9 @@ def test_get_vault_vmk_returns_latest_protected_wrap_meta(monkeypatch):
             "blind_box": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "enc", "ct": "ct"},
         }
     )
-    assert api.get_vault_vmk() == {"ok": True, "exists": False, "wrap_meta": None}
+    assert api.get_vault_vmk() == {
+        "ok": True, "exists": False, "wrap_meta": None, "has_recovery_code": False, "recovery_sheet_id": None,
+    }
 
     with api._vault_engine().begin() as conn:
         insert_legacy_record(conn, name="PROTECTED_OLD", sealed=Sealed("ct-old", "n-old", '{"vmk":"old"}'))
@@ -1951,7 +1955,9 @@ def test_get_vault_vmk_returns_latest_protected_wrap_meta(monkeypatch):
             .values(updated_at="2026-01-02T00:00:00+00:00")
         )
 
-    assert api.get_vault_vmk() == {"ok": True, "exists": True, "wrap_meta": '{"vmk":"new"}'}
+    assert api.get_vault_vmk() == {
+        "ok": True, "exists": True, "wrap_meta": '{"vmk":"new"}', "has_recovery_code": False, "recovery_sheet_id": None,
+    }
 
 
 def test_create_protected_rejects_non_string_envelope_fields(monkeypatch):

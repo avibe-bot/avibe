@@ -108,7 +108,7 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
             assert list(wrap) == list(json.loads(envelope(flow.replacement)["wrap_meta"]))
     assert grants and rows(vault_grants) == grants and api.get_vault_settings()["settings"] == settings
     for row in rows(vault_requests):
-        if row["id"] in ("ACCOUNT", "KEY", "batch"):
+        if row["id"] in ("ACCOUNT", "KEY", "WALLET", "batch"):
             assert row["status"] == "expired" and row["callback_status"] == "pending"
             assert json.loads(row["delivery"])["decision_reason"] == "request-expired-passkey-rotated"
         else:
@@ -116,7 +116,7 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
     event, = [r for r in rows(vault_audit) if r["event"] == "vault-passkey-rotated"]
     assert event["secret_name"] is None and json.loads(event["delivery"]) == {
         "protected_row_count": 4, "updated_field_count": 5, "had_root_meta": not legacy,
-        "from_legacy": legacy, "expired_request_count": 3,
+        "from_legacy": legacy, "expired_request_count": 4,
     }
     flow.post("commit", commit, 409)
 
@@ -209,6 +209,8 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
     flow = PasskeyChange()
     before = rows(vault_secrets), meta(SETUP), meta(HANDLE)
     stale = flow.stage(flow.authorize(flow.begin()))
+    assert flow.post("begin", {}, 409)["code"] == "passkey_change_in_flight"
+    assert flow.post("cancel", {"rotation_id": stale["rotation_id"]})["cancelled"]
     restarted = flow.begin(count=3)
     assert stale["rotation_id"] != restarted["rotation_id"] and flow.status()["staged_change_state"] == "pending"
     assert not flow.post("cancel", {"rotation_id": stale["rotation_id"]})["cancelled"]
@@ -219,7 +221,7 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
                           "WHEN NEW.event='vault-passkey-rotated' BEGIN SELECT RAISE(ABORT,'cutover fail'); END"))
     snapshot = rows(challenges), rows(vault_auth_factors), meta(SLOT)
     with pytest.raises(IntegrityError, match="cutover fail"):
-        api.change_vault_passkey("commit", commit, origin=ORIGIN, vault_host="localhost")
+        api.change_vault_passkey("commit", commit, origin=ORIGIN, vault_host="localhost", owner_session_binding="local:owner")
     assert (rows(vault_secrets), meta(SETUP), meta(HANDLE)) == before
     assert (rows(challenges), rows(vault_auth_factors), meta(SLOT)) == snapshot
     with api._vault_engine().begin() as conn:

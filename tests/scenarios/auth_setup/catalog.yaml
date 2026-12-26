@@ -1280,6 +1280,19 @@ scenarios:
       - tests/test_vault_setup.py
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
+  - id: AUTH-SETUP-961
+    name: Owner recovers an empty Protected Vault and can still change the replacement after adding a record
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_recovery_preserves_paper_authority_after_reload
+    reason: >-
+      Real management routes and SQLite with a test-only capability allowlist,
+      synthetic WebAuthn and Ed25519 proofs. No hardware, browser PRF, or
+      decrypted record material is used.
+    supporting_tests:
+      - tests/test_vault_recovery.py
   - id: AUTH-SETUP-960
     name: Owner replaces a live Vault Passkey and only the new key can authorize a policy change
     status: covered

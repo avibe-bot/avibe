@@ -80,6 +80,7 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
     }),
 })
 
+RECOVERY_PIN_IDS: frozenset[str] = frozenset()
 PASSKEY_CHANGE_PIN_IDS: frozenset[str] = frozenset({_ROTATION_PIN})
 TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset({
     _ROTATION_PIN,
@@ -194,3 +195,8 @@ def supports_totp_reveal() -> bool:
 def supports_passkey_change() -> bool:
     support = current_support()
     return bool(support and support.passkey_change)
+
+
+def supports_recovery() -> bool:
+    support = current_support()
+    return bool(support and support.pin_id in RECOVERY_PIN_IDS)

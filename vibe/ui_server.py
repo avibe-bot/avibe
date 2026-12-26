@@ -7305,6 +7305,19 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.post("/api/vault/setup/begin", include_in_schema=False)
+@app.post("/api/vault/setup/stage", include_in_schema=False)
+@app.post("/api/vault/setup/commit", include_in_schema=False)
+@app.post("/api/vault/setup/cancel", include_in_schema=False)
+@app.post("/api/vault/recovery/begin", include_in_schema=False)
+@app.post("/api/vault/recovery/stage", include_in_schema=False)
+@app.post("/api/vault/recovery/commit", include_in_schema=False)
+@app.post("/api/vault/recovery/cancel", include_in_schema=False)
+@app.post("/api/vault/passkey/recover/begin", include_in_schema=False)
+@app.post("/api/vault/passkey/recover/authorize", include_in_schema=False)
+@app.post("/api/vault/passkey/recover/stage", include_in_schema=False)
+@app.post("/api/vault/passkey/recover/commit", include_in_schema=False)
+@app.post("/api/vault/passkey/recover/cancel", include_in_schema=False)
 @app.post("/api/vault/passkey/change/begin", include_in_schema=False)
 @app.post("/api/vault/passkey/change/authorize", include_in_schema=False)
 @app.post("/api/vault/passkey/change/stage", include_in_schema=False)
@@ -7318,8 +7331,10 @@ async def vault_passkey_change_post(starlette_request: FastAPIRequest):
         if session_binding is None:
             return _vault_owner_only_response()
         try:
+            _, flow, action = request.path.rsplit("/", 2)
+            step = api.change_vault_passkey if flow == "change" else functools.partial(api.vault_recovery_step, flow)
             return jsonify(await asyncio.to_thread(
-                api.change_vault_passkey, request.path.rsplit("/", 1)[-1], request.json,
+                step, action, request.json, owner_session_binding=session_binding,
                 origin=_vault_sandbox_webauthn_origin(), vault_host=_effective_normalized_host(), user_context=context,
             ))
         except ValueError as exc:

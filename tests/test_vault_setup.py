@@ -71,6 +71,24 @@ def test_setup_without_items_is_durable_idempotent_and_real_seal_payload_reuses_
     assert len(factors) == 1 and factors[0]["disabled_at"] is None
 
 
+def test_staged_capability_disables_legacy_and_inline_first_registration(monkeypatch):
+    """Neither old establishment route can install an unproved recovery key."""
+    from vibe import vault_sandbox_release
+
+    _, setup = candidate()
+    setup["wrap_meta"]["recovery"] = {}
+    with pytest.raises(api.VaultApiError, match="staged_setup_required"):
+        api.complete_vault_setup(setup, origin=ORIGIN)
+    del setup["wrap_meta"]["recovery"]
+    monkeypatch.setattr(vault_sandbox_release, "supports_recovery", lambda: True)
+    with pytest.raises(api.VaultApiError, match="staged_setup_required"):
+        api.complete_vault_setup(setup, origin=ORIGIN)
+    with pytest.raises(api.VaultApiError) as denied:
+        api.create_vault_secret(create_payload("FIRST", setup, replay_registration=True), origin=ORIGIN)
+    assert denied.value.code == "protected_authz_setup_required"
+    assert not snapshot()["vault_auth_factors"] and not api.get_vault_vmk()["exists"]
+
+
 def test_old_first_protected_create_commits_same_durable_setup_owner():
     _credential, setup = candidate()
     assert api.create_vault_secret(create_payload("FIRST", setup, replay_registration=True), origin=ORIGIN)["ok"]

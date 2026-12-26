@@ -16,8 +16,8 @@ from tests.vault_webauthn_helpers import WebAuthnTestCredential
 ROOT = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin="https://sandbox.avibe.bot").wrap_meta()
 
 
-def vault_member_request(monkeypatch, tmp_path):
-    """An in-process authenticated Member session for management-route assertions."""
+def vault_member_request(monkeypatch, tmp_path, *, role="member"):
+    """An in-process authenticated non-Owner session for management-route assertions."""
     from urllib.parse import urlsplit
 
     from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
@@ -29,7 +29,7 @@ def vault_member_request(monkeypatch, tmp_path):
     base_url = config.remote_access.vibe_cloud.public_url
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
-        remote_session_cookie(config, "member@example.com", "member", role="member", access_source="organization_group",
+        remote_session_cookie(config, "member@example.com", "member", role=role, access_source="organization_group",
                               organization_id="org-1", organization_member_id="member-1", organization_role="member", group_ids=[]),
         domain=urlsplit(base_url).hostname,
     )

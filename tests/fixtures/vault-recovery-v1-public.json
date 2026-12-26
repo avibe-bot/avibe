@@ -1,0 +1,73 @@
+{
+  "recovery": {
+    "v": 1,
+    "kdf": "recovery-hkdf-sha256",
+    "copy_id": "YGFiY2RlZmdoaWprbG1ubw",
+    "scope_id": "cHFyc3R1dnd4eXp7fH1-fw",
+    "salt": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8=",
+    "auth_public_key": "00gYCw7qNJMQ/DUh/+vNrci0OMhXOIvXN/zLODdKtco=",
+    "nonce": "MDEyMzQ1Njc4OTo7",
+    "wrapped": "KFx7MLU9OtQR+u7f3DxLuo4CbWYo8HIoYoBc01BR0Rd1bHHXvjGtbIFZV53u+8pC"
+  },
+  "signatures": {
+    "setup": {
+      "payload": {
+        "purpose": "vault-setup-commit",
+        "tx_id": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+        "copy_id": "YGFiY2RlZmdoaWprbG1ubw",
+        "auth_public_key": "00gYCw7qNJMQ/DUh/+vNrci0OMhXOIvXN/zLODdKtco=",
+        "nonce": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+        "expires_at": "2035-01-01T00:00:00.000Z",
+        "old_root_sha256": null,
+        "candidate_root_sha256": "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7"
+      },
+      "domain": "avibe:vault:recovery-proof:v1\n",
+      "signature": "V9oJFWdHb4V6Dyl5cDcr/RMyXbdpD7i1PI2eWBW72smO64qZGRj5ORNweFo/vlhYJ09kxsVvaJLsseVFn/6oDg=="
+    },
+    "enroll": {
+      "payload": {
+        "purpose": "vault-recovery-enroll",
+        "tx_id": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+        "copy_id": "YGFiY2RlZmdoaWprbG1ubw",
+        "auth_public_key": "00gYCw7qNJMQ/DUh/+vNrci0OMhXOIvXN/zLODdKtco=",
+        "nonce": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+        "expires_at": "2035-01-01T00:00:00.000Z",
+        "old_root_sha256": "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4",
+        "candidate_root_sha256": "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7"
+      },
+      "domain": "avibe:vault:recovery-proof:v1\n",
+      "signature": "1Mw9E9UKYinY9RypPyZpahYojw8A/AKl5870HGdhD37+yR7DAnRW2dc/uSKjzEDx1LGRdKpTeOmZynNUXCDnBg=="
+    },
+    "rotate": {
+      "payload": {
+        "purpose": "vault-recovery-rotate",
+        "tx_id": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+        "copy_id": "YGFiY2RlZmdoaWprbG1ubw",
+        "auth_public_key": "00gYCw7qNJMQ/DUh/+vNrci0OMhXOIvXN/zLODdKtco=",
+        "nonce": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+        "expires_at": "2035-01-01T00:00:00.000Z",
+        "old_root_sha256": "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4",
+        "candidate_root_sha256": "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7"
+      },
+      "domain": "avibe:vault:recovery-proof:v1\n",
+      "signature": "VShy0H0U+p/ICCZM2igd3LjaKv8HGZ/JHARKzVbqcVJUJziOUzoLECyrG8Gs7a11eEjyWAjyYZhk0xZeRt4UBw=="
+    },
+    "recover_authorize": {
+      "payload": {
+        "purpose": "vault-passkey-recover-authorize",
+        "tx_id": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+        "copy_id": "YGFiY2RlZmdoaWprbG1ubw",
+        "auth_public_key": "00gYCw7qNJMQ/DUh/+vNrci0OMhXOIvXN/zLODdKtco=",
+        "nonce": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+        "expires_at": "2035-01-01T00:00:00.000Z",
+        "old_root_sha256": "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4",
+        "challenge_id": "public-challenge",
+        "rp_id": "sandbox.avibe.bot",
+        "origin": "https://sandbox.avibe.bot",
+        "vault_host": "test-host"
+      },
+      "domain": "avibe:vault:passkey-recover-authorize:v1\n",
+      "signature": "QwJarTaPQg4fEccp/4q6ZnBDR0iZB/O3lZLI9KfjiwyAnQVuOuk9NWk7lvK1EDtogZt2kXfopfMhGQmgliYcBg=="
+    }
+  }
+}
