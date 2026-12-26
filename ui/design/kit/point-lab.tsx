@@ -4,8 +4,8 @@
 //               they slide to where its face appears and become it. It only reacts: they turn into that
 //               emoji where they are. It does nothing: they stay.
 //   reactions   an emoji on a message, his or the partner's (or another reader's): the same small pill on the
-//               bubble's inner top corner, straddling its edge, where the eyes stand. His own is on mint; a
-//               second tap takes it back.
+//               bubble's inner top corner, straddling its edge, where the eyes stand. Every emoji stands on
+//               the plain pill, his own too, with a count when there are more; a second tap takes his back.
 //   quotes      a message that answers another one carries it: the quoted words at the top of its bubble,
 //               quiet, over a hairline. Shown when something stands between the two, or when words were
 //               picked. A tap goes to the quoted message, the words light up once, and a round button
@@ -30,8 +30,8 @@ import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { after, chip, lab, type LabState, play, type Quote, type Reaction } from './seen-lab';
 
 const WORD = { quote: '引用', copy: '复制', more: '更多表情', picture: '图片', file: '文件', withdrawn: '已撤回', back: '回到刚才', seen: '已看到', close: '关闭', drop: '不引用了' };
-/** The emojis at hand. */
-const QUICK = ['👍', '❤️', '😂', '🎉', '👀'];
+/** The emojis at hand. The eyes are not among them: they mean "it has seen this", and only that. */
+const QUICK = ['👍', '❤️', '😂', '🎉', '✅'];
 const ICON = {
   quote: renderToStaticMarkup(<TextQuote className="size-3.5 shrink-0" aria-hidden="true" />),
   // On a bubble and above the box a quote wears quote marks; 引用 in the bar keeps the shipped glyph.
@@ -174,7 +174,8 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
   pill.replaceChildren(
     ...items.map((item) => {
       const el = document.createElement(item.emoji ? 'button' : 'span');
-      el.className = `flex h-[18px] items-center gap-0.5 rounded-full px-1 ${item.mine ? 'bg-mint/25' : ''}`;
+      // On the plain pill, his own too: no ground of its own (the owner, 2026-12-26).
+      el.className = 'flex h-[18px] items-center gap-0.5 rounded-full px-1';
       el.innerHTML = item.html;
       if (item.emoji) {
         (el as HTMLButtonElement).type = 'button';
@@ -316,7 +317,8 @@ function dressToolbar(bar: HTMLElement) {
   for (const emoji of QUICK) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = `grid size-10 place-items-center rounded-full text-xl leading-none ${emoji === mine ? 'bg-mint/25' : ''}`;
+    button.className = 'grid size-10 place-items-center rounded-full text-xl leading-none';
+    button.setAttribute('aria-pressed', String(emoji === mine));
     button.textContent = emoji;
     button.addEventListener('pointerdown', keep);
     button.addEventListener('click', () => {
@@ -612,7 +614,8 @@ function BubbleBar() {
           <button
             key={emoji}
             type="button"
-            className={`grid size-10 place-items-center rounded-full text-xl leading-none ${emoji === mine ? 'bg-mint/25' : ''}`}
+            className="grid size-10 place-items-center rounded-full text-xl leading-none"
+            aria-pressed={emoji === mine}
             onClick={() => {
               lab.react(bar.id, emoji, 'he');
               done();
