@@ -679,7 +679,7 @@ def _media_sources(context, canonical_type, text, hosted):
     if _is_tool_call_type(canonical_type):
         return (None, hosted) if hosted and hosted.get('images') else None
     message_type = _AGENT_TYPE_BY_CANONICAL.get(canonical_type or '', 'assistant')
-    if canonical_type != 'system' and text and 'file://' in text.casefold() and spec_for(message_type)['transcript']:
+    if canonical_type != 'system' and text and 'file:' in text.casefold() and spec_for(message_type)['transcript']:
         return text, None
 
 

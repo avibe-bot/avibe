@@ -59,8 +59,13 @@ async def test_upload_refused_before_sdk_or_network(protected, tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path):
+async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path, monkeypatch):
     """Slack reads filenames in its SDK, Discord hands a stream to its network loop."""
+    import tempfile
+    import aiohttp
+
+    # On Windows TemporaryFile returns a deleting wrapper which isn't an IOBase.
+    monkeypatch.setattr(tempfile, 'TemporaryFile', tempfile.NamedTemporaryFile)
     path = tmp_path / 'report.dat'
     content = b'x' * (1024 * 1024) + b'end'
     path.write_bytes(content)
@@ -82,7 +87,31 @@ async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path):
     bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro,
                           _resolve_target=AsyncMock(return_value=SimpleNamespace(send=send)))
     assert await discord.DiscordBot.upload_file_from_path(bot, ctx, str(path)) == 'sent'
-    assert streams[0].closed
+    assert streams[0].closed and not os.path.exists(streams[0].name)
+    with await audio_asr.attachment_stream(path) as stream:
+        form = aiohttp.FormData()
+        form.add_field('file', stream, filename=path.name)
+        assert form().size > len(content)
+
+
+@pytest.mark.asyncio
+async def test_slack_rejects_oversize_before_buffering(tmp_path, monkeypatch):
+    from core import attachment_io
+
+    path = tmp_path / 'large'
+    path.write_bytes(b'tiny')
+    real = attachment_io.open_attachment
+
+    def guarded(p):
+        source = real(p)
+        source.read = unexpected
+        return source
+
+    monkeypatch.setattr(attachment_io, 'open_attachment', guarded)
+    monkeypatch.setattr(slack, '_MAX_UPLOAD_BYTES', 3, raising=False)
+    bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=unexpected))
+    with pytest.raises(OSError):
+        await slack.SlackBot.upload_file_from_path(bot, MessageContext('user', 'channel'), str(path))
 
 
 @pytest.mark.asyncio

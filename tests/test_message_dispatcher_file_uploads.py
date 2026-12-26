@@ -333,6 +333,33 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["local_path"], resolved_path)
         self.assertEqual(rows[0]["file_name"], "report.xlsx")
 
+    async def test_wechat_silent_folder_gives_one_notice_without_retry_or_public_link(self):
+        from unittest.mock import AsyncMock, patch
+        from core.folder_health import FolderTimeout
+
+        dispatcher = ConsolidatedMessageDispatcher(_StubController(platform='wechat', language='en'))
+        context = MessageContext(user_id='wx-user', channel_id='wx-user', platform='wechat')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'report.png'
+            path.touch()
+            links = process_reply(f'![report.png]({path.as_uri()})').files
+            for at_check in [True, False]:
+                client = _FailingWechatIMClient()
+                timeout = FolderTimeout(root, started=True)
+                client.upload_image_from_path = AsyncMock(side_effect=timeout)
+                with patch.object(dispatcher, '_register_public_file_download_url') as register:
+                    if at_check:
+                        with patch('core.folder_health.read_folder', side_effect=timeout):
+                            await dispatcher._upload_file_links(client, context, links)
+                    else:
+                        await dispatcher._upload_file_links(client, context, links)
+                    register.assert_not_called()
+                self.assertEqual(client.upload_image_from_path.await_count, int(not at_check))
+                self.assertEqual(client.file_uploads, [])
+                self.assertEqual(len(client.sent_messages), 1)
+                self.assertIn('could not deliver report.png', client.sent_messages[0][1])
+                self.assertNotIn('/api/media/', client.sent_messages[0][1])
+
     async def test_wechat_successful_file_upload_does_not_send_failure_notice(self):
         ensure_sqlite_state()
         dispatcher = ConsolidatedMessageDispatcher(

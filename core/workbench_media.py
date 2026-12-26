@@ -401,7 +401,7 @@ def _reply_files(text, hosted):
     from core.reply_enhancer import process_reply
 
     files = {}
-    if text and 'file://' in text.casefold():
+    if text and 'file:' in text.casefold():
         for link in process_reply(text, keep_file_links=True).files:
             files[link.path] = 'image' if link.is_image else 'file'
     for image in (hosted or {}).get('images') or ():

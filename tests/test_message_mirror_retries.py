@@ -330,8 +330,10 @@ def test_retry_rebuilds_media_and_citations_from_original_body(state, monkeypatc
     image = tmp_path / "answer.png"
     image.write_bytes(b"test image")
     source = CitationSource(ref_id="turn0view0", title="Source", url="https://example.com/source")
+    # A lone slash is also a valid absolute file URI on POSIX.
+    url = image.as_uri().replace('file:///', 'file:/') if image.anchor == '/' else image.as_uri()
     raw, bundle = register_citations(
-        f"![answer]({image.as_uri()}) Citation\ue200cite\ue202turn0view0\ue201",
+        f"![answer]({url}) Citation\ue200cite\ue202turn0view0\ue201",
         {source.ref_id: source}, unresolved_label="unavailable",
     )
     original_append = messages_service.append

@@ -4862,15 +4862,19 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context)
 
         for fl in files:
+            upload_title = (fl.label or "").strip() or os.path.basename(fl.path)
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
+            except FolderTimeout:
+                if notify_wechat_failure:
+                    await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                continue
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
             # Use link label as title, but preserve file extension so users can
             # download/open files correctly on all platforms.
-            upload_title = (fl.label or "").strip() or os.path.basename(fl.path)
             src_ext = resolved.suffix
             if src_ext and not Path(upload_title).suffix:
                 upload_title = f"{upload_title}{src_ext}"
@@ -4893,7 +4897,7 @@ class ConsolidatedMessageDispatcher:
                         if notify_wechat_failure and not upload_result:
                             raise RuntimeError("image upload returned no message id")
                     except (DatabaseReadDenied, FolderTimeout):
-                        continue  # Never retry a protected or unavailable attachment as another type.
+                        raise  # Never retry a protected or unavailable attachment as another type.
                     except NotImplementedError:
                         raise
                     except Exception as image_err:
@@ -4920,8 +4924,11 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
-            except (DatabaseReadDenied, FolderTimeout):
+            except DatabaseReadDenied:
                 continue  # Registration/notification is not an alternative to admission.
+            except FolderTimeout:
+                if notify_wechat_failure:
+                    await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 return
@@ -5001,23 +5008,25 @@ class ConsolidatedMessageDispatcher:
         im_client,
         context: MessageContext,
         *,
-        file_path: str,
+        file_path: str | None,
         file_name: str,
     ) -> None:
-        """Tell WeChat users when native file upload failed instead of leaving only a filename."""
+        """No path after a timeout: report the failed upload without another access."""
         from core.folder_health import read_folder
         from core.live_database_files import DatabaseReadDenied
         from storage.media_service import prepare_reply_file
 
-        try:
-            prepared = await read_folder(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
-            public_url = await asyncio.to_thread(
-                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name, prepared=prepared,
-            )
-        except DatabaseReadDenied:
-            return
-        except (OSError, ValueError):
-            public_url = None
+        public_url = None
+        if file_path is not None:
+            try:
+                prepared = await read_folder(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
+                public_url = await asyncio.to_thread(
+                    self._register_public_file_download_url, context, file_path=file_path, file_name=file_name, prepared=prepared,
+                )
+            except DatabaseReadDenied:
+                return
+            except (OSError, ValueError):
+                pass
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:

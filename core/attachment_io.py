@@ -1,7 +1,8 @@
 """Read local attachments without giving a transport the original filesystem path."""
 from __future__ import annotations
 
-import asyncio
+import errno
+import io
 import os
 import tempfile
 from pathlib import Path
@@ -15,37 +16,36 @@ def open_attachment(path: Path) -> BinaryIO:
     return os.fdopen(open_regular(str(path)), 'rb')
 
 
-async def _read(path: Path, *, stream: bool):
+async def _read(path: Path, *, stream: bool, max_bytes: int | None = None):
     from core.agent_core.tools.paths import folder_steps
 
     def chunks():
-        # SDKs which normally stream must not turn a large file into a heap allocation.
-        copy = tempfile.TemporaryFile() if stream else None
-        parts = []
+        # On Windows TemporaryFile is a deleting wrapper, not an IOBase. Keep
+        # that owner inside the actual binary stream Discord and aiohttp need.
+        copy = io.BufferedRandom(tempfile.TemporaryFile(buffering=0)) if stream else io.BytesIO()
         try:
             with open_attachment(path) as source:
+                if max_bytes is not None and os.fstat(source.fileno()).st_size > max_bytes:
+                    raise OSError(errno.EFBIG, os.strerror(errno.EFBIG))
                 while chunk := source.read(1024 * 1024):
-                    if copy is None:
-                        parts.append(chunk)
-                    else:
-                        copy.write(chunk)
+                    if max_bytes is not None and copy.tell() + len(chunk) > max_bytes:
+                        raise OSError(errno.EFBIG, os.strerror(errno.EFBIG))
+                    copy.write(chunk)
                     if len(chunk) == 1024 * 1024:
                         yield  # The same descriptor, a fresh folder slot for the next chunk.
-            if copy is None:
-                return parts
+            if not stream:
+                return copy.getvalue()
             copy.seek(0)
             return copy
         except BaseException:
-            if copy is not None:
-                copy.close()
+            copy.close()
             raise
 
     return await folder_steps(str(path.parent), chunks(), abandon=(lambda f: f.close()) if stream else None)
 
 
-async def attachment_bytes(path: str | Path) -> bytes:
-    parts = await _read(Path(path), stream=False)
-    return await asyncio.to_thread(b''.join, parts) if len(parts) > 1 else b''.join(parts)
+async def attachment_bytes(path: str | Path, *, max_bytes: int | None = None) -> bytes:
+    return await _read(Path(path), stream=False, max_bytes=max_bytes)
 
 
 async def attachment_stream(path: str | Path) -> BinaryIO:

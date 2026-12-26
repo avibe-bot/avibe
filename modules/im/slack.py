@@ -58,6 +58,7 @@ from modules.agents.native_sessions.types import NativeResumeSession
 
 logger = logging.getLogger(__name__)
 
+_MAX_UPLOAD_BYTES = 1024 ** 3  # Slack files_upload_v2 checks path size before buffering.
 _SLACK_SECTION_TEXT_LIMIT = 3000
 _SLACK_MARKDOWN_TEXT_LIMIT = 12000
 _BARE_HTTP_URL_RE = re.compile(r"https?://[^\s<>\|]+")
@@ -1223,7 +1224,7 @@ class SlackBot(BaseIMClient):
         result = await self.web_client.files_upload_v2(
             channel=context.channel_id,
             thread_ts=context.thread_id,
-            file=await attachment_bytes(file_path),
+            file=await attachment_bytes(file_path, max_bytes=_MAX_UPLOAD_BYTES),
             filename=filename,
             title=display_title,
         )
