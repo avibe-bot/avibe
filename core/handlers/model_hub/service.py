@@ -59,6 +59,7 @@ from config.v2_config import (
     validate_model_hub_source_client_nonce,
 )
 from core.agent_auth_service import BackendLoginInProgressError
+from core.agent_core.ai.openai_chat import tool_reasoning_history
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.messages import HostedCost
 from core.model_hub_engine_manifest import EngineManifestError, release_revision
@@ -81,7 +82,9 @@ from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.client import RESPONSE_TOO_LARGE
 from vibe.model_hub_runtime.api_key_vendors import (
     api_key_vendor_catalog,
+    api_key_vendor_entry,
     catalog_api_key_vendor_label,
+    is_official_api_key_endpoint,
     official_api_key_hosts,
     pinned_api_key_protocol,
     search_service,
@@ -9122,6 +9125,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         # primary's identity, it cannot go to the primary under
                         # another, so Vibey renders it again portably.
                         raise _pin_unavailable()
+                    # Only the admitted attempt knows which vendor will read this Chat history.
+                    if (
+                        source.kind == "api_key" and source.protocol == "openai_chat"
+                        and getattr(request, "protocol", None) == "openai_chat"
+                        and (entry := api_key_vendor_entry(source.vendor)) and entry.chat_tool_reasoning_required
+                        and (source.base_url is None or is_official_api_key_endpoint(source.vendor, source.base_url))
+                    ):
+                        history = tool_reasoning_history(attempt_request, other_account=other_account)
+                        if history is not None:
+                            attempt_request = _with_body_fields(attempt_request, {"messages": history})
                     # Hosted content is admitted on this final snapshot, so evidence
                     # or a Source that changed while the engine was prepared counts.
                     if hosted and not self._admits_hosted(hosted, source, model_id):
