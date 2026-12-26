@@ -83,12 +83,9 @@ const InboxCardSkeleton = memo(function InboxCardSkeleton({ index }: { index: nu
       <TextLine textClass="flex-1 text-[13px]" barClass="h-2.5" titleIndex={index} />
       <TextLine textClass="font-mono" barClass="h-2 w-10" />
     </div>
-    <div className="flex flex-col gap-1">
-      <TextLine textClass="text-[10px]" barClass="h-1.5 w-10" />
-      <div className="flex flex-col text-[13px] leading-relaxed">
-        <TextLine textClass="" barClass={clsx('h-2', index % 2 ? 'w-full md:w-[46%]' : 'w-full md:w-[78%]')} />
-        <TextLine textClass="md:hidden" barClass={clsx('h-2', index % 2 ? 'w-[46%]' : 'w-[70%]')} />
-      </div>
+    <div className="flex flex-col text-[13px] leading-relaxed">
+      <TextLine textClass="" barClass={clsx('h-2', index % 2 ? 'w-full md:w-[46%]' : 'w-full md:w-[78%]')} />
+      <TextLine textClass="md:hidden" barClass={clsx('h-2', index % 2 ? 'w-[46%]' : 'w-[70%]')} />
     </div>
     {/* An unread card's 「Mark read」 row: the card itself opens the conversation. */}
     <div className="flex items-center gap-2">

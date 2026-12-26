@@ -5271,7 +5271,6 @@
       "loadError": "Couldn't load the Inbox.",
       "allClearBody": "No unread agent messages right now. Switch to \"All\" to browse history.",
       "backToCanvas": "Back to canvas",
-      "agent": "Agent",
       "you": "You",
       "loadMore": "Load more",
       "moreUnreadBeyond": "More unread sessions may be further down — load more to see them.",

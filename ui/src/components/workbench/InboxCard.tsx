@@ -142,27 +142,22 @@ export const InboxCard = memo(function InboxCard({
             <span className="shrink-0 font-mono text-muted">{formatRelativeTime(s.last_activity_at, t)}</span>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-mint-ink">
-              {t('workbench.inbox.agent')}
-            </div>
-            {/* A row read before its newest reply shows no older message in its place (``inboxRowStale``). */}
-            {inboxRowStale(s, unread) ? (
-              <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-1 rounded-md">
-                <Skeleton className="h-[1lh] w-11/12 text-[13px]" />
-              </SkeletonShimmer>
-            ) : s.preview_text ? (
-              <InboxPreview
-                text={s.preview_text}
-                className={clsx(
-                  'line-clamp-3 text-[13px] leading-relaxed transition-colors duration-(--motion-duration-fast) ease-(--motion-ease-exit)',
-                  unread > 0 ? 'text-foreground' : 'text-muted',
-                )}
-              />
-            ) : (
-              <p className="text-[13px] leading-relaxed text-muted">—</p>
-            )}
-          </div>
+          {/* A row read before its newest reply shows no older message in its place (``inboxRowStale``). */}
+          {inboxRowStale(s, unread) ? (
+            <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-1 rounded-md">
+              <Skeleton className="h-[1lh] w-11/12 text-[13px]" />
+            </SkeletonShimmer>
+          ) : s.preview_text ? (
+            <InboxPreview
+              text={s.preview_text}
+              className={clsx(
+                'line-clamp-3 text-[13px] leading-relaxed transition-colors duration-(--motion-duration-fast) ease-(--motion-ease-exit)',
+                unread > 0 ? 'text-foreground' : 'text-muted',
+              )}
+            />
+          ) : (
+            <p className="text-[13px] leading-relaxed text-muted">—</p>
+          )}
 
           {/* Only while there is something to mark: the row goes in the same change, so the list's
               motion closes the room (M7) instead of a fade leaving it empty first. */}

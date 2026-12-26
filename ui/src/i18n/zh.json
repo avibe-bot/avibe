@@ -5271,7 +5271,6 @@
       "loadError": "收件箱加载失败。",
       "allClearBody": "当前没有未读的 Agent 消息。切到\"全部\"可以浏览历史。",
       "backToCanvas": "回到画布",
-      "agent": "Agent",
       "you": "我",
       "loadMore": "加载更多",
       "moreUnreadBeyond": "还有未读会话在后面的分页里,点击「加载更多」查看。",
