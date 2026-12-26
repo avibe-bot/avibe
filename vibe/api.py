@@ -778,6 +778,8 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
     Returns ``{"ok": True, "path": <abs>, "parent": <abs|None>, "dirs": [...]}``
     where each entry in *dirs* is ``{"name": ..., "path": ...}``.
     """
+    from core.file_browser_work import BrowserTimeout, step
+
     try:
         target = Path(os.path.expanduser(path or "~")).resolve()
 
@@ -789,15 +791,19 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
 
         entries: list[dict[str, str]] = []
         try:
-            for entry in sorted(os.scandir(abs_path), key=lambda e: e.name.lower()):
+            for entry in os.scandir(abs_path):
+                step()
                 if not show_hidden and entry.name.startswith("."):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     entries.append({"name": entry.name, "path": str(target / entry.name)})
+            entries.sort(key=lambda e: e["name"].lower())
         except PermissionError:
             return {"ok": False, "error": "permission_denied"}
 
         return {"ok": True, "path": abs_path, "parent": parent, "dirs": entries}
+    except BrowserTimeout:
+        raise
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -813,6 +819,7 @@ def browse_favorites() -> dict:
     Linux file managers seed their sidebar per platform.
     """
     import platform
+    from core.file_browser_work import step
 
     home = Path(os.path.expanduser("~"))
     system = platform.system().lower()  # 'darwin' | 'linux' | 'windows'
@@ -851,6 +858,7 @@ def browse_favorites() -> dict:
     seen: set[str] = set()
     favorites: list[dict] = []
     for key, candidate in candidates:
+        step()
         try:
             abs_path = str(candidate)
             if abs_path in seen or not candidate.is_dir():

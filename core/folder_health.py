@@ -175,10 +175,14 @@ class _Access:
     def __init__(self, root, timeout, *, shared=False):
         self.slots = _shared if shared else _reading
         self.key = os.path.abspath(root)
+        self.keys = (self.key,)
         self.timeout = timeout
         self.slot = Future()
         self.result = Future()
         self.nested = None
+        self.cooperative = False
+        self.readers = {}
+        self.parent = None
         self.waiting_since = None
         self.silent_key = self.key
 
@@ -188,35 +192,57 @@ class _Access:
                 return max(0.05, self.began + self.timeout - self.waiting_since)
             return max(0, self.began + self.timeout - time.monotonic())
 
-    def acquire(self):
+    def acquire(self, *, quick=False):
         with _lock:
-            previous = self.slots.get(self.key)
+            # Reserve both sides of a move/copy together. Never hold one
+            # while waiting on the other (including the reverse move).
+            previous = next((self.slots[k] for k in self.keys if k in self.slots), None)
             # Only the active operation has a deadline. A queue of many
             # healthy readers is not evidence of an unresponsive disk.
             if previous is None:
-                if _hung and _silent_area(self.key):
-                    raise FolderTimeout(self.key, started=False, seconds=int(self.timeout))
+                for key in self.keys:
+                    if _hung and _silent_area(key):
+                        raise FolderTimeout(key, started=False, seconds=int(self.timeout))
                 self.began = time.monotonic()
-                self.slots[self.key] = self
+                for key in self.keys:
+                    self.slots[key] = self
+            elif previous is self:
+                # A cooperative worker handed this queued read its turn.
+                return None
             elif previous.slot.done() or not previous.remaining():
                 raise previous.refusal()
+            elif quick and previous.cooperative:
+                previous.readers[self] = Future()
             return previous
 
     def refusal(self):
         return FolderTimeout(self.silent_key, started=False, seconds=int(time.monotonic() - self.began))
 
+    def _wake(self):
+        if not self.slot.done():
+            self.slot.set_result(None)
+        for ready in self.readers.values():
+            ready.set_result(None)
+        self.readers.clear()
+
     def release(self):
         with _lock:
-            del self.slots[self.key]
+            if self.parent is None:
+                for key in self.keys:
+                    if self.slots.get(key) is self:
+                        del self.slots[key]
+            else:
+                self.slots[self.key] = self.parent
+                self.parent.began = time.monotonic()
+                self.parent.waiting_since = None
             _hung.pop(self, None)
-            if not self.slot.done():
-                self.slot.set_result(None)
+            self._wake()
 
     def start(self, operation, pool=None):
         context = contextvars.copy_context()
 
         def run():
-            if pool is not None:
+            if pool is not None or self.parent:
                 with _lock:
                     self.began = time.monotonic()
                     self.waiting_since = None
@@ -262,7 +288,7 @@ class _Access:
                     self.silent_key = self.nested.key
                 _hung[self] = self.silent_key
                 report_folder(self.silent_key, "hang")
-                self.slot.set_result(None)
+                self._wake()
 
     def detach(self, abandon, *, timeout):
         if timeout:
@@ -283,6 +309,40 @@ class _Access:
             self.result.add_done_callback(discard)
 
 
+def folder_step(*, publish=False) -> None:
+    """Finish a chunk, or check the current deadline immediately before publication.
+
+    Lend the slot to one queued short read. Only independent readers (a
+    different pool or a fresh thread, no writer locks) can borrow it. Keep
+    the original stack, descriptors and locks on the original worker.
+    """
+    owner = getattr(_worker, 'access', None)
+    if owner is None:
+        return
+    with _lock:
+        if owner.slot.done() or not owner.remaining():
+            raise owner.refusal()
+        if publish:
+            return
+        owner.began = time.monotonic()
+        if owner.parent or not owner.readers:
+            return
+        reader = next(iter(owner.readers))
+        reader.parent = owner
+        reader.began = reader.waiting_since = owner.waiting_since = owner.began
+        owner.slots[reader.key] = reader
+        owner.readers.pop(reader).set_result(None)
+    while not wait([reader.slot], timeout=reader.remaining()).done:
+        if not reader.remaining():
+            reader.expired()
+    with _lock:
+        if owner.waiting_since is not None:
+            # The borrower is still in the syscall. It alone owns release.
+            reader.parent = None
+            owner.waiting_since = None
+            raise reader.refusal()
+
+
 async def _wait(future, timeout):
     # asyncio.wait does not propagate cancellation into the worker or other waiters.
     wrapped = asyncio.wrap_future(future)
@@ -292,11 +352,30 @@ async def _wait(future, timeout):
 
 
 async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
-                      abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None) -> _T:
+                      abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None,
+                      quick: bool = False, cooperative: bool = False, destination: Path | None = None) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
-    while previous := access.acquire():
-        await _wait(previous.slot, previous.remaining())
+    access.cooperative = cooperative
+    if destination is not None:
+        access.keys = (access.key, os.path.abspath(destination))
+    while True:
+        # Registration and the matching wakeup must be captured together.
+        with _lock:
+            previous = access.acquire(quick=quick or pool is None)
+            if previous is None:
+                break
+            slot = previous.readers.get(access, previous.slot)
+        try:
+            await _wait(slot, previous.remaining())
+        except BaseException:
+            with _lock:
+                previous.readers.pop(access, None)
+                if access.parent:
+                    access.release()
+            raise
+        with _lock:
+            previous.readers.pop(access, None)
     job = access.start(operation, pool)
     try:
         while not await _wait(access.result, access.remaining()):

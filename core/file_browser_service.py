@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
+from core.file_browser_work import BrowserTimeout, batch_items, step
 from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
@@ -412,6 +413,7 @@ def _same_directory_entry(left: Path, right: Path) -> bool:
         return True
     same_inode_entries = 0
     for entry in left_parent.iterdir():
+        step()
         try:
             entry_stat = entry.lstat()
         except OSError:
@@ -750,6 +752,7 @@ def list_directory(raw_path: str, *, show_hidden: bool = False) -> dict[str, Any
     try:
         with os.scandir(target) as iterator:
             for entry in iterator:
+                step()
                 scanned_entries += 1
                 if mobile_boundary.is_private_path(Path(entry.path)):
                     continue
@@ -983,6 +986,7 @@ def write_file(
             if create_only:
                 _require_non_database_entry(target)
                 try:
+                    step(publish=True)
                     excl_fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                 except FileExistsError as exc:
                     raise ConflictError("exists", "Path already exists") from exc
@@ -1013,6 +1017,7 @@ def write_file(
             temp_name = ""
             try:
                 mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+                step(publish=True)
                 fd, temp_name = tempfile.mkstemp(prefix=_WRITE_TEMP_PREFIX, suffix=".tmp", dir=parent)
                 if mode is not None:
                     os.fchmod(fd, mode)
@@ -1031,6 +1036,7 @@ def write_file(
                         _advance_mtime_token(Path(temp_name), expected_mtime)
                         os.fsync(handle.fileno())
                 _require_non_database_entry(target)
+                step(publish=True)
                 os.replace(temp_name, target)
                 temp_name = ""
                 _fsync_dir(parent)
@@ -1066,6 +1072,7 @@ def make_directory(raw_path: str) -> dict[str, Any]:
 
     def _mkdir() -> dict[str, Any]:
         try:
+            step(publish=True)
             target.mkdir()
             return {"ok": True}
         except FileExistsError as exc:
@@ -1200,6 +1207,7 @@ def _publish_upload_temp_at(
     target_ref = _upload_entry_ref(dir_fd, directory, target_name)
     _require_non_database_entry(target_ref, dir_fd=dir_fd)
     if overwrite:
+        step(publish=True)
         os.replace(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return
     # Create-only publish ladder, mirroring _os_rename_noreplace's policy: hard link is
@@ -1208,6 +1216,7 @@ def _publish_upload_temp_at(
     # rename fallback emits. renameat2(RENAME_NOREPLACE) is not a useful middle rung
     # here: filesystems that refuse link() refuse its flags too.
     try:
+        step(publish=True)
         os.link(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
     except FileExistsError as exc:
         raise ConflictError("exists", "Destination already exists") from exc
@@ -1221,6 +1230,7 @@ def _publish_upload_temp_at(
             pass
         else:
             raise ConflictError("exists", "Destination already exists") from exc
+        step(publish=True)
         os.replace(temp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return
     _unlink_upload_temp_after_link(dir_fd, directory, temp_name, target_name)
@@ -1267,12 +1277,14 @@ def upload_file(
                 temp_name = ""
                 size = 0
                 try:
+                    step(publish=True)
                     fd, temp_name = _create_upload_temp_at(dir_fd, directory)
                     if current_mode is not None and hasattr(os, "fchmod"):
                         os.fchmod(fd, current_mode)
                     with os.fdopen(fd, "wb") as handle:
                         fd = -1
                         while True:
+                            step()
                             chunk = source.read(_UPLOAD_CHUNK_BYTES)
                             if not chunk:
                                 break
@@ -1343,10 +1355,12 @@ def rename_path(raw_path: str, new_name: str) -> dict[str, Any]:
     def _rename() -> dict[str, Any]:
         try:
             if same_directory_entry:
+                step(publish=True)
                 source.rename(target)
                 return {"ok": True, "path": str(target)}
             # Atomic no-replace rename: never clobber a destination that appears between the
             # precheck above and the rename itself.
+            step(publish=True)
             _rename_no_replace(source, target)
             return {"ok": True, "path": str(target)}
         except FileExistsError as exc:
@@ -1408,6 +1422,7 @@ def move_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
                 if _is_dir_no_follow(target) and not _is_dir_no_follow(source):
                     raise ConflictError("exists", "Cannot overwrite a directory with a non-directory")
                 backup = _reserve_backup_path(target)
+                step(publish=True)
                 target.rename(backup)
             try:
                 _move_to_absent_target(source, target, on_target_placed=mark_target_placed)
@@ -1505,6 +1520,7 @@ def _stage_checked_copy(
                     os.close(scan_fd)
             else:
                 _measure_copy_directory_path(source, source_stat, size_cap, boundary=boundary)
+            step(publish=True)
             stage = _new_copy_stage_path(target)
             if source_fd is not None:
                 copy_fd = _open_copy_directory(".", source_stat, dir_fd=source_fd, boundary=boundary)
@@ -1523,6 +1539,7 @@ def _stage_checked_copy(
         elif stat.S_ISREG(source_stat.st_mode):
             _add_copy_size(0, source_stat.st_size, size_cap)
             source_fd = _open_copy_file(source, source_stat, boundary=boundary)
+            step(publish=True)
             stage = _new_copy_stage_path(target)
             _copy_file_from_fd(
                 source_fd, stage, source_stat, budget=[0], size_cap=size_cap, boundary=boundary,
@@ -1533,6 +1550,7 @@ def _stage_checked_copy(
             _require_copy_symlink(source, link_target, boundary)
             if not _same_copy_entry(source_stat, source.lstat()):
                 raise FileBrowserError("fs_error", "Source changed during copy", 400)
+            step(publish=True)
             stage = _stage_copy_symlink(target, link_target)
             if preserve_metadata:
                 shutil.copystat(source, stage, follow_symlinks=False)
@@ -1555,6 +1573,7 @@ def _move_to_absent_target(
     on_target_placed: Callable[[], None] | None = None,
 ) -> None:
     try:
+        step(publish=True)
         _os_rename_noreplace(source, target)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
@@ -1576,6 +1595,7 @@ def _copy_cross_fs_move_to_absent_target(
         temp_target = _stage_checked_copy(
             source, target, source.lstat(), MobileStorageBoundary(), preserve_metadata=True,
         )
+        step(publish=True)
         _os_rename_noreplace(temp_target, target)
         temp_target = None
         created_target_stat = target.lstat()
@@ -1754,6 +1774,7 @@ def _measure_copy_directory_fd(
     total = 0
     with os.scandir(dir_fd) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             _require_browser_identity(entry_stat, boundary)
             if stat.S_ISREG(entry_stat.st_mode):
@@ -1794,6 +1815,7 @@ def _measure_copy_directory_path(
     total = 0
     with os.scandir(source) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             child = source / entry.name
             _require_browser_identity(child.lstat(), boundary)
@@ -1841,6 +1863,7 @@ def _copy_file_from_fd(
         with os.fdopen(target_fd, "wb") as handle:
             target_fd = -1
             while True:
+                step()
                 chunk = os.read(source_fd, _COPY_CHUNK_BYTES)
                 if not chunk:
                     break
@@ -1897,6 +1920,7 @@ def _copy_directory_from_fd(
     target.mkdir(mode=0o700)
     with os.scandir(dir_fd) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             _require_browser_identity(entry_stat, boundary)
             child_target = target / entry.name
@@ -1948,6 +1972,7 @@ def _copy_directory_from_path(
     target.mkdir(mode=0o700)
     with os.scandir(source) as entries:
         for entry in entries:
+            step()
             entry_stat = entry.stat(follow_symlinks=False)
             child_source = source / entry.name
             child_target = target / entry.name
@@ -1996,24 +2021,29 @@ def _stage_copy_symlink(target: Path, link_target: str) -> Path:
 def _publish_staged_copy(stage: Path, target: Path, *, source_is_dir: bool, overwrite: bool) -> None:
     _require_non_database_entry(target)
     if not overwrite:
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         return
     if not _exists_no_follow(target):
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         return
     if not source_is_dir:
         if _is_dir_no_follow(target):
             raise ConflictError("exists", "Cannot overwrite a directory with a non-directory")
         try:
+            step(publish=True)
             os.replace(stage, target)
         except (IsADirectoryError, NotADirectoryError) as exc:
             raise ConflictError("exists", "Destination type changed during copy") from exc
         return
 
     backup = _reserve_backup_path(target)
+    step(publish=True)
     _os_rename_noreplace(target, backup)
     published = False
     try:
+        step(publish=True)
         _os_rename_noreplace(stage, target)
         published = True
     except Exception:
@@ -2124,6 +2154,7 @@ def _entry_size_no_follow(path: Path, *, cap: int) -> int | None:
     total = 0
     stack = [path]
     while stack:
+        step()
         current = stack.pop()
         try:
             stat_result = current.lstat()
@@ -2136,7 +2167,9 @@ def _entry_size_no_follow(path: Path, *, cap: int) -> int | None:
             continue
         try:
             with os.scandir(current) as iterator:
-                stack.extend(Path(entry.path) for entry in iterator)
+                for entry in iterator:
+                    step()
+                    stack.append(Path(entry.path))
         except OSError:
             return None
     return total
@@ -2470,10 +2503,13 @@ def _delete_permanently(target: Path, target_stat: os.stat_result, *, recursive:
     try:
         if stat.S_ISDIR(target_stat.st_mode):
             if recursive:
+                step(publish=True)
                 shutil.rmtree(target)
             else:
+                step(publish=True)
                 target.rmdir()
         else:
+            step(publish=True)
             target.unlink()
         return {"ok": True, "undo_token": None, "undo_expires_seconds": None}
     except OSError as exc:
@@ -2522,6 +2558,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
             if not _same_staged_entry(current_stat, post_size_stat):
                 return None
             stage_dir = root / token
+            step(publish=True)
             stage_dir.mkdir(mode=0o700)
             _fsync_dir(root)
             metadata_path = stage_dir / _DELETE_UNDO_METADATA_NAME
@@ -2544,6 +2581,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
                 _delete_undo_remove_path(stage_dir)
                 _fsync_dir(root)
                 return None
+            step(publish=True)
             _os_rename_noreplace(target, staged_entry)
             renamed_to_stage = True
             if current_is_dir and not recursive and _directory_empty_no_follow(staged_entry) is not True:
@@ -2556,6 +2594,12 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
             if staged_size != size:
                 metadata_payload["size"] = staged_size
                 _replace_delete_undo_metadata(metadata_path, metadata_payload)
+        except BrowserTimeout:
+            # A completed rename now belongs to the undo store. Never discard
+            # that file, or take the ordinary permanent-delete fallback.
+            if stage_dir is not None and not renamed_to_stage:
+                _delete_undo_remove_path(stage_dir)
+            raise
         except OSError as exc:
             if stage_dir is not None:
                 _discard_delete_undo_stage_or_raise(
@@ -2639,6 +2683,7 @@ def undo_delete_path(token: str) -> dict[str, Any]:
 
             def _restore() -> dict[str, Any]:
                 try:
+                    step(publish=True)
                     _rename_no_replace_into_dir(
                         entry.entry_path,
                         parent_fd,
@@ -2815,12 +2860,14 @@ def _iter_search_files(root: Path, include: list[str], exclude: list[str]):
     exclude_names = [pat for pat in exclude if "/" not in pat]
     mobile_boundary = MobileStorageBoundary()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        step()
         base = Path(dirpath)
         dirnames[:] = sorted(
             d for d in dirnames if d not in SEARCH_SKIP_DIRS and not _match_globs(d, exclude_names)
             and not mobile_boundary.is_private_path(base / d)
         )
         for name in sorted(filenames):
+            step()
             fpath = base / name
             if mobile_boundary.is_private_path(fpath):
                 continue
@@ -2999,6 +3046,7 @@ def search_names(
     # os.walk swallows per-directory errors by default, so an unreadable subtree is silently skipped
     # (the search keeps going) rather than aborting the whole walk.
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        step()
         # Prune in place: drop noise trees and (unless show_hidden) hidden dirs so os.walk never
         # descends into them. The retained dir names are still candidates to MATCH below.
         base = Path(dirpath)
@@ -3008,6 +3056,7 @@ def search_names(
         )
         # Directories first, then files, each alphabetically — mirrors the listing's grouping.
         for name in list(dirnames) + sorted(filenames):
+            step()
             if mobile_boundary.is_private_path(base / name):
                 continue
             if not show_hidden and name.startswith("."):
@@ -3101,9 +3150,11 @@ def replace(
     pre_skipped: list[dict[str, Any]] = []
     # `paths is not None` (not truthiness) marks explicit mode: an empty list means "replace none of
     # the shown files" (a no-op), never "walk and rewrite the whole root".
+    batch_items(skipped=pre_skipped)
     if paths is not None:
         candidates: list[tuple[Path, str]] = []
         for raw in paths:
+            step()
             try:
                 resolved = _require_regular_file(raw)
             except FileBrowserError as exc:
@@ -3132,10 +3183,12 @@ def replace(
     explicit = paths is not None
     changed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = list(pre_skipped)
+    batch_items(changed=changed, skipped=skipped)
     snapshots: dict[str, Any] = {}
     total = 0
     truncated = False
     for fpath, rel in candidates:
+        step()
         if len(changed) >= max_files:
             # Stop after the file cap, but tell the caller the batch was bounded so the UI doesn't
             # claim the whole root was rewritten.
@@ -3197,13 +3250,16 @@ def replace(
 
 def undo_replace(token: str) -> dict[str, Any]:
     with _UNDO_LOCK:
+        step(publish=True)
         entry = _UNDO_STORE.pop(token, None)
     if not entry or time.monotonic() - entry["created"] > _UNDO_TTL_SECONDS:
         raise FileBrowserError("undo_unavailable", "Nothing to undo — it expired or was already undone", 404)
 
     restored: list[str] = []
     skipped: list[dict[str, str]] = []
+    batch_items(restored=restored, skipped=skipped)
     for path, snap in entry["files"].items():
+        step()
         target = Path(path)
         # Read the mtime from the SAME window as the bytes we verify, and hand it to write_file as
         # expected_mtime. Otherwise a re-stat after hashing opens a race where an edit landing

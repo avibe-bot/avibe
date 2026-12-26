@@ -896,6 +896,9 @@
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x has not finished migrating session history. Wait a moment and retry, or check the OpenCode server logs.",
     "opencodeHistoryContinuityError": "Could not verify message history continuity for this OpenCode session. Reopen it with the OpenCode version holding the latest history, or start a new session.",
     "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry.",
+    "folder_silent": "Avibe can't read this folder right now.",
+    "folder_silent_unchanged": "Nothing was changed: this folder isn't answering right now.",
+    "outcome_unknown": "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
     "folderSilent": "Avibe can't read “{folder}” right now.",
     "folderMacQuestion": "Check your Mac's screen: macOS may be waiting for an answer.",
     "folderResend": "This message was not processed. Please send it again once the folder can be read."

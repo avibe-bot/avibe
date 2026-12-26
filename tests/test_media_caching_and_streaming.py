@@ -317,6 +317,41 @@ def test_media_unauthenticated_remote_caller_with_cached_etag_gets_401(
         engine.dispose()
 
 
+def test_a_stalled_file_route_leaves_the_default_worker_for_other_requests(tmp_path, monkeypatch):
+    """Park a real /files request. Successful downloads alone cannot detect pool starvation."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / 'home'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    _save_config(home)
+    target = tmp_path / 'file.txt'
+    target.write_text('body')
+    original = fs.metadata
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        entered, release = asyncio.Event(), threading.Event()
+
+        def parked(path):
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(8)
+            return original(path)
+
+        monkeypatch.setattr(fs, 'metadata', parked)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url='http://127.0.0.1') as client:
+            request = asyncio.create_task(client.get('/api/files/meta', params={'path': str(target)}))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                assert await asyncio.wait_for(asyncio.to_thread(lambda: 'free'), 2) == 'free'
+            finally:
+                release.set()
+                response = await request
+            assert response.status_code == 200
+
+    asyncio.run(run())
+
+
 def test_files_content_streams_in_chunks_honors_etag_and_ranges_and_closes_fds(
     tmp_path, monkeypatch,
 ):
