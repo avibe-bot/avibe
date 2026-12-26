@@ -4898,7 +4898,11 @@
         "invalid_query": "请输入搜索内容。",
         "invalid_move": "不允许这样移动。",
         "invalid_copy": "不允许这样复制。",
-        "invalid_response": "服务器返回了异常响应，请重试。"
+        "invalid_response": "服务器返回了异常响应，请重试。",
+        "folder_silent": "现在读不到这个文件夹。",
+        "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+        "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+        "on_macos_hint": "请到 Mac 屏幕上看看，是不是有系统提问没回答。"
       }
     },
     "terminal": {
@@ -7220,6 +7224,12 @@
     "contextEditedShortBadge": "已编辑",
     "messageEditedTag": "已编辑",
     "rewrittenMark": "改过",
+    "versions": {
+      "place": "第 {{at}} 版，共 {{total}} 版",
+      "anew": "重写",
+      "older": "上一版",
+      "newer": "下一版"
+    },
     "withdrawnStamp": "{{time}} 撤回",
     "withdrawnStampNoTime": "撤回",
     "rewrittenSinceLastLooked": "你上次看过之后改写过",
@@ -7326,6 +7336,12 @@
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
     "seen": "已看到",
+    "quote": {
+      "withdrawn": "已撤回",
+      "picture": "图片",
+      "file": "文件",
+      "back": "回到刚才"
+    },
     "scrollToBottom": "回到最新",
     "unreadDivider": "未读",
     "unreadDividerLabel": "未读消息",

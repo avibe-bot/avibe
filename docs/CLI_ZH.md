@@ -399,7 +399,7 @@ vibe data query --sql-file query.sql --limit 50
 | --- | --- | --- |
 | `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。 |
 | `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。 |
-| `transcript` | `session_id`、`at`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number` | 所有有正文的消息，`at` 是送达时间。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`。 |
+| `transcript` | `session_id`、`at`、`topic`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number`、`context_seq` | 所有有正文的消息，`at` 是送达时间。伙伴的 `session_id` 包含它的主话题和其他全部话题；`topic` 说明在哪里：`top...`，主话题是它的 handle，普通 Session 为 `NULL`。话题自己的 ID 也可以当作 `session_id` 使用。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`；`context_seq` 是输入或回复在 Session 上下文里的位置。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
 | `request_uploads` | `request_id`、`session_id`、`turn_id`、`at`、`purpose`、`successful_wires` | Vibey 适配器已完成的 HTTP POST，包括没有会话的调用。展开 JSON 数组可按实际服务 Source 汇总请求体字节数；`NULL` 表示未知。仅含上传回执的记录不参与缓存统计。 |
@@ -847,7 +847,7 @@ MSG_END
   加 `--reopen` 再发一次，话题带着回答回到用户的列表里，显示为未读。
 - `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
   任何人。用户在它下面写了新消息之后就不能再改；带文件、图片或卡片的消息不能改。发给伙伴或 Session
-  的消息不能改。
+  的消息不能改。改掉的旧内容仍能从消息下面的「改过」里看到，要去掉就用 `--withdraw`。
 - `--withdraw ADDRESS/NUMBER` 撤回一条消息：在话题里是伙伴自己的最新一条，条件同上；在别处是对方
   尚未收到的一条，并清除其正文。重复撤回会提示已经撤回，无法撤回时会区分对方已收到、正在投递中或投递结果
   不明确三种情况。信件只能在离开本机 Avibe 前撤回。

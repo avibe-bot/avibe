@@ -12,7 +12,9 @@ export type TopicListOnlyKey =
   | 'errors.not_in_list'
   | 'errors.move_project_archived'
   | 'errors.move_failed'
-  | 'errors.move_refused';
+  | 'errors.move_refused'
+  | 'topics.summary.image'
+  | 'topics.summary.imageNamed';
 export type TranslationTextKey =
   | ResourceTextPaths<typeof en>
   | ResourceTextPaths<typeof accountEn>

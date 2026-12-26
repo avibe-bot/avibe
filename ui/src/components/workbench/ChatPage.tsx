@@ -4908,6 +4908,13 @@ export const ChatPage: React.FC = () => {
     chatFind.clearSavedReadingPosition();
     cancelPendingUnreadJump();
   }, [chatFind.clearSavedReadingPosition, cancelPendingUnreadJump]);
+  const goToMessage = useCallback((messageId: string) => {
+    const next = new URLSearchParams(window.location.search);
+    next.set('msg', messageId);
+    // He names a message now. The tap on a notification that opened this chat only ever leads to the latest one.
+    next.delete('from');
+    setSearchParams(next, { replace: true });
+  }, [setSearchParams]);
   const handleJumpHandled = useCallback(() => setJumpTarget(null), []);
   const handleUnreadJumpHandled = useCallback(() => setUnreadJumpTarget(null), []);
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
@@ -5371,6 +5378,7 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          onGoToMessage={goToMessage}
           isLiveRevision={isLiveRevision}
           getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}

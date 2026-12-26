@@ -192,15 +192,17 @@ async def test_media_refusal_does_not_repair_or_send(protected, tmp_path, monkey
     monkeypatch.setattr(ui_server, '_projects_engine', lambda: engine)
     monkeypatch.setattr(ui_server, '_request_can_read_media_row', lambda *_: True)
     monkeypatch.setattr(ui_server, 'send_file', unexpected)
+    monkeypatch.setattr(ui_server, 'MediaFileResponse', unexpected)
     with ui_server.app.test_request_context('/'):
-        assert ui_server._registered_media_response('fixture')[1] == 404
+        assert (await ui_server._registered_media_response('fixture'))[1] == 404
         assert ui_server._show_page_file_response(tmp_path, selected.name).status_code == 404
         ordinary = tmp_path / 'ordinary.png'
         ordinary.write_bytes(data)
         sent = Mock(return_value=SimpleNamespace(headers={}))
         monkeypatch.setattr(ui_server, 'send_file', sent)
+        monkeypatch.setattr(ui_server, 'MediaFileResponse', sent)
         row['local_path'] = str(ordinary)
-        ui_server._registered_media_response('fixture')
+        await ui_server._registered_media_response('fixture')
         ui_server._show_page_file_response(tmp_path, ordinary.name)
         assert [call.args[0] for call in sent.call_args_list] == [ordinary, ordinary]
 

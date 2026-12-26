@@ -448,8 +448,8 @@ async def test_the_list_says_the_names_in_the_last_sentence_as_each_reader_may_k
         return row['text']
 
     viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v')
-    assert sentence(instance_owner_context()) == 'New topic: Money matters with @Research, open it.'
-    assert sentence(viewer) == 'New topic:  with @Research, open it.'
+    assert sentence(instance_owner_context()) == 'New topic: Money matters…'
+    assert sentence(viewer) == 'New topic:  with @Research…'
 
 
 def test_a_name_given_meanwhile_is_not_overwritten_by_the_first_words(talk, monkeypatch):  # noqa: F811

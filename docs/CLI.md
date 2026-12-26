@@ -518,7 +518,7 @@ views described below; they do not create database tables:
 | --- | --- | --- |
 | `digests` | `session_id`, `title`, `agent_name`, `last_active_at`, `parent_session_id`, `digest_at`, `mind`, `memo`, `now`, `text` | One row per Session that has something to say: what it is about and where it stands. For a Vibey Session that has written a checkpoint, the latest checkpoint's memory, written at `digest_at`: `mind` (for whom and why, goals, key decisions, lessons), `memo` (the user's own words it keeps), and `now` (progress and next steps); `text` holds all three. Otherwise `text` is the Session's first input and latest reply. |
 | `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. |
-| `transcript` | `session_id`, `at`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number` | Every message with text, in delivery time `at`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none. |
+| `transcript` | `session_id`, `at`, `topic`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number`, `context_seq` | Every message with text, in delivery time `at`. A Bot's `session_id` covers its main topic and all others; `topic` says where: `top...`, or its handle for the main one, and `NULL` in an ordinary Session. A topic's own id also works as `session_id`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none; `context_seq` is the place of an input or reply in the Session's context. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
 | `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
@@ -1259,6 +1259,8 @@ MSG_END
   with the text from standard input. The number stays and nobody is notified. It
   works until the user writes below that message; messages with a file, a picture
   or a card cannot be changed. A message to a Bot or a Session cannot be changed.
+  The earlier words stay readable behind the mark under the message; to remove
+  them, use `--withdraw`.
 - `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
   one, on the same conditions; elsewhere one the receiver has not received yet,
   whose stored text is erased. Repeated withdrawal reports it as withdrawn

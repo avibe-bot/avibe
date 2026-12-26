@@ -906,6 +906,8 @@ def _query_records_text(result, page_fields: dict, *, rows: list[dict], cut_note
         lines.append("(0 rows)")
     if cut_note:
         lines.append(cut_note)
+    if result.note:
+        lines.append(result.note)
     if page_fields.get("message"):
         lines.append(page_fields["message"])
     return "\n".join(lines)
@@ -981,6 +983,7 @@ def cmd_data_query(args):
             columns=result.columns,
             rows=rows,
             **({"truncated_values": cut, "truncation": cut_note} if cut else {}),
+            **({"note": result.note} if result.note else {}),
             **page_fields,
         )
         return 0

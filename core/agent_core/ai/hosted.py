@@ -572,7 +572,7 @@ def portable_hosted(
     The posts the answer cites are listed once, on its first call that was not cut off, whichever form it takes.
     ``interrupted`` is the result of a synthetic call cut off with its turn. A deferred mixed ``parallel_group``
     is rendered intact by the caller, so calls after a client call can also be synthetic without splitting it.
-    ``omit_pending`` selects B after an explicit hosted-payload refusal: an unexecuted pending native call is omitted
+    ``omit_pending`` selects the portable mixed-group or payload-refusal repair: an unexecuted pending call is omitted
     rather than represented by Avibe-authored ``no result`` text. Completed, failed and incomplete records retain
     their portable result semantics.
     """

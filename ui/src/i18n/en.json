@@ -4898,7 +4898,11 @@
         "invalid_query": "Enter something to search for.",
         "invalid_move": "That move isn't allowed.",
         "invalid_copy": "That copy isn't allowed.",
-        "invalid_response": "The server returned an unexpected response. Try again."
+        "invalid_response": "The server returned an unexpected response. Try again.",
+        "folder_silent": "Avibe can't read this folder right now.",
+        "folder_silent_unchanged": "Nothing was changed: this folder isn't answering right now.",
+        "outcome_unknown": "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
+        "on_macos_hint": "Check your Mac's screen: macOS may be waiting for an answer."
       }
     },
     "terminal": {
@@ -7220,6 +7224,12 @@
     "contextEditedShortBadge": "Edited",
     "messageEditedTag": "Edited",
     "rewrittenMark": "Rewritten",
+    "versions": {
+      "place": "Version {{at}} of {{total}}",
+      "anew": "Rewritten in full",
+      "older": "Older version",
+      "newer": "Newer version"
+    },
     "withdrawnStamp": "Withdrawn {{time}}",
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",
@@ -7326,6 +7336,12 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "seen": "Seen",
+    "quote": {
+      "withdrawn": "Taken back",
+      "picture": "Picture",
+      "file": "File",
+      "back": "Back to where you were"
+    },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",

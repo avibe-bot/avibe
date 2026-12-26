@@ -677,3 +677,41 @@ def test_page_cost_does_not_follow_history_or_open_rows(isolated_state):
         assert any("ix_messages_inbox_agent_reply" in line and "session_id=?" in line for line in plans)
         assert any("ix_messages_unread_session" in line for line in plans)
         assert not any("SCAN messages" in line or "TEMP B-TREE FOR ORDER BY" in line for line in plans)
+
+
+def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state):
+    """Both ways a sentence reaches the page — list snapshot/row read and live activity_fields event —
+    run the exact same summary rule, including standalone pictures and private mention omission."""
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    topic_list_setting.apply(db, {"enabled": True})
+    cases = [
+        ("好，记下了。三版明早给你，都用真实的套餐数据。", {"text": "好，记下了"}),
+        ("按周汇总好了，一共十三周、五个渠道；退款最多的是应用商店，占了四成。", {"text": "按周汇总好了，一共十三周…"}),
+        ("https://docs.example.com/team/weekly/2026-w51/draft?view=full", {"text": "docs.example.com/…"}),
+        ("![新手引导第二步](/api/media/step-2.png)", {"text": "新手引导第二步", "kind": "image"}),
+        ("![](/api/media/step-2.png)", {"text": "", "kind": "image"}),
+        ("![12345678901234567890123456](https://files.example.com/wide.png)", {"text": "", "kind": "image"}),
+        ("![#<sesprivate>](/api/media/private.png)", {"text": "", "kind": "image"}),
+    ]
+    sids: list[tuple[str, dict]] = []
+    with db.begin() as conn:
+        project = _create(conn, isolated_state / "summary_parity")
+        for raw, expected in cases:
+            sid = _chat(conn, project)
+            _answer(conn, sid, raw)
+            sids.append((sid, expected))
+
+    with db.connect() as conn:
+        snap = topic_list.snapshot(conn, owner, opened=[f"{project['id']}:20"])
+        by_id = {row["id"]: row["sentence"] for row in snap["open"][project["id"]]["rows"]}
+        for sid, expected in sids:
+            from_snap = by_id[sid]
+            from_row = topic_list.read_row(conn, owner, sid)["row"]["sentence"]
+            from_live = topic_list.activity_fields(conn, owner, sid, answer=True)["sentence"]
+            from_event = _event("inbox.session.updated", {"session_id": sid})["sentence"]
+            assert from_snap == from_row == from_live == from_event
+            assert from_snap["text"] == expected["text"]
+            assert from_snap.get("kind") == expected.get("kind")
+            if "kind" not in expected:
+                assert "kind" not in from_snap
+

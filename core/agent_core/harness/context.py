@@ -665,17 +665,31 @@ def borrowed_last_anchor(rows: Sequence[ContextEntry], view: ContextView) -> Opt
     return _anchor(rows, view, _borrowed_context_view)
 
 
-def example_query(session_id: str, through_seq: int) -> Optional[str]:
+def record_place(session_id: str, *, partner: bool = False) -> str:
+    """Where a Session's earlier messages are read. A partner's stand in several topics, and only the view has them all."""
+    return f"Avibe's {'transcript view' if partner else 'messages table'}, session_id = '{display(session_id)}'"
+
+
+def example_query(
+    session_id: str, through_seq: int, *, partner: bool = False, until: Optional[str] = None,
+) -> Optional[str]:
     """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
-    not quote as it is."""
+    not quote as it is. A partner's: the latest that was said on both sides, in any topic, ``until`` that time."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
         return None
-    sql = (
-        "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
-        f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
-        " ORDER BY context_seq LIMIT 50"
-    )
-    return f'vibe data query --sql "{sql}" --format text'
+    if partner:
+        until = f" AND at <= '{until}'" if until else ""
+        sql = (
+            "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript"
+            f" WHERE session_id='{session_id}' AND kind IN ('user','result'){until} ORDER BY at DESC LIMIT 50"
+        )
+    else:
+        sql = (
+            "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
+            f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
+            " ORDER BY context_seq LIMIT 50"
+        )
+    return f'vibe data query --sql "{sql}" --limit 50 --format text'
 
 
 def conversation_history(

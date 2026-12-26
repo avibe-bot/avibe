@@ -821,6 +821,14 @@ def is_web_composer_input(row: Mapping[str, Any]) -> bool:
     ))
 
 
+def _shown_state(row: Mapping[str, Any]) -> str:
+    """The state a page is told. A steer whose receipt is in is on its way, and its Message comes next: only one
+    without a receipt is in doubt, and a page takes that one out of the chat."""
+    if row["state"] == "reconciling_steer" and row.get("current_receipt_outcome") == "accepted":
+        return "steering"
+    return row["state"]
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -850,7 +858,7 @@ def list_queued(
             continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
-            result.append(payload)
+            result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
     return result
 
 
@@ -988,7 +996,7 @@ def _public_delivery(row):
     payload = (
         dict(row)
         if "content" in row and "metadata" in row
-        else delivery_payload(row)
+        else {**delivery_payload(row), "state": _shown_state(row)}
     )
     if room := payload.pop("room_id", None):
         payload["session_id"] = room

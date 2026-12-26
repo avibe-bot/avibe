@@ -573,6 +573,17 @@ EXPLICIT_COMPONENT_RULES: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ..
             "ui/src/components/settings/SettingsPageShell.tsx",
         ),
     ),
+    # workbench-general: phone-full-screen.spec.ts (a full-screen phone route keeps the status bar clear)
+    (
+        (("workbench-general", "phone-full-screen.spec.ts"),),
+        (
+            "ui/src/App.tsx",
+            "ui/src/apps/",
+            "ui/src/components/AppShell.tsx",
+            "ui/src/components/apps/",
+            "ui/src/lib/applicationRoutes.ts",
+        ),
+    ),
     # workbench-general: bots.spec.ts (#4511, #4723)
     (
         (("workbench-general", "bots.spec.ts"),),
