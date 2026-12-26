@@ -857,6 +857,8 @@ def list_queued(
         if row["state"] == "reserved" and not is_web_composer_input(row):
             continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+        if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
+            continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
         if payload is not None:
             result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
     return result

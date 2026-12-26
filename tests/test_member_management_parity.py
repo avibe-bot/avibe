@@ -347,7 +347,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only damaged remote-access reset methods (local operator).
     # + 1 Viewer message versions read, gated by the projected transcript row.
     # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
-    assert len(endpoints) == 528
+    # + 1 Member reaction on a message of a chat he may write in.
+    assert len(endpoints) == 529
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
