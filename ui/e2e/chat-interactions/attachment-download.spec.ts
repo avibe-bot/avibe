@@ -106,7 +106,7 @@ async function serveRoutedChats(page: Page) {
     if (id === second) await held;
     await route.fulfill({ json: {
       session: {
-        id, title: id === second ? title : 'First conversation', status: 'active', agent_status: 'idle',
+        id, scope_id: null, title: id === second ? title : 'First conversation', status: 'active', agent_status: 'idle',
         agent_name: 'codex', agent_backend: 'codex', metadata: {}, created_at: now, updated_at: now,
       },
       messages: id === first ? [{
