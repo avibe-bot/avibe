@@ -43,8 +43,8 @@ logger = logging.getLogger(__name__)
 # every mention in it. ``replied_user`` keeps discord.py's default.
 USERS_ONLY_MENTIONS = discord.AllowedMentions(everyone=False, users=True, roles=False)
 
-# Discord's Create Message API limits the whole multipart request, not just the file.
-_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+# Bound temporary disk use at discord.py's largest boosted guild tier; Discord enforces the actual limit.
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _RUNTIME_RETRY_INITIAL_SECONDS = 1.0
 _RUNTIME_RETRY_MAX_SECONDS = 30.0
 
