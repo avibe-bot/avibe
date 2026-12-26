@@ -4569,8 +4569,14 @@ export const ChatPage: React.FC = () => {
   const handleSessionOpen = useCallback((id: string) => {
     navigateRef.current(`/chat/${encodeURIComponent(id)}`);
   }, [navigateRef]);
-  const handleSessionArchived = useCallback(() => {
-    if (sessionIdRef.current) cancelPendingDraftSave(sessionIdRef.current);
+  const onScreenRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    onScreenRef.current = sessionId;
+    return () => { onScreenRef.current = undefined; };
+  }, [sessionId]);
+  const handleSessionArchived = useCallback((archivedId: string) => {
+    if (onScreenRef.current !== archivedId) return; // He has gone on to another chat or page; he stays there.
+    cancelPendingDraftSave(archivedId);
     if (partnerTopic) goBack(); // To the list it was opened from, where 撤销 brings it back.
     else navigateRef.current('/inbox');
   }, [cancelPendingDraftSave, goBack, navigateRef, partnerTopic]);

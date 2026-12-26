@@ -44,8 +44,9 @@ export interface SessionActionsOptions {
   /** Navigate to a session (the fork target). Always called inside the
    *  unsaved-changes authorization's runner (see below). */
   onOpenSession: (sessionId: string) => void;
-  /** After a successful archive — the chat leaves the dead session, rows just drop. */
-  onArchived?: () => void;
+  /** After a successful archive — the chat leaves the dead session, rows just drop.
+   *  Ending a topic asks nothing first, so he may be in another chat by then: hence the id. */
+  onArchived?: (sessionId: string) => void;
   /** Mirror a write into a surface-local copy of the session (the chat page holds
    *  its own ``session`` state, which the provider cache doesn't feed). The session
    *  id is passed back so a surface that has since moved on can ignore it. */
@@ -138,7 +139,7 @@ export const useSessionActions = ({
         label: t('common.undo'),
         onClick: () => void api.restoreSession(targetId).catch(() => showToast(t('chat.archived.restoreFailed'), 'error')),
       });
-      onArchived?.();
+      onArchived?.(targetId);
     } catch {
       // apiFetch already surfaced the error toast.
     } finally {
@@ -350,7 +351,7 @@ export const useSessionActions = ({
       onOpenChange={(open) => setArchiveRequestId(open ? targetId : null)}
       onConfirm={async () => {
         await archiveSession(ownerProjectId, target.id);
-        onArchived?.();
+        onArchived?.(target.id);
       }}
     />
   ) : null;

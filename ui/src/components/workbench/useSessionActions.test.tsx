@@ -308,6 +308,7 @@ describe('a topic with a partner', () => {
     expect(mocks.archiveSession.mock.calls).toEqual([['proj_1', topic.id]]);
     expect(onArchived).toHaveBeenCalledTimes(1);
     const [message, , undo] = mocks.showToast.mock.calls[0];
+    expect(onArchived).toHaveBeenCalledWith(topic.id);
     expect([message, undo.label]).toEqual(['topics.ended', 'common.undo']);
     undo.onClick();
     expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id);
