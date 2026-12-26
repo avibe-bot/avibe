@@ -322,8 +322,8 @@ function More() {
 // ----- 2: 全部已读 and the bell, out in the open -----
 
 /** Reads every unread conversation, and offers 「撤销」 for as long as the product's toast with an action
- *  stays (6 s). In the product the write would wait for those seconds, or the server would learn to take
- *  a read back: today it cannot. */
+ *  stays (6 s). The server cannot take a read back, so in the product the page holds the writes for those
+ *  seconds and sends them when the toast leaves or when he leaves the page (Product, 12-26). */
 function useMarkAll() {
   const { t } = useTranslation();
   const en = useLang() === 'en';
@@ -334,9 +334,7 @@ function useMarkAll() {
     const ids = Object.entries(unreadBySession).filter(([, count]) => count > 0).map(([id]) => id);
     if (ids.length === 0) return;
     for (const id of ids) void markRead(id);
-    showToast(
-      en ? `${ids.length} conversation${ids.length === 1 ? '' : 's'} marked read` : `${ids.length} 个会话已标为已读`,
-      'success',
+    showToast(en ? 'All marked read' : '已全部标为已读', 'success',
       { label: t('common.undo'), onClick: () => restore(ids) },
     );
   };
