@@ -141,12 +141,22 @@ def test_send_room_refusals_idempotent_retry_and_uncertain(monkeypatch, capsys):
         (
             ["topk7m2x9qf4c"],
             {"ok": False, "code": "room_no_live_turn", "handle": "product"},
-            "Not sent: product can speak only while a Turn of product is running.\n",
+            "Not sent: product can speak only while a Turn of product is running.\nThe words that were not sent:\nhello\n",
+        ),
+        (
+            ["topk7m2x9qf4c"],
+            {"ok": False, "code": "room_no_live_turn"},
+            "Not sent: this partner can speak only while a Turn of it is running.\nThe words that were not sent:\nhello\n",
+        ),
+        (
+            ["topk7m2x9qf4c"],
+            {"ok": False, "code": "room_no_live_turn_generic"},
+            "Not sent: this partner can speak only while a Turn of it is running.\nThe words that were not sent:\nhello\n",
         ),
         (
             ["product"],
             {"ok": False, "code": "room_background", "handle": "product"},
-            "Not sent: a command in the background cannot speak in product. Send it from the Turn itself.\n",
+            "Not sent: a command in the background cannot speak in product. Send it from the Turn itself.\nThe words that were not sent:\nhello\n",
         ),
         (
             ["product"],
