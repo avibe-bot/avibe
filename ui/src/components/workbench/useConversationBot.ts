@@ -18,7 +18,7 @@ export function useConversationBot(
     if (page.details_hidden === undefined) return;
     setCounted({ sessionId: id, hidden: page.details_hidden, lastDetailAt: page.last_detail_at ?? null });
   }, []);
-  /** One that comes live is not held either, only when it came. */
+  /** One that comes live, or came while the stream was away, is not held either: only when it came. */
   const noteDetail = useCallback((message: { session_id: string | null; created_at: string; delivered_at?: string | null }) => {
     setCounted((prev) => (prev?.sessionId === message.session_id
       ? { ...prev, lastDetailAt: message.delivered_at || message.created_at } : prev));

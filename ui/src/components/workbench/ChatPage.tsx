@@ -1875,6 +1875,8 @@ export const ChatPage: React.FC = () => {
       const held = messagesRef.current;
       const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
       if (!claimTranscriptSnapshot()) return;
+      // Only when the last one left out came: how the window on screen is counted, a read of the tail does not change.
+      if (res.last_detail_at) noteDetail({ session_id: sessionId, created_at: res.last_detail_at });
       const fresh = res.messages.filter(isTranscriptMessage);
       setMessages((prev) => {
         // The tail endpoint includes the one active claimed projection, if any,
@@ -1912,7 +1914,7 @@ export const ChatPage: React.FC = () => {
     // settled groups from storage (a recovered turn gets its chip; a still-running
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
-  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, noteDetail]);
 
   // When `revise_latest` turns on while a Bot chat is already open, re-read its
   // tail in place so rows fetched while the switch was off pick up revision
@@ -2158,11 +2160,11 @@ export const ChatPage: React.FC = () => {
   // once more.
   useEffect(() => {
     if (!sessionId || servedHidden === null || servedHidden === detailsHidden) return;
-    void refreshVaultRequests();
     const row = !historicalWindowRef.current && followingTailRef.current
       ? null : rowInView(transcriptScrollRef.current, messagesRef.current, detailsHidden);
+    // What a form hangs on changes with the rows, so the requests are asked for once those are here.
     if (!row) {
-      void reloadLatestMessages();
+      void reloadLatestMessages().then((read) => { if (read) void refreshVaultRequests(); });
       return;
     }
     let cancelled = false;
@@ -2175,6 +2177,7 @@ export const ChatPage: React.FC = () => {
       setHistoricalWindow(Boolean(res.next_after_id));
       deepLinkWindowHandledRef.current = Boolean(res.next_after_id);
       noteServed(sessionId, res);
+      void refreshVaultRequests();
       if (!row.held) setJumpTarget(row.id);
     }, () => undefined); // What is shown stays.
     return () => { cancelled = true; };

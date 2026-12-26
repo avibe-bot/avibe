@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => ({
   botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
+  refreshRequests: vi.fn(),
   askInNew: null as null | ((text: string) => void),
   capabilities: {
     can_chat: true,
@@ -137,7 +138,7 @@ vi.mock('../../lib/useFileDrop', () => ({
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
-  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: vi.fn() }),
+  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: mocks.refreshRequests }),
 }));
 
 // The session actions menu lists what the page says is writable.
@@ -287,6 +288,9 @@ beforeEach(() => {
       disconnect() {}
     });
   }
+  // jsdom has neither, and a jump to a message uses both.
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  HTMLElement.prototype.scrollIntoView = () => {};
   vi.clearAllMocks();
   mocks.composer = null;
   mocks.bot = cso;
@@ -533,6 +537,19 @@ describe('a topic with a partner', () => {
     expect(shown()).toEqual(['n1']);
   });
 
+  it('takes it away too when the report came while the stream was cut', async () => {
+    const failed = message('n1', 'ses_cso', { type: 'notify', text: 'It failed.', metadata: { event: 'backend_failure', failure_id: 'f1', turn_id: 't1' } });
+    const asked = history();
+    mocks.bot = { ...cso, hide_details: true };
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [failed], 'idle', [], {}, { details_hidden: true, last_detail_at: null });
+    const retry = () => screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+    await waitFor(() => expect(retry().disabled).toBe(false));
+    act(() => mocks.events!.onConnected());
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await asked[0].answer({ messages: [failed], details_hidden: true, last_detail_at: '2026-12-25T02:00:00Z' });
+    expect(retry().disabled).toBe(true);
+  });
+
   it('reads again where he is when "Hide details" is turned while he reads further up', async () => {
     const said = (id: string) => message(id, 'ses_cso', { text: id });
     const report = message('r1', 'ses_cso', { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
@@ -556,7 +573,10 @@ describe('a topic with a partner', () => {
     mocks.bot = { ...cso, hide_details: false };
     await act(async () => view.again());
     expect(asked.map((one) => one.params)).toEqual([{ aroundId: 'm2', cache: false }]);
+    // What a form hangs on changes with the rows, so the requests are asked for after them.
+    expect(mocks.refreshRequests).not.toHaveBeenCalled();
     await asked[0].answer({ messages: [said('m1'), report, said('m2')], details_hidden: false, next_after_id: 'm2' });
+    expect(mocks.refreshRequests).toHaveBeenCalledTimes(1);
     expect(shown()).toEqual(['m1', 'r1', 'm2']);
 
     // Now it is an older window. He stands at the report, which goes: the next one that stays is where he is.
