@@ -12601,7 +12601,11 @@ def list_audit(
     if requested_limit == 0:
         return []
     if _audit_fast_path_allowed(context):
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         rows = [dict(row) for row in conn.execute(query.limit(requested_limit)).mappings()]
@@ -12618,7 +12622,11 @@ def list_audit(
     access_by_name: dict[str, bool] = {}
     tombstone_policies: dict[str, tuple[bool, Any]] = {}
     while len(accessible_rows) < requested_limit:
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         if cursor is not None:

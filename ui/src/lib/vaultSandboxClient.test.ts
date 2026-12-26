@@ -466,7 +466,7 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     const unlockDiagCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     expect(handoffCalls()).toHaveLength(0);
-    expect(unlockDiagCalls()).toHaveLength(1);
+    expect(unlockDiagCalls()).toHaveLength(0);
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     await expect(attempt()).rejects.toMatchObject({ code: 'sandbox_browser_required' });
     expect(handoffCalls()).toHaveLength(1);
@@ -476,16 +476,25 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
         body: JSON.stringify({ operation: 'static_seal', stage: 'reply', code: 'passkey_cancelled' }),
       }),
     ]);
-    expect(unlockDiagCalls()).toHaveLength(2);
+    expect(unlockDiagCalls()).toHaveLength(0);
   });
 
-  it('reports closed unlock diagnostics on web and desktop surfaces for unlock failures, but not setup', async () => {
+  it('reports passkey_cancelled only on unlock and reports other unlock failures on all protected ops (not setup)', async () => {
     const webPage = await freshPage('browser');
-    await webPage.step('unlock', failure('passkey_prf_mismatch'));
+    await webPage.step('unlock', failure('passkey_cancelled'));
+    await webPage.step('approveRelease', failure('passkey_cancelled'));
+    await webPage.step('sign', failure('passkey_cancelled'));
+    await webPage.step('approveRelease', failure('passkey_prf_mismatch'));
     await webPage.step('setup', failure('passkey_cancelled'));
+    await webPage.step('setup', failure('passkey_prf_unavailable'));
     const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
-    expect(webDiagCalls).toHaveLength(1);
+    expect(webDiagCalls).toHaveLength(2);
     expect(JSON.parse(String(webDiagCalls[0][1]?.body))).toMatchObject({
+      outcome_code: 'passkey_cancelled',
+      source_surface: 'web',
+      os_version: 'unknown',
+    });
+    expect(JSON.parse(String(webDiagCalls[1][1]?.body))).toMatchObject({
       outcome_code: 'passkey_prf_mismatch',
       source_surface: 'web',
       os_version: 'unknown',

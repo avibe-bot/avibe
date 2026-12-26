@@ -936,7 +936,11 @@ export class VaultSandboxClient {
       result = await this.send<T>(op, payload, options, () => { stage = 'reply'; });
     } catch (error) {
       const code = error instanceof VaultSandboxError ? error.code : undefined;
-      if (op !== 'setup' && op !== PASSKEY_ROTATE_CREATE_OP) {
+      if (
+        op !== 'setup'
+        && op !== PASSKEY_ROTATE_CREATE_OP
+        && (code !== 'passkey_cancelled' || op === 'unlock')
+      ) {
         reportVaultPasskeyUnlockFailure(code);
       }
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {

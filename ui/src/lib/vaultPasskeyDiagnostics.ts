@@ -64,7 +64,11 @@ function detectSourceSurface(): VaultPasskeySourceSurface {
   if (isNativeShell() && typeof window !== 'undefined' && window.avibeNative?.platform === 'ios') {
     return 'ios_app';
   }
-  if (typeof window !== 'undefined' && window.avibeMobile?.contract === 1 && window.avibeMobile.platform !== 'android') {
+  const mobile =
+    typeof window !== 'undefined'
+      ? (window as unknown as { avibeMobile?: { contract?: unknown; platform?: unknown } }).avibeMobile
+      : undefined;
+  if (mobile?.contract === 1 && mobile.platform !== 'android') {
     return 'ios_app';
   }
   return 'web';

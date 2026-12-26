@@ -1457,6 +1457,26 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     expect(confirm.disabled).toBe(false);
   });
 
+  it.each([
+    ['en', 'passkey_wrong_credential', en.errors.passkey_wrong_credential],
+    ['zh', 'passkey_wrong_credential', zh.errors.passkey_wrong_credential],
+    ['en', 'passkey_uv_missing', en.errors.passkey_uv_missing],
+    ['zh', 'passkey_uv_missing', zh.errors.passkey_uv_missing],
+    ['en', 'passkey_prf_mismatch', en.errors.passkey_prf_mismatch],
+    ['zh', 'passkey_prf_mismatch', zh.errors.passkey_prf_mismatch],
+  ] as const)(
+    'shows verbatim %s passkey unlock copy in the Standard-upgrade dialog on %s',
+    async (lng, reason, expected) => {
+      await testI18n.changeLanguage(lng);
+      upgradeStandardSecret.mockResolvedValue({ ok: false, reason });
+      await moveToProtected(lng);
+
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toBe(expected);
+      expect(showToast).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['factor_unavailable', 'legacy_registration'] as const)(
     'drops staged signing-key state and calls cancelStandardKeyUpgrade when Phase 2 fails with %s',
     async (reason) => {

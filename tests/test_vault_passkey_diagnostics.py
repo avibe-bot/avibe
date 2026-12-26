@@ -78,6 +78,15 @@ def diagnostics_http(tmp_path, monkeypatch):
                 environ_base=remote_peer(),
             )
 
+        def get(route):
+            return client.get(
+                route,
+                headers=headers,
+                base_url=BASE_URL,
+                environ_base=remote_peer(),
+            )
+
+        post.get = get
         return post
 
     yield connect
@@ -284,3 +293,40 @@ def test_desktop_passkey_handoff_downgrades_unknown_code_to_other(diagnostics_ht
         for rec in caplog.records
     )
     assert not any("unrecognized_free_text" in rec.getMessage() for rec in caplog.records)
+
+
+def test_list_audit_excludes_passkey_diagnostics_before_limit_for_owner_and_member(diagnostics_http):
+    """Diagnostic rows persist in vault_audit but never appear in GET /api/vault/audit or crowd out real rows."""
+    from storage.vault_crypto import Sealed
+
+    owner = diagnostics_http("owner")
+    member = diagnostics_http("member")
+
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name="AUDIT_SECRET_ONE", sealed=Sealed("ct1", "n1", "w1"))
+        vault_service.create_secret(conn, name="AUDIT_SECRET_TWO", sealed=Sealed("ct2", "n2", "w2"))
+
+    for _ in range(5):
+        resp = owner(
+            payload=_valid_payload(
+                outcome_code="passkey_prf_mismatch",
+                device_class="macos",
+                source_surface="desktop_app",
+                browser_family="desktop_app",
+                os_version="26.6.2",
+                browser_version="3.2.15",
+            )
+        )
+        assert resp.status_code == 204
+
+    all_rows = _audit_rows()
+    diag_rows = [row for row in all_rows if row["event"] == vault_service.PASSKEY_UNLOCK_FAILED_AUDIT_EVENT]
+    assert len(diag_rows) == 5
+
+    for label, client in (("owner", owner), ("member", member)):
+        audit_resp = client.get("/api/vault/audit?limit=2")
+        assert audit_resp.status_code == 200, label
+        events = audit_resp.get_json()["events"]
+        assert len(events) == 2, label
+        assert {ev["secret_name"] for ev in events} == {"AUDIT_SECRET_ONE", "AUDIT_SECRET_TWO"}
+        assert all(ev["event"] != vault_service.PASSKEY_UNLOCK_FAILED_AUDIT_EVENT for ev in events)
