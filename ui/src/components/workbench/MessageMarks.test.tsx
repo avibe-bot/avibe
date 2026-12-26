@@ -4,8 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageReaction } from '../../context/ApiContext';
 import { afterMyTap, counted } from '../../lib/reactions';
+import { stillOf } from '../../lib/drawings';
+import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
 import { MessageMarks } from './MessageMarks';
 
+const drawn = vi.hoisted(() => [] as string[]);
+vi.mock('../../lib/drawings', async (real) => ({ ...(await real<typeof import('../../lib/drawings')>()), playDrawing: (_: HTMLElement, emoji: string) => { drawn.push(emoji); } }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 const his: MessageReaction = { emoji: '👍', by: 'user', mine: true };
@@ -28,6 +32,7 @@ describe('what stands on the corner', () => {
   const played: string[] = [];
   beforeEach(() => {
     played.length = 0;
+    drawn.length = 0;
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
     Object.assign(Element.prototype, {
       animate(this: Element) {
@@ -44,7 +49,7 @@ describe('what stands on the corner', () => {
   const open = (reactions?: MessageReaction[], seen?: 'live' | 'still') => {
     const view = render(<MessageMarks own reactions={reactions} seen={seen} />);
     return {
-      text: () => view.container.textContent,
+      text: () => Array.from(view.container.querySelectorAll('[data-drawing], .tabular-nums'), (each) => each.getAttribute('data-drawing') ?? each.textContent).join(''),
       now: (next?: MessageReaction[], eyes?: 'live' | 'still') => view.rerender(<MessageMarks own reactions={next} seen={eyes} />),
     };
   };
@@ -64,6 +69,7 @@ describe('what stands on the corner', () => {
     page.now([its]);
     page.now([its]);
     expect(played).toEqual(['🎉', '👍']);
+    expect(drawn).toEqual(['🎉', '👍']);
   });
 
   it('gives the place of the eyes to an emoji of the partner, and keeps them beside his own', () => {
@@ -83,5 +89,12 @@ describe('what stands on the corner', () => {
     view.rerender(<MessageMarks own={false} reactions={[his]} />);
     fireEvent.click(view.getByRole('button'));
     expect(tap.mock.calls).toEqual([['👍']]);
+  });
+});
+
+describe('the set', () => {
+  it('has a picture of every one that can be put on a message, and of the eyes', () => {
+    expect([...REACTION_EMOJIS, '👀'].filter((emoji) => !stillOf(emoji))).toEqual([]);
+    expect(stillOf('🧭')).toBeUndefined();
   });
 });

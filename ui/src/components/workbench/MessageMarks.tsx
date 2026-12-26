@@ -6,14 +6,11 @@ import { useTranslation } from 'react-i18next';
 
 import type { MessageReaction } from '../../context/ApiContext';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
+import { playDrawing } from '../../lib/drawings';
 import { counted } from '../../lib/reactions';
 import { cn } from '../../lib/utils';
+import { Drawing } from './EmojiDrawing';
 import { SEEN_EYES, SEEN_PILL } from './useSeenSign';
-
-/** The drawing alone, so that another one can take its place. */
-export function Drawing({ emoji, size = 17 }: { emoji: string; size?: number }) {
-  return <span className="leading-none" style={{ fontSize: Math.round(size * 0.78) }}>{emoji}</span>;
-}
 
 const COMES = [
   { transform: 'scale(0.3) rotate(-14deg)', opacity: 0 },
@@ -53,8 +50,14 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
     const over = !row ? 0 : own ? Math.max(0, row.left + MARGIN - box.left) : Math.min(0, row.right - MARGIN - box.right);
     if (over) el.style.translate = `${over}px`;
     if (!canAnimate(el) || prefersReducedMotion()) return;
+    const play = (emoji: string) => {
+      const drawing = Array.from(el.querySelectorAll<HTMLElement>('[data-drawing]')).find((one) => one.dataset.drawing === emoji);
+      if (drawing) void playDrawing(drawing, emoji, el);
+    };
     const count = (emoji: string, all: string[]) => Number(all.find((key) => key.startsWith(`${emoji} `))?.split(' ')[1] ?? 0);
     const come = items.filter((each) => each.count > count(each.emoji, had));
+    for (const each of come) play(each.emoji);
+    if (eyes && !had.includes(SEEN_EYES)) play(SEEN_EYES);
     if (!had.length) {
       el.animate(COMES, { duration: 340, easing: EASE, fill: 'backwards' });
       return;
@@ -83,7 +86,8 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
           aria-pressed={mine}
           disabled={!onReact}
           onClick={() => onReact?.(emoji)}
-          className="flex h-5 items-center gap-0.5 rounded-full px-px disabled:cursor-default"
+          aria-label={count > 1 ? t('chat.reactionTimes', { emoji, times: count }) : emoji}
+          className="flex h-5 items-center gap-0.5 rounded-full disabled:cursor-default"
         >
           <Drawing emoji={emoji} />
           {count > 1 && <span className="pr-0.5 text-[10px] tabular-nums leading-none text-muted">{count}</span>}

@@ -7339,8 +7339,10 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "seen": "Seen",
+    "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "more": "More emojis",
+      "adapted": "modified",
       "failed": "The emoji was not saved. Try again.",
       "changed": "This message has just changed. Read it first."
     },

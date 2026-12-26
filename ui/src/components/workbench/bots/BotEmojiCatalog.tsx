@@ -10,6 +10,7 @@ import { createContext, useCallback, useContext, useMemo, useState } from 'react
 import type { ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Loader2, Search } from 'lucide-react';
+import { Drawing } from '../EmojiDrawing';
 import clsx from 'clsx';
 import {
   EmojiPicker,
@@ -129,6 +130,8 @@ function rememberSkinTone(tone: SkinTone): void {
 // --- the list ---------------------------------------------------------------
 
 const CurrentEmoji = createContext<string | null>(null);
+/** Shown as the set draws them (`EmojiDrawing`), not as this system does. */
+const Drawn = createContext(false);
 
 const capitalized = (text: string) => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
@@ -148,6 +151,7 @@ const cellClass = 'grid aspect-square shrink-0 basis-[calc(100%/var(--frimousse-
 
 function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
   const selected = useContext(CurrentEmoji) === emoji.emoji;
+  const drawn = useContext(Drawn);
   return (
     <button
       {...props}
@@ -160,7 +164,7 @@ function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
         className,
       )}
     >
-      {emoji.emoji}
+      {drawn ? <Drawing emoji={emoji.emoji} size={26} /> : emoji.emoji}
     </button>
   );
 }
@@ -262,6 +266,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
 
   return (
     <CurrentEmoji.Provider value={current}>
+      <Drawn.Provider value={Boolean(only)}>
       <EmojiPicker.Root
         locale={locale}
         resolveEmojiData={resolveEmojiData}
@@ -310,7 +315,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
                     emoji === current ? 'bg-mint-soft ring-[1.5px] ring-inset ring-mint' : 'hover:bg-wash',
                   )}
                 >
-                  {emoji}
+                  {only ? <Drawing emoji={emoji} size={26} /> : emoji}
                 </button>
               ))}
             </div>
@@ -327,6 +332,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
           <EmojiPicker.List components={LIST_COMPONENTS} className="select-none pb-1" />
         </EmojiPicker.Viewport>
       </EmojiPicker.Root>
+      </Drawn.Provider>
     </CurrentEmoji.Provider>
   );
 }
