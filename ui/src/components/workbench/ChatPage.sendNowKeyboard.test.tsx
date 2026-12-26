@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 
@@ -386,7 +386,8 @@ it('clears the observation while Settings covers the retained chat and restores 
   </MemoryRouter>;
   const view = render(page(true));
   await screen.findByText('next step');
-  expect(call).toHaveBeenLastCalledWith('liveActivity.observe', expect.objectContaining({ sessionId: SESSION, running: true }));
+  // The row is painted a moment before the state of its Turn is read.
+  await waitFor(() => expect(call).toHaveBeenLastCalledWith('liveActivity.observe', expect.objectContaining({ sessionId: SESSION, running: true })));
   view.rerender(page(false));
   expect(call).toHaveBeenLastCalledWith('liveActivity.observe', { sessionId: null });
   const count = call.mock.calls.length;

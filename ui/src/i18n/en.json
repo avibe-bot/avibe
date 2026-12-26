@@ -117,6 +117,7 @@
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
       "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
+      "interrupted_first_start": "The first start was cut off. The database is still empty, so nothing is lost. Move this file somewhere else, then start Avibe again:",
       "partial_cut_waiting_for_recovery": {
         "do": "Restart this computer, then open Avibe again.",
         "why": "The last update didn't finish, and an older Avibe may still be running."
@@ -1093,7 +1094,7 @@
           "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this computer.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
           "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
@@ -5144,6 +5145,9 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
+    "unscopedSessions": {
+      "title": "Not in a Project"
+    },
     "addProject": "Open project",
     "addSession": "New session in this project",
     "projectActions": "Project actions",
@@ -5169,17 +5173,33 @@
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
     "archiveSession": {
-      "title": "Archive this session permanently?",
-      "body": "“{{name}}” will be permanently archived and can't be restored.",
+      "title": "Archive \"{{name}}\"?",
+      "body": "You can bring it back later with everything in it.",
+      "bodyWithDetail": "You can bring it back later with everything in it. {{detail}}",
+      "endsTasks": "Its Tasks are deleted.",
+      "endsWatches": "Its Watches are deleted.",
+      "endsShowPage": "Its Show Page goes offline.",
+      "endsTasksWatches": "Its Tasks and Watches are deleted.",
+      "endsTasksShowPage": "Its Tasks are deleted and its Show Page goes offline.",
+      "endsWatchesShowPage": "Its Watches are deleted and its Show Page goes offline.",
+      "endsTasksWatchesShowPage": "Its Tasks and Watches are deleted and its Show Page goes offline.",
       "checking": "Checking linked resources…",
-      "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
-      "reclaimIntro": "These linked resources will be permanently deleted:",
+      "previewError": "Couldn't verify linked Tasks, Watches, Show Page, or running work — archiving will still end them.",
+      "reclaimIntro": "Will also end:",
       "reclaimTasks": "{{n}} scheduled task(s)",
       "reclaimWatches": "{{n}} watch(es)",
       "reclaimRuns": "{{n}} in-progress run(s)",
       "reclaimQueued": "{{n}} queued message(s)",
-      "noReclaim": "No scheduled tasks or watches are linked to this session.",
-      "confirm": "Archive permanently"
+      "noReclaim": "No running work or queued messages.",
+      "confirm": "Archive",
+      "permanent": {
+        "title": "Archive this session permanently?",
+        "body": "“{{name}}” will be permanently archived and can't be restored.",
+        "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
+        "reclaimIntro": "These linked resources will be permanently deleted:",
+        "noReclaim": "No scheduled tasks or watches are linked to this session.",
+        "confirm": "Archive permanently"
+      }
     },
     "projectsEmpty": "Add a project to get started",
     "projectsLoading": "Loading projects…",
@@ -5894,7 +5914,13 @@
     "headerSummaryPlatform": "{{platform}} · {{active}} active · {{discovered}} discovered",
     "noChannelsForSearch": "No groups match your search.",
     "discordNeedsGuild": "Pick a Discord guild from the Discord tab to see channels here.",
-    "platformDisabled": "Platform disabled — enable it in Settings to see groups."
+    "platformDisabled": "Platform disabled — enable it in Settings to see groups.",
+    "filteredByBot": "Showing groups bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreDirectChats_one": "{{count}} more direct chat",
+    "moreDirectChats_other": "{{count}} more direct chats",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noChannelsForBot": "No groups are bound to {{name}}."
   },
   "summary": {
     "eyebrow": "Summary",
@@ -6173,7 +6199,13 @@
     "remarkHintCustom": "Custom",
     "remarkReset": "Clear remark",
     "remarkClear": "Clear remark name",
-    "remarkSaveFailed": "Failed to save remark name"
+    "remarkSaveFailed": "Failed to save remark name",
+    "filteredByBot": "Showing direct chats bound to {{name}}",
+    "clearBotFilter": "Clear filter",
+    "moreGroups_one": "{{count}} more group",
+    "moreGroups_other": "{{count}} more groups",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noUsersForBot": "No direct chats are bound to {{name}}."
   },
   "bindCode": {
     "title": "Bind Codes",
@@ -6483,7 +6515,10 @@
         "groups_other": "{{count}} groups",
         "direct_one": "{{count}} direct chat",
         "direct_other": "{{count}} direct chats",
-        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "topics_one": "{{count}} topic",
+        "topics_other": "{{count}} topics",
+        "comma": "{{first}}, {{second}}",
+        "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
       }
@@ -6507,16 +6542,18 @@
       "avatar": "Choose an avatar",
       "role": "What it handles",
       "rolePlaceholder": "e.g. Audits dependencies and permissions, and reports every Monday",
-      "roleHint": "Goes into its instructions; you can change it later on the Agents page.",
+      "roleHint": "Goes into its instructions; you can change it later in Edit profile.",
       "handleGenerating": "Generating a handle…",
       "handleHint": "Generated for @ mentions and the CLI",
       "handleLocked": "The Agent name, locked while it is a Bot",
       "handleFrozen": "Fixed once the Bot exists",
       "handleEdit": "Edit handle",
       "handleInvalid": "Use 2 to 24 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen.",
-      "advancedFollows": "Advanced: model follows {{name}} ({{model}})",
+      "advancedFollows": "Advanced: same model {{name}} uses now ({{model}})",
+      "advancedInherited": "Advanced: model {{model}}",
+      "advancedPlain": "Advanced",
       "advancedModel": "Advanced: model {{model}}",
-      "followMain": "Follow {{name}}'s model",
+      "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
       "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
@@ -6586,8 +6623,10 @@
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
       "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
+      "resetConfirmBodyTopics": "Resetting clears what {{name}} currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.",
       "resetConfirmAction": "Reset",
       "resetDivider": "Conversation reset",
+      "returnedDivider": "{{name}} went back to the restore point from {{time}} and no longer remembers what was said here after it.",
       "resetError": {
         "unauthorized": "Sign in to reset this conversation.",
         "forbidden": "You don't have permission to reset this conversation.",
@@ -6607,6 +6646,13 @@
       "setAsBot": "Set as Bot",
       "openConversation": "Open conversation",
       "editProfile": "Edit profile"
+    },
+    "settings": {
+      "memoryFolder": "Memory folder",
+      "chatApps": "Chat apps",
+      "noBoundRooms": "None",
+      "noChatAppsConnected": "No chat apps connected",
+      "readFailed": "Unavailable right now"
     }
   },
   "editor": {
@@ -7051,12 +7097,22 @@
     "back": "Back",
     "untitled": "Untitled session",
     "archived": {
+      "label": "Archived",
+      "restore": "Bring back",
+      "archiveUnfinished": "It is still finishing up. Try again in a moment.",
+      "cannotRestore": "This Session can't be brought back.",
+      "notFound": "This Session is no longer here.",
+      "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
+      "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
+      "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed."
+      "editBlocked": "This session is archived and can no longer be changed.",
+      "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
       "quote": "Quote",
       "askInNew": "Ask in a new session",
+      "askInNewTopic": "Ask in a new topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."
@@ -7240,11 +7296,15 @@
       "confirmTitle": "Return to \"{{name}}\"?",
       "confirmBodyLost_one": "1 message after this point will disappear from the conversation, and the model will continue from here.",
       "confirmBodyLost_other": "{{count}} messages after this point will disappear from the conversation, and the model will continue from here.",
+      "confirmBodyLostMain_one": "1 message after this point will disappear from the main chat, and the model will continue from here.",
+      "confirmBodyLostMain_other": "{{count}} messages after this point will disappear from the main chat, and the model will continue from here.",
+      "confirmTopics": "Messages in topics stay, but {{name}} will no longer remember what was said there after this point.",
       "confirmBodyNoLost": "The model will continue from this restore point.",
       "confirmScopeNote": "Scheduled tasks, Watches, model, and working directory stay unchanged; files and anything commands did will not be undone.",
       "confirmPresentSaved": "The current state is already saved and won't be lost.",
       "confirmAutoSaveLabel": "Save the current conversation as a restore point first",
       "confirmAutoSaveConsequence": "If unchecked, everything after this point is deleted for good and can't be recovered.",
+      "confirmAutoSaveConsequenceTopics": "If unchecked, everything after this point in the main chat is deleted for good, and so is {{name}}'s memory of what was said in topics after it.",
       "confirmAction": "Return here",
       "returning": "Returning…",
       "loadingPreview": "Checking restore point…",
@@ -7290,7 +7350,9 @@
       "waiting": "Waiting to retry…",
       "attempting": "Trying again…"
     },
+    "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
     "notifyLabel": "Notify",
+    "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
@@ -7325,6 +7387,7 @@
       "earlier_other": "{{count}} earlier notices"
     },
     "turnInProgress": "A turn is already running — wait for the reply.",
+    "stopNow": "Stop now",
     "stopFailed": "Couldn't reach the agent to stop it — it may still be running.",
     "source": {
       "scheduled": "Scheduled task",
@@ -7347,8 +7410,10 @@
       "vaultDeleteExpired": "Deletion request expired",
       "turnCarry": {
         "stopped": "The user stopped the previous Turn. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
-        "failed": "The previous Turn failed before handling the messages below.",
-        "failed_user": "The previous Turn failed before answering the user's last message and before handling the messages below."
+        "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
+        "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
+        "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
+        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled."
       },
       "agentFallback": "agent"
     },
@@ -7428,7 +7493,6 @@
       "send": "Send",
       "queueSend": "Send to queue",
       "sending": "Sending…",
-      "stop": "Stop",
       "attach": "Attach files",
       "voice": "Voice input",
       "voiceShortcutHint": "Press {{shortcut}} for voice input, press it again to finish, or press Esc to cancel",
@@ -7784,6 +7848,8 @@
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
+        "unsent": "Not sent",
+        "unsentReason": "Not sent: {{reason}}",
         "sendAgain": "Send again",
         "remove": "Remove"
       },
@@ -8944,7 +9010,7 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can converse, trigger tools, and manage this Avibe.",
+      "memberDoes": "Can start chats, manage this Avibe, and have Agents run commands on the computer Avibe runs on. Any file you can open there, they can have an Agent open.",
       "reads": {
         "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
         "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
@@ -8967,6 +9033,7 @@
       "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
+      "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
       "bindingRequired": "Add at least one binding for restricted access.",
       "bindingCount": "{{count}} binding",
       "bindingCount_other": "{{count}} bindings",
@@ -9728,6 +9795,7 @@
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
+      "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
       "updatedNamed": "{{name}} updated",
@@ -9926,7 +9994,7 @@
       "signedInHere": "signed in to this App",
       "name": "Name",
       "suffix": "-app.avibe.bot",
-      "taken": "This name is not available. Choose another.",
+      "taken": "This name is already registered.",
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
@@ -9940,7 +10008,7 @@
         "rateLimitedSoon": "avibe.bot asked to wait, so nothing was bound. Try again shortly.",
         "recovering": "The last attempt may have completed on avibe.bot, but this computer has not finished saving it. Avibe is continuing that same attempt and does not start another.",
         "freshClaim": "The reply from avibe.bot was lost after you accepted, and it cannot be asked for again. This computer is not bound. Turn it on and approve once more.",
-        "nameTaken": "That domain became unavailable before the binding finished. Nothing was bound. Turn it on again and choose another name.",
+        "nameTaken": "This name is already registered. Nothing was bound. Turn it on again and choose another name.",
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
@@ -10452,7 +10520,7 @@
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLetters": "All mailboxes close, and friends have to be added again. The letters stay on this computer.",
+      "lostLetters": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on this computer stay.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10460,7 +10528,7 @@
       "kept": "The workspaces and conversations on this computer stay.",
       "wayBack": "To use it again, press Turn on remote access.",
       "lostHealthNamed": "Health data synced to {{computer}} is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLettersNamed": "All mailboxes close, and friends have to be added again. The letters stay on {{computer}}.",
+      "lostLettersNamed": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on {{computer}} stay.",
       "nameKeptNamed": "{{host}} stays with your account until {{date}}; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on {{computer}} or another computer.",
@@ -10475,11 +10543,11 @@
   },
   "domainField": {
     "free": "Available",
-    "taken": "Not available",
+    "taken": "This name is already registered.",
     "reclaim": "Yours from before",
     "checking": "Checking…",
     "invalid": "Lowercase letters, digits and hyphens only",
-    "short": "At least 2 characters",
+    "short": "At least 3 characters",
     "long": "At most 46 characters",
     "hyphenEnds": "Can’t start or end with a hyphen",
     "doubleHyphen": "The 3rd and 4th characters can’t both be hyphens"
@@ -10558,7 +10626,6 @@
   "topics": {
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
-    "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
     "menu": {
       "move": "Move to…",
@@ -10717,12 +10784,17 @@
         "wholeAddress": "Full address",
         "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
         "meansSend": "It can write to friends outside, and they see this address.",
+        "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
+        "meansSendAnyone": "It can write to them as well, and they see this address.",
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
         "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
         "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
-        "failed": "Could not open the mailbox. Try again."
+        "failed": "Could not open the mailbox. Try again.",
+        "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
+        "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
         "chars": "Use only lowercase letters, numbers, and hyphens.",
@@ -10740,6 +10812,7 @@
         "restoreFailed": "Could not bring it back. Try again.",
         "addName": "Add a name",
         "friendsOnlyNote": "Only friends can write to it.",
+        "anyoneNote": "Any other Avibe can write to it. Only letters from friends, and from those it has written to itself, wake it.",
         "shareAddress": "Share address",
         "addressCopied": "Address copied",
         "selectToCopy": "Address selected—copy it manually.",
@@ -10747,7 +10820,9 @@
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
-        "retry": "Retry"
+        "retry": "Retry",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
         "title": "Add a name for {{partner}}",
@@ -10784,7 +10859,8 @@
         "deleteConfirm": "Remove",
         "deleteKeep": "Keep",
         "changeFailed": "Could not save changes. Try again.",
-        "deleteFailed": "Could not remove this name. Try again."
+        "deleteFailed": "Could not remove this name. Try again.",
+        "deleteConfirmBodyOutside": "Letters to this address no longer arrive, the same as for a wrong address. Nobody who has the address is told."
       },
       "close": {
         "title": "Close {{partner}}'s mailbox?",
@@ -10797,9 +10873,16 @@
         "lastWarning": "This is the last open mailbox on this Avibe. Once it is closed, other Avibes can't find this one.",
         "confirm": "Close",
         "cancel": "Keep open",
-        "failed": "Could not close the mailbox. Try again."
+        "failed": "Could not close the mailbox. Try again.",
+        "inboundOutside": "Letters to it no longer arrive. Another Avibe sees the same as for a wrong address; the sender of an ordinary mail is not told."
       }
     }
+  },
+  "archived": {
+    "title": "Archived",
+    "entry": "Archived · {{count}}",
+    "empty": "No archived sessions.",
+    "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "Contacts",
@@ -10887,7 +10970,17 @@
         "remove": "No longer friends",
         "removing": "Removing…",
         "notFound": "This friend is not in your contacts.",
-        "loadFailed": "Could not read this entry right now; try again in a moment."
+        "loadFailed": "Could not read this entry right now; try again in a moment.",
+        "block": "Block",
+        "blocking": "Blocking…",
+        "blockConfirmPrompt": "Block {{target}}? Letters from it will not notify anyone, and it will not be told.",
+        "kindOutside": "Outside address",
+        "proofLabel": "Proof",
+        "proofDomain": "We can tell that {{domain}} sent it, not who wrote it",
+        "proofNoRule": "This domain offers no proof, so whether {{domain}} sent it cannot be told",
+        "proofNone": "No letter from it yet",
+        "sinceOutsideLabel": "Added",
+        "removeOutside": "Remove from Contacts"
       },
       "edit": {
         "title": "Edit name and note",
@@ -10918,6 +11011,7 @@
         "claimedName": "Calls itself “{{name}}”",
         "wantsPartner": "For {{partner}}",
         "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
+        "warningFormerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name.",
         "warningOtherAvibe": "This is not your friend {{avibe}}; it is another Avibe now using that name.",
         "keyChangedOn": "Its key is not the one you knew before. Ask its owner some other way first.",
         "agree": "Agree",
@@ -10943,7 +11037,9 @@
         "subtitlePlain": "Blocked · Blocked by you",
         "unblock": "Unblock",
         "unblocking": "Unblocking…",
-        "notFound": "This entry is no longer blocked."
+        "notFound": "This entry is no longer blocked.",
+        "quietRow": "Its letters in Junk",
+        "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
       },
       "add": {
         "title": "Add friend",
@@ -10972,7 +11068,10 @@
         "confirmSubmit": "Send anyway",
         "findEmailUnsupported": "Today you can only add Bots on Avibe.",
         "findInvalidFormat": "Invalid address format: name@their-avibe.",
-        "retryFind": "Try again"
+        "retryFind": "Try again",
+        "titleOutside": "Add to Contacts",
+        "submitOutside": "Add to Contacts",
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
@@ -10995,7 +11094,133 @@
         "failedUnblock": "Could not unblock. Try again.",
         "failedGeneric": "Could not complete this. Try again."
       },
-      "listLoadFailed": "Cannot read friends right now; try again in a moment."
+      "listLoadFailed": "Cannot read friends right now; try again in a moment.",
+      "exchanged": {
+        "fromFriend": "Your friend · Address verified.",
+        "waiting": "Not sent yet.",
+        "uncertain": "Not known yet whether it arrived.",
+        "accepted": "Waiting at avibe.bot for the other side.",
+        "taken": "The other Avibe has it.",
+        "noMailbox": "Not sent: the other side has no mailbox.",
+        "full": "Not sent: too many letters already wait for the other side.",
+        "refused": "Not delivered: the other side does not take it.",
+        "unreadable": "Not delivered: the other side could not open it.",
+        "keyReplaced": "Not delivered: the other side changed its key.",
+        "keyChanged": "Not sent: the other side changed its key.",
+        "expired": "Not confirmed within 14 days.",
+        "notSent": "Not sent.",
+        "unknown": "Not known whether it arrived.",
+        "more_one": "{{count}} earlier letter.",
+        "more_other": "{{count}} earlier letters.",
+        "fromOutside": "It did come from {{domain}}; nobody vouches for who wrote it.",
+        "fromOutsideNoRule": "In Contacts, but this domain offers no proof: whether {{domain}} sent it cannot be told."
+      },
+      "quiet": {
+        "rowLabel": "Junk",
+        "title": "Junk",
+        "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
+        "empty": "No letters here.",
+        "filteredEmpty": "No kept letters from this sender.",
+        "showAll": "Show all",
+        "loadMore": "Load more",
+        "loadFailed": "Could not read Junk right now; try again in a moment.",
+        "retry": "Try again",
+        "reasonBlocked": "Blocked by you",
+        "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
+        "senderLineWithTime_other": "To {{partners}} · {{count}} letters · {{time}}",
+        "senderLine_one": "To {{partners}} · {{count}} letter",
+        "senderLine_other": "To {{partners}} · {{count}} letters",
+        "partnerJoin": "{{first}}, {{second}}",
+        "letter": {
+          "backToQuiet": "Junk",
+          "writtenTo": "To {{partner}}",
+          "authorFrameLabel": "Written by {{address}}",
+          "factsBlockedVerified": "A friend you blocked · Address verified.",
+          "factsBlockedFirstVerified": "A friend you blocked · First letter · Address verified.",
+          "factsBlockedUnverified": "A friend you blocked · Address not verified.",
+          "factsBlockedFirstUnverified": "A friend you blocked · First letter · Address not verified.",
+          "more_one": "{{count}} more from this address.",
+          "more_other": "{{count}} more from this address.",
+          "handOver": "Hand over to {{partner}}",
+          "handingOver": "Handing over…",
+          "handedOver": "Handed over to {{partner}}; it will be notified as usual.",
+          "noPartner": "{{partner}} is no longer a Bot and cannot receive this letter.",
+          "handOverFailed": "Could not hand over to {{partner}}. Try again.",
+          "handOverUncertain": "No answer came back. It is not known whether this was handed over to {{partner}}.",
+          "notFound": "This letter is no longer here.",
+          "loadFailed": "This letter cannot be opened.",
+          "autoDeleteDays_one": "Do nothing: deleted automatically in {{count}} day.",
+          "autoDeleteDays_other": "Do nothing: deleted automatically in {{count}} days.",
+          "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
+          "notHandedOverYet": "Not handed over to {{partner}} yet.",
+          "goneFromQuiet": "This letter is no longer in Junk.",
+          "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
+          "factsBlockedStranger": "Blocked by you · Address verified.",
+          "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
+          "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
+          "factsSpam": "Looks like spam; {{partner}} was not told. This was judged automatically on arrival, and it can be wrong.",
+          "factsAdvertising": "Looks like advertising; {{partner}} was not told. A model judged it, and it can be wrong.",
+          "factsScam": "Looks like a scam; {{partner}} was not told. A model judged it, and it can be wrong.",
+          "factsBlockedOutside": "Blocked by you.",
+          "notJunkHandOver": "Not junk, give it to {{partner}}"
+        },
+        "nobody": "{{address}}",
+        "reasonNoName": "There is no {{name}} here, perhaps a typo",
+        "notJunk": "Not junk",
+        "notJunkDoing": "Handing over…",
+        "reasonVirus": "Has a virus; its files were removed",
+        "reasonSpam": "Looks like spam",
+        "reasonAdvertising": "Looks like advertising",
+        "reasonScam": "Looks like a scam"
+      },
+      "strangers": {
+        "title": "Letters from strangers",
+        "subtitle": "They wake no partner; it reads them when it has time.",
+        "empty": "No letters here.",
+        "loadFailed": "Could not read these letters right now; try again in a moment.",
+        "reason": {
+          "avibe": "From another Avibe, not a friend yet",
+          "new_key": "A partner wrote to it before, but its key has changed"
+        },
+        "facts": {
+          "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",
+          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+        },
+        "add": "Add as friend",
+        "block": "Block",
+        "addHint": "Add as friend: once the other side agrees too, its letters wake {{partner}}.",
+        "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "addOutside": "Add to Contacts",
+        "addingOutside": "Adding…",
+        "addOutsideHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side need not agree and is not told.",
+        "askElsewhere": "To be sure who it is, ask in some other way.",
+        "outside": {
+          "reason": {
+            "proven": "It does come from {{domain}}",
+            "unproven": "Nothing proves that {{domain}} sent it",
+            "posing": "Uses the address of {{name}}, but not verified",
+            "unchecked": "Uses the address of {{name}}, but it could not be checked",
+            "waits": "In Contacts, but its domain offers no proof"
+          },
+          "facts": {
+            "proven": "Not in Contacts, so {{partner}} was not woken. It did come from {{domain}}; nobody vouches for who wrote it.",
+            "unproven": "Not in Contacts, so {{partner}} was not woken. Nothing proves that {{domain}} sent it; somebody may be posing as its sender.",
+            "posing": "It uses the address of {{name}}, but nothing proves that {{domain}} sent it. Somebody may be posing as {{name}}. So it lies here like a stranger’s letter, and {{partner}} was not woken.",
+            "unchecked": "It uses the address of {{name}}, but whether {{domain}} sent it could not be checked this time. So it lies here like a stranger’s letter, and {{partner}} was not woken.",
+            "waits": "In Contacts, but this domain offers no proof. Such letters have woken {{partner}} 3 times today already, so this one waits here.",
+            "nobody": "It names no sender that can be used, and {{partner}} was not woken."
+          }
+        }
+      },
+      "paper": {
+        "missing": "Left behind: {{files}}. A letter with its files can bring about 1 MB.",
+        "missingMore": "{{files}}, and {{count}} more",
+        "missingJoin": "{{first}}, {{second}}",
+        "file": "{{name}} ({{size}})",
+        "cut": "This letter is too long; the rest was left behind.",
+        "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
+        "reallyOpens": "(really opens {{url}})"
+      }
     }
   }
 }

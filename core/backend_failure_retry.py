@@ -79,6 +79,17 @@ def _notice(conn: Connection, session_id: str, notice_id: str) -> dict[str, Any]
     return notice
 
 
+def _private_retry(conn, notice):
+    from storage import turn_speech
+
+    meta = notice['metadata']
+    if meta.get('retry_owner_only') or turn_speech.private_retry(conn, meta['turn_id']):
+        if turn_speech.snapshot(conn, notice['session_id'], 'vibey') == '{}':
+            raise RetryUnavailable('retry_not_available')
+        return True
+    return False
+
+
 def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, Any]]:
     """Recover the exact unwritten batch, without recreating its snapshots."""
     retained = []
@@ -399,6 +410,7 @@ def reserve_retry(
     envelope: InputEnvelope,
     language: str = "en",
     allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
+    authorization=None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
 
@@ -406,6 +418,11 @@ def reserve_retry(
     is admitted through the input admission entry with its binding as the event.
     """
     notice = _notice(conn, session_id, notice_id)
+    from storage.project_access_service import partner_topic_owner
+
+    private = _private_retry(conn, notice)
+    if private and not partner_topic_owner(authorization):
+        raise RetryUnavailable('retry_not_available')
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
         if allow_retained_input is not None:
@@ -432,6 +449,8 @@ def reserve_retry(
         "source_turn_id": turn["id"],
         "delivery_ids": [row["id"] for row in original] or [delivery_id],
     }
+    if private:
+        binding['retry_owner_only'] = True
     if carried:
         # The Delivery is already admitted. This is a wake, not a new owner.
         binding["carry_wake"] = True
@@ -465,14 +484,21 @@ def reserve_retry(
 
 
 def admission_denial(
-    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None,
+    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None, backend="vibey",
 ) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
+    # A previous not-written claim consumes the one-shot admission, not the privacy constraint.
+    prior = retry_binding(delivery) or {}
+    if prior.get('retry_owner_only') and not prior.get('carry_wake'):
+        from storage import turn_speech
+        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+            return 'retry_not_available'
     binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None
     try:
         notice = _notice(conn, delivery["session_id"], binding["notice_id"])
+        _private_retry(conn, notice)
         if notice["metadata"]["turn_id"] != binding["source_turn_id"]:
             raise RetryUnavailable("retry_stale")
         if (notice["content"].get("failure_retry") or {}).get("delivery_id") not in binding["delivery_ids"]:

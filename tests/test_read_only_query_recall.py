@@ -87,6 +87,34 @@ def _rows(sql: str, db_path: Path) -> list[dict]:
     return run_read_only_query(sql, db_path=db_path, page_request=PageRequest(page=1, limit=100)).rows
 
 
+def test_transcript_numbers_follow_visible_room_and_first_delivered_letter_only(state_db: Path):
+    _seed_history(state_db)
+    at = '2026-10-01T01:00:01Z'
+    with sqlite3.connect(state_db) as conn:
+        for pos, number in enumerate((50431, 50430)):
+            run, delivery = f'letter-{pos}', f'dlv-{pos + 1}'
+            _run(conn, run, CHILD, 'existing', PARENT, at)
+            conn.execute("""insert into message_deliveries (id,session_id,message_id,priority,state,
+                snapshot_sha256,dispatch_sha256,turn_id,turn_role,turn_position,submitted_at,updated_at,materialized_at)
+                values (?,?,'m1','p1','accepted','sha','sha',?,?,?,?,?,?)""",
+                         (delivery, CHILD, TURN, 'steer' if pos else 'initial', pos, at, at, at))
+            conn.execute('update agent_runs set delivery_id=? where id=?', (delivery, run))
+            conn.execute("""insert into agent_messages (number,run_id,receiver_session_id,wished,reply_wanted,created_at)
+                values (?,?,?,'queue',0,?)""", (number, run, CHILD, at))
+        conn.executemany("""insert into agent_messages (number,room_message_id,receiver_session_id,wished,reply_wanted,created_at)
+            values (?,?,?,'room',0,?)""", [(10,'m6',PARENT,at), (11,'m4',CHILD,at),
+                                           (12,'m2',CHILD,at), (13,'m3',OTHER,at)])
+    assert _rows('select text from transcript where number=50431', state_db) == [{'text': 'Slim the watch list rows'}]
+    assert _rows('select text from transcript where number=10', state_db) == [{'text': 'Ship it'}]
+    rows = _rows('select message_id, number from transcript order by message_id', state_db)
+    assert [(r['message_id'], r['number']) for r in rows] == [
+        ('m1', 50431), ('m3', None), ('m4', 11), ('m5', None), ('m6', 10)]
+    for query in ('select number from main.agent_messages',
+                  'with transcript as (select number from main.agent_messages) select * from transcript'):
+        with pytest.raises(ReadOnlyQueryError):
+            _rows(query, state_db)
+
+
 def test_history_views_answer_in_the_shape_agents_ask_for(state_db: Path) -> None:
     _seed_history(state_db)
 
@@ -182,6 +210,13 @@ def test_history_views_read_through_indexes(state_db: Path) -> None:
 
     transcript = plan("select * from transcript where session_id = 'x' order by at")
     assert any("USING INDEX ix_messages_session_transcript_id" in step for step in transcript), transcript
+
+    by_number = plan('select text from transcript where number=50431')
+    assert any('SEARCH n USING INTEGER PRIMARY KEY' in step for step in by_number), by_number
+    assert any('SEARCH m USING INDEX' in step and 'id=?' in step for step in by_number), by_number
+    for steps in (transcript, by_number):
+        assert any('ix_message_deliveries_message' in step for step in steps), steps
+    assert not any(step.startswith('SCAN ') for step in transcript + by_number), (transcript, by_number)
 
     turns = plan("select reply from turns where session_id = 'x'")
     assert any(step.startswith("SEARCH") and "ix_messages_turn_id" in step for step in turns), turns

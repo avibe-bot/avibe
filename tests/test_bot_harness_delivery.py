@@ -76,6 +76,8 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
         run_id = payload["run"]["id"]
         run_ids.append(run_id)
         run = store.get_run(run_id)
+        assert payload["run"]["number"] == run["metadata"]["message_number"]
+        assert run["metadata"]["message_sender"] == sender
         engine = store.sqlite_backend.engine
         if busy and turn_id is None:
             turn_id = _start_active_turn(engine, "ses_receiver", backend="vibey")
@@ -102,10 +104,10 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 accepted_pairs.extend(pairs)
                 request = manager._steer.await_args.args[1]
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
-                assert f"[Harness: agent run {run_id} from @<bot:{sender}>]" in rendered
-                assert ("[No reply needed.]" in rendered) == ("--no-reply" in flags)
+                assert f"[Harness: message from {sender}/{payload['run']['number']}]" in rendered
+                assert ("[No reply needed. If you do not do it, tell the sender.]" in rendered) == ("--no-reply" in flags)
                 if "--no-reply" not in flags:
-                    assert f"Report to @<bot:{sender}>" in rendered
+                    assert f"`vibe send {sender}/{payload['run']['number']} <<'MSG_END'`" in rendered
         assert run["metadata"]["callback_mode"] == "failure"
         if not busy:
             manager._start_persisted_turn.assert_awaited_once()

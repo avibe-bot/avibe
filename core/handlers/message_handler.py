@@ -527,7 +527,7 @@ class MessageHandler(BaseHandler):
                     try:
                         if not session_target.get("reasoning_effort"):
                             effective_reasoning_effort = await self._inherited_effort_for_model(
-                                agent_name, effective_model, effective_reasoning_effort,
+                                agent_name, effective_model, effective_reasoning_effort, own_model=inherited_model,
                             )
                             inherited_reasoning_effort = effective_reasoning_effort
                         materialize(
@@ -908,6 +908,7 @@ class MessageHandler(BaseHandler):
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
             await self._attach_backend_handoff(context, agent_name, request)
+            await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True
@@ -1648,6 +1649,32 @@ class MessageHandler(BaseHandler):
         spec[HARNESS_PROMPT_ECHO_SPEC_KEY] = message
         context.platform_specific = spec
 
+    async def _attach_unread_count(self, context: MessageContext, request: AgentRequest) -> None:
+        # Only a new dispatch reaches this point. In particular a steer shares
+        # prepare_input_metadata(), but must not carry another Turn header.
+        spec = context.platform_specific or {}
+        turn, attempt = spec.get('turn_token'), spec.get('delivery_start_attempt_id')
+        if not turn or not attempt or spec.get('vibey_resume'):
+            return
+        if spec.get('backend_base_session_id') or spec.get('routing_subagent'):
+            return
+        from core.agent_session_context import resolve_context_agent_session_target
+        from core.mail import strangers_at_start
+        from storage.agent_mailbox import unread_senders
+
+        try:
+            target = resolve_context_agent_session_target(context) or {}
+            sid = target.get('id') or spec.get('agent_session_id')
+            if sid:
+                engine = self.controller.session_turns._sqlite_engine()
+                counts, others = await asyncio.to_thread(unread_senders, engine, sid, turn, attempt)
+                strangers = await asyncio.to_thread(strangers_at_start, engine, sid, turn, attempt)
+                if counts or strangers:
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), unread_senders=counts,
+                                                     unread_others=others, unread_strangers=strangers)
+        except Exception:
+            logger.warning('Could not attach unread counts for Turn=%s', turn)
+
     async def _attach_backend_handoff(
         self, context: MessageContext, backend: str, request: AgentRequest
     ) -> None:
@@ -1727,13 +1754,10 @@ class MessageHandler(BaseHandler):
         """Resolve stable sender facts without rendering execution context."""
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
-            from storage.message_deliveries import TOPIC_INPUT
-
             spec = context.platform_specific or {}
-            topic = str(spec.get('delivery_id') or '').startswith(TOPIC_INPUT)
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
-                                      voice=topic and is_voice_input(spec.get('message_metadata')),
-                                      room_ref=getattr(context, 'room_ref', None))
+                                      speaks_by_send=spec.get('speaks_by_send') is True,
+                                      system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
@@ -1746,6 +1770,8 @@ class MessageHandler(BaseHandler):
             voice=is_voice_input(metadata),
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
+            room=spec.get("room_input"),
+            speaks_by_send=spec.get("speaks_by_send") is True,
         )
 
     async def _input_user_name(self, context: MessageContext) -> str:
@@ -2033,6 +2059,10 @@ class MessageHandler(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too. The message
+                        # is used up either way: a Stop that met a Turn must not become the Agent's next input.
+                        await self._say_stop_came_late(context, successor_running=result["successor_running"] is True)
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
@@ -2184,9 +2214,12 @@ class MessageHandler(BaseHandler):
         return str(backend) if is_agent_backend(str(backend)) else None
 
     async def _inherited_effort_for_model(
-        self, backend: str, model: str | None, effort: str | None,
+        self, backend: str, model: str | None, effort: str | None, *, own_model: str | None = None,
     ) -> str | None:
-        """Resolve an inherited effort before pinning the route the header and Turn share."""
+        """Resolve an inherited effort before pinning the route the header and Turn share.
+
+        ``own_model`` is the model the effort was chosen with: on it, a level nobody states is still that choice.
+        """
         if not model or not effort:
             return effort
         from config.v2_config import MODEL_HUB_BACKENDS
@@ -2217,7 +2250,7 @@ class MessageHandler(BaseHandler):
             return None if menu.get("authoritative") else effort
         offered = list(entry.get("reasoning_efforts") or [])
         if not offered:
-            return None
+            return effort if entry.get("efforts_unstated") and model == own_model else None
         if effort in offered or effort in (entry.get("effort_aliases") or {}):
             return effort
         from core.session_route_succession import _nearest_effort

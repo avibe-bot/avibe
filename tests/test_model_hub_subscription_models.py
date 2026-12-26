@@ -27,11 +27,12 @@ async def test_subscription_lists_append_ordinary_provider_rows_only_to_their_na
             "limit": {"context": 123000, "output": 4000}}
     catalog = {
         "openai": {"models": {
-            **dict.fromkeys((codex, "mirror-42", "gpt-42-key", "gpt-42-unassigned", "gpt-42-retired", "gpt-42-custom"), text),
+            **dict.fromkeys((codex, "gpt-42-key", "gpt-42-unassigned", "gpt-42-retired", "gpt-42-custom"), text),
             "gpt-42-image": {**text, "modalities": {"input": ["text"], "output": ["image"]}},
             "gpt-42-notools": {**text, "tool_call": False},
         }},
         "anthropic": {"models": {claude: text}},
+        "a-reseller": {"models": {"mirror-42": text}},  # Listed here, but its maker is unknown.
     }
     service, store, _ = _service(tmp_path, config)
     service.models_dev_catalog = lambda: catalog

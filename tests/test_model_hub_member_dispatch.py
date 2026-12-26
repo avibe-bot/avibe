@@ -1,4 +1,4 @@
-"""Family labels never address these requests: the ordinary Vibey loop speaks to a synthetic Chat engine."""
+"""Family labels never address these requests: the ordinary Vibey loop speaks to a synthetic Google engine."""
 
 from dataclasses import replace
 
@@ -58,6 +58,7 @@ def setup(tmp_path):
         ("opaque-high", "low"),
         ("opaque-high", "xhigh"),
         ("opaque-high", None),
+        ("opaque-high", "max"),
     ],
 )
 async def test_ordinary_workbench_message_uses_member_and_separate_effort(
@@ -70,6 +71,7 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
     sid = bot.session_id
     sessions = SessionsStore()
     svc, source = setup(tmp_path)
+    source.protocol = "google"
     if saved and effort == "xhigh":
         member = next(m for m in svc.store.load().agents["vibey"].models if m.id == saved)
         member.reasoning_efforts = ["low", "medium", "high"]
@@ -78,7 +80,7 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
 
     async def engine_response(request):
         captured.append((request.path, await request.json()))
-        return web.Response(text=_TEXT_STREAMS["openai_chat"][1], content_type="text/event-stream")
+        return web.Response(text=_TEXT_STREAMS["google"][1], content_type="text/event-stream")
 
     from vibe.model_hub_runtime.state import system_secrets
 
@@ -87,7 +89,8 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
         async with loopback_engine(tmp_path, svc, engine_response) as (adapter, _client):
             prefix = await adapter.credential_address(svc.store.load().sources[0].credential_ref)
             assert prefix
-            record_listing(source, listing())
+            # The listing predates the wire migration: the same grant still owns its members.
+            record_listing(replace(source, protocol="openai_chat"), listing())
             if saved and effort == "xhigh":
                 from vibe.api import _hub_route_menu
 
@@ -141,17 +144,18 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             await harness.agent.handle_message(req)
             assert captured, harness.controller.terminals
             [(path, body)] = captured
-            assert path.endswith("/chat/completions") and body["model"] == f"{prefix}/{exact}"
+            assert path.endswith(f"/v1beta/models/{prefix}/{exact}:streamGenerateContent")
+            thinking = body["generationConfig"].get("thinkingConfig", {})
             cold = SessionsStore(sessions_path=sessions.sessions_path)
             try:
                 stored = cold.get_agent_session_by_id(sid)
+                selected = "xhigh" if effort == "max" else effort
                 assert (
                     stored["model"],
                     stored["reasoning_effort"],
                     msg.vibe_agent_reasoning_effort,
-                    body.get("reasoning_effort"),
-                ) == (exact, effort, effort, effort)
-                assert ("reasoning_effort" in body) == (effort is not None)
+                ) == (exact, selected, selected)
+                assert thinking.get("thinkingLevel") == selected
             finally:
                 cold.close()
     finally:

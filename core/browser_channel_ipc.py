@@ -75,6 +75,14 @@ def _frame(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
+def _text(data, key):
+    """An optional identifier."""
+    value = data.get(key)
+    if value is not None and not (isinstance(value, str) and 0 < len(value) <= 256):
+        raise MobileError("invalid_payload")
+    return value
+
+
 def _agent_caller(manager, env):
     if not isinstance(env, dict):
         raise MobileError("active_turn_required", 409)
@@ -156,7 +164,7 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
             if operation == "chat" and account:
                 local = data.get("local_owner") is True
                 fields = {"local_owner"} if local else {"subject", "instance_id"}
-                object_fields(data, {"session_id"} | fields, {"hold_id"})
+                object_fields(data, {"session_id"} | fields, {"hold_id", "room"})
                 session_id = data["session_id"]
                 identifiers = (session_id,) if local else (session_id, data["subject"], data["instance_id"])
                 if not all(isinstance(value, str) and 0 < len(value) <= 256 for value in identifiers):
@@ -166,14 +174,14 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
                     resource_user_context={"sub": data["subject"], "vibe_instance_id": data["instance_id"]},
                 )
                 if "hold_id" not in data:
-                    return {"handovers": await service.chat_handovers(caller)}
+                    return {"handovers": await service.chat_handovers(caller, _text(data, "room"))}
                 hold_id = data["hold_id"]
                 if not isinstance(hold_id, str) or not hold_id or len(hold_id) > 256:
                     raise MobileError("invalid_payload")
                 await service.take_back_from_chat(caller, hold_id)
                 return {"ok": True}
             if operation == "agent":
-                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id"})
+                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id", "topic"})
                 verb, target = data["verb"], data["target"]
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
@@ -183,7 +191,7 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
 
                     await asyncio.to_thread(reconcile, caller.turn_id)
                 if verb == "request":
-                    return await service.create(caller, target)
+                    return await service.create(caller, target, _text(data, "topic"))
                 if verb == "cancel":
                     return await service.cancel(caller, target)
                 if verb == "wait-for-user":

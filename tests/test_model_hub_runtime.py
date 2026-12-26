@@ -976,47 +976,47 @@ def test_packaged_manifest_matches_frozen_runtime_dependency_values(
     assert manifest == {
         "name": "cliproxyapi",
         "resolution": "resolved",
-        "version": "v8.1.28",
-        "asset_release_tag": "model-hub-engine-v8.1.28-4",
-        "source_sha": "d2eeed23994146dd01da6c0e1f0f2b1705a34a64",
+        "version": "v8.1.37",
+        "asset_release_tag": "model-hub-engine-v8.1.37-3",
+        "source_sha": "b2c5a6409833247c42e1c9c6667282866c9bb74a",
         "assets": [
             {
                 "platform": "darwin-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_darwin_aarch64.tar.gz",
-                "size_bytes": 51908254,
-                "sha256": "86243e457bb9c101ec80d3fc77b90eae11d1b24158a892175afc4479e308fdda",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_darwin_aarch64.tar.gz",
+                "size_bytes": 53834016,
+                "sha256": "f3a09d480c36fde3bc0c63b8d8786a759c7fb3676837ef603a451348fea8493e"
             },
             {
                 "platform": "darwin-x64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_darwin_amd64.tar.gz",
-                "size_bytes": 55213745,
-                "sha256": "93bc99c25000a5ef6f5076bfdaa8e34aa1d435c004653f47c6fce2123dc63a43",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_darwin_amd64.tar.gz",
+                "size_bytes": 57263327,
+                "sha256": "6022249fa5a93b50ee38e9137c54ea7a441080c593a8c179ace1870868b46654"
             },
             {
                 "platform": "linux-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_linux_amd64.tar.gz",
-                "size_bytes": 52802959,
-                "sha256": "cc7889b8eb0563410b3ee9885e39812122735ce977698eb944a942cc8045d263",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_linux_amd64.tar.gz",
+                "size_bytes": 54737329,
+                "sha256": "5c494f88003cf8eea0dbc0ca3b93f191caa70e9f2608fd2e6008d40b404bccf4"
             },
             {
                 "platform": "linux-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_linux_aarch64.tar.gz",
-                "size_bytes": 48336318,
-                "sha256": "5d01c6487b90e007f37d09ce0fcf87209de528e70ffa4ed530a2f2fd3e9838f8",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_linux_aarch64.tar.gz",
+                "size_bytes": 50133600,
+                "sha256": "5bb4605fc4e1907230a8c44a5638dbb50696e4c31f6001919077ffb09402f65c"
             },
             {
                 "platform": "windows-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_windows_amd64.tar.gz",
-                "size_bytes": 53415683,
-                "sha256": "6f388cc2aa5cb7455215c4b40a1ede2d043914119b877bcb183c4b31741364e4",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_windows_amd64.tar.gz",
+                "size_bytes": 55405743,
+                "sha256": "429c8e9277c5a4d576cec7e189b8f9806f57442da5db8b83e88873c2c4d56e90"
             },
             {
                 "platform": "windows-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_windows_aarch64.tar.gz",
-                "size_bytes": 48641741,
-                "sha256": "e4daf7d248271b193cc552c8185cc03590f5eba51aba1a75dcddf31013127f1c",
-            },
-        ],
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_windows_aarch64.tar.gz",
+                "size_bytes": 50467525,
+                "sha256": "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446"
+            }
+        ]
     }
 
     x64_python_asset = "windows-arm64" if windows_on_arm else "windows-amd64"
@@ -1517,45 +1517,45 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "darwin-arm64",
                 False,
                 "darwin-arm64",
-                51908254,
-                "86243e457bb9c101ec80d3fc77b90eae11d1b24158a892175afc4479e308fdda",
-                "28a2246ce442d37eda47eb3b45bc78612be09c1c398623a7475d6f750ce574e5",
+                53834016,
+                "f3a09d480c36fde3bc0c63b8d8786a759c7fb3676837ef603a451348fea8493e",
+                "af973be2a47d731cfdb23306532613ed0cea574f959fcb20f85542fc7fc0f4f5",
                 "cli-proxy-api",
             ),
             (
                 "darwin-x64",
                 False,
                 "darwin-x64",
-                55213745,
-                "93bc99c25000a5ef6f5076bfdaa8e34aa1d435c004653f47c6fce2123dc63a43",
-                "0645ce5e10bf7684b2d98b4576576c8a4e05e5c31b2393fd2f1f8174a2effc1e",
+                57263327,
+                "6022249fa5a93b50ee38e9137c54ea7a441080c593a8c179ace1870868b46654",
+                "0bbced76e461e18a565cff296b8a8035132e0f88760aa148c7b1b57c773ee341",
                 "cli-proxy-api",
             ),
             (
                 "linux-x64",
                 False,
                 "linux-amd64",
-                52802959,
-                "cc7889b8eb0563410b3ee9885e39812122735ce977698eb944a942cc8045d263",
-                "504ac23a13638ca1e8030c34776040c4f963b81ea6b569a9df7b24f9c0f2063d",
+                54737329,
+                "5c494f88003cf8eea0dbc0ca3b93f191caa70e9f2608fd2e6008d40b404bccf4",
+                "110992ed6acc46a981a40452c8d8f0e8777a0ceca79d7a97f0247b576761bc7a",
                 "cli-proxy-api",
             ),
             (
                 "linux-arm64",
                 False,
                 "linux-arm64",
-                48336318,
-                "5d01c6487b90e007f37d09ce0fcf87209de528e70ffa4ed530a2f2fd3e9838f8",
-                "0c33587af7654f971023a8ce9a7f88be51280ee08a26905d5962756eeb9535df",
+                50133600,
+                "5bb4605fc4e1907230a8c44a5638dbb50696e4c31f6001919077ffb09402f65c",
+                "4b51c2370330a043d5511ebb8c22f899f1625e33a0abb57f8dc6e458cc88fee9",
                 "cli-proxy-api",
             ),
             (
                 "win32-x64",
                 False,
                 "windows-amd64",
-                53415683,
-                "6f388cc2aa5cb7455215c4b40a1ede2d043914119b877bcb183c4b31741364e4",
-                "24346452011b005db701edac816f9b993a868ed4958dbca8032b2e5ab23f886c",
+                55405743,
+                "429c8e9277c5a4d576cec7e189b8f9806f57442da5db8b83e88873c2c4d56e90",
+                "ab1a849c28902084b61f064dca2733d44a4de51053ca77a940c44c102e5c2656",
                 "cli-proxy-api.exe",
             ),
             # x64 Python on Windows on Arm still gets the native engine.
@@ -1563,18 +1563,18 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "win32-x64",
                 True,
                 "windows-arm64",
-                48641741,
-                "e4daf7d248271b193cc552c8185cc03590f5eba51aba1a75dcddf31013127f1c",
-                "ea4c6e8b0d3cd10c1cfb1a4de05d3c6b62fe0c84bb81baec1d78edbe9458881a",
+                50467525,
+                "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446",
+                "0d6dc4b1522f01a691971ee72435e12bad93b04bea82638377f83b61a8fd3853",
                 "cli-proxy-api.exe",
             ),
             (
                 "win32-arm64",
                 True,
                 "windows-arm64",
-                48641741,
-                "e4daf7d248271b193cc552c8185cc03590f5eba51aba1a75dcddf31013127f1c",
-                "ea4c6e8b0d3cd10c1cfb1a4de05d3c6b62fe0c84bb81baec1d78edbe9458881a",
+                50467525,
+                "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446",
+                "0d6dc4b1522f01a691971ee72435e12bad93b04bea82638377f83b61a8fd3853",
                 "cli-proxy-api.exe",
             ),
     ],
@@ -3717,6 +3717,33 @@ def test_model_inventory_duplicate_item_id_keeps_the_final_member() -> None:
         False,
         [],
     )
+
+
+@pytest.mark.parametrize(("member", "result_index"), (("data", 2), ("models", 5)))
+@pytest.mark.parametrize("stated, kept", [
+    ({"context_length": 1_000_000}, 1_000_000),
+    ({"context_window": 131_072}, 131_072),
+    ({"max_context_length": 262_144}, 262_144),
+    ({"max_model_len": 32_768}, 32_768),
+    ({"max_input_tokens": 200_000, "max_tokens": 64_000}, 200_000),
+    ({"context_length": 1_000_000, "max_model_len": 32_768}, 32_768),
+    *[({"context_length": value}, None) for value in ("32k", True, 0, -1, 1.5, None, [32_768])],
+])
+def test_model_inventory_keeps_the_context_length_a_listing_states(member, result_index, stated, kept) -> None:
+    payload = json.dumps({member: [{"id": "stated", **stated}, {"id": "silent"}]}).encode()
+    projected = client_module._project_model_inventory(io.BytesIO(payload))
+    assert projected is not None
+    assert [(model.id, model.context_window) for model in projected[result_index]] == [("stated", kept), ("silent", None)]
+
+
+def test_model_inventory_takes_the_smallest_of_several_lengths_and_the_last_word_of_each_field() -> None:
+    projected = client_module._project_model_inventory(io.BytesIO(
+        b'{"data":[{"id":"a","context_length":32000,"max_model_len":1000,"max_model_len":1000000},'
+        b'{"id":"b","context_length":32000,"max_model_len":1000,"max_model_len":false},'
+        b'{"id":"c","context_length":1000000},{"id":"c","context_length":32000}]}'
+    ))
+    assert projected is not None
+    assert [(model.id, model.context_window) for model in projected[2]] == [("a", 32000), ("b", 32000), ("c", 32000)]
 
 
 @pytest.mark.parametrize(
@@ -6075,6 +6102,61 @@ def test_adapter_uses_origin_protocol_for_engine_translation(
         }
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    "text, tool_result, unchanged",
+    [
+        pytest.param("请继续读这段文字。" * 128, False, False, id="chinese"),
+        pytest.param("🦊" * 256, False, False, id="emoji"),
+        pytest.param("结果：这是中英文混合的工具输出 OK 🦊\n" * 96, True, False, id="mixed-tool-result"),
+        pytest.param('Reply "OK".\n', False, True, id="ascii"),
+        pytest.param("保留原文\ud800🦊", True, True, id="lone-surrogate"),
+    ],
+)
+async def test_engine_client_sends_utf8_without_changing_the_request(stream, text, tool_result, unchanged):
+    """Check engine-bound bytes: a JSON round trip alone hides doubled Chinese uploads."""
+    from aiohttp import web
+
+    received = []
+
+    async def respond(request: web.Request) -> web.Response:
+        received.append(await request.read())
+        if stream:
+            return web.Response(
+                body=b'event: message_stop\ndata: {"type":"message_stop"}\n\n', content_type="text/event-stream",
+            )
+        return web.json_response({"type": "message", "content": []})
+
+    content = [{"type": "tool_result", "tool_use_id": "tool_1", "content": text}] if tool_result else text
+    request = {"messages": [{"role": "user", "content": content}]}
+    source = _detail_source()
+    expected = {**request, "model": f"{source.prefix}/model-a", "stream": stream}
+    previous = json.dumps(expected).encode("utf-8")
+    app = web.Application()
+    app.router.add_post("/v1/messages", respond)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        root = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        client = EngineClient(EngineConnection(root, "fixture-management", "fixture-gateway"))
+        handle = await client.invoke(source, "model-a", request, stream=stream)
+        if handle.stream is not None:
+            async for _ in handle.stream:
+                pass
+        await handle.outcome()
+    finally:
+        await runner.cleanup()
+
+    (wire,) = received
+    assert json.loads(wire.decode("utf-8")) == expected
+    if unchanged:
+        assert wire == previous
+    else:
+        assert len(wire) < 0.55 * len(previous)
+        assert wire == json.dumps(expected, ensure_ascii=False).encode("utf-8")
 
 
 def test_engine_client_sends_the_caller_user_agent_instead_of_its_own() -> None:

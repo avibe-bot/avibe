@@ -213,6 +213,12 @@ def terminal_turn_output() -> MessageOutput:
     return MessageOutput(completes_turn=True, completes_run=True)
 
 
+def process_ended(output: MessageOutput) -> MessageOutput:
+    """``output`` of a Turn whose backend process is known to have ended under it (``storage.person_stop``)."""
+
+    return replace(output, metadata={**output.metadata, "process_ended": True})
+
+
 def terminal_output_for(request: Any) -> MessageOutput:
     """Use a request's explicit output policy or the terminal Turn default."""
 

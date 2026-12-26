@@ -29,12 +29,21 @@ export type SimpleRefusal<TCode extends string> = TCode extends string ? { error
 export class LettersApiError<TRefusal extends { error: string }> extends Error {
   readonly status: number;
   readonly refusal: TRefusal;
+  /** True when the response carried no structured server `error` code (e.g. 502 HTML, bare 503, broken 200). */
+  readonly noServerAnswer: boolean;
 
-  constructor(status: number, refusal: TRefusal, message?: string, errorName = 'LettersApiError') {
+  constructor(
+    status: number,
+    refusal: TRefusal,
+    message?: string,
+    errorName = 'LettersApiError',
+    noServerAnswer = false,
+  ) {
     super(message ?? `Letters request refused: ${refusal.error} (${status})`);
     this.name = errorName;
     this.status = status;
     this.refusal = refusal;
+    this.noServerAnswer = noServerAnswer;
   }
 }
 
@@ -123,20 +132,33 @@ async function readJsonBody(res: Response, signal?: AbortSignal): Promise<unknow
 export async function fetchLettersJson<TRefusal extends { error: string }>(
   path: string,
   init: RequestInit | undefined,
-  makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
+  makeError: (
+    status: number,
+    refusal: TRefusal,
+    message?: string,
+    noServerAnswer?: boolean,
+  ) => LettersApiError<TRefusal>,
   parseRefusal: (status: number, body: unknown) => TRefusal,
 ): Promise<{ status: number; body: unknown }> {
   const signal = init?.signal ?? undefined;
   const res = await raceWithSignal(apiFetch(path, init), signal);
   const body = await readJsonBody(res, signal);
-  if (!res.ok) throw makeError(res.status, parseRefusal(res.status, body));
+  if (!res.ok) {
+    const noServerAnswer = res.status !== 403 && (!isRecord(body) || typeof body.error !== 'string');
+    throw makeError(res.status, parseRefusal(res.status, body), undefined, noServerAnswer);
+  }
   return { status: res.status, body };
 }
 
 export const postLettersJson = <TRefusal extends { error: string }>(
   path: string,
   payload: Record<string, unknown>,
-  makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
+  makeError: (
+    status: number,
+    refusal: TRefusal,
+    message?: string,
+    noServerAnswer?: boolean,
+  ) => LettersApiError<TRefusal>,
   parseRefusal: (status: number, body: unknown) => TRefusal,
   externalSignal?: AbortSignal,
 ) =>
@@ -153,3 +175,26 @@ export const postLettersJson = <TRefusal extends { error: string }>(
       parseRefusal,
     ),
   );
+
+/** Files of an ordinary mail by name and size. Their place on that computer is never told. */
+export interface LetterAttachments {
+  /** There was more than came along. With no text and no file: the mail could not be read. */
+  cut: boolean;
+  files: { name: string; size: number }[];
+  missing: { name: string; size: number | null }[];
+  /** How many files beyond `missing` stayed behind. */
+  moreMissing: number;
+}
+
+export function parseLetterAttachments(raw: Record<string, unknown>): LetterAttachments {
+  const file = (item: unknown) => {
+    const name = isRecord(item) ? nonEmptyStr(item.name) : null;
+    return name && isRecord(item) ? { name, size: wholeNonNegInt(item.size) } : null;
+  };
+  return {
+    cut: raw.cut === true,
+    files: parseItems(raw.files, file).map((item) => ({ name: item.name, size: item.size ?? 0 })),
+    missing: parseItems(raw.missing, file),
+    moreMissing: wholeNonNegInt(raw.more_missing) ?? 0,
+  };
+}

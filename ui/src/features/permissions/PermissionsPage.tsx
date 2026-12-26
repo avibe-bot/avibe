@@ -63,7 +63,6 @@ import type {
   AccessEntry,
   AccessRole,
   DirectoryGroup,
-  ProjectAccessRole,
   PermissionProject,
   PermissionsResponse,
   PrincipalKind,
@@ -826,6 +825,7 @@ function ProjectAccessDialog({
                   <Label>{t('permissions.projects.bindings')}</Label>
                   <Button type="button" size="sm" variant="outline" onClick={addBinding}><Plus className="size-4" />{t('permissions.actions.addBinding')}</Button>
                 </div>
+                <p className="text-[12px] leading-5 text-muted">{t('permissions.projects.bindingsHelp')}</p>
                 {bindings.map((binding, index) => {
                   const archivedGroup = binding.principal_kind === 'organization_group'
                     ? groups.find((group) => (
@@ -833,7 +833,7 @@ function ProjectAccessDialog({
                       ))
                     : undefined;
                   return (
-                    <div key={`${index}:${binding.principal_kind}`} className="grid gap-2 rounded-lg border border-edge p-3 sm:grid-cols-[150px_minmax(0,1fr)_110px_36px] shadow-elevation-0">
+                    <div key={`${index}:${binding.principal_kind}`} className="grid gap-2 rounded-lg border border-edge p-3 sm:grid-cols-[150px_minmax(0,1fr)_36px] shadow-elevation-0">
                       <Select
                         aria-label={t('permissions.fields.principalType')}
                         value={binding.principal_kind}
@@ -863,14 +863,6 @@ function ProjectAccessDialog({
                           onChange={(event) => setBindings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, principal_value: event.target.value } : item))}
                         />
                       )}
-                      <Select
-                        aria-label={t('permissions.fields.role')}
-                        value={binding.access_role}
-                        onChange={(event) => setBindings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, access_role: event.target.value as ProjectAccessRole } : item))}
-                      >
-                        <option value="viewer">{t('permissions.roles.viewer')}</option>
-                        <option value="editor">{t('permissions.roles.editor')}</option>
-                      </Select>
                       <Button type="button" size="icon" variant="ghost" aria-label={t('permissions.actions.removeBinding')} onClick={() => setBindings((current) => current.filter((_, itemIndex) => itemIndex !== index))}><Trash2 className="size-4" /></Button>
                     </div>
                   );

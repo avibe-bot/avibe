@@ -12,7 +12,8 @@ import logging
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
+from storage.rooms import room_of, shown_id
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, reserve_write_lock
 from storage.context_boundary import latest, stamp_message
 
 FACTS = '_revision_replies'
@@ -23,7 +24,7 @@ class ReservationFailed(RuntimeError):
 
 
 def admission(session_id: str, authority, held: object) -> Admission | None:
-    if not is_bot_session_id(session_id):
+    if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
         return None
     from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
@@ -90,7 +91,8 @@ class Admission:
               AND author_agent_id=? AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
         ''', (self.sid, self.generation, author, cut.event_id if cut else None)).mappings().first()
         if head:
-            high = _visible(conn, self.sid, head['message_id'], author, cut, pending=head['state'] == 'pending')
+            target = message_revisions.display_target(conn, self.sid, head['message_id'])
+            high = message_revisions.visible_revision(target, author, cut, pending=head['state'] == 'pending')
             if high is not None:
                 if high != (head['revision'] or 0):
                     raise ReservationFailed('Inconsistent revision head')
@@ -138,7 +140,7 @@ class Admission:
             ''', (did, self.sid, mid, self.generation, frozen)))
             if self.target == mid and r < k:
                 split = True
-                frozen = _restore(conn, self.sid, mid, self.held, did)
+                frozen = _restore(conn, self.sid, mid, self.held, did, held=True)
         elif self.head and self.head['freeze_delivery_id'] != did and self.head['reason'] is None:
             # Another reply now relies on this display. Even if it retires,
             # the original Delivery can no longer undo or re-pin the split.
@@ -154,18 +156,23 @@ class Admission:
               answer.choice if kind == 'choice' else None, kind, 'pending' if split else 'witness')))
 
 
-def _restore(conn, sid, mid, source, did):
+def _restore(conn, sid, mid, source, did, *, held=False):
     if not source:
         return None
     display = {**source, 'frozen_from': f'{mid}@{_origin(source)}'}
+    if held:
+        display['revision_restored'] = True
+    else:  # Suspending a rejected send puts the partner's newer words back.
+        display.pop('revision_restored', None)
     return message_revisions.change_display(conn, sid, mid, display, freeze=did)
 
 
 def _split(conn, sid, did):
-    """Never use a split as evidence for a different Delivery, Bot, or branch."""
+    """Never use a split as evidence for a different Delivery, room, Bot, or branch."""
     row = conn.exec_driver_sql('''
         SELECT s.*,d.submitted_at,d.message_id AS user_id,d.state AS delivery_state
-        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id AND d.session_id=s.session_id
+        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id
+          AND coalesce(d.room_id,d.session_id)=s.session_id
         WHERE s.delivery_id=? AND s.session_id=?
     ''', (did, sid)).mappings().first()
     if not row:
@@ -199,9 +206,9 @@ def execution_facts(conn, sid, members, *, user_id=None):
 
     result = []
     for i, did in enumerate(members, 1):
-        if not isinstance(did, str):
-            continue
         try:
+            if not isinstance(did, str):
+                continue
             row = _split(conn, sid, did)
             if not row or row['user_id'] != user_id or not (row['answered_revision'] or row['frozen_revision']):
                 continue
@@ -232,7 +239,7 @@ def answer_projection(conn, row, mid):
     """A late ACK may mark only the version that owned the choice."""
     if FACTS not in (row.get('delivery_history_json') or ''):
         return True
-    sid = row['session_id']
+    sid = room_of(row)
     split = _split(conn, sid, row['id'])
     if not split or split['answer_kind'] == 'choice_unverified':
         return False
@@ -253,7 +260,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     if not display:
         return
     body = {key: value for key, value in display.items()
-            if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
+            if key not in ('revision', 'revised_at', 'revision_restored', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
     text = body.pop('text', '') or ''
     body['kind'] = 'output'
     body['revision_successor'] = True
@@ -266,6 +273,9 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
             created_at,updated_at,delivered_at,read_at) VALUES(?,?,'avibe','agent','output','agent',?,?,'{}',?,?,?,?)
     ''', (successor_id, sid, text, json.dumps(body), at, at, at, at)))
     stamp_message(conn, sid, successor_id)
+    from storage import room_numbers
+
+    room_numbers.promoted(conn, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
     return successor_id
@@ -306,7 +316,7 @@ def _resume(conn, split):
                                   (did,)))
         return
     source = _snapshot(conn, sid, mid, split['answered_revision'])
-    revision = _restore(conn, sid, mid, source, did)
+    revision = _restore(conn, sid, mid, source, did, held=True)
     if revision is not None:
         _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='pending', frozen_revision=? WHERE delivery_id=?",
                                   (revision, did)))
@@ -332,19 +342,20 @@ def transition(conn, row, state, event):
         # A failed re-pin must leave the same retirement retryable.
         if row['state'] == 'retired':
             try:
-                split = _split(conn, row['session_id'], row['id'])
+                split = _split(conn, room_of(row), row['id'])
                 if split and split['state'] == 'suspended':
                     _resume(conn, split)
             except Exception as exc:
                 raise ReservationFailed('Cannot re-pin suspended split') from exc
         return
     with message_revisions.optional(conn):
-        split = _split(conn, row['session_id'], row['id'])
+        split = _split(conn, room_of(row), row['id'])
         if split and split['state'] == 'pending':
             _retire(conn, row, split, event)
 
 
 def materialize(conn, sid, members, user_id, at):
+    """``sid`` and ``user_id`` name the room and the row shown there, not what the partner remembers."""
     # Only the actual insert returns an effect, never replay of its Delivery.
     if not isinstance(members, list):
         return ()
@@ -354,7 +365,7 @@ def materialize(conn, sid, members, user_id, at):
             continue
         with message_revisions.optional(conn):
             split = _split(conn, sid, did)
-            if split and split['state'] == 'pending' and split['user_id'] in (None, user_id):
+            if split and split['state'] == 'pending' and (not split['user_id'] or shown_id(split['user_id']) == user_id):
                 if mid := _successor(conn, split, at, user_id, ordinal):
                     created.append(mid)
     return tuple(created)
@@ -383,7 +394,7 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                 continue
             reserve_write_lock(conn)
             row = deliveries.get_delivery(conn, did)
-            if not row or row['session_id'] != sid or row['state'] not in ('accepted', 'retired'):
+            if not row or room_of(row) != sid or row['state'] not in ('accepted', 'retired'):
                 continue
             with message_revisions.optional(conn):
                 split = _split(conn, sid, did)
@@ -393,12 +404,13 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                     if row['state'] == 'retired':
                         _retire(conn, row, split, deliveries.last_history_event(row))
                         continue
+                    user_id = shown_id(row['message_id'])
                     user = conn.exec_driver_sql('''SELECT delivered_at,metadata_json FROM messages
-                        WHERE id=? AND session_id=? AND author='user' ''', (row['message_id'], sid)).first()
+                        WHERE id=? AND session_id=? AND author='user' ''', (user_id, sid)).first()
                     if user:
                         members = json.loads(user.metadata_json).get(FACTS, [])
                         if did in members:
-                            mid = _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            mid = _successor(conn, split, user.delivered_at, user_id, members.index(did))
                             if mid:
                                 revision_events.defer(conn, sid, mid, new=True)
                             continue

@@ -1,0 +1,109 @@
+"""Number visible partner-room rows in the same transaction as their first display."""
+from __future__ import annotations
+
+import json
+import logging
+
+from sqlalchemy.engine import Connection
+
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.optional_step import StepFailed, optional_step
+
+
+# Room addresses name words, not every line the transcript renders.
+WORD_TYPES = frozenset({'user', 'output', 'result'})
+
+
+def number_for(conn: Connection, room_session_id: str, message_id: str) -> int | None:
+    """A number is a reference, not authority. Call only after verifying room access."""
+    return conn.exec_driver_sql('''SELECT number FROM agent_messages
+        WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
+
+
+def record(conn: Connection, row: dict) -> None:
+    """Called only after winning the Message insert or a visibility transition."""
+    sid = row.get('session_id')
+    if (not sid or row['platform'] != 'avibe' or row['type'] not in WORD_TYPES
+            or row['id'].startswith('topic:') or row.get('scope_id') is not None):
+        return
+    if not (is_partner_topic(sid) or is_bot_session_id(sid)):
+        return
+    try:
+        with optional_step(conn):
+            number = _allocate(conn, sid, row)
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable for Message=%s', row['id'])
+        return
+    if number is not None:
+        row['number'] = number
+
+
+def _allocate(conn, sid, row):
+    if is_partner_topic(sid):
+        sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
+            JOIN agents a ON a.id=json_extract(t.metadata_json,'$.partner_agent_id')
+            JOIN agent_sessions b ON b.id='ses_'||json_extract(a.metadata_json,'$.bot.handle') AND b.agent_id=a.id
+            WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
+        if not sender:
+            return
+    elif visible_bot_session_agent_id(conn, sid):
+        sender = sid
+    else:
+        return
+    # A non-mail state also excludes these references from a previous binary's
+    # reverse-address validation. No Agent Run, letter body or waiting work.
+    result = conn.exec_driver_sql('''INSERT INTO agent_messages
+            (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at)
+        SELECT ?, ?, ?, 'room', 'room', 0, ?
+        WHERE NOT EXISTS (SELECT 1 FROM agent_messages WHERE room_message_id=? AND receiver_session_id=?)''',
+        (row['id'], sender if row['author'] == 'agent' else None, sid, row['created_at'], row['id'], sid))
+    return result.lastrowid if result.rowcount else None
+
+
+def promoted(conn: Connection, mid: str) -> None:
+    try:
+        with optional_step(conn):
+            row = conn.exec_driver_sql('''SELECT id, session_id, scope_id, platform, author, type, created_at
+                FROM messages WHERE id=?''', (mid,)).mappings().first()
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room promotion lookup failed for Message=%s', mid)
+        return
+    if row:
+        record(conn, dict(row))
+
+
+def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
+    """One indexed batch for a reader's already-authorized window, never a query per row."""
+    by_id = {}
+    for row in rows:
+        room = sid or row.get('session_id')
+        # Find supplies the room explicitly and filters before dropping type.
+        eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
+        if (eligible and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
+                and (is_bot_session_id(room) or is_partner_topic(room))):
+            by_id[row.get('id') or row['message_id']] = (room, row)
+    if not by_id:
+        return
+    def lookup():
+        return conn.exec_driver_sql('''SELECT n.room_message_id, n.receiver_session_id, n.number
+            FROM json_each(?) ids CROSS JOIN agent_messages n ON n.room_message_id=ids.value''',
+            (json.dumps(list(by_id)),)).all()
+
+    if conn.connection.driver_connection.in_transaction:
+        try:
+            with optional_step(conn):
+                refs = lookup()
+        except StepFailed:
+            logging.getLogger(__name__).warning('Room numbers unavailable inside transaction')
+            return
+    else:
+        # Do not start a writer, pin a snapshot or catch an uncertain savepoint cleanup.
+        try:
+            refs = lookup()
+        except Exception:
+            logging.getLogger(__name__).warning('Room numbers unavailable on read')
+            return
+    for mid, room, number in refs:
+        expected, row = by_id[mid]
+        if room == expected:
+            row['number'] = number

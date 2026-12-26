@@ -3,18 +3,40 @@ param([Parameter(Mandatory)][string] $Root)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $data = Get-Content -LiteralPath (Join-Path $Root 'input.json') -Raw | ConvertFrom-Json -AsHashtable
+$scenario = if ($data.ContainsKey('scenario') -and $data['scenario']) { [string]$data['scenario'] } else { 'update' }
+if ($scenario -cnotin 'update', 'rollback') { throw 'invalid_live_scenario' }
 $work = Join-Path $Root 'worker'
-$report = [ordered]@{ mode = $data.mode; verdict = 'NOT RUN'; phase = 'ordinary_user'; reason = $null;
+$report = [ordered]@{ mode = $data.mode; scenario = $scenario; verdict = 'NOT RUN'; phase = 'ordinary_user'; committed = $false; reason = $null;
     observations = [ordered]@{}; handoff = [ordered]@{ request = $false; installer_exit = $null; sharing_violation = $false;
-        helper_error = $null; restore_error = $null; dialog = $null; snapshots = @() } }
-$helper = $null; $installer = $null; $requestDir = $null; $oldPid = $null
+        helper_error = $null; restore_error = $null; dialog = $null; saw_rollback_backup = $false; saw_rollback_record = $false; snapshots = @() };
+    rollback_handoff = [ordered]@{ request = $false; helper_pid = $null; helper_error = $null; restore_error = $null; dialog = $null;
+        saw_failed_starts_1 = $false; observed_states = @(); snapshots = @() } }
+$helper = $null; $installer = $null; $requestDir = $null; $oldPid = $null; $rollbackHelper = $null; $rollbackRequestDir = $null; $targetPid = $null
+$sentinelPath = $null; $sentinelSha = $null; $appDataRoot = $null; $installParent = $null
+$committedToNativeJourney = $false
+$knownRollbackStates = @('pending_verification', 'swapping', 'rolled_back', 'refused_database_incompatible', 'rollback_failed')
+$desktopVersionPattern = '^(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})(?:-rc\.[1-9][0-9]{0,3})?$'
+$blockedTargetPythons = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
 function Save-Journey {
     $next = Join-Path $work 'journey.next'
     $report | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $next -Encoding utf8
     [IO.File]::Move($next, (Join-Path $work 'journey.json'), $true)
 }
-function Enter-Phase([string] $Phase) { $report.phase = $Phase; Save-Journey }
+function Mark-Committed {
+    if (!$committedToNativeJourney) {
+        $script:committedToNativeJourney = $true
+        $report.committed = $true
+        # Once Update has been clicked, any subsequent crash, validation failure, or
+        # watchdog timeout must persist as FAIL rather than inheriting NOT RUN.
+        $report.verdict = 'FAIL'
+    }
+}
+function Enter-Phase([string] $Phase) {
+    $report.phase = $Phase
+    if ($Phase -ceq 'native_handoff') { Mark-Committed }
+    Save-Journey
+}
 function Run-Child([string] $File, [string[]] $Arguments, [int] $Seconds) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $File; $psi.WorkingDirectory = $work; $psi.UseShellExecute = $false
@@ -114,6 +136,9 @@ function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] 
     if ($Action -eq 'install' -and $receipt.ContainsKey('check_clicked') -and $receipt['check_clicked'] -eq $true) {
         $report.observations.explicit_check_dispatched = 'Trusted Desktop panel > Check for updates'
     }
+    if ($Action -eq 'install' -and $receipt.ContainsKey('update_clicked') -and $receipt['update_clicked'] -eq $true) {
+        Mark-Committed
+    }
     Save-Journey
     if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
     if ($Action -notin 'workbench', 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
@@ -168,13 +193,19 @@ function Observe-Handoff {
             } catch { }
         }
     }
+    $targetPyPrefix = if ($scenario -ceq 'rollback') { (Join-Path $runtimeRoot $data.runtime) + '\' } else { $null }
     $rows = @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='powershell.exe' OR Name='update.exe' OR Name='cua-driver.exe' OR Name='python.exe'" -OperationTimeoutSec 5)
     $snapshot = @(); $newDesktop = $null
     foreach ($row in $rows) {
         $role = $null
         if ($row.ExecutablePath -eq $shell) { $role = 'avibe-desktop.exe' }
         elseif ($row.ExecutablePath -eq (Join-Path $install 'computer-use\cua-driver.exe')) { $role = 'cua-driver.exe' }
-        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $role = 'bundled-python.exe' }
+        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            if ($targetPyPrefix -and $row.ExecutablePath.StartsWith($targetPyPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'rollback_target_python_executed_despite_deny'
+            }
+            $role = 'bundled-python.exe'
+        }
         elseif ($requestDir -and $row.Name -eq 'powershell.exe' -and $row.CommandLine -and $row.CommandLine.Contains((Join-Path $requestDir 'install.ps1'), [StringComparison]::OrdinalIgnoreCase)) {
             $role = 'updater-powershell.exe'
             if (!$helper) { $script:helper = Pinned-Process $row; if ($helper) { $report.handoff.helper_pid = $helper.Id } }
@@ -199,6 +230,12 @@ function Observe-Handoff {
             if ($category) { $report.handoff[$pair[0]] = $category }
         }
     }
+    if ($installParent -and (Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous'))) {
+        $report.handoff.saw_rollback_backup = $true
+    }
+    if ($appDataRoot -and (Test-Path -LiteralPath (Join-Path $appDataRoot 'update-rollback.json') -PathType Leaf)) {
+        $report.handoff.saw_rollback_record = $true
+    }
     if ($installer -and $installer.HasExited) { $report.handoff.installer_exit = $installer.ExitCode }
     if ('sharing_violation' -in @($report.handoff.helper_error, $report.handoff.restore_error, $report.handoff.dialog)) { $report.handoff.sharing_violation = $true }
     $last = ConvertTo-Json -InputObject @($snapshot | Sort-Object pid) -Compress
@@ -207,6 +244,227 @@ function Observe-Handoff {
         Save-Journey
     }
     return $newDesktop
+}
+function Read-RollbackRecord {
+    $path = Join-Path $appDataRoot 'update-rollback.json'
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -NoEnumerate
+        if ($raw -isnot [hashtable]) { return @{ __invalid_type = $true } }
+        return $raw
+    } catch { return $null }
+}
+function Safe-RollbackState($Record) {
+    if ($null -eq $Record -or $Record -isnot [hashtable] -or $Record.ContainsKey('__invalid_type')) { return 'invalid_record_type' }
+    if (!$Record.ContainsKey('state') -or $Record['state'] -isnot [string]) { return 'invalid_state_value' }
+    $st = [string]$Record['state']
+    if ($st -cin $knownRollbackStates) { return $st }
+    return 'invalid_state_value'
+}
+function Is-ExactJsonInteger($Value) {
+    return ($Value -is [int] -or $Value -is [long])
+}
+function Read-SkippedVersionInfo {
+    $path = Join-Path $appDataRoot 'update-skipped.json'
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return @{ exists = $false; valid_string = $false; value = $null; safe_value = $null } }
+    try {
+        # -NoEnumerate prevents PowerShell from unwrapping single-element JSON arrays like ["3.2.15-rc.24"].
+        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate
+        if ($raw -is [string]) {
+            $safe = if ($raw -cmatch $desktopVersionPattern) { $raw } else { 'invalid_version_value' }
+            return @{ exists = $true; valid_string = $true; value = $raw; safe_value = $safe }
+        }
+        return @{ exists = $true; valid_string = $false; value = $null; safe_value = 'invalid_version_type' }
+    } catch {
+        return @{ exists = $true; valid_string = $false; value = $null; safe_value = 'unreadable_skipped_file' }
+    }
+}
+function Assert-NoTargetPythonRunning {
+    $targetPrefix = (Join-Path $runtimeRoot $data.runtime) + '\'
+    foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -OperationTimeoutSec 5 -ErrorAction Stop)) {
+        if ($row.ExecutablePath -and $row.ExecutablePath.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'rollback_target_python_executed_despite_deny'
+        }
+    }
+}
+function Observe-RollbackHandoff([int] $FailedTargetPid, [string] $ExpectedPrevTarget) {
+    $rec = Read-RollbackRecord
+    if ($rec -and !$rec.ContainsKey('__invalid_type')) {
+        $safeState = Safe-RollbackState $rec
+        if ($safeState -cnotin @($report.rollback_handoff.observed_states)) {
+            $report.rollback_handoff.observed_states = @($report.rollback_handoff.observed_states) + @($safeState)
+        }
+        if ($rec.ContainsKey('failed_starts') -and (Is-ExactJsonInteger $rec['failed_starts']) -and [long]$rec['failed_starts'] -ge 1) {
+            $report.rollback_handoff.saw_failed_starts_1 = $true
+        }
+    }
+    if (!$rollbackRequestDir) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'avibe-rollback-*' -ErrorAction SilentlyContinue)) {
+            try {
+                $r = Get-Content -LiteralPath (Join-Path $dir.FullName 'request.json') -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+                if ($r -isnot [hashtable] -or !$r.ContainsKey('action') -or $r['action'] -isnot [string] -or $r['action'] -cne 'rollback' -or
+                    !$r.ContainsKey('pid') -or !(Is-ExactJsonInteger $r['pid']) -or [int]$r['pid'] -ne $FailedTargetPid -or
+                    !$r.ContainsKey('version') -or $r['version'] -isnot [string] -or $r['version'] -cne $ExpectedPrevTarget -or
+                    !$r.ContainsKey('executable') -or $r['executable'] -isnot [string] -or ($r['executable'] -replace '^\\\\\?\\', '') -ne $shell) { continue }
+                $script:rollbackRequestDir = $dir.FullName
+                $report.rollback_handoff.request = $true
+                break
+            } catch { }
+        }
+    }
+    $targetPrefix = (Join-Path $runtimeRoot $data.runtime) + '\'
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='powershell.exe' OR Name='cua-driver.exe' OR Name='python.exe'" -OperationTimeoutSec 5)
+    $snapshot = @(); $restoredCandidates = @()
+    foreach ($row in $rows) {
+        $role = $null
+        if ($row.ExecutablePath -eq $shell) { $role = 'avibe-desktop.exe' }
+        elseif ($row.ExecutablePath -eq (Join-Path $install 'computer-use\cua-driver.exe')) { $role = 'cua-driver.exe' }
+        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            if ($row.ExecutablePath.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'rollback_target_python_executed_despite_deny'
+            }
+            $role = 'bundled-python.exe'
+        }
+        elseif ($rollbackRequestDir -and $row.Name -eq 'powershell.exe' -and $row.CommandLine -and $row.CommandLine.Contains((Join-Path $rollbackRequestDir 'install.ps1'), [StringComparison]::OrdinalIgnoreCase)) {
+            $role = 'rollback-powershell.exe'
+            if (!$rollbackHelper) { $script:rollbackHelper = Pinned-Process $row; if ($rollbackHelper) { $report.rollback_handoff.helper_pid = $rollbackHelper.Id } }
+        }
+        if ($role) {
+            $snapshot += @{ pid = [int]$row.ProcessId; parent = [int]$row.ParentProcessId; image = $role }
+            if ($role -eq 'rollback-powershell.exe') {
+                $dialog = [LiveUpdateWindow]::DialogEvidence([int]$row.ProcessId)
+                if ($dialog) { $report.rollback_handoff.dialog = $dialog }
+            }
+            if ($role -eq 'avibe-desktop.exe' -and [int]$row.ProcessId -ne $oldPid -and [int]$row.ProcessId -ne $FailedTargetPid) {
+                $restoredCandidates += $row
+            }
+        }
+    }
+    if ($rollbackRequestDir) {
+        foreach ($pair in @(@('helper_error', 'error.txt'), @('restore_error', 'restore-error.txt'))) {
+            $category = Error-Category (Join-Path $rollbackRequestDir $pair[1])
+            if ($category) { $report.rollback_handoff[$pair[0]] = $category }
+        }
+    }
+    $last = ConvertTo-Json -InputObject @($snapshot | Sort-Object pid) -Compress
+    if (!$report.rollback_handoff.snapshots.Count -or $last -ne $report.rollback_handoff.snapshots[-1].key) {
+        $report.rollback_handoff.snapshots = @($report.rollback_handoff.snapshots | Select-Object -Last 39) + @(@{ at = [DateTime]::UtcNow.ToString('o'); processes = $snapshot; key = $last })
+        Save-Journey
+    }
+    return $restoredCandidates
+}
+function Block-TargetRuntimeExecutionWhileInstallerRunning {
+    # Runs ONLY during `native_handoff` while the pinned NSIS installer (`$installer`)
+    # is still alive and BEFORE target `B` launches: denies only NTFS `ExecuteFile` (`0x20`)
+    # on target's unpacked `python.exe` once `--prepare-runtime` publishes the slot.
+    # Never kills processes (kills belong solely to post-verdict cleanup in `run.ps1`).
+    if (!$installer) { return }
+    $installer.Refresh()
+    if ($installer.HasExited) { return }
+    $targetVersionDir = Join-Path $runtimeRoot $data.runtime
+    if (!(Test-Path -LiteralPath $targetVersionDir -PathType Container)) { return }
+    $sid = [Security.Principal.SecurityIdentifier]::new($data.sid)
+    $denyRule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::ExecuteFile, 'Deny')
+    foreach ($slotDir in @(Get-ChildItem -LiteralPath $targetVersionDir -Directory -ErrorAction SilentlyContinue)) {
+        $py = Join-Path $slotDir.FullName 'python\python.exe'
+        if (!(Test-Path -LiteralPath $py -PathType Leaf)) { continue }
+        if ($blockedTargetPythons.Contains($py)) { continue }
+        $installer.Refresh()
+        if ($installer.HasExited) { return }
+        $acl = Get-Acl -LiteralPath $py
+        $acl.AddAccessRule($denyRule)
+        Set-Acl -LiteralPath $py -AclObject $acl
+        $null = $blockedTargetPythons.Add($py)
+        # Re-verify pinned installer is still running AFTER Set-Acl completes so an
+        # installer exit during Set-Acl cannot earn the pre-exit ordering flag.
+        $installer.Refresh()
+        if ($installer.HasExited) { throw 'rollback_obstacle_missed_installer_window' }
+        Assert-NoTargetPythonRunning
+        $report.observations.rollback_obstacle_applied = $true
+        $report.observations.rollback_obstacle_before_installer_exit = $true
+        $report.observations.rollback_blocked_python_count = $blockedTargetPythons.Count
+        Save-Journey
+    }
+}
+function Wait-RollbackArtifacts([bool] $ExpectRolledBack, [string] $PrevTarget, [string] $TargetVersion, [string] $RollbackReqDir) {
+    $deadline = (Get-Date).AddSeconds(35)
+    $lastSnap = $null
+    do {
+        $backupExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous')
+        $backupStagingExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous.staging')
+        $displacedExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-displaced')
+        $anyRollbackSibling = @(Get-ChildItem -LiteralPath $installParent -Force -Filter '.avibe-rollback-*' -ErrorAction Stop).Count -gt 0
+        # Independently enumerate ALL `avibe-rollback-*` entries under the disposable TEMP; enumeration errors are fatal.
+        $tempRollbackEntries = @(Get-ChildItem -LiteralPath $env:TEMP -Force -Filter 'avibe-rollback-*' -ErrorAction Stop)
+        $anyTempRollback = $tempRollbackEntries.Count -gt 0
+        $stagingExists = [bool]($RollbackReqDir -and (Test-Path -LiteralPath $RollbackReqDir)) -or $anyTempRollback
+        $recordPath = Join-Path $appDataRoot 'update-rollback.json'
+        $recordExists = Test-Path -LiteralPath $recordPath -PathType Leaf
+        $rec = Read-RollbackRecord
+        $skippedInfo = Read-SkippedVersionInfo
+        $cleanDirs = (!$backupExists -and !$backupStagingExists -and !$displacedExists -and !$anyRollbackSibling -and !$stagingExists)
+        $recordOk = if ($ExpectRolledBack) {
+            ($null -ne $rec -and $rec -is [hashtable] -and !$rec.ContainsKey('__invalid_type') -and
+                $rec.ContainsKey('state') -and $rec['state'] -is [string] -and $rec['state'] -ceq 'rolled_back' -and
+                $rec.ContainsKey('from_version') -and $rec['from_version'] -is [string] -and $rec['from_version'] -ceq $PrevTarget -and
+                $rec.ContainsKey('to_version') -and $rec['to_version'] -is [string] -and $rec['to_version'] -ceq $TargetVersion -and
+                $rec.ContainsKey('failed_starts') -and (Is-ExactJsonInteger $rec['failed_starts']) -and [long]$rec['failed_starts'] -eq 1 -and
+                $skippedInfo.valid_string -and $skippedInfo.value -ceq $TargetVersion)
+        } else {
+            (!$recordExists -and (!$skippedInfo.exists -or ($skippedInfo.valid_string -and $skippedInfo.value -cne $TargetVersion)))
+        }
+        $lastSnap = [ordered]@{
+            expect_rolled_back = $ExpectRolledBack
+            backup_exists = $backupExists
+            backup_staging_exists = $backupStagingExists
+            displaced_exists = $displacedExists
+            any_rollback_sibling = $anyRollbackSibling
+            temp_rollback_count = $tempRollbackEntries.Count
+            staging_exists = $stagingExists
+            record_exists = $recordExists
+            record_state = if ($recordExists) { Safe-RollbackState $rec } else { $null }
+            skipped_version = $skippedInfo.safe_value
+        }
+        if ($cleanDirs -and $recordOk) {
+            $report.observations.rollback_cleanup = $lastSnap
+            Save-Journey
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    $report.observations.rollback_cleanup = $lastSnap
+    Save-Journey
+    if ($ExpectRolledBack) { throw 'rollback_artifacts_not_settled' }
+    throw 'update_rollback_leftovers_not_cleaned'
+}
+function Verify-UserData([string] $OriginUrl) {
+    $cfgAfter = Invoke-RestMethod -Uri "$OriginUrl/api/config" -TimeoutSec 10 -MaximumRedirection 0
+    $savedCwd = if ($cfgAfter.runtime -and $cfgAfter.runtime.default_cwd) { [IO.Path]::GetFullPath([string]$cfgAfter.runtime.default_cwd) } else { '' }
+    if ($cfgAfter.setup_completed -ne $true -or $savedCwd -ine [IO.Path]::GetFullPath($work)) { throw 'user_config_not_preserved_after_update' }
+    if (!(Test-Path -LiteralPath $sentinelPath -PathType Leaf)) { throw 'user_sentinel_missing' }
+    $actualSentinelSha = (Get-FileHash -LiteralPath $sentinelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualSentinelSha -cne $sentinelSha) { throw 'user_sentinel_sha256_mismatch' }
+    $report.observations.user_data_preserved = $true
+    $report.observations.sentinel_preserved = $true
+    Save-Journey
+}
+function Invoke-DeliberateQuit($Desktop, [string] $OriginUrl) {
+    $Desktop.Refresh()
+    if (![LiveUpdateWindow]::Quit($Desktop.MainWindowHandle, $Desktop.Id)) { throw 'native_quit_menu_unavailable' }
+    $stop = $false; $deadline = (Get-Date).AddSeconds(45)
+    while (!$Desktop.WaitForExit(250) -and (Get-Date) -lt $deadline) {
+        if (!$stop) { $stop = [LiveUpdateWindow]::StopRuntime($Desktop.Id) }
+    }
+    if (!$stop -or !$Desktop.HasExited -or $Desktop.ExitCode -ne 0) { throw 'native_quit_and_stop_unproven' }
+    $deadline = (Get-Date).AddSeconds(30); $down = $false
+    do {
+        try { $null = Invoke-RestMethod -Uri "$OriginUrl/health" -TimeoutSec 2 -MaximumRedirection 0 }
+        catch { $down = $true; break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if (!$down) { throw 'runtime_still_answering_after_stop' }
+    $report.observations.deliberate_quit = @{ pid = $Desktop.Id; exit = $Desktop.ExitCode; stop_runtime = $true; health_disconnected = $true }
+    Save-Journey
 }
 
 try {
@@ -233,8 +491,15 @@ try {
     $prevRuntime = if ($data.ContainsKey('previous_runtime') -and $data['previous_runtime']) { [string]$data['previous_runtime'] } else { '3.2.11' }
     $prevMode = if ($data.ContainsKey('previous_mode') -and $data['previous_mode']) { [string]$data['previous_mode'] } else { 'stable' }
     if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $prevTarget) { throw 'installed_previous_version_mismatch' }
+    if ($data.ContainsKey('previous_shell_sha256') -and $data['previous_shell_sha256']) {
+        $installedPrevSha = (Get-FileHash -LiteralPath $shell -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($installedPrevSha -cne [string]$data['previous_shell_sha256']) { throw 'installed_previous_shell_bytes_mismatch' }
+    }
+    if ((Get-AuthenticodeSignature -LiteralPath $shell).Status -ne 'Valid') { throw 'installed_previous_authenticode_invalid' }
     $install = Split-Path -Parent $shell
-    $runtimeRoot = Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop\runtime'
+    $installParent = Split-Path -Parent $install
+    $appDataRoot = Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop'
+    $runtimeRoot = Join-Path $appDataRoot 'runtime'
     $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     try { $probe.Start(); $port = $probe.LocalEndpoint.Port } finally { $probe.Stop() }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
@@ -247,6 +512,12 @@ try {
     $csrf = Invoke-RestMethod -Uri "$origin/api/csrf-token" -Headers @{ Origin = $origin } -SessionVariable session -TimeoutSec 10 -MaximumRedirection 0
     $null = Invoke-RestMethod -Uri "$origin/api/config" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
         -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30 -MaximumRedirection 0
+    $sentinelDir = Join-Path $env:USERPROFILE '.avibe\state'
+    New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
+    $sentinelPath = Join-Path $sentinelDir 'windows-live-sentinel.json'
+    @{ previous = $prevTarget; target = $data.target; scenario = $scenario; nonce = [guid]::NewGuid().ToString('N') } |
+        ConvertTo-Json | Set-Content -LiteralPath $sentinelPath -Encoding utf8
+    $sentinelSha = (Get-FileHash -LiteralPath $sentinelPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $before = Open-Panel $old $prevRuntime $prevTarget $origin
     Enter-Phase 'live_offer_and_click'
     $expectedFreshPrereleases = ($prevMode -ceq 'rc')
@@ -321,6 +592,9 @@ try {
     $new = $null
     do {
         $candidate = Observe-Handoff
+        if ($scenario -ceq 'rollback') {
+            Block-TargetRuntimeExecutionWhileInstallerRunning
+        }
         if ($report.handoff.helper_error -or $report.handoff.restore_error -or $report.handoff.dialog -or
             ($null -ne $report.handoff.installer_exit -and $report.handoff.installer_exit -ne 0)) { throw 'native_installer_or_rollback_failed' }
         if ($candidate -and $old.HasExited -and $report.handoff.installer_exit -eq 0 -and
@@ -328,7 +602,7 @@ try {
             $new = Pinned-Process $candidate
             if ($new) { break }
         }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds $(if ($scenario -ceq 'rollback') { 50 } else { 250 })
     } while ((Get-Date) -lt $deadline)
     if (!$new) {
         if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -ceq $data.target) { throw 'target_installed_but_handoff_evidence_missing' }
@@ -349,67 +623,129 @@ try {
     }
     $report.handoff.relaunch_count = $relaunchedPids.Count
     $report.handoff.target_shell_sha256 = $actual
-    Enter-Phase 'target_runtime'
-    $origin = Wait-Runtime $new $data.runtime $data.target
-    $cfgAfter = Invoke-RestMethod -Uri "$origin/api/config" -TimeoutSec 10 -MaximumRedirection 0
-    $savedCwd = if ($cfgAfter.runtime -and $cfgAfter.runtime.default_cwd) { [IO.Path]::GetFullPath([string]$cfgAfter.runtime.default_cwd) } else { '' }
-    if ($cfgAfter.setup_completed -ne $true -or $savedCwd -ine [IO.Path]::GetFullPath($work)) { throw 'user_config_not_preserved_after_update' }
-    $report.observations.user_data_preserved = $true
-    Enter-Phase 'target_gui'
-    $null = Open-Panel $new $data.runtime $data.target $origin
-    Enter-Phase 'deliberate_quit'
-    $new.Refresh()
-    if (![LiveUpdateWindow]::Quit($new.MainWindowHandle, $new.Id)) { throw 'native_quit_menu_unavailable' }
-    $stop = $false; $deadline = (Get-Date).AddSeconds(45)
-    while (!$new.WaitForExit(250) -and (Get-Date) -lt $deadline) {
-        if (!$stop) { $stop = [LiveUpdateWindow]::StopRuntime($new.Id) }
-    }
-    if (!$stop -or !$new.HasExited -or $new.ExitCode -ne 0) { throw 'native_quit_and_stop_unproven' }
-    $deadline = (Get-Date).AddSeconds(30); $down = $false
-    do {
-        try { $null = Invoke-RestMethod -Uri "$origin/health" -TimeoutSec 2 -MaximumRedirection 0 }
-        catch { $down = $true; break }
-        Start-Sleep -Milliseconds 500
-    } while ((Get-Date) -lt $deadline)
-    if (!$down) { throw 'runtime_still_answering_after_stop' }
-    $report.observations.deliberate_quit = @{ pid = $new.Id; exit = $new.ExitCode; stop_runtime = $true; health_disconnected = $true }
-    Enter-Phase 'relaunch_runtime'
-    $again = Start-Desktop
-    if ($again.Id -in @($old.Id, $new.Id) -or ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $data.target) { throw 'deliberate_relaunch_identity_unproven' }
-    $origin = Wait-Runtime $again $data.runtime $data.target
-    # A deliberate relaunch must reopen the native main window, not navigate
-    # to Account/Updates a second time. This check does not use CDP.
-    Enter-Phase 'relaunch_window'
-    $deadline = (Get-Date).AddSeconds(25)
-    do {
-        $again.Refresh()
-        $windows = @([LiveUpdateWindow]::TopLevelWindows($again.Id))
-        $main = @($windows | Where-Object { $_.desktop_main })
-        $reason = if ($again.HasExited) { 'relaunch_desktop_exited' }
-            elseif ($main.Count -eq 0) { 'relaunch_main_window_missing' }
-            elseif ($main.Count -gt 1) { 'relaunch_main_window_ambiguous' }
-            elseif ($main[0].minimized) { 'relaunch_main_window_minimized' }
-            elseif (!$main[0].visible -or $main[0].cloaked -eq $true) { 'relaunch_main_window_hidden' }
-            elseif ($main[0].on_screen -eq $false) { 'relaunch_main_window_off_screen' }
-            elseif ($null -eq $main[0].on_screen -or $null -eq $main[0].cloaked) { 'relaunch_main_window_state_unavailable' }
-            else { $null }
-        # Neither a screen nor a window capture has a verified personal-text
-        # mask. Persist only the PID-scoped window list; never capture pixels.
-        $report.observations.relaunch_window = @{
-            pid = $again.Id; ok = ($null -eq $reason); reason = $reason
-            windows = $windows; screenshot = 'omitted_no_verified_personal_text_mask'
+    $targetPid = $new.Id
+    if ($scenario -ceq 'rollback') {
+        if (!$report.observations.Contains('rollback_obstacle_before_installer_exit') -or !$report.observations['rollback_obstacle_before_installer_exit']) {
+            throw 'rollback_obstacle_missed_installer_window'
+        }
+        if (!$report.handoff.saw_rollback_backup -and !(Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous'))) {
+            throw 'previous_missing_rollback_backup'
+        }
+        if (!$report.handoff.saw_rollback_record -and !(Test-Path -LiteralPath (Join-Path $appDataRoot 'update-rollback.json') -PathType Leaf)) {
+            throw 'previous_missing_rollback_record'
+        }
+        Enter-Phase 'rollback_handoff'
+        $deadline = (Get-Date).AddMinutes(5)
+        $restored = $null
+        do {
+            $candidates = @(Observe-RollbackHandoff $new.Id $prevTarget)
+            if ($report.rollback_handoff.helper_error -or $report.rollback_handoff.restore_error -or $report.rollback_handoff.dialog) {
+                throw 'native_rollback_helper_failed'
+            }
+            $new.Refresh()
+            if ($candidates.Count -gt 1) { throw 'rollback_multiple_desktop_processes' }
+            $shellVer = if (Test-Path -LiteralPath $shell -PathType Leaf) {
+                try { ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion } catch { $null }
+            } else { $null }
+            if ($candidates.Count -eq 1 -and $new.HasExited -and $shellVer -ceq $prevTarget -and
+                $report.rollback_handoff.request -and $null -ne $report.rollback_handoff.helper_pid -and
+                [int]$candidates[0].ParentProcessId -eq [int]$report.rollback_handoff.helper_pid) {
+                $restored = Pinned-Process $candidates[0]
+                if ($restored) { break }
+            }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $deadline)
+        if (!$restored) { throw 'native_rollback_restored_not_running' }
+        if (!$report.rollback_handoff.saw_failed_starts_1) { throw 'rollback_two_launch_wait_unproven' }
+        $restoredSha = (Get-FileHash -LiteralPath $shell -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($restoredSha -cne [string]$data['previous_shell_sha256']) { throw 'restored_previous_shell_bytes_mismatch' }
+        if ((Get-AuthenticodeSignature -LiteralPath $shell).Status -ne 'Valid') { throw 'restored_previous_authenticode_invalid' }
+        $report.rollback_handoff.target_pid = $new.Id
+        $report.rollback_handoff.restored_pid = $restored.Id
+        $report.rollback_handoff.target_process_gone = $new.HasExited
+        $report.rollback_handoff.restored_shell_sha256 = $restoredSha
+        Save-Journey
+        Enter-Phase 'rollback_runtime'
+        $origin = Wait-Runtime $restored $prevRuntime $prevTarget
+        Enter-Phase 'rollback_cleanup'
+        Wait-RollbackArtifacts $true $prevTarget $data.target ([string]$rollbackRequestDir)
+        Verify-UserData $origin
+        $liveDesktops = @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe'" -OperationTimeoutSec 5 |
+            Where-Object { $_.ExecutablePath -eq $shell })
+        if ($liveDesktops.Count -ne 1 -or [int]$liveDesktops[0].ProcessId -ne $restored.Id) { throw 'rollback_single_desktop_unproven' }
+        $targetPrefix = (Join-Path $runtimeRoot $data.runtime) + '\'
+        $prevPrefix = (Join-Path $runtimeRoot $prevRuntime) + '\'
+        $pyRows = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -OperationTimeoutSec 5)
+        $targetPy = @($pyRows | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase) })
+        $prevPy = @($pyRows | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prevPrefix, [StringComparison]::OrdinalIgnoreCase) })
+        if ($targetPy.Count -gt 0) { throw 'rollback_target_runtime_still_running' }
+        if ($prevPy.Count -lt 1) { throw 'rollback_previous_runtime_missing' }
+        $report.observations.rollback_process_check = @{ desktop_count = $liveDesktops.Count; prev_python_count = $prevPy.Count; target_python_count = $targetPy.Count }
+        Save-Journey
+        Enter-Phase 'rollback_gui'
+        # Proves restored Workbench + Trusted Updates panel health (does not require a
+        # specific UI rollback-notice status literal so pre-#6360 and post-#6360 RCs both pass).
+        $afterRollbackPanel = Open-Panel $restored $prevRuntime $prevTarget $origin
+        if ($afterRollbackPanel['current'] -cne $prevRuntime -or $afterRollbackPanel['panel_view'] -cne 'trusted_shell' -or $afterRollbackPanel['bridge_error'] -ne $false) {
+            throw 'rollback_gui_panel_unproven'
+        }
+        $report.observations.rollback_gui_verified = @{
+            current = $afterRollbackPanel['current']
+            panel_view = $afterRollbackPanel['panel_view']
+            status_observed = $afterRollbackPanel['status']
         }
         Save-Journey
-        if (!$reason -or $again.HasExited) { break }
-        Start-Sleep -Milliseconds 500
-    } while ((Get-Date) -lt $deadline)
-    if ($reason) { throw $reason }
-    $report.verdict = 'PASS'; $report.phase = 'complete'
+        Enter-Phase 'deliberate_quit'
+        Invoke-DeliberateQuit $restored $origin
+        $report.verdict = 'PASS'; $report.phase = 'complete'
+    } else {
+        Enter-Phase 'target_runtime'
+        $origin = Wait-Runtime $new $data.runtime $data.target
+        Wait-RollbackArtifacts $false $prevTarget $data.target ''
+        Verify-UserData $origin
+        Enter-Phase 'target_gui'
+        $null = Open-Panel $new $data.runtime $data.target $origin
+        Enter-Phase 'deliberate_quit'
+        Invoke-DeliberateQuit $new $origin
+        Enter-Phase 'relaunch_runtime'
+        $again = Start-Desktop
+        if ($again.Id -in @($old.Id, $new.Id) -or ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $data.target) { throw 'deliberate_relaunch_identity_unproven' }
+        $origin = Wait-Runtime $again $data.runtime $data.target
+        # A deliberate relaunch must reopen the native main window, not navigate
+        # to Account/Updates a second time. This check does not use CDP.
+        Enter-Phase 'relaunch_window'
+        $deadline = (Get-Date).AddSeconds(25)
+        do {
+            $again.Refresh()
+            $windows = @([LiveUpdateWindow]::TopLevelWindows($again.Id))
+            $main = @($windows | Where-Object { $_.desktop_main })
+            $reason = if ($again.HasExited) { 'relaunch_desktop_exited' }
+                elseif ($main.Count -eq 0) { 'relaunch_main_window_missing' }
+                elseif ($main.Count -gt 1) { 'relaunch_main_window_ambiguous' }
+                elseif ($main[0].minimized) { 'relaunch_main_window_minimized' }
+                elseif (!$main[0].visible -or $main[0].cloaked -eq $true) { 'relaunch_main_window_hidden' }
+                elseif ($main[0].on_screen -eq $false) { 'relaunch_main_window_off_screen' }
+                elseif ($null -eq $main[0].on_screen -or $null -eq $main[0].cloaked) { 'relaunch_main_window_state_unavailable' }
+                else { $null }
+            # Neither a screen nor a window capture has a verified personal-text
+            # mask. Persist only the PID-scoped window list; never capture pixels.
+            $report.observations.relaunch_window = @{
+                pid = $again.Id; ok = ($null -eq $reason); reason = $reason
+                windows = $windows; screenshot = 'omitted_no_verified_personal_text_mask'
+            }
+            Save-Journey
+            if (!$reason -or $again.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+        } while ((Get-Date) -lt $deadline)
+        if ($reason) { throw $reason }
+        $report.verdict = 'PASS'; $report.phase = 'complete'
+    }
 } catch {
     $message = $_.Exception.Message
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber
     if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
+    if ($report.phase -eq 'rollback_handoff' -and $targetPid) { try { $null = Observe-RollbackHandoff $targetPid $prevTarget } catch { } }
     try {
         $live = @()
         foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='python.exe' OR Name='powershell.exe' OR Name='update.exe'" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)) {
@@ -427,16 +763,29 @@ try {
         }
         $report.observations.live_processes_on_error = $live
     } catch { }
-    if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
+    if (!$committedToNativeJourney -and ($report.phase -in 'gui_preflight', 'ordinary_user' -or
         $report.reason -in 'update_offer_absent', 'update_wrong_offer', 'update_button_or_exact_offer_changed',
             'update_check_failed', 'update_held_by_cutover', 'stable_check_not_actionable',
             'stable_explicit_check_unproven', 'update_fresh_check_receipt_unproven',
             'update_stable_channel_not_observed', 'update_test_channel_not_observed',
-            'update_auto_setting_changed', 'target_installed_but_handoff_evidence_missing' -or
-        ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven')) {
+            'update_auto_setting_changed' -or
+        ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven'))) {
         $report.verdict = 'NOT RUN'
     } else { $report.verdict = 'FAIL' }
 } finally {
+    if ($blockedTargetPythons.Count -gt 0) {
+        try {
+            $sid = [Security.Principal.SecurityIdentifier]::new($data.sid)
+            $denyRule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::ExecuteFile, 'Deny')
+            foreach ($py in @($blockedTargetPythons)) {
+                if (Test-Path -LiteralPath $py -PathType Leaf) {
+                    $acl = Get-Acl -LiteralPath $py
+                    $null = $acl.RemoveAccessRule($denyRule)
+                    Set-Acl -LiteralPath $py -AclObject $acl
+                }
+            }
+        } catch { }
+    }
     foreach ($p in $processes) { $p.Dispose() }
     Save-Journey
 }

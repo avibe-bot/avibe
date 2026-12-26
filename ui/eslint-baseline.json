@@ -377,9 +377,6 @@
       "react-hooks/preserve-manual-memoization": 6,
       "react-hooks/set-state-in-effect": 4
     },
-    "src/components/workbench/ArchiveSessionDialog.tsx": {
-      "react-hooks/set-state-in-effect": 1
-    },
     "src/components/workbench/ChatHeaderAndCompose.tsx": {
       "react-hooks/set-state-in-effect": 1
     },
@@ -401,7 +398,7 @@
     },
     "src/components/workbench/Composer.tsx": {
       "avibe/localized-user-text": 1,
-      "react-hooks/set-state-in-effect": 3
+      "react-hooks/set-state-in-effect": 2
     },
     "src/components/workbench/EditorApp.tsx": {
       "avibe/localized-user-text": 2,

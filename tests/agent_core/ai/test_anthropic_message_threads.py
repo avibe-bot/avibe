@@ -72,26 +72,31 @@ async def test_explicit_thread_refusal_uses_the_authorized_plain_wire_once(resul
         assert UNSUPPORTED not in repr(terminals)
 
 
-@pytest.mark.parametrize(
-    "model", ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5-high", "claude-fable-5.2-high"]
-)
-def test_signed_create_carries_engine_thinking_policy_into_delta(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-7", "future-relay-model"])
+@pytest.mark.parametrize("kind", ["adaptive", "enabled", "disabled"])
+@pytest.mark.parametrize("signed", [True, False])
+def test_thread_planner_leaves_thinking_to_the_engine(tmp_path, monkeypatch, model, kind, signed):
+    """The engine decides block_binding from the model and thinking type; the planner adds no model rule."""
     import time
     from core.agent_core.ai import message_threads as mt
     from core.agent_core.ai._common import WireRequest
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ep = _request(model_id=model, source_id="test-source").endpoint
+    block = (
+        {"type": "thinking", "thinking": "fixture", "signature": "fixture"}
+        if signed else {"type": "text", "text": "ok"}
+    )
     history = [
-        {"role": "assistant", "content": [{"type": "thinking", "thinking": "fixture", "signature": "fixture"}]},
+        {"role": "assistant", "content": [block]},
         {"role": "user", "content": "previous"},
     ]
-    base = {"model": model, "stream": True, "messages": history, "thinking": {"type": "adaptive"}}
+    base = {"model": model, "stream": True, "messages": history, "thinking": {"type": kind}}
     wire = WireRequest("https://fixture.invalid/messages", {}, base)
     route = mt.route_key(ep, True)
     create = mt.prepare(wire, ep, True, None, route, None)
-    expected = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
-    assert create.wire.body["thinking"] == expected
+    expected = {"type": kind}
+    assert create.mode == "create" and create.wire.body["thinking"] == expected
     answer = {"role": "assistant", "content": "ok"}
     parent = mt.Parent(
         route,
@@ -102,16 +107,13 @@ def test_signed_create_carries_engine_thinking_policy_into_delta(tmp_path, monke
         "msg_fixture",
         24000,
         time.monotonic() + 60,
-        pinned_drop_block=create.pinned_drop_block,
     )
     follow = replace(wire, body={**base, "messages": [*history, answer, {"role": "user", "content": "next"}]})
     delta = mt.prepare(follow, ep, True, parent, route, None)
-    assert delta.mode == "continue" and delta.pinned_drop_block
+    assert delta.mode == "continue"
     assert delta.wire.body["thinking"] == expected and delta.wire.body["messages"] == follow.body["messages"][-1:]
     assert mt.prepare(follow, ep, True, None, route, "ordinary_replay").wire.body is follow.body
-    assert (
-        mt.prepare(wire, ep, False, None, route, None).wire.body["thinking"] == base["thinking"] == {"type": "adaptive"}
-    )
+    assert mt.prepare(wire, ep, False, None, route, None).wire.body["thinking"] == base["thinking"] == expected
 
 
 def test_parent_budget_uses_tokens_for_tools_system_and_appended_tool_result(monkeypatch, tmp_path):
@@ -752,3 +754,103 @@ async def test_speculative_create_pin_does_not_authorize_unpinned_pause_followup
     assert len(sent) == 1 and json.loads(sent[0].content)["thread"] == {"type": "create"}
     assert isinstance(events[-1], ProviderError) and events[-1].message == pause.PAUSE_UNSERVED_MESSAGE
     assert events[-1].partial.content == (TextBlock("first"),)
+
+
+def test_thread_field_mismatch_disables_threads_for_the_route(tmp_path, monkeypatch):
+    import time
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai._common import WireRequest
+    from core.anthropic_thread_errors import THREAD_FIELDS_DIFFER, thread_error_fields
+
+    message = (
+        "thread: these fields differ from the request that created the thread: thinking. "
+        "Keep them the same or start a new thread."
+    )
+    assert thread_error_fields(400, json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": message}})) == {
+        "error_type": "invalid_request_error",
+        "error_code": THREAD_FIELDS_DIFFER,
+    }
+    assert thread_error_fields(
+        400,
+        json.dumps({"error": {"details": {"error_code": THREAD_FIELDS_DIFFER, "upstream_error_type": "invalid_request_error"}}}),
+        hub=True,
+    ) == {"error_type": "invalid_request_error", "error_code": THREAD_FIELDS_DIFFER}
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(mt, "REFUSED_CONFIGS", set())
+    ep = _request(model_id="claude-opus-5-6", source_id="test-source").endpoint
+    route = mt.route_key(ep, True)
+    history = [
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "fixture", "signature": "fixture"}]},
+        {"role": "user", "content": "previous"},
+    ]
+    wire = WireRequest("https://fixture.invalid/messages", {}, {"model": "claude-opus-5-6", "stream": True, "messages": history, "thinking": {"type": "adaptive"}})
+    create = mt.prepare(wire, ep, True, None, route, None)
+    assert create.mode == "create"
+
+    assert mt.note_thread_refusal(route, create.fixed) is True
+    assert mt.note_thread_refusal(route, create.fixed) is False
+    after = mt.prepare(wire, ep, True, None, route, None)
+    assert after.mode == "full" and after.reason == "thread_refused"
+    assert after.wire.body is wire.body
+    answer = {"role": "assistant", "content": "ok"}
+    follow = replace(wire, body={**wire.body, "messages": [*history, answer, {"role": "user", "content": "next"}]})
+    parent = mt.Parent(
+        route,
+        create.fixed,
+        len(history),
+        create.history,
+        mt.message_digest([answer]),
+        "msg_fixture",
+        24000,
+        time.monotonic() + 60,
+    )
+    after_continue = mt.prepare(follow, ep, True, parent, route, None)
+    assert after_continue.mode == "full" and after_continue.reason == "thread_refused"
+    # A different fixed config (thinking/effort/tools/system) on the same route still uses threads.
+    changed = replace(wire, body={**wire.body, "thinking": {"type": "enabled", "budget_tokens": 2048}})
+    assert mt.prepare(changed, ep, True, None, route, None).mode == "create"
+    # A different route still uses threads.
+    other_ep = _request(model_id="claude-opus-5-6", source_id="other-source").endpoint
+    other = mt.route_key(other_ep, True)
+    assert mt.prepare(wire, other_ep, True, None, other, None).mode == "create"
+
+
+async def test_thread_fields_differ_switches_route_to_full_requests(tmp_path, monkeypatch):
+    from core.agent_core.ai import message_threads as mt
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(mt, "REFUSED_CONFIGS", set())
+    seen: list[dict] = []
+    good = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+    refusal = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "thread: these fields differ from the request that created the thread: thinking. Keep them the same or start a new thread.",
+        },
+    }
+
+    def handle(wire):
+        body = json.loads(wire.content)
+        seen.append(body)
+        if body.get("thread", {}).get("type") == "continue":
+            return httpx.Response(400, json=refusal)
+        return httpx.Response(200, text=good)
+
+    first = UserMessage((TextBlock("authorized history " * 3000),))
+    latest = UserMessage((TextBlock("latest input"),))
+    req = replace(_request(messages=(first,)), thread_observation=ThreadObservation("fields-differ"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(client)
+        initial = [event async for event in adapter.stream(req, CancelToken())]
+        assert isinstance(initial[-1], Done), initial[-1]
+        observation = ThreadObservation("fields-differ")
+        follow = replace(req, messages=(first, initial[-1].message, latest), thread_observation=observation)
+        events = [event async for event in adapter.stream(follow, CancelToken())]
+        assert isinstance(events[-1], Done), events[-1]
+        third = replace(follow, messages=(*follow.messages, events[-1].message, UserMessage((TextBlock("after"),))), thread_observation=ThreadObservation("fields-differ-2"))
+        events2 = [event async for event in adapter.stream(third, CancelToken())]
+        assert isinstance(events2[-1], Done), events2[-1]
+    assert [body.get("thread", {}).get("type") for body in seen] == ["create", "continue", None, None]
+    assert [body.get("model") for body in seen] == [req.endpoint.model_id] * 4

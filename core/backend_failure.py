@@ -48,6 +48,23 @@ def is_backend_failure_notification(message_type: str | None, metadata: Any) -> 
     )
 
 
+def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
+    """Auth recovery and ordinary errors can both quote a private input, even before a steer receipt."""
+    from storage import message_deliveries as store
+    from storage.db import get_cached_sqlite_engine
+
+    spec = getattr(context, 'platform_specific', None) or {}
+    if str(spec.get('delivery_id') or '').startswith(store.TOPIC_INPUT):
+        return True
+    tid = turn_id or spec.get('turn_token')
+    target = spec.get('agent_session_target')
+    sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
+    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        return any(row.get('room_id') for row in store.deliveries_for_turn(conn, tid))
+
+
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:
     if output is not None:
         return output
@@ -592,8 +609,8 @@ async def emit_backend_failure(
     if owns_failure_contract and live_delivery is None:
         live_delivery = DeliveryEvidence()
 
-    # Auth recovery is unconditional for non-Harness live callers, and there is no
-    # switch to turn it off. A real interactive 401 should offer its reset-OAuth
+    # Auth recovery writes directly, so exclude private diagnostics before it runs.
+    # A real interactive 401 should offer its reset-OAuth
     # affordance immediately; a Harness Turn uses the ordinary backend failure
     # notification so the Run fallback remains backend-neutral.
     #
@@ -604,7 +621,8 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause):
+    if (not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)
+            and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(
                 context,

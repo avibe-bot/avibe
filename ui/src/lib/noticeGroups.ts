@@ -7,9 +7,9 @@
 // carry `row.kind === 'notify'` for message-type routing, but render as their
 // own surfaces rather than status pills, so they stay out of runs.
 import type { WorkbenchMessage } from '../context/ApiContext';
-import { isBotProfileChangedNotice, isConversationResetNotice } from './chatMessageTypes';
+import { isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
-import { isRetryInput } from './chatTrigger';
+import { isUnshownInput } from './chatTrigger';
 import type { TranscriptItem } from './harnessGroups';
 import { readHealthRequest } from './healthRequests';
 
@@ -24,15 +24,15 @@ export type GroupedTranscriptItem<M extends Message = WorkbenchMessage> =
  * Whether a transcript row renders as a status/failure notice pill that can
  * participate in a consecutive notice run.
  *
- * Excludes conversation-reset dividers (`metadata.event === 'conversation_reset'`)
+ * Excludes conversation-reset and restore dividers (`metadata.event`)
  * and mobile health-request cards (`author === 'harness'` with a valid
  * `metadata.mobile_request`), both of which map to `row.kind === 'notify'` in
  * `chatRowKind` but draw dedicated non-notice UI.
  */
 export function isFoldableNoticeRow(message: Message): boolean {
   if (chatRowKind(message).kind !== 'notify') return false;
-  if (isConversationResetNotice(message)) return false;
-  if (isBotProfileChangedNotice(message)) return false;
+  if (isConversationResetNotice(message) || isContextReturnedNotice(message)) return false;
+  if (isBotProfileChangedNotice(message) || isTopicOpenedNotice(message)) return false;
   if (message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return false;
   }
@@ -78,7 +78,7 @@ export function groupNoticeRuns<M extends Message>(
   for (const item of items) {
     if (
       item.kind === 'message'
-      && isRetryInput(item.message)
+      && isUnshownInput(item.message)
       && !hasBeforeActivity?.(item.message.id)
       && !hasAfterActivity?.(item.message.id)
     ) {

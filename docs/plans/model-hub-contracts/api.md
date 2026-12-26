@@ -1139,7 +1139,9 @@ Source and the exact route impact from that envelope. `last_discovered_at` advan
 only on this successful replacement. A classified failure updates the source-global
 state, preserves the last successful model list and timestamp, and returns the normal
 safe error. This route is the only refresh/recovery operation; there is no parallel
-“test” or “recover” endpoint.
+“test” or “recover” endpoint. A `native_cli` Source is listed by its own CLI, whose
+answer only adds models: its state stays, nothing is removed, and a CLI that does
+not answer is `discovery_failed` with nothing written.
 
 Discovered-model retirement is a persistent exception to replacement. DELETE on a
 discovered model stages `retired: true` on that row instead of deleting it, then runs

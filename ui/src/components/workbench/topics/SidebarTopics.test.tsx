@@ -61,10 +61,7 @@ vi.mock('../useSessionActions', () => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, opts?: Record<string, unknown>) => {
-      if (key === 'topics.all') return `All ${opts?.count}`;
-      return key;
-    },
+    t: (key: string) => key,
   }),
 }));
 
@@ -306,7 +303,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
     // First day: empty root draws nothing.
     expect(section.querySelector('[data-topic-root]')).toBeNull();
 
-    // Open Project Oak: no count on Project row; 8 rows shown; no sentence rendered; oak_1 is selected; All 12 has beyond(6).
+    // Open Project Oak: no count on Project row; 8 rows shown; no sentence rendered; oak_1 is selected.
     const oakGroup = section.querySelector(`[data-topic-group="${PROJ_OAK.id}"]`) as HTMLElement;
     const oakHeaderRow = oakGroup.firstElementChild as HTMLElement;
     expect(oakHeaderRow.querySelector('[data-unread-count]')).toBeNull();
@@ -321,9 +318,8 @@ describe('SidebarTopics (desktop sidebar)', () => {
     const unreadRow = oakGroup.querySelector('[data-topic="oak_0"]') as HTMLElement;
     expect(unreadRow.querySelector('[data-unread-count]')?.textContent).toBe('3');
 
-    const oakAll = oakGroup.querySelector('[data-topics-all]') as HTMLAnchorElement;
-    expect(oakAll.textContent).toContain('All 12');
-    expect(oakAll.querySelector('[data-unread-count]')?.textContent).toBe('6');
+    // The end of a Project's topics: the old list's button, without a number.
+    expect(within(oakGroup).getByRole('button', { name: 'workbench.sessionsLoadMore' }).textContent).toBe('workbench.sessionsLoadMore');
 
     // Closed Project Pine: count 4 on Project row; NOTHING below it.
     const pineGroup = section.querySelector(`[data-topic-group="${PROJ_PINE.id}"]`) as HTMLElement;

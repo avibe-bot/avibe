@@ -23,6 +23,7 @@ export type NativeCapability =
   | 'push'
   | 'showHomeScreen'
   | 'systemSchedule'
+  | 'turnObservation'
   | 'viewport'
   | 'voice'
   | 'voiceCapture'
@@ -1660,7 +1661,10 @@ export function nativeLiveActivitySetSetting(enabled: boolean) {
 }
 
 export function nativeLiveActivityObserve(observation: NativeLiveActivityObservation) {
-  return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.observe', observation);
+  const capability: NativeCapability = hasNativeCapability('lockScreenProgress')
+    ? 'lockScreenProgress'
+    : 'turnObservation';
+  return callNative<{ ok: true }>(capability, 'liveActivity.observe', observation);
 }
 
 export function nativeLiveActivityOpenSettings() {

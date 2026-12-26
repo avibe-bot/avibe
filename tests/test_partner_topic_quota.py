@@ -1,196 +1,147 @@
-"""An unanswered owner input gets the cut's cause, not a shared-chat recovery action."""
+"""A partner's Turn ends once in its main chat. A topic holds only words."""
 import json
-from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import select
 
-from core import partner_topics, web_push_notifications
-from modules.agents.vibey.errors import error_text
-from storage import message_deliveries as store, messages_service, quota_continuations, quota_notices
+from core import web_push_notifications
+from core.backend_failure_retry import notice_retryable
+from storage import message_deliveries as store, messages_service, quota_continuations
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _start_topic, accept, create, main_delivery, queue_wake, send, start, status, talk,
+    _start_topic, accept, accept_with_topic_steer, create, history, local_owner, main_delivery, send, start, status, talk,
 )
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quota_continuation import _evidence
 from tests.test_vibey_agent import published  # noqa: F401
-from vibe.i18n import t
-
-
-def _finish(engine, tid, **facts):
-    with run_update_event_transaction(engine) as conn:
-        return store.terminalize_turn(
-            conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
-            evidence={**_evidence(backend='vibey', **facts), 'result_text': 'private diagnostics',
-                      'topic_buttons': ['not an answer']},
-        )['changed']
-
-
-@pytest.mark.parametrize('case', ['future', 'past', 'missing', 'malformed', 'no_source', 'rate_limit'])
-def test_quota_error_live_and_reloaded_is_private_and_timeless(talk, management_http, published, monkeypatch, case):
-    engine, owner, wakes = talk
-    lang = 'zh' if case == 'future' else 'en'
-    monkeypatch.setattr('vibe.ui_server._request_ui_language', lambda: lang)
-    sid = create(owner, 'main')
-    send(owner, sid)
-    tid = start(engine, wakes)
-    with engine.begin() as conn:
-        assert accept(conn, tid)
-    engine.dispose()
-    reset = datetime.now(timezone.utc) + timedelta(hours=2)
-    facts = {'future': {'reset_at': reset.isoformat()}, 'past': {'reset_at': '2000-01-01T00:00:00Z'},
-             'missing': {}, 'malformed': {'reset_at': 'in two hours'}, 'no_source': {'source_label': '  '},
-             'rate_limit': {'cause': 'rate_limit'}}[case]
-    assert _finish(engine, tid, **facts) and not _finish(engine, tid, source_label='late')
-    assert status(owner, sid) == 'idle'
-    live, = [row for event, row in published if event == 'message.new' and row.get('session_id') == sid
-             and row['type'] == 'error']
-    url = f'/api/sessions/{sid}/messages'
-    member = management_http('member')
-    assert member('GET', url).status_code == 404
-    assert not member('GET', '/api/sessions/ses_main/messages').get_json()['messages']
-    with engine.connect() as conn:
-        assert not quota_continuations.pending(conn, 'ses_main')
-        stored = conn.execute(select(messages.c.content_text, messages.c.content_json).where(
-            messages.c.id == live['id'])).one()
-    expected = t('partnerTopic.quota', lang, source='Fixture')
-    notice = {'source': 'Fixture', 'waiting': False}
-    if case == 'future':
-        notice['reset_at'] = reset.isoformat()
-    if case in ('no_source', 'rate_limit'):
-        expected, notice = error_text(None, lang), None
-    assert stored.content_text == expected
-    assert json.loads(stored.content_json).get('quota_notice') == notice
-    _, reload = owner('GET', url).get_json()['messages']
-    for row in (live, reload):
-        assert row['text'] == expected and row['type'] == 'error'
-        assert row['content'].get('quota_notice') == notice
-        assert not {'quota_continuation', 'quick_replies'} & row['content'].keys()
-        assert tid not in str(row) and 'private diagnostics' not in str(row)
-    if case == 'future':
-        original = quota_notices.future_reset
-        monkeypatch.setattr(quota_notices, 'future_reset', lambda cut: original(cut, reset + timedelta(seconds=1)))
-        assert 'reset_at' not in owner('GET', url).get_json()['messages'][-1]['content']['quota_notice']
 
 
 @pytest.mark.asyncio
-async def test_private_dispatcher_passes_the_exact_cut_before_silencing_the_main_chat(talk):
-    from tests.test_quota_episode import _fail, _manager
-
-    engine, owner, wakes = talk
-    with engine.begin() as conn:
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(
-            agent_backend='vibey', model='fixture-model'))
-    sid = create(owner, 'main')
-    send(owner, sid)
-    gate = _manager(engine)
-    context, _ = await _start_topic(gate, engine, 'ses_main', wakes[0])
-    await _fail(gate, context, 7, wrote=True)
-    _, answer = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert answer['content']['quota_notice'] == {'source': 'Fixture7', 'waiting': False}
-    assert not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('person,lang', [(True, 'zh'), (True, 'en'), (False, 'en')])
-async def test_only_person_stop_of_the_partner_turn_explains_the_interruption(talk, monkeypatch, person, lang):
+@pytest.mark.parametrize('case', ['topic', 'mixed', 'steering'])
+async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk, management_http, published, case):
+    import asyncio
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-    from tests.test_quota_episode import _manager
+    from unittest.mock import AsyncMock
+    from dataclasses import replace
+    from core.backend_failure import emit_backend_failure
+    from core.message_output import terminal_turn_output
+    from tests.test_quota_episode import _accept, _manager
 
     engine, owner, wakes = talk
-    push = Mock()
-    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
-    monkeypatch.setattr('vibe.ui_server._request_ui_language', lambda: lang)
+    sid = create(owner, 'main')
+    gate = _manager(engine)
+    recovery = AsyncMock(return_value=False)
+    gate.controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=recovery)
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(
             agent_backend='vibey', model='fixture-model'))
-    sid = create(owner, 'main')
-    send(owner, sid)
-    gate = _manager(engine)
-    gate.controller.command_handler = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
-    _, tid = await _start_topic(gate, engine, 'ses_main', wakes[0])
-    assert (await gate.cancel('ses_main', person_stop=person))['ok']
-    with run_update_event_transaction(engine) as conn:
-        ended = store.terminalize_turn(conn, tid, outcome='canceled', settled_by='stopped', evidence_kind='terminal_result')
-        turn = ended['turn']
-        assert turn['terminal_outcome'] == 'canceled'
-        assert ('ending' in json.loads(turn['terminal_evidence_json'])) is person
-        assert not store.list_queued(conn, 'ses_main')
-    _, row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    expected = t('partnerTopic.personStopped', lang) if person else error_text(None, lang)
-    assert row['text'] == expected and expected != 'partnerTopic.personStopped'
-    assert 'quota_notice' not in row['content'] and status(owner, sid) == 'idle'
-    assert row['read_at'] is None
-    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
-    assert sum(c.args[0]['session_id'] == sid for c in push.call_args_list) == int(not person)
+        _earlier_member(conn)
+    owner = local_owner()
+    if case == 'steering':
+        context, tid = await _accept(gate, 'ses_main', 'public question')
+        send(owner, sid, 'PrivateQuestion')
+        steer = wakes[0]
+    else:
+        question = send(owner, sid, 'PrivateQuestion')
+        context, tid = await _start_topic(gate, engine, 'ses_main', wakes[0])
+        steer = main_delivery(engine) if case == 'mixed' else None
+    if steer:
+        with run_update_event_transaction(engine) as conn:
+            native = store.get_turn(conn, tid)['native_turn_id']
+            assert store.open_steer_attempt(conn, steer['id'], expected_version=steer['version'], turn_id=tid,
+                                            attempt_id='steer', expected_native_turn_id=native)
+            if case == 'mixed':
+                assert store.materialize_acceptance(conn, delivery_id=steer['id'], expected_attempt_id='steer',
+                                                    turn_id=tid, evidence={'kind': 'accepted'})
+    context.platform_specific['speaks_by_send'] = True
+    output = replace(terminal_turn_output(), metadata={'error_kind': 'overloaded'})
+    display = 'The model provider is overloaded. Try again in a moment.'
+    await emit_backend_failure(gate.controller, context, 'vibey', 'PrivateDiagnostic', display_text=display, output=output)
+    recovery.assert_not_awaited()
+    for _ in range(150):
+        if any(e == 'message.new' and r.get('type') == 'notify' for e, r in published):
+            break
+        await asyncio.sleep(0.01)
+    live = [r for e, r in published if e == 'message.new' and r.get('session_id') == 'ses_main' and r['type'] == 'notify']
+    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    notice, = [r for r in shared if r['type'] == 'notify']
+    assert [r['id'] for r in live] == [notice['id']]
+    assert 'Private' not in str((live, shared)) and sid not in str((live, shared))
+    assert notice['text'] == 'The model provider is overloaded. Try again in a moment.'
+    assert notice_retryable(notice)
+    if case == 'topic':
+        assert notice['metadata']['retry_owner_only'] is True
+        assert question['id'] not in str((live, shared)) and '_web_push_' not in str((live, shared))
+        with engine.connect() as conn:
+            _assert_topic_sender(conn, question, notice)
+            assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
 
 
-def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, management_http):
-    engine, owner, wakes = talk
+def test_old_topic_errors_are_not_unread(talk):
+    engine, owner, _ = talk
     sid = create(owner, 'main')
-    send(owner, sid)
-    tid = start(engine, wakes)
     with engine.begin() as conn:
-        assert accept(conn, tid)
-    assert _finish(engine, tid)
-    with engine.begin() as conn:
-        for target, author in [('ses_main', 'agent'), (sid, 'user')]:
-            messages_service.append(conn, scope_id=None, session_id=target, author=author, platform='avibe',
-                                    message_type='error', text='not an unread answer')
-    _, answer, _ = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    with engine.connect() as conn:
-        statements = []
-        event.listen(conn, 'before_cursor_execute', lambda _, __, sql, params, *a: statements.append((sql, params)))
-        assert messages_service.unread_counts_by_session(conn, platform='avibe', topics=True) == {sid: 1}
-        assert messages_service.unread_summary(conn, platform='avibe', topics=True) == ({}, {sid: 1})
-        reads = [(sql, params) for sql, params in statements if 'error' in params]
-        assert len(reads) == 2
-        for sql, params in reads:
-            plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
-            assert any('ix_messages_unread_session' in s and 'session_id>? AND session_id<?' in s for s in plan), plan
-            assert not any('SCAN messages' in s or 'TEMP B-TREE' in s for s in plan), plan
-        assert messages_service.unread_counts(conn) == {}
-        assert messages_service.unread_summary(conn) == ({}, {})
-        assert messages_service.session_unread_summary(conn, sid, topics=True) == {
-            'unread_count': 1, 'first_unread_message_id': answer['id']}
-    assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 1
-    assert sid not in management_http('member')('GET', '/api/inbox').text
-    assert owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).status_code == 200
-    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['first_unread_message_id'] is None
+        messages_service.append(conn, scope_id=None, session_id=sid, author='agent', platform='avibe',
+                                message_type='error', text='older release')
+        assert messages_service.unread_counts_by_session(conn, topics=True) == {}
+        assert messages_service.unread_summary(conn, topics=True) == ({}, {})
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
 
 
-@pytest.mark.asyncio
-async def test_bound_wake_quota_cut_has_only_the_run_failure_receipt(talk):
-    from types import SimpleNamespace
-    from core.delivery_evidence import DeliveryEvidence
-    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+def _earlier_member(conn):
+    messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', author='user',
+                            message_type='user', text='Earlier', metadata={'_web_push_user_key': 'remote:member-1'})
 
-    engine, owner, _ = talk
-    sid, wake, _, context = await queue_wake(talk)
-    tid = start(engine, [wake], 'wake_cut')
+
+def _assert_topic_sender(conn, question, notice):
+    original = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == question['id']))
+    assert web_push_notifications._web_push_user_keys_for_message(conn, notice['id']) == [json.loads(original)['_web_push_user_key']]
+
+
+def _failure(conn, tid):
+    return messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', source='agent',
+        author='agent', message_type='notify', text='failed', metadata={
+            'backend': 'vibey', 'event': 'backend_failure', 'failure_id': 'turn:' + tid, 'turn_id': tid})
+
+
+@pytest.mark.parametrize('way', ['retry', 'quota'])
+def test_retry_or_quota_trial_keeps_the_private_sender_and_retry_boundary(talk, management_http, way):
+    engine, owner, wakes = talk
+    main = 'ses_main'
+    sid = create(owner, 'main')
     with engine.begin() as conn:
-        assert accept(conn, tid)
-    assert _finish(engine, tid)
-    with engine.connect() as conn:
-        assert json.loads(store.get_turn(conn, tid)['terminal_evidence_json'])['ending']['cause'] == 'quota_cut'
-        assert not quota_continuations.pending(conn, 'ses_main')
-    requests = TaskExecutionStore()
-    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
-                                   store=ScheduledTaskStore(), request_store=requests)
-    service.store.load()
-    run = requests.get_run(context.platform_specific['task_execution_id'])
-    notice = {'independent_failure_source': 'ses_main', 'failure_id': tid}
-    for _ in range(2):
-        evidence = DeliveryEvidence()
-        assert await service._emit_failure_notice(run, notice, evidence) and evidence.delivered
-    _, _, failure = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert failure['type'] == 'error' and failure['id'] == evidence.persisted_row['id']
-    assert 'quota_continuation' not in failure['content']
-    assert not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+        _earlier_member(conn)
+    question = send(owner if way == 'retry' else local_owner(), sid)
+    if way == 'retry':
+        tid = start(engine, wakes)
+        with engine.begin() as conn:
+            assert accept(conn, tid)
+            first = _failure(conn, tid)
+        with run_update_event_transaction(engine) as conn:
+            assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result',
+                                          evidence_kind='terminal_result')['changed']
+        assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': first['id']}).status_code in (200, 202)
+        trial = wakes[-1]
+    else:
+        tid = accept_with_topic_steer(engine, main_delivery(engine), wakes[0])
+        with run_update_event_transaction(engine) as conn:
+            assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
+                                          evidence=_evidence(backend='vibey'))['changed']
+        with engine.connect() as conn:
+            trial = quota_continuations.pending(conn, main)
+            assert trial and quota_continuations.latest_cut_turn_id(trial) == tid
+    again = start(engine, [trial], tid='again')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+        before = messages_service.session_unread_summary(conn, main)['unread_count']
+        notice = _failure(conn, again)
+        _assert_topic_sender(conn, question, notice)
+        assert messages_service.session_unread_summary(conn, main)['unread_count'] == before + 1
+        assert notice['metadata']['retry_owner_only'] is True
+        assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
+    denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})
+    assert denied.status_code == 409
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):
@@ -204,14 +155,10 @@ def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk)
     with engine.begin() as conn:
         assert store.open_steer_attempt(conn, did, expected_version=store.get_delivery(conn, did)['version'],
                                         turn_id=tid, attempt_id='late', expected_native_turn_id='native')
-    assert _finish(engine, tid)
     with run_update_event_transaction(engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
+                                      evidence=_evidence(backend='vibey'))['changed']
         assert store.materialize_acceptance(conn, delivery_id=did, expected_attempt_id='late',
                                             turn_id=tid, evidence={'kind': 'accepted'})
-        turn = store.get_turn(conn, tid)
         assert quota_continuations.pending(conn, 'ses_main')
-        partner_topics.settle(conn, turn, [store.get_delivery(conn, did)])  # Duplicate receipt.
-    _, answer = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert answer['content']['quota_notice'] == {'source': 'Fixture', 'waiting': False}
-    assert 'quota_continuation' not in answer['content']
-    assert status(owner, sid) == 'idle'
+    assert len(history(engine, sid)) == 1 and status(owner, sid) == 'idle'

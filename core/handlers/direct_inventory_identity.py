@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 
+from core.mcp_hub.native import claude_path
 from vibe.native_inventory_files import read_native_file
 
 
@@ -15,15 +17,21 @@ def _key(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+# A CLI's own subscription sign-in answers. In Direct mode the scope names its account. A Hub ``native_cli`` Source's
+# names the Source: it holds no credential, and its turns run on whatever sign-in the same CLI has.
+SUBSCRIPTION = "subscription"
+
+
 @dataclass(frozen=True)
 class NativeScope:
     identity: str  # Stable across a token refresh of a named account.
     revision: str  # Reject in-flight replies after a credential change.
     mode: str
+    subscription: tuple[str, str] | None = None  # The email and organization a Claude answer must name.
 
 
-def _read_object(path: Path) -> dict:
-    raw = read_native_file(path, 1024 * 1024)
+def _read_object(path: Path, limit: int = 1024 * 1024) -> dict:
+    raw = read_native_file(path, limit)
     if raw is None:
         return {}
     value = json.loads(raw)
@@ -71,7 +79,7 @@ def _codex_scope() -> NativeScope:
     return NativeScope(identity, _key(auth), "api" if api_key else "native")
 
 
-def claude_picker_environment(settings):
+def claude_picker_environment(settings, *, launch_env=None):
     """Read settings once with the inventory file bound, including at launch."""
     from vibe.claude_config import build_claude_subprocess_env, get_claude_settings_path
 
@@ -79,13 +87,13 @@ def claude_picker_environment(settings):
     file_env = file.get("env", {})
     if not isinstance(file_env, dict) or any(not isinstance(v, str) for v in file_env.values()):
         raise ValueError("invalid Claude settings environment")
-    env = {**file_env, **build_claude_subprocess_env(settings, settings_env=file_env)}
-    return file, env
+    if launch_env is None:
+        launch_env = build_claude_subprocess_env(settings, settings_env=file_env)
+    return file, {**file_env, **launch_env}
 
 
-def _claude_scope(settings):
-    file, env = claude_picker_environment(settings)
-    file_env = file.get("env", {})
+def claude_auth_overridden(file, env, *, include_masked=False) -> bool:
+    file_env = file.get("env", {}) if include_masked else {}
     if any(
         env.get(name) or file_env.get(name)
         for name in (
@@ -94,24 +102,62 @@ def _claude_scope(settings):
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
         )
     ):
-        return None
+        return True
     if file.get("apiKeyHelper") or any(
         v for k, v in env.items() if k.startswith("CLAUDE_CODE_USE_") and v not in ("0", "false")
     ):
-        return None
-    if env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_AUTH_TOKEN"):
+        return True
+    return bool(env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_AUTH_TOKEN"))
+
+
+@lru_cache(maxsize=4)
+def _claude_account(path: Path, _version: tuple) -> tuple[str, ...] | None:
+    # Claude Code keeps every project's history in this file, so it is parsed once per version.
+    account = _read_object(path, 64 * 1024 * 1024).get("oauthAccount") or {}
+    named = tuple(account.get(key) for key in ("accountUuid", "organizationUuid", "emailAddress", "organizationName"))
+    return named if all(isinstance(value, str) and value.strip() for value in named) else None
+
+
+def _claude_scope(settings):
+    from vibe.claude_config import get_claude_home
+
+    file, env = claude_picker_environment(settings)
+    if claude_auth_overridden(file, env, include_masked=True):
         return None  # Cannot verify the subject of an injected bearer.
     key = env.get("ANTHROPIC_API_KEY")
     if key:
         identity = _key("api", env.get("ANTHROPIC_BASE_URL"), key)
         return NativeScope(identity, identity, "api")
-    return None  # An email or org name cannot prove a stable organization ID.
+    # Settings that move the CLI to another profile, or its older state file, would make this read the wrong account.
+    if (get_claude_home() / ".config.json").exists() or any(
+        name in given and given[name] != os.environ.get(name)
+        for given in (file.get("env", {}), env) for name in ("CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE")
+    ):
+        return None
+    # The CLI's own record of its sign-in. Its answer names the email and the organization, never the IDs.
+    path = claude_path()
+    info = path.stat()
+    if account := _claude_account(path, (info.st_ino, info.st_mtime_ns, info.st_size)):
+        identity = _key("claude-subscription-v1", str(path), *account[:2])
+        return NativeScope(identity, identity, SUBSCRIPTION, account[2:])
+    return None
+
+
+def claude_subscription(account: dict) -> tuple[str, str] | None:
+    """The email and organization of the CLI's own subscription sign-in, or None when a key, token or provider answers."""
+    email, org, plan = (account.get(k) for k in ("email", "organization", "subscriptionType"))
+    if (account.get("apiProvider") == "firstParty" and all(isinstance(v, str) and v.strip() for v in (email, org, plan))
+            and plan.strip() != "Claude API" and "tokenSource" not in account and "apiKeySource" not in account):
+        return email, org
+    return None
 
 
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
+    if scope.mode == SUBSCRIPTION:
+        answered = claude_subscription(account)
+        return answered is not None and scope.subscription in (None, answered)
     if account.get("apiProvider") != "firstParty" or scope.mode != "api":
-        # The SDK does not attest an OAuth organization's stable identity.
         return False
     return (
         account.get("apiKeySource") == "ANTHROPIC_API_KEY"

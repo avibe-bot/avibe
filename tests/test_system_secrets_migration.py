@@ -193,7 +193,7 @@ def test_sealed_gemini_account_menu_uses_the_generation_actually_opened(custody,
                                       auth_fingerprint=auth_config_fingerprint(config))
         with monkeypatch.context() as patch:
             patch.setattr(secrets.SystemSecretStore, "resolve", lambda *a, **kw: pytest.fail("custody in passive read"))
-            assert account_cache_identity(config) == api._direct_menu_identity("antigravity")
+            assert account_cache_identity(config) == api._direct_menu_scope("antigravity").identity
             assert read_antigravity_live_models() == [{"id": model}]
             assert api.antigravity_models(schedule_refresh=False)["models"] == [model]
             assert [r["value"] for r in api.agent_model_options("antigravity", cached_only=True)["models"]] == [model]
@@ -313,7 +313,11 @@ async def test_platform_fault_isolation_health_and_cross_process_authorization_r
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url="http://localhost") as client:
             response = await client.get("/api/health")
         assert response.status_code == 200
-        assert response.json() == {"ok": True, "system_credentials": {"state": state, "affected_platforms": affected}}
+        health = response.json()['system_credentials']
+        assert health == {'state': state, 'affected_platforms': affected, 'outside_gui_session': [],
+                          'platform_state': state, 'platform_affected': affected,
+                          'remote_access': 'ok', 'remote_access_storage': 'plain', 'remote_access_since': None,
+                          'desktop_managed': False}
 
     await assert_health("needs_reentry", ["slack"])
     path.write_bytes(envelope)

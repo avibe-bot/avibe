@@ -16,7 +16,8 @@ from sqlalchemy import select
 from storage import messages_service
 from storage.db import create_sqlite_engine
 from storage.models import message_deliveries
-from tests.test_ui_session_stream import _make_session, isolated_state  # noqa: F401
+from tests.test_ui_session_stream import _make_session, conversation, isolated_state  # noqa: F401
+from tests.two_rooms import hearer, in_every_room, shown_id, wait_here
 from tests.ui_server_test_helpers import csrf_headers
 
 
@@ -91,6 +92,7 @@ def answer_route(isolated_state, tmp_path, monkeypatch):
         post=post,
         engine=engine,
         session=session,
+        person=hearer(session),
         scope=scope,
         question=question,
         starts=starts,
@@ -100,6 +102,7 @@ def answer_route(isolated_state, tmp_path, monkeypatch):
     )
 
 
+@in_every_room
 @pytest.mark.parametrize("second", ["choice", "text", "legacy", "replay"])
 def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
     """MESSAGE-DELIVERY-340: concurrent surfaces reserve one answer before dispatch."""
@@ -126,11 +129,12 @@ def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
     assert len(r["dispatches"]) == len(r["starts"]) == 1
     with r["engine"].connect() as conn:
         assert (
-            len(conn.execute(select(message_deliveries).where(message_deliveries.c.session_id == r["session"])).all())
+            len(conn.execute(select(message_deliveries).where(message_deliveries.c.session_id == r["person"])).all())
             == 1
         )
 
 
+@in_every_room
 @pytest.mark.parametrize('text', ['see attached', ''])
 def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(answer_route, text):
     """MESSAGE-DELIVERY-340: retries must not silently drop new files or dispatch twice."""
@@ -174,6 +178,7 @@ def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(an
     assert not r['dispatches']
 
 
+@in_every_room
 def test_operation_replay_is_durable_and_bound_to_input(answer_route):
     """MESSAGE-DELIVERY-340: restart-safe replay keeps the original input and receipt."""
     r = answer_route
@@ -236,10 +241,21 @@ def test_stale_and_missing_answers_do_not_dispatch(answer_route, cause):
     assert r["dispatches"] == []
 
 
+def _legacy_ask(conn, r, subject='Continue?', closed=None):
+    from storage.models import session_envelopes
+
+    conn.execute(session_envelopes.insert().values(
+        message_id=r['question']['id'], session_id=r['session'], subject=subject, subject_key=subject.lower(),
+        expects='reply', when_='whenever', created_at=r['question']['created_at'],
+        closed_at=closed, closed_by='author' if closed else None,
+    ))
+
+
+@in_every_room
 @pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'off', 'wrong_chat'])
 def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route, case):
     """MESSAGE-DELIVERY-340: preserve ordering, identity and revision checks."""
-    from storage import message_deliveries as deliveries, messages_service, session_digest, session_envelopes
+    from storage import messages_service, session_digest
     from storage.models import messages
     from tests.test_inbox_questions import _chat, _message
 
@@ -249,15 +265,11 @@ def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route,
         session_digest.update_settings(conn, {'enabled': case != 'off'})
         if case == 'no_buttons':
             conn.execute(messages.update().where(messages.c.id == mid).values(content_json='{}'))
-        session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Continue?'},
-                                 created_at=r['question']['created_at'])
         newer = messages_service.append(conn, session_id=sid, scope_id=r['scope'], author='agent',
                                         platform='avibe', message_type='result', source='agent', text='Later')
         if case == 'pending':
-            deliveries.enqueue_queued(conn, scope_id=r['scope'], session_id=sid, text='queued')
-        if case == 'closed':
-            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Continue?'},
-                                     created_at=newer['created_at'])
+            wait_here(conn, r["session"], 'queued', scope_id=r["scope"])
+        _legacy_ask(conn, r, closed=newer['created_at'] if case == 'closed' else None)
         if case == 'wrong_chat':
             _chat(conn, 'other')
             _message(conn, 'other', 'elsewhere')
@@ -271,21 +283,18 @@ def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route,
     assert not r['dispatches']
 
 
+@in_every_room
 @pytest.mark.parametrize('target', ['open', 'closed', 'absent'])
 def test_tap_and_replay_leave_legacy_envelope_state_untouched(answer_route, target):
     """A tap still owns the choice but no longer writes an envelope timestamp."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
 
     r = answer_route
-    mid, sid = r['question']['id'], r['session']
+    mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
         if target != 'absent':
-            session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Tap'},
-                                     created_at=r['question']['created_at'])
-        if target == 'closed':
-            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Tap'},
-                                     created_at=r['question']['created_at'])
+            _legacy_ask(conn, r, 'Tap', r['question']['created_at'] if target == 'closed' else None)
     def evidence():
         with r['engine'].connect() as conn:
             return conn.exec_driver_sql('SELECT answered_at, closed_by FROM session_envelopes WHERE message_id=?',
@@ -297,6 +306,7 @@ def test_tap_and_replay_leave_legacy_envelope_state_untouched(answer_route, targ
     assert evidence() == row
 
 
+@in_every_room
 def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, monkeypatch):
     from datetime import datetime, timedelta
     from storage import message_deliveries as deliveries
@@ -306,13 +316,11 @@ def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, m
     submitted_at = (question_at - timedelta(seconds=1)).isoformat()
     accepted_at = (question_at + timedelta(seconds=1)).isoformat()
     with r["engine"].begin() as conn:
-        queued = deliveries.enqueue_queued(
-            conn, scope_id=r["scope"], session_id=r["session"], text="Queued before question", now=submitted_at
-        )
+        queued = wait_here(conn, r["session"], "Queued before question", scope_id=r["scope"], now=submitted_at)
         claimed = deliveries.claim_start_batch(
             conn,
             turn_id="turn-queued-input",
-            session_id=r["session"],
+            session_id=r["person"],
             backend="codex",
             deliveries=[deliveries.get_delivery(conn, queued["id"])],
             dispatch_text="Queued before question",
@@ -331,7 +339,7 @@ def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, m
             conn, turn_id=turn["id"], evidence={"kind": "test_native_acceptance"}
         )
         assert accepted[0]["state"] == "accepted"
-        message = messages_service.get_message(conn, accepted[0]["message_id"], session_id=r["session"])
+        message = messages_service.get_message(conn, shown_id(accepted[0]["message_id"]), session_id=r["session"])
         assert message["created_at"] < r["question"]["created_at"] < message["delivered_at"]
         transcript = messages_service.list_session_messages(conn, session_id=r["session"])["messages"]
         assert [row["id"] for row in transcript] == [r["question"]["id"], message["id"]]
@@ -342,6 +350,7 @@ def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, m
     assert r["dispatches"] == []
 
 
+@in_every_room
 @pytest.mark.parametrize("state", ["queued", "retired", "claimed_own", "claimed_other", "reserved", "legacy_queued"])
 def test_older_input_freshness_follows_acceptance_lifecycle(answer_route, state):
     """MESSAGE-DELIVERY-340: older live work precedes answers except Q's own start."""
@@ -358,24 +367,15 @@ def test_older_input_freshness_follows_acceptance_lifecycle(answer_route, state)
             metadata_json=func.json_set(messages.c.metadata_json, "$.turn_id", "question-turn"),
         ))
         if state == "reserved":
-            deliveries.insert_delivery(
-                conn, delivery_id="older-reserved", session_id=r["session"], priority="p1", state="reserved",
-                snapshot=deliveries.message_snapshot(
-                    scope_id=r["scope"], session_id=r["session"], platform="avibe",
-                    author="user", source="user", text="Earlier input",
-                ),
-                dispatch_text="Earlier input", now=submitted_at,
-            )
+            wait_here(conn, r["session"], "Earlier input", scope_id=r["scope"], now=submitted_at, state="reserved", priority="p1")
         else:
-            queued = deliveries.enqueue_queued(
-                conn, scope_id=r["scope"], session_id=r["session"], text="Earlier input", now=submitted_at,
-            )
+            queued = wait_here(conn, r["session"], "Earlier input", scope_id=r["scope"], now=submitted_at)
             if state == "retired":
-                assert deliveries.retire_queued(conn, r["session"], queued["id"])
+                assert deliveries.retire_queued(conn, r["person"], queued["id"])
             elif state.startswith("claimed_"):
                 deliveries.claim_start_batch(
                     conn, turn_id="question-turn" if state == "claimed_own" else "other-turn",
-                    session_id=r["session"], backend="codex",
+                    session_id=r["person"], backend="codex",
                     deliveries=[deliveries.get_delivery(conn, queued["id"])], dispatch_text="Earlier input",
                 )
     response = r["post"](legacy=state == "legacy_queued")
@@ -385,6 +385,7 @@ def test_older_input_freshness_follows_acceptance_lifecycle(answer_route, state)
     assert len(r["dispatches"]) == int(fresh)
 
 
+@in_every_room
 def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeypatch):
     """MESSAGE-DELIVERY-340: live-state ranges exclude accepted and retired history."""
     from datetime import datetime, timedelta
@@ -398,18 +399,14 @@ def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeyp
     accepted_at = (question_at - timedelta(seconds=1)).isoformat()
     with r["engine"].begin() as conn:
         for number in range(250):
-            queued = deliveries.enqueue_queued(
-                conn, scope_id=r["scope"], session_id=r["session"], text=f"Retired input {number}", now=submitted_at,
-            )
-            assert deliveries.retire_queued(conn, r["session"], queued["id"])
+            queued = wait_here(conn, r["session"], f"Retired input {number}", scope_id=r["scope"], now=submitted_at)
+            assert deliveries.retire_queued(conn, r["person"], queued["id"])
         history = [
-            deliveries.enqueue_queued(
-                conn, scope_id=r["scope"], session_id=r["session"], text=f"Accepted input {number}", now=submitted_at,
-            )
+            wait_here(conn, r["session"], f"Accepted input {number}", scope_id=r["scope"], now=submitted_at)
             for number in range(250)
         ]
         claimed = deliveries.claim_start_batch(
-            conn, turn_id="history-turn", session_id=r["session"], backend="codex",
+            conn, turn_id="history-turn", session_id=r["person"], backend="codex",
             deliveries=[deliveries.get_delivery(conn, row["id"]) for row in history], dispatch_text="Historical input",
         )
         turn = claimed["turn"]
@@ -421,9 +418,7 @@ def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeyp
         assert len(deliveries.materialize_start_acceptance(
             conn, turn_id=turn["id"], evidence={"kind": "test_native_acceptance"},
         )) == 250
-        deliveries.enqueue_queued(
-            conn, scope_id=r["scope"], session_id=r["session"], text="Still pending", now=submitted_at,
-        )
+        wait_here(conn, r["session"], "Still pending", scope_id=r["scope"], now=submitted_at)
     plans = {}
 
     def capture(conn, cursor, statement, parameters, context, executemany):
@@ -442,12 +437,13 @@ def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeyp
         assert r["post"]().get_json()["answer"]["outcome"] == "stale"
     finally:
         event.remove(Engine, "before_cursor_execute", capture)
-    assert "ix_message_deliveries_session_state (session_id=? AND state=?)" in plans["pending"], plans
+    assert "(session_id=? AND state=?)" in plans["pending"] or "(state=? AND session_id=?)" in plans["pending"], plans
     assert "submitted_at>?" not in plans["pending"], plans
     assert "session_id=? AND <expr>>?" in plans["transcript"], plans
     assert all("SCAN " not in plan and "TEMP B-TREE" not in plan for plan in plans.values()), plans
 
 
+@in_every_room
 def test_text_answer_is_ordinary_input_and_preserves_composer_draft(answer_route):
     from storage import message_deliveries as deliveries
 
@@ -463,6 +459,7 @@ def test_text_answer_is_ordinary_input_and_preserves_composer_draft(answer_route
     assert r["post"]("another").get_json()["answer"]["outcome"] == "already_handled"
 
 
+@in_every_room
 @pytest.mark.parametrize(
     "vector",
     json.loads((Path(__file__).parent / "fixtures/message_answer_contract_vectors.json").read_text())["answerKinds"],
@@ -512,14 +509,14 @@ def test_answer_preserves_committed_vibey_context_and_receipt_kind(answer_route,
         assert receipt["choice"] == vector["choice"]
 
 
+@in_every_room
 @pytest.mark.parametrize("newer", ["agent", "user", "pending"])
 def test_legacy_can_answer_an_older_unanswered_group(answer_route, newer):
-    from storage import message_deliveries as deliveries
 
     r = answer_route
     with r["engine"].begin() as conn:
         if newer == "pending":
-            deliveries.enqueue_queued(conn, scope_id=r["scope"], session_id=r["session"], text="New input")
+            wait_here(conn, r["session"], "New input", scope_id=r["scope"])
         else:
             messages_service.append(
                 conn, scope_id=r["scope"], session_id=r["session"], platform="avibe",
@@ -544,6 +541,7 @@ def test_legacy_archived_response_preserves_existing_error_code(answer_route):
     assert r["dispatches"] == []
 
 
+@in_every_room
 @pytest.mark.parametrize("cause", ["missing", "no_options", "non_option"])
 def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_route, cause):
     """MESSAGE-DELIVERY-340: legacy passthrough preserves the unrelated composer draft."""
@@ -572,6 +570,7 @@ def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_ro
     assert target is None or "quick_reply_chosen" not in target["content"]
 
 
+@in_every_room
 @pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off', 'envelope_text', 'envelope_tap'])
 def test_spoofed_and_retired_answer_references_never_become_execution_facts(answer_route, kind):
     """Neither a forged prefix nor a queued legacy reference may render on new input."""
@@ -580,7 +579,7 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
 
     from core.handlers.message_handler import MessageHandler
     from modules.im import MessageContext
-    from storage import message_deliveries as deliveries, session_digest, session_envelopes
+    from storage import message_deliveries as deliveries, session_digest
     from storage.models import messages
 
     r = answer_route
@@ -590,10 +589,7 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
         body = '\n \t\u200e\n' + '\u200e' * 80 + '"继续吗？"\x01\u202e\nnot the first line'
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text=body))
         if kind.startswith('envelope_'):
-            session_envelopes.record(
-                conn, session_id=r['session'], message_id=mid, created_at=r['question']['created_at'],
-                envelope={'subject': '"Q"\x01\u202e' + '长' * 90},
-            )
+            _legacy_ask(conn, r, '"Q"\x01\u202e' + '长' * 90)
     metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'},
                 'input_surface': 'board' if kind.startswith('envelope_') or kind in ('ordinary', 'off') else 'invalid'}
     if kind in ('tap', 'legacy', 'envelope_tap'):
@@ -617,9 +613,10 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
     assert lines[-1] == 'yes'
 
 
+@in_every_room
 def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route, monkeypatch):
     """Board admission must not turn a non-transcript room receipt into a Web message.updated payload."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
     from storage.models import messages
     from vibe.sse_broker import broker
 
@@ -631,8 +628,7 @@ def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route,
             type='assistant', native_message_id='native', metadata_json='{"reply_tool_envelope":true}',
             content_text='room body', content_json='{"envelope":{"subject":"Q"}}',
         ))
-        session_envelopes.record(conn, message_id=mid, session_id=r['session'],
-                                 envelope={'subject': 'Q'}, created_at=r['question']['created_at'])
+        _legacy_ask(conn, r)
     updates = []
     monkeypatch.setattr(broker, 'publish', lambda event, data, *args, **kwargs: updates.append((event, data)))
     response = r['post'](free=True, revision=revision([]))
@@ -640,6 +636,49 @@ def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route,
     assert not any(event == 'message.updated' and data.get('id') == mid for event, data in updates)
 
 
+@in_every_room
+def test_composer_quote_and_draft_are_not_duplicated_or_client_authored(answer_route):
+    from vibe.ui_server import app
+    from storage.models import messages
+
+    r = answer_route
+    sid, mid = r['session'], r['question']['id']
+    client = app.test_client()
+    path = f'/api/sessions/{sid}/draft'
+    mark = {'message_id': mid, 'text': 'inue', 'author': 'user', 'at': 'fake'}
+
+    def save(**body):
+        response = client.put(path, json=body, headers=csrf_headers(client))
+        assert response.status_code == 200
+        return response.get_json()['draft']
+
+    first = save(text='', quote=mark)
+    assert first['quote']['selection'] == 'inue'
+    assert first['quote']['author'] == 'agent'
+    assert first['quote']['at'] == r['question']['created_at']
+    updated = save(text='revised', expected_updated_at=first['updated_at'])
+    assert client.get(path).get_json()['quote'] == first['quote']
+    removed = save(text='kept', quote=None, expected_updated_at=updated['updated_at'])
+    assert 'quote' not in removed
+    save(text='', quote=mark, expected_updated_at=removed['updated_at'])
+    body = dict(legacy=True, metadata={'client_message_id': 'same'}, text='Body', quote=mark)
+    response = r['post'](**body)
+    assert response.status_code in (201, 202), response.text
+    assert response.get_json()['quote']['text'] == 'inue'
+    assert 'quote' not in client.get(path).get_json()
+    assert r['post'](**body).get_json()['duplicate'] is True
+    with r['engine'].connect() as conn:
+        raw = conn.execute(messages.select().where(messages.c.session_id == sid, messages.c.author == 'user')).one()
+        assert raw.content_text == 'Body' and 'inue' not in raw.content_json
+    body['quote'] = {'message_id': 'missing', 'text': None}
+    response = r['post'](**body, content={'_chat_quote': mark, 'quote': mark})
+    assert response.status_code in (201, 202)
+    assert response.get_json()['quote_dropped'] is True
+    assert 'quote' not in response.get_json()
+    assert len(r['dispatches']) == 2
+
+
+@in_every_room
 def test_ordinary_composer_send_advances_draft(answer_route):
     """MESSAGE-DELIVERY-340: only an ordinary composer send advances its draft."""
     from storage import message_deliveries as deliveries
@@ -656,6 +695,7 @@ def test_ordinary_composer_send_advances_draft(answer_route):
         assert deliveries.get_draft_state(conn, r["session"])["text"] == ""
 
 
+@in_every_room
 def test_resend_of_an_unconfirmed_message_keeps_the_composer_draft(answer_route):
     """A message sent again from the queue row is not the composer's submit: its draft stays."""
     from storage import message_deliveries as deliveries
@@ -671,6 +711,7 @@ def test_resend_of_an_unconfirmed_message_keeps_the_composer_draft(answer_route)
         assert deliveries.get_draft_state(conn, r["session"])["text"] == "Still editing"
 
 
+@in_every_room
 def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_saved(answer_route):
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
@@ -705,19 +746,19 @@ def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_save
     assert not any("SCAN " in plan for plan in plans), plans
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "timeout", "lost_ack"])
+@in_every_room
+@pytest.mark.parametrize("failure", ["refused", "unavailable", "timeout", "lost_ack"])
 @pytest.mark.parametrize('free', [False, True])
 def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure, free):
     """MESSAGE-DELIVERY-340: a reservation fences contenders but is not evidence of admission."""
-    from storage import session_digest, session_envelopes
+    from storage import session_digest
     from vibe import internal_client
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
-        session_envelopes.record(conn, session_id=r['session'], message_id=mid,
-                                 envelope={'subject': 'Continue?'}, created_at=r['question']['created_at'])
+        _legacy_ask(conn, r)
 
     def answered_at():
         with r['engine'].connect() as conn:
@@ -728,26 +769,38 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
     async def failed(payload):
         if failure == "lost_ack":
             await real_dispatch(payload)
+        if failure == "refused":
+            return {"status_code": 400, "body": {"error": "invalid input"}}
         if failure == "unavailable":
             raise internal_client.InternalServerUnavailable("not connected")
         raise internal_client.InternalServerTimeout("ack lost")
 
     monkeypatch.setattr(internal_client, "dispatch_async", failed)
-    assert r["post"](free=free).status_code in (502, 504)
+    first = r["post"](free=free)
+    assert first.status_code == (502 if failure == "refused" else 200)
+    if failure in ("unavailable", "timeout"):
+        assert first.get_json()["dispatch_pending"] is True
+        assert first.get_json()["answer"]["outcome"] is None
     assert answered_at() is None
     monkeypatch.setattr(internal_client, "dispatch_async", real_dispatch)
-    replay = r["post"](free=free).get_json()["answer"]
+    replay_response = r["post"](free=free)
+    replay = replay_response.get_json()["answer"]
+    if failure in ("unavailable", "timeout"):
+        assert replay_response.status_code == 200
+        assert replay_response.get_json()["dispatch_pending"] is True
+        assert replay_response.get_json()["id"] == first.get_json()["id"] == replay["delivery_id"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
     assert answered_at() is None
     contender = r["post"]("second")
-    if failure == "unavailable":
+    if failure == "refused":
         assert contender.get_json()["answer"]["outcome"] == "accepted"
     else:
         assert contender.get_json()["answer"]["outcome"] == "already_handled"
-    assert len(r["starts"]) == (0 if failure == "timeout" else 1)
+    assert len(r["starts"]) == (0 if failure in ("timeout", "unavailable") else 1)
 
 
+@in_every_room
 def test_question_revision_shared_vectors(answer_route):
     from pathlib import Path
     from core.message_answers import revision as runtime_revision
@@ -819,6 +872,7 @@ def test_revoked_chat_permission_precedes_operation_replay(answer_route, tmp_pat
     (tmp_path / "authorization-query-plans.json").write_text(json.dumps(plans, indent=2))
 
 
+@in_every_room
 @pytest.mark.usefixtures('historical_parent_writer')
 def test_answer_migration_preserves_existing_rows_and_epoch(answer_route):
     import sqlite3

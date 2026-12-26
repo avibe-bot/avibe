@@ -178,8 +178,8 @@ describe('read-only transcript withdraws session writes', () => {
       quote: true,
       askInNew: false,
     });
-    // A Bot's conversation is never forked from the Web (docs/plans/bots.md D5).
-    expect(transcriptSelectionActions(session({ id: 'ses_cso' }), false)).toEqual({ quote: true, askInNew: false });
+    // With a partner a new topic begins instead of a fork, so it needs no bound native.
+    expect(transcriptSelectionActions(session({ id: 'ses_cso', native_session_id: null }), false)).toEqual({ quote: true, askInNew: true });
     // Archived: Quote would land in a disabled composer, and the fork endpoint
     // refuses an archived source outright (archive is terminal — no fork out).
     expect(transcriptSelectionActions(session({ status: 'archived' }), true)).toEqual({
@@ -501,60 +501,38 @@ describe('read-only header withdraws the Show Page controls', () => {
 // ``turn_state.foreground`` — not the row's ``agent_status``, which archive does
 // reset — so an archived chat opened inside that cancellation window loads with
 // readOnly AND busy true. In that state the busy branch rendered an ENABLED Stop
-// button and its "working" placeholder overrode placeholderArchived.
+// button (it now stands in the header's menu, for a writable chat alone) and its "working" placeholder
+// overrode placeholderArchived.
 //
 // ``busy && disabled`` is incoherent for every Composer caller, not just this
 // one, so it is resolved in the shared component (``busyControls``) rather than
 // by pre-clearing ``busy`` at the call site.
 describe('a disabled composer has no live-turn controls', () => {
-  const composer = (props: { busy?: boolean; disabled?: boolean }) =>
+  const composer = (props: { busy?: boolean; busySendsNow?: boolean; disabled?: boolean }) =>
     render(
       <Composer
         onSend={() => undefined}
-        onStop={() => undefined}
         placeholder={en.chat.compose.placeholderArchived}
         {...props}
       />,
     );
 
-  it('keeps Stop and the busy placeholder while busy and writable', () => {
-    const markup = composer({ busy: true });
-    // Unchanged live behaviour: Stop is offered, and "working" wins over the
-    // caller's idle placeholder override.
-    expect(markup).toContain(`aria-label="${en.chat.compose.stop}"`);
-    expect(markup).toContain(en.chat.compose.placeholderBusy);
-    expect(markup).not.toContain(en.chat.compose.placeholderArchived);
+  it('says that it works, and keeps its send button, which says whether the message waits', () => {
+    const waits = composer({ busy: true });
+    // "Working" wins over the caller's idle placeholder override.
+    expect(waits).toContain(en.chat.compose.placeholderBusy);
+    expect(waits).not.toContain(en.chat.compose.placeholderArchived);
+    expect(waits).toContain(`aria-label="${en.chat.compose.queueSend}"`);
+    expect(waits).not.toContain('lucide-square');
+
+    const atOnce = composer({ busy: true, busySendsNow: true });
+    expect(atOnce).toContain(`aria-label="${en.chat.compose.send}"`);
+    expect(atOnce).not.toContain('lucide-square');
   });
 
-  it('withdraws Stop while keeping the busy placeholder and Send/Queue when onStop is omitted', () => {
-    const botMarkup = render(
-      <Composer
-        onSend={() => undefined}
-        busy
-        busySendsNow
-        placeholder={en.chat.compose.placeholder}
-      />,
-    );
-    expect(botMarkup).not.toContain(`aria-label="${en.chat.compose.stop}"`);
-    expect(botMarkup).toContain(`aria-label="${en.chat.compose.send}"`);
-    expect(botMarkup).toContain(en.chat.compose.placeholderBusy);
-
-    const queueMarkup = render(
-      <Composer
-        onSend={() => undefined}
-        busy
-        placeholder={en.chat.compose.placeholder}
-      />,
-    );
-    expect(queueMarkup).not.toContain(`aria-label="${en.chat.compose.stop}"`);
-    expect(queueMarkup).toContain(`aria-label="${en.chat.compose.queueSend}"`);
-  });
-
-  it('withdraws Stop when the same turn is showing in a read-only chat', () => {
+  it('says nothing of a running turn in a read-only chat', () => {
     const markup = composer({ busy: true, disabled: true });
-    expect(markup).not.toContain(`aria-label="${en.chat.compose.stop}"`);
-    // Not merely hidden-Stop: the row falls back to the ordinary Send button,
-    // which is inert because ``disabled`` already clears ``canSubmit``.
+    // The ordinary Send button, inert because ``disabled`` already clears ``canSubmit``.
     expect(markup).toContain(`aria-label="${en.chat.compose.send}"`);
     expect(countDisabledButtons(markup)).toBe(countButtons(markup));
   });
@@ -766,7 +744,6 @@ describe('a runtime-owned system session is read-only for its own reason', () =>
     const markup = render(
       <Composer
         onSend={() => undefined}
-        onStop={() => undefined}
         disabled
         placeholder={en.chat.compose.placeholderSystem}
       />,

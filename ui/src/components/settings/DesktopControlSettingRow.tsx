@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -57,19 +57,30 @@ function parseDesktopControlSetting(payload: unknown): DesktopControlSetting {
   };
 }
 
-export function DesktopControlSettingRow() {
+export function DesktopControlSettingRow({ refreshKey }: { refreshKey?: string } = {}) {
   const { t } = useTranslation();
   const [setting, setSetting] = useState<DesktopControlSetting | null>(null);
   const [saving, setSaving] = useState(false);
   const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const readControllerRef = useRef<AbortController | null>(null);
+  const pendingRefreshRef = useRef(false);
 
-  useEffect(() => {
+  const loadSetting = useCallback(() => {
+    if (savingRef.current) {
+      pendingRefreshRef.current = true;
+      return;
+    }
+    readControllerRef.current?.abort();
     const controller = new AbortController();
+    readControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
     void (async () => {
       try {
-        const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal });
+        const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal, cache: 'no-store' });
         if (!response.ok) {
           let payload: { error?: unknown; code?: unknown; reason?: unknown } | null = null;
           try {
@@ -78,7 +89,7 @@ export function DesktopControlSettingRow() {
             // Keep the generic load failure for responses without a JSON body.
           }
           const reason = desktopControlAccessReason(response.status, payload);
-          if (reason && !controller.signal.aborted) {
+          if (reason && mountedRef.current && !controller.signal.aborted && requestSeqRef.current === seq) {
             setSetting({
               supported: true,
               available: false,
@@ -86,23 +97,43 @@ export function DesktopControlSettingRow() {
               reason,
             });
             setLoadFailed(false);
+            setErrorKey(null);
             return;
           }
           throw new Error('Desktop control settings could not be loaded');
         }
-        if (!controller.signal.aborted) {
-          setSetting(parseDesktopControlSetting(await response.json()));
+        const next = parseDesktopControlSetting(await response.json());
+        if (mountedRef.current && !controller.signal.aborted && requestSeqRef.current === seq) {
+          setSetting(next);
           setLoadFailed(false);
+          setErrorKey(null);
         }
       } catch {
-        if (!controller.signal.aborted) setLoadFailed(true);
+        if (mountedRef.current && !controller.signal.aborted && requestSeqRef.current === seq) {
+          setLoadFailed(true);
+        }
       }
     })();
-    return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      readControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    loadSetting();
+  }, [loadSetting, refreshKey]);
 
   async function save(nextEnabled: boolean): Promise<void> {
     if (!setting || savingRef.current) return;
+    readControllerRef.current?.abort();
+    readControllerRef.current = null;
+    pendingRefreshRef.current = false;
+    const seq = ++requestSeqRef.current;
     savingRef.current = true;
     setSaving(true);
     setErrorKey(null);
@@ -119,6 +150,7 @@ export function DesktopControlSettingRow() {
         } catch {
           // Use the generic save error for responses without a JSON body.
         }
+        if (!mountedRef.current || requestSeqRef.current !== seq) return;
         const code = typeof payload?.code === 'string' ? payload.code : null;
         const accessReason = desktopControlAccessReason(response.status, payload);
         const reason = typeof payload?.reason === 'string' ? payload.reason : null;
@@ -145,12 +177,24 @@ export function DesktopControlSettingRow() {
         setErrorKey(messageKey);
         return;
       }
-      setSetting(parseDesktopControlSetting(await response.json()));
+      const next = parseDesktopControlSetting(await response.json());
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setSetting(next);
+        setLoadFailed(false);
+      }
     } catch {
-      setErrorKey('settings.computerUse.desktopControl.saveFailed');
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setErrorKey('settings.computerUse.desktopControl.saveFailed');
+      }
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+        if (pendingRefreshRef.current) {
+          pendingRefreshRef.current = false;
+          loadSetting();
+        }
+      }
     }
   }
 

@@ -965,6 +965,10 @@
     "bots.emojiPicker",
     "bots.limit",
     "bots.agents",
+    "bots.settings.memoryFolder",
+    "bots.settings.chatApps",
+    "bots.settings.noBoundRooms",
+    "bots.settings.noChatAppsConnected",
     "globalPrompts"
   ],
   "skills": [
@@ -1387,6 +1391,7 @@
     "update.status.restartBlocked",
     "update.status.autoUpdatePaused",
     "update.status.verifying",
+    "update.status.rolledBack",
     "update.status.updated",
     "update.status.updatedTo",
     "update.status.updatedNamed",

@@ -34,7 +34,6 @@ from config.v2_config import (
 from core.read_attribution import track_read_op
 from core.agent_session_context import session_model_settings
 from core.message_context import build_thread_session_anchor
-from core.origin_links import origin_link
 from core.reply_enhancer import strip_silent_blocks
 from core.runtime_activation import (
     RuntimeActivationIdentity,
@@ -127,7 +126,7 @@ from storage.background import (
     resolve_run_at,
     task_schedule_generation,
 )
-from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
+from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, TOPIC_INPUT, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
 from storage.session_delegations import has_dispatch_pair
@@ -3348,17 +3347,6 @@ class ScheduledTaskService:
             return dict(row) if row else None
 
     async def _emit_independent_failure_notice(self, run, notice, evidence, source: str) -> bool:
-        metadata = run.get('metadata') or {}
-        if metadata.get('wake_topic_id'):
-            from core.partner_topics import failure_receipt
-
-            fingerprint = str(notice.get('independent_failure_fingerprint')
-                              or metadata.get('failure_code') or run.get('error') or 'unknown')
-            body = await self._store_step(self._failure_notice_body, run, notice)
-            evidence.persisted_row = await self._store_step(
-                failure_receipt, run, source, body, hashlib.sha256(fingerprint.encode()).hexdigest())
-            if evidence.persisted_row:
-                return True
         # Retain a local failure record without asking the failed Session's model
         # to process a new message. The ordinary live notification already does
         # this for some Turns; the shared failure identity deduplicates that row.
@@ -3436,6 +3424,11 @@ class ScheduledTaskService:
         if origin_id and origin_id != run_id:
             origin = await self._run_runtime_sync(store.get_run, origin_id)
         origin_run = origin or run
+        # Never replay an already-private input as a shared report or notice.
+        if any(str(item.get('delivery_id') or '').startswith(TOPIC_INPUT) for item in (run, origin_run)):
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="private_delivery")
+            return
         origin_kind = origin_run.get("run_type") or origin_run.get("request_type")
         independent_source = (
             await self._run_runtime_sync(self._independent_failure_source, origin_run, notice)
@@ -3904,8 +3897,7 @@ class ScheduledTaskService:
                         session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
                         agent_name=target.agent_name, agent_id=target.agent_id,
                         source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
-                        metadata={**({RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {}),
-                                  **({'wake_topic_id': metadata['wake_topic_id']} if metadata.get('wake_topic_id') else {})},
+                        metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
                         source_actor="delivery_action" if action else None,
                         delivery_intent=AGENT_RUN_DELIVERY_STEER if action else AGENT_RUN_DELIVERY_QUEUE,
                         message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
@@ -3919,12 +3911,6 @@ class ScheduledTaskService:
             "harness.notice.watchFailedFallback" if kind.startswith("watch") else "harness.notice.taskFailedFallback",
             name=" ".join(str(name or definition_id or run["id"]).split()),
         )
-        if owner and metadata.get('wake_topic_id'):
-            from core.partner_topics import failure_receipt
-
-            evidence.persisted_row = await self._store_step(failure_receipt, run, owner, body)
-            if evidence.persisted_row:
-                return True
         target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID)
         return await self._emit_notice_to_targets(
             run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)],
@@ -4073,11 +4059,11 @@ class ScheduledTaskService:
 
         (1) the definition's delivery key; (2) the bound session's scope while the
         session is still alive; (3) the scope the definition was created from;
-        (4) a DM to the owner; (5) the workbench inbox.
+        (5) the workbench inbox. Never synthesize a DM from a Turn starter.
 
         Rung (5) carries the definitions no person is addressable for. For one
         created by a plain ``vibe task add`` at a terminal there is no caller
-        provenance at all, so rungs (3) and (4) are both empty; an unscoped
+        provenance at all, so rung (3) is empty; an unscoped
         ``create_per_run`` definition can also have no delivery key, and once its
         per-run session is gone rung (2) goes with it.
 
@@ -4200,13 +4186,6 @@ class ScheduledTaskService:
         if caller is not None:
             _add(caller.get("session_key") or caller.get("scope_id"), None)
 
-        # (4) a DM to the owner, from the same provenance.
-        if caller is not None:
-            platform = str(caller.get("platform") or "").strip()
-            user_id = str(caller.get("user_id") or "").strip()
-            if platform and user_id:
-                _add(f"{platform}::user::{user_id}", None)
-
         # (5) the workbench inbox, addressed through the run's own session — the rung
         # that survives rung (2)'s refusal, because ``persist_agent_message`` resolves
         # the avibe scope from ``_session_row`` (no status filter) where
@@ -4277,7 +4256,7 @@ class ScheduledTaskService:
         #      an empty ladder. Too narrow by exactly the case #1060 reported (maintainer
         #      note 5120451508): a NON-EMPTY ladder is not a DELIVERABLE one. Rung (5)
         #      above is manufactured from the run's session id and nothing checks that the
-        #      row it names still exists, and rungs (3)/(4) can point at the same dead
+        #      row it names still exists, and rung (3) can point at the same dead
         #      session. A watch bound to a HARD-DELETED session therefore builds a ladder
         #      that can never persist a receipt: every attempt sends to a candidate that
         #      resolves to nothing, the receipt-only ack source correctly refuses it, the
@@ -4482,10 +4461,7 @@ class ScheduledTaskService:
             return None
 
     def _origin_lines(self, caller: Optional[dict[str, Any]]) -> list[str]:
-        """The creation-origin line, plus a deep link when one can be built honestly.
-
-        Zero, one or two lines — never a placeholder. Three separate refusals, each of
-        which independently yields FEWER lines rather than vaguer ones:
+        """Name the conversation, never the message that started the Turn.
 
         * **No provenance at all.** Every definition created before the origin capture
           landed, and every definition created from the CLI with no conversation behind
@@ -4495,11 +4471,6 @@ class ScheduledTaskService:
           map — and never gets interpolated. Same call as
           ``notice_failure_class_i18n_key``'s: ``None`` means no line, because "Created
           in: mystery_platform" leaks an identifier into product copy for no benefit.
-        * **No followable link.** ``origin_link`` returns ``None`` for a Feishu/Lark or
-          WeChat origin, for a Workbench origin (a localhost URL is not reachable from
-          the IM notice this may be delivered to), and for any platform whose permalink
-          grammar needs an id that was not captured. The origin TEXT still renders; only
-          the second line is dropped.
 
         The channel and thread are rendered from the CAPTURED ids — a raw ``C0123`` is
         the identifier the user's own client shows in a URL, and inventing a display
@@ -4556,17 +4527,7 @@ class ScheduledTaskService:
             # platform alone is still true and still narrows the search.
             origin = platform_label
 
-        lines = [self._t("harness.notice.origin", origin=origin)]
-        link = origin_link(
-            platform,
-            caller.get("channel_id"),
-            thread_id,
-            caller.get("message_id"),
-            caller.get("workspace_id"),
-        )
-        if link:
-            lines.append(self._t("harness.notice.originLink", url=link))
-        return lines
+        return [self._t("harness.notice.origin", origin=origin)]
 
     def _definition_action_body(self, run: dict[str, Any], notice: dict[str, Any]) -> str:
         from storage.harness_delivery import STEER_UNCONFIRMED, TASK_IDLE_LIMIT, due_time
@@ -5309,12 +5270,25 @@ class ScheduledTaskService:
                 source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
                 metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
             )
+        if failure_only and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
+            return None  # The sender already got the withdrawal result.
         if failure_only and status not in {"failed", "canceled"}:
             return None
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)
-        private_message = private_turn_result_message(status) if privacy is not TurnResultPrivacy.SHAREABLE else None
+        if privacy is TurnResultPrivacy.QUIET:
+            return None
+        private_message = private_turn_result_message(status, privacy) if privacy is not TurnResultPrivacy.SHAREABLE else None
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
+            if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
+                from core.send_address import sender_address
+
+                target = run["session_id"]
+                if sqlite_store := self.request_store.sqlite_backend:
+                    with sqlite_store.engine.connect() as conn:
+                        target = sender_address(conn, target)
+                callback_metadata["failed_message_target"] = target
+                callback_metadata["failed_message_number"] = run_metadata["message_number"]
             # No callback was asked for on a failure-only Run. An explicit
             # callback failure uses the very same incomplete-run notice.
             terminal_callback = enqueue_session_callback(
@@ -5322,7 +5296,8 @@ class ScheduledTaskService:
                 session_id=callback_session_id,
                 message=terminal_message,
                 source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
-                source_session_id=str(run.get("session_id") or "").strip() or None,
+                # Withdrawal is the author's own action, not an answer from the receiver.
+                source_session_id=None if (run_metadata or {}).get('withdrawn') else str(run.get("session_id") or "").strip() or None,
                 parent_run_id=run_id or None,
                 metadata=callback_metadata,
             )
@@ -8959,6 +8934,9 @@ class ScheduledTaskService:
                 ),
                 "source_kind": source_kind,
                 "source_actor": source_actor,
+                **{key: metadata[key] for key in ("message_number", "message_sender", "answers",
+                                                 "failed_message_number", "failed_message_target")
+                   if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),
                 "vault_request_type": (metadata or {}).get("vault_request_type"),

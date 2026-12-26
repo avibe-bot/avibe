@@ -413,7 +413,7 @@ async def test_concurrent_cancel_joins_request_owned_writer_before_releasing(mon
     else:
         flow = WebAuthFlow(
             "redirect", "opencode", state="awaiting_code", provider="openai", callback_kind="redirect",
-            native_lease=service._acquire_native_lease("opencode"),
+            native_lease=await service._acquire_native_lease("opencode"),
         )
         service._flow_registry.put(flow)
         service._submit_opencode_callback_url = write

@@ -481,6 +481,7 @@ class Controller:
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
         from core.mail_exchange_work import ExchangeWork
+        from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
         from core.session_turns import SessionTurnManager
 
@@ -499,7 +500,7 @@ class Controller:
         self.runtime_work_supervisor = RuntimeWorkSupervisor(
             on_lease_lost=lambda: self.request_shutdown("service lease lost")
         )
-        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor)
+        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor, self._t)
         self._runtime_work_tokens = [
             self.runtime_work_supervisor.register(
                 RuntimeWorkLane.SESSION_DELIVERIES,
@@ -507,6 +508,7 @@ class Controller:
             ),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_NOTICES, MailNoticeHandler(self.session_turns)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -3115,18 +3117,12 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        from storage import device_activity, device_health_registry, session_envelopes, session_digest, source_filter_log
+        from storage import device_activity, device_health_registry, session_digest, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
             try:
                 session_digest.maintain_runs(engine)
             except Exception:
                 logger.warning("Session digest measurement maintenance deferred", exc_info=True)
-            try:
-                self._envelope_cursor = session_envelopes.maintain(
-                    engine, cursor=getattr(self, "_envelope_cursor", None),
-                )
-            except Exception:
-                logger.warning("Session envelope maintenance deferred", exc_info=True)
             source_filter_log.maintain()
             try:
                 from storage import restore_points
@@ -3297,6 +3293,17 @@ class Controller:
                 self._sqlite_backup_start_checked = True
                 self._next_sqlite_backup_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
+        if not (cancel_event and cancel_event.is_set()) and now >= getattr(self, '_next_mailbox_expiry', 0):
+            from config.json_time import utc_now
+            from storage.agent_mailbox import expire_messages
+
+            self._next_mailbox_expiry = now + 60
+            try:
+                with get_cached_sqlite_engine().begin() as conn:
+                    if expire_messages(conn, utc_now()) == 100:
+                        self._next_mailbox_expiry = now
+            except Exception:
+                logger.warning('Mailbox expiry deferred')
         self._message_search_pending = False
         try:
             search_status = run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event)
@@ -3410,12 +3417,14 @@ class Controller:
 
     async def _recover_platform_credentials(self) -> None:
         health = getattr(self.config, "system_credentials", None)
-        if health and health.approval:
+        if health and (health.approval or getattr(health, 'remote_access', 'ok') == 'needs_mac_approval'):
             from vibe.avault_authorization import authorization_required
+            from vibe.system_secrets import invalidate_remote_access_cache
 
             # The authorization action may run in the CLI or Web process. The
             # shared record is only a wake signal, not proof that a token opened.
             if not await asyncio.to_thread(authorization_required):
+                invalidate_remote_access_cache()
                 await self.reconcile_platforms()
 
     async def _maybe_cleanup_vault_wal(self) -> None:
@@ -4302,6 +4311,13 @@ class Controller:
             repair_model_selections=repair_model_selections,
             rename_model_selections=rename_selections,
         )
+
+        async def ask_source_cli(backend: str, source_id: str) -> dict[str, tuple[str, ...] | None]:
+            from core.native_inventory_refresh import ask_source_cli as ask
+
+            return await ask(self, backend, source_id)
+
+        self.model_hub_service.ask_source_cli = ask_source_cli
         set_remote_catalog_refresh_completed(
             self._model_hub_snapshot_refresh_completed
         )

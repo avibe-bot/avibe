@@ -189,6 +189,11 @@
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again."
+    }
+  },
   "mcp": {
     "configure_owned_only": "Configure applies only to Avibe-owned servers.",
     "discovery_failed": "MCP discovery failed; check the server configuration and retry."
@@ -409,9 +414,11 @@
         "queueHoldExpired": "[Avibe Harness] This run stayed queued behind its session's turn queue for too long and was never started. Check whether that session has a stuck turn, then trigger this run again."
       },
       "privateCallback": {
-        "ended": "The run ended. The Turn that took your message replied to the user; nothing was written back to you.",
-        "failed": "The run failed. The Turn that took your message replied to the user; nothing was written back to you.",
-        "canceled": "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+        "ended": "The run ended.",
+        "failed": "The run failed.",
+        "canceled": "The run was canceled.",
+        "personInput": "The Turn also held a message from the user, so its text is not shown here.",
+        "unknown": "The Turn may also hold a message from the user, so its text is not shown here."
       },
       "fallbackResult": {
         "canceled": "The run was canceled before producing a result.",
@@ -682,7 +689,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -695,6 +702,8 @@
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
+    "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one on the Agents page.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -838,6 +847,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
     "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
     "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
+    "backendProcessTerminatedRetryable": "{backend} quit unexpectedly. You can retry.",
+    "backendProcessTerminated": "{backend} quit unexpectedly.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
@@ -1330,7 +1341,7 @@
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the Mac desktop. Ask the user to check the Computer Use permissions, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -2403,15 +2414,19 @@
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
   },
+  "contextReturned": {
+    "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
+  },
   "partnerTopic": {
-    "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
-    "personStopped": "This run was stopped before it answered you. Send your message again if you still need it."
+    "opened": "Opened a new topic",
+    "notSent": "A message in a topic was not sent.",
+    "startFailed": "Couldn't start. A message in a topic was not sent."
   },
   "topicList": {
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
-      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchived": "This topic is archived.",
       "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
       "sessionFork": {
         "agentUnavailable": {

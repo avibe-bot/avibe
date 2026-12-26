@@ -904,9 +904,17 @@ async def _settle_workbench_turn(
         # before there is any durable control for cancel() to join.
         if signals := getattr(manager, "_signaling_stops", None):
             owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if hasattr(manager, "end_lost_its_hold") and manager.end_lost_its_hold(session_id):
+                return {"ok": False, "error": "stop_failed"}
             if owner and owner["id"] in signals:
                 return {"ok": True, "action": "stopped", "unconfirmed": owner["id"]}
         result = await manager.cancel(session_id, person_stop=True)
+        # Only the held graph path can safely stop a residual adapter after
+        # its Turn finished during cancellation.
+        if isinstance(result, dict) and (result.get("successor_running") is False or result.get("code") == "not_in_flight"):
+            hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
+            if hold and asyncio.current_task() in hold.tasks:
+                return None
         if isinstance(result, dict) and (result.get("ok") or result.get("code") == "stop_unknown"
                                          or result.get("reason") == "refused"):
             # Teardown and evidence are separate. Free the runtime even when
@@ -922,12 +930,6 @@ async def _settle_workbench_turn(
                 "stop_status": result.get("status"),
                 "backend": result.get("backend"),
             }
-        # Only the held graph path excludes a successor between the owner
-        # check and cancel. If that Turn finished, stop the residual adapter.
-        hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
-        if (isinstance(result, dict) and result.get("code") == "not_in_flight"
-                and hold and asyncio.current_task() in hold.tasks):
-            return None
         return {
             "ok": False,
             "error": (result or {}).get("code") or "stop_failed",
@@ -1156,6 +1158,7 @@ async def _stop_active_agent(
         return settled
 
     manager = getattr(controller, "session_turns", None) if session_id else None
+    hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
     with manager.defer_room_during_stop(session_id) if manager is not None else nullcontext():
         # A busy retirement writer must not hold up the runtime interrupt.
         result = await _stop_runtime_agent(
@@ -1171,7 +1174,7 @@ async def _stop_active_agent(
         try:
             await asyncio.to_thread(
                 quota_continuations.cancel_queued, manager._sqlite_engine(), session_id,
-                stopped_by=PERSON,
+                stopped_by=PERSON, matches=hold.allows_wait_retirement if hold else None,
             )
         except Exception:
             # The final check must rule out continuation before reporting success.
@@ -1456,10 +1459,10 @@ async def _quota_wait_remains(controller: "Controller", session_id: Optional[str
         return False
     from storage import quota_continuations as quota
 
-    def _ending_still_live() -> bool:
+    def _ending_still_live():
         with get_engine().connect() as conn:
             owner = quota.pending(conn, session_id)
-            return owner is not None and quota.current_ending(conn, owner, for_notice=True) is not None
+            return owner if owner and quota.current_ending(conn, owner, for_notice=True) else None
 
     run_off_loop = getattr(manager, "_run_off_loop", None)
     try:
@@ -1471,6 +1474,9 @@ async def _quota_wait_remains(controller: "Controller", session_id: Optional[str
             live_ending = await asyncio.to_thread(_ending_still_live)
         if not live_ending:
             return False
+        wait = quota.native_wait(live_ending)
+        if wait.get("native_channel") == "direct":
+            return await quota.native_selection(controller, session_id, tuple(wait["original_route"]), "direct") is True
         return await quota.selected_route(controller, session_id) is not None
     except Exception:  # noqa: BLE001
         logger.warning("end: quota wait could not be verified after Disconnect")

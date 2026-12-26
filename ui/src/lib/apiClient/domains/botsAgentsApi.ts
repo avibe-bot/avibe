@@ -17,6 +17,7 @@ import { ApiError, type ApiTransport } from '../transport';
 import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   BotCard,
+  BotCardAddress,
   BotCardWait,
   BotCardWaitOwner,
   BotCardWaitRuntime,
@@ -134,6 +135,14 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     };
   };
 
+  const parseBotCardAddress = (value: unknown): BotCardAddress | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    if (typeof raw.address !== 'string' || !raw.address.trim()) return null;
+    if (typeof raw.writes_from !== 'boolean') return null;
+    return { address: raw.address.trim(), writes_from: raw.writes_from };
+  };
+
   const parseBotCard = (value: unknown): BotCard => {
     if (!value || typeof value !== 'object') {
       throw new ApiError('The server returned no Bot card', 0, null);
@@ -171,6 +180,10 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     const directory = 'directory' in raw
       ? (typeof raw.directory === 'string' ? raw.directory : raw.directory === null ? null : undefined)
       : undefined;
+    const parsedAddresses = Array.isArray(raw.addresses)
+      ? raw.addresses.map(parseBotCardAddress).filter((item): item is BotCardAddress => item !== null)
+      : undefined;
+    const addresses = parsedAddresses && parsedAddresses.length > 0 ? parsedAddresses : undefined;
     return {
       handle: raw.handle,
       session_id: sessionId,
@@ -184,6 +197,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),
       ...(directory !== undefined ? { directory } : {}),
+      ...(addresses !== undefined ? { addresses } : {}),
     };
   };
 
@@ -246,6 +260,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
         stoppedCommands,
         groups: read('groups'),
         direct: read('direct'),
+        topics: read('topics'),
       };
     },
     removeBot: async (handle: string): Promise<void> => {

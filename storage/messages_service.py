@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, column, delete, func, literal, or_, select, text, union_all, update, values
+from sqlalchemy import and_, bindparam, case, column, delete, func, literal, literal_column, or_, select, text, union_all, update, values
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -31,7 +31,7 @@ from storage.agent_session_rows import (
     is_partner_topic,
     visible_bot_session_ids,
 )
-from core.agent_input import RETRY_HARNESS_SOURCE
+from core.agent_input import UNSHOWN_HARNESS_SOURCES
 from core.notification_categories import (
     CATEGORY_BOT,
     CATEGORY_SESSION,
@@ -41,9 +41,10 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, revision_display
+from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
+    MESSAGE_TURN_ID_SQL,
     agent_runs,
     agent_sessions,
     agents,
@@ -101,9 +102,12 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
 
 
 BOT_PROFILE_EVENT = "bot_profile_changed"
+TOPIC_OPENED_EVENT = "topic_opened"
 # Like stop: IDs, these transcript-only rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
+# The lines a partner's reset or return draws in its topics say something about the partner, never a word of it.
+ROOM_LINE_EVENTS = frozenset({"conversation_reset", "context_returned"})
 
 
 def _new_message_id() -> str:
@@ -144,18 +148,6 @@ def _row_to_payload(
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
         content.pop("retry_done", None)
-        if row.get('type') == 'error' and row.get('author') == 'agent' and is_partner_topic(row.get('session_id')):
-            # A topic's stored quota error can explain the cut, never grant an action.
-            content.pop('quota_continuation', None)
-            notice = content.pop('quota_notice', None)
-            if isinstance(notice, dict) and notice.get('waiting') is False:
-                from storage.quota_notices import future_reset
-
-                source = notice.get('source')
-                if isinstance(source, str) and source.strip():
-                    content['quota_notice'] = {'source': source, 'waiting': False}
-                    if future_reset(notice):
-                        content['quota_notice']['reset_at'] = notice['reset_at']
         # The public payload (also used for revision receipts) still has both spellings.
         if row.get("content_text") is not None:
             content.setdefault("text", row["content_text"])
@@ -231,8 +223,11 @@ def _row_to_payload(
         from storage.message_deliveries import public_message_metadata
 
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
+    unsent = metadata.pop('topic_unsent', False) is True and row.get('author') == 'user' and is_partner_topic(row.get('session_id'))
     return {
         **coordinates,
+        **({'unsent': True} if unsent else {}),
+        **({'number': row['number']} if row.get('number') else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
         "session_id": row.get("session_id"),
@@ -456,6 +451,47 @@ def _attach_harness_provenance(
     return payloads
 
 
+def _marked_trigger(rows):
+    # Probe the durable acceptance, not today's switch. A merged Delivery and
+    # a steer both resolve through ix_message_deliveries_message.
+    d, t = message_deliveries, session_turns
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+        d.join(t, t.c.id == d.c.turn_id)
+    ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
+            ).correlate(rows).exists())
+
+
+def _search_visibility(rows, context):
+    from storage.project_access_service import partner_topic_owner
+
+    if partner_topic_owner(context):
+        return ()
+    return (~_marked_trigger(rows),)
+
+
+def project_triggers(conn, rows, context):
+    """One projection for every history window and both live message frames."""
+    from storage.project_access_service import partner_topic_owner
+
+    candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
+    if not candidates or partner_topic_owner(context):
+        return False
+    ids = set(conn.scalars(select(messages.c.id).where(
+        messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
+    for row in candidates:
+        if row.get('id') in ids:
+            kind, _ = _native_harness_provenance(row.get('native_message_id'))
+            if not kind:
+                label = row.get('author_name')
+                kind = label if label in ('watch', 'webhook', 'scheduled', 'hook', 'agent_run',
+                                           'quota_continuation', 'annotation') else row['type']
+            public = {k: row[k] for k in ('id', 'session_id', 'platform', 'type', 'author', 'source',
+                                          'created_at', 'updated_at', 'delivered_at', 'read_at') if k in row}
+            row.clear()
+            row.update(public, author_name=kind, text='', content={}, metadata={})
+    return bool(ids)
+
+
 def _attach_transcript_identity(
     conn: Connection,
     payloads: list[dict[str, Any]],
@@ -467,6 +503,8 @@ def _attach_transcript_identity(
     One entry point for enrichments so every transcript window inherits them
     together instead of picking up whichever one its neighbour happened to call.
     """
+    project_triggers(conn, payloads, authorization_context)
+    room_numbers.attach(conn, payloads)
     enriched = attach_sender_labels(
         conn,
         _attach_harness_provenance(
@@ -478,6 +516,7 @@ def _attach_transcript_identity(
     enrich_message_rows_in_conn(
         conn, enriched, authorization_context=authorization_context
     )
+    message_quotes.project(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
 
 
@@ -559,7 +598,7 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
 
 def _in_chat(table):
     from storage.message_deliveries import TOPIC_INPUT
-    return table.c.id.not_like(TOPIC_INPUT + '%')
+    return and_(table.c.id.not_like(TOPIC_INPUT + '%'), table.c.type != 'topic_removed')
 
 
 def _readable_session_filter(conn, scope_ids, include_visible_bots, topics=False):
@@ -810,11 +849,15 @@ def search_messages(
     def match(rows):
         return (
             rows.c.platform == platform,
-            _in_chat(rows), *context_visibility.visible(_mask, rows),
+            _in_chat(rows), *context_visibility.visible(_mask, rows), *_search_visibility(rows, authorization_context),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
-            # A Retry press's input draws no row, so it is never a search hit.
-            or_(rows.c.type != HARNESS_TYPE, rows.c.author_name.is_(None), rows.c.author_name != RETRY_HARNESS_SOURCE),
+            # Text the chat never shows is never a search hit.
+            or_(
+                rows.c.type != HARNESS_TYPE,
+                rows.c.author_name.is_(None),
+                rows.c.author_name.not_in(UNSHOWN_HARNESS_SOURCES),
+            ),
         )
 
     def run_sql_query(rows: Any, *, session_driven: bool = False) -> list[Mapping[str, Any]]:
@@ -907,9 +950,12 @@ def search_messages(
     # Group by session, preserving the newest-match-first row order: the first
     # time a session appears is its most-recent match, so insertion order already
     # ranks sessions by recency and matches stay newest-first within each.
+    # Keep the indexed lookup page-wide, even if every hit belongs to a different room.
+    hits = [dict(row) for row in rows]
+    room_numbers.attach(conn, hits)
     grouped: dict[str, dict[str, Any]] = {}
     total = 0
-    for row in rows:
+    for row in hits:
         session_id = row["session_id"]
         bucket = grouped.get(session_id)
         if bucket is None:
@@ -929,12 +975,14 @@ def search_messages(
                 "source": row["source"],
                 "type": row["type"],
                 "created_at": row["created_at"],
+                **({'number': row['number']} if 'number' in row else {}),
                 "snippet": build_snippet(row["content_text"], cleaned),
             }
         )
         total += 1
 
     sessions = list(grouped.values())
+    message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() for hit in b['matches']), authorization_context)
     return {"sessions": sessions, "total": total, "session_count": len(sessions)}
 
 
@@ -1055,8 +1103,7 @@ def _is_searchable_transcript_row(
     msg_type = str(row.get("type") or "")
     if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
-    if msg_type == HARNESS_TYPE and row.get("author_name") == RETRY_HARNESS_SOURCE:
-        # A Retry press's input draws no row; its notice's button says "Retried".
+    if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
     if (
         msg_type == NOTIFY_TYPE
@@ -1064,7 +1111,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    return True
+    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") != TOPIC_OPENED_EVENT
 
 
 @context_visibility.masked
@@ -1107,6 +1155,7 @@ def find_in_session(
         )
         .where(messages.c.session_id == session_id)
         .where(_in_chat(messages), messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
+        .where(*_search_visibility(messages, authorization_context))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
@@ -1114,6 +1163,7 @@ def find_in_session(
     projected: dict[str, str] | None = None
     revisions = revision_display.Projection(conn, authorization_context)
     matched: list[dict[str, Any]] = []
+    numbered_hits = []
     total = 0
 
     result = conn.execute(stmt).mappings()
@@ -1177,17 +1227,24 @@ def find_in_session(
                     authorization_context=authorization_context,
                 )
 
+            hits = []
             for entry in candidates:
                 normalized = normalize_transcript_text(entry["text"], entry["content"])
                 count = normalized.lower().count(needle)
-                if count <= 0:
-                    continue
-                matched.append({'message_id': entry['id'], 'count': count,
+                if count > 0:
+                    entry.update(session_id=session_id, count=count)
+                    hits.append(entry)
+                    total += count
+            for entry in message_quotes.project(conn, hits, authorization_context):
+                matched.append({'message_id': entry['id'], 'count': entry['count'],
+                                **({'quote': entry['quote']} if 'quote' in entry else {}),
                                 **revisions.take(entry['content'], session_id, entry['type'])})
-                total += count
+                if entry['type'] in room_numbers.WORD_TYPES:
+                    numbered_hits.append(matched[-1])
     finally:
         result.close()
 
+    room_numbers.attach(conn, numbered_hits, session_id)
     return {"matches": matched, "total": total}
 
 def _message_write_metadata(
@@ -1231,6 +1288,7 @@ def append(
     read_at: Optional[str] = None,
     read_on_insert: bool = False,
     private_topic: bool = False,
+    authorization_context=None,
     context_seq: Optional[int] = None,
     include_local_error_detail: bool = False,
 ) -> dict[str, Any]:
@@ -1260,6 +1318,16 @@ def append(
     now = canonical_message_timestamp(_utc_now_iso())
     assert now is not None
     from storage.message_deliveries import TOPIC_INPUT
+    if author == 'agent' and row_metadata.get('event') == 'backend_failure':
+        from storage.turn_speech import private_retry
+
+        if private_retry(conn, row_metadata.get('turn_id')):
+            from storage.quota_episode import UNREAD
+            from storage.turn_speech import private_question
+
+            # He asked in a topic and this line is all he hears. Tell him, not an earlier main-chat author.
+            row_metadata.update({'retry_owner_only': True, UNREAD: True,
+                                 '_web_push_topic_input': private_question(conn, row_metadata['turn_id'])})
     payload = {
         "id": (TOPIC_INPUT if private_topic else "") + _new_message_id(),
         "scope_id": scope_id,
@@ -1280,7 +1348,10 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
-    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+    if author == "system" and resolved_type == NOTIFY_TYPE and (
+        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT)
+        or (row_metadata.get("event") in ROOM_LINE_EVENTS and is_partner_topic(session_id))
+    ):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:
@@ -1289,16 +1360,19 @@ def append(
 
     conn.execute(messages.insert().values(**payload))
     stamp_message(conn, session_id, payload["id"])
+    if not row_metadata.get('delivery_suppressed'):
+        room_numbers.record(conn, payload)
     # The live ``message.new`` is this payload: a workspace failure notice names its
     # Session (``failure_source``) here, as a later transcript read does.
     linked_notice = resolved_type == NOTIFY_TYPE and (
         session_id == WORKSPACE_NOTICE_SESSION_ID or (metadata or {}).get("event") == "backend_failure"
     )
-    return _row_to_payload(
+    row = _row_to_payload(
         payload,
         include_local_error_detail=include_local_error_detail,
         conn=conn if linked_notice else None,
     )
+    return message_quotes.project(conn, [row], authorization_context)[0]
 
 
 def get_message(
@@ -1308,10 +1382,11 @@ def get_message(
     session_id: Optional[str] = None,
     include_local_error_detail: bool = False,
     plain_quota: bool = True,
+    authorization_context=None,
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
-    query = select(messages).where(messages.c.id == message_id)
+    query = select(messages).where(messages.c.id == message_id, messages.c.type != 'topic_removed')
     if session_id is not None:
         query = query.where(messages.c.session_id == session_id)
     row = conn.execute(query).mappings().first()
@@ -1320,6 +1395,8 @@ def get_message(
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
+    room_numbers.attach(conn, [row])
+    message_quotes.project(conn, [row], authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1349,6 +1426,7 @@ def get_native_message(
     scope_id: str | None,
     native_message_id: str,
     include_local_error_detail: bool = False,
+    authorization_context=None,
 ) -> Optional[dict[str, Any]]:
     """Load one accepted Message by its conversation-scoped native identity."""
 
@@ -1365,12 +1443,14 @@ def get_native_message(
         select(messages)
         .where(messages.c.platform == platform)
         .where(scope_predicate)
-        .where(messages.c.native_message_id == native_message_id)
+        .where(messages.c.native_message_id == native_message_id, messages.c.type != 'topic_removed')
         .limit(1)
     ).mappings().first()
     if row is None:
         return None
     payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
+    room_numbers.attach(conn, [payload])
+    message_quotes.project(conn, [payload], authorization_context)
     return assistant_history.present_message_authors(conn, [payload])[0]
 
 
@@ -1457,6 +1537,7 @@ def promote_suppressed_native_message(
     if previous.session_id != session_id:
         bump_display(conn, previous.session_id)
     stamp_message(conn, session_id, promoted.id)
+    room_numbers.promoted(conn, promoted.id)
     return get_native_message(
         conn,
         platform=platform,
@@ -1538,7 +1619,7 @@ def _history_streams(conn, session_id, allowed):
             SELECT a, (SELECT min(type) FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = a AND session_id = :sid AND type > t)
             FROM streams WHERE t IS NOT NULL
-        ) SELECT a, t FROM streams WHERE t IS NOT NULL
+        ) SELECT a, t FROM streams WHERE t IS NOT NULL AND t != 'topic_removed'
     """
     stmt = text(sql) if allowed is None else text(sql + " AND t IN :types").bindparams(
         bindparam("types", value=allowed, expanding=True)
@@ -1668,11 +1749,24 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     return rows[:limit]
 
 
-def activity_tail(conn, session_id, types, limit, authorization_context, mask):
+def topic_activity_rows(conn, topic, person, turns, types, limit, projection=select):
+    """What stands in the topic, and the steps of the Turns that took words from it. Each half by its own index."""
+    c = messages.c
+    hidden = [kind for kind in types if kind not in TRANSCRIPT_TYPES]
+    newest = (transcript_order_value().desc(), c.id.desc())
+    shown = projection(messages).where(c.session_id == topic, c.type.in_(types)).order_by(*newest).limit(limit)
+    steps = projection(messages).where(literal_column(MESSAGE_TURN_ID_SQL).in_(turns), c.session_id == person,
+                                       c.type.in_(hidden), c.id.not_like('stop:%')).order_by(*newest).limit(limit)
+    rows = [*conn.execute(shown).mappings().all(), *(conn.execute(steps).mappings().all() if turns else ())]
+    return sorted(rows, key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
+
+
+def activity_tail(conn, session_id, types, limit, authorization_context, mask, topic_turns=None):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
     limit = min(max(int(limit), 1), 500)
-    records = activity_rows(conn, session_id, types, limit + 1, mask)
+    records = activity_rows(conn, session_id, types, limit + 1, mask) if topic_turns is None else (
+        topic_activity_rows(conn, session_id, *topic_turns, types, limit + 1))
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 
@@ -1732,7 +1826,7 @@ def list_session_messages(
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
     membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
-    anchor_membership = context_visibility.visible(_mask, messages, context=True)
+    anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
@@ -1892,7 +1986,7 @@ def first_user_text(conn: Connection, session_id: str) -> str:
     row = conn.execute(
         select(messages.c.content_text, messages.c.content_json)
         .where(messages.c.session_id == session_id)
-        .where(messages.c.type == "user")
+        .where(messages.c.type == "user", _in_chat(messages))
         .order_by(messages.c.created_at.asc(), messages.c.id.asc())
         .limit(1)
     ).first()
@@ -1960,18 +2054,7 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def _topic_error_predicate():
-    # In a private topic an error takes the place of the answer. Seek the
-    # reserved range after all four equality keys of ix_messages_unread_session.
-    from storage.agent_session_rows import SESSION_ID_ALPHABET
-
-    c = messages.c
-    return and_(c.type == 'error', c.author == 'agent', c.read_at.is_(None),
-                c.session_id >= 'top', c.session_id < 'toq',
-                c.session_id.op('GLOB')('top' + f'[{SESSION_ID_ALPHABET}]' * 10))
-
-
-def unread_message_predicates(only_session: str | None = None, *, topics=True) -> tuple[Any, ...]:
+def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -1979,8 +2062,6 @@ def unread_message_predicates(only_session: str | None = None, *, topics=True) -
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
     catalog = _unread_catalog_predicates()
-    if topics and 'error' not in _UNREAD_TYPES and (not only_session or is_partner_topic(only_session)):
-        catalog = (*catalog, _topic_error_predicate())
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
@@ -2084,6 +2165,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    session_ids: Iterable[str] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -2100,6 +2182,8 @@ def unread_counts_by_session(
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
+    if session_ids is not None:
+        query = query.where(messages.c.session_id.in_(list(session_ids)))
     if readable_sessions is not None:
         query = query.where(
             messages.c.session_id.in_(
@@ -2119,7 +2203,7 @@ def unread_counts_by_session(
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
-    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session, topics=topics)]
+    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session)]
     counts: dict[str, int] = {}
     for session_id, count in conn.execute(union_all(*arms)).all():
         counts[session_id] = counts.get(session_id, 0) + int(count)
@@ -2185,8 +2269,6 @@ def unread_summary(
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
     special = [_bot_ending_predicate()] if workspace_predicate is not None else []
-    if topics and 'error' not in _UNREAD_TYPES:
-        special.append(_topic_error_predicate())
     for predicate in special:
         arms.append(
             select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
@@ -2307,7 +2389,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates(session_id, topics=topics):
+    for predicate in unread_message_predicates(session_id):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)
@@ -2488,7 +2570,7 @@ def list_inbox_sessions(
         # A post-commit card publisher may be on an autocommit connection. Its
         # preview and count must come from one statement, not two snapshots.
         probes = []
-        for predicate in unread_message_predicates(topics=topics):
+        for predicate in unread_message_predicates():
             probe = select(func.count()).where(messages.c.session_id == session_id_column, predicate)
             if platform is not None:
                 probe = probe.where(messages.c.platform == platform)
@@ -2948,10 +3030,12 @@ def list_messages_for_inbox_scope(
 
     query = (
         select(messages)
-        .where(messages.c.scope_id == scope_id)
+        .where(messages.c.scope_id == scope_id, messages.c.type != 'topic_removed')
         .order_by(transcript_order_value().desc(), messages.c.id.desc())
         .limit(min(max(int(limit), 1), 50))
     )
     revisions = revision_display.Projection(conn)
     rows = [_row_to_payload(dict(row), revisions=revisions) for row in conn.execute(query).mappings().all()]
+    room_numbers.attach(conn, rows)
+    message_quotes.project(conn, rows)
     return assistant_history.present_message_authors(conn, rows)

@@ -2855,6 +2855,40 @@ async def test_an_unreadable_image_is_listed_by_path_and_the_turn_runs(engine, s
     assert harness.controller.im_client.sent == ["seen", "still here"]
 
 
+async def test_readable_image_lists_path_and_survives_restart_and_fork(engine, session, tmp_path, published) -> None:
+    from core.agent_core.messages import ImageBlock
+    from modules.im.base import FileAttachment
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    pic = tmp_path / "chart.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("got it"))]])
+    request = harness.request("send this back")
+    request.files = [FileAttachment(name="chart.png", mimetype="image/png", local_path=str(pic), size=pic.stat().st_size)]
+
+    await harness.agent.handle_message(request)
+
+    first = (await harness.context_rows())[0]
+    expected_line = f"- Image: {pic} (image/png, {pic.stat().st_size} bytes)"
+    assert f"[User Attachments]\n{expected_line}" in first.message.content[-2].text
+    assert isinstance(first.message.content[-1], ImageBlock)
+
+    # Restart / reload reads the stored canonical input with both the path line and ImageBlock intact.
+    reloaded = await SQLiteTranscriptStore(engine).load(SESSION)
+    assert reloaded[0].message == first.message
+
+    # Fork inherits the exact stored input (path line + ImageBlock) from the parent anchor.
+    with engine.begin() as conn:
+        _insert_session(
+            conn,
+            "ses_forked",
+            _SCOPES["avibe"],
+            metadata={"fork_source_session_id": SESSION, "fork_source_context_seq": first.context_seq},
+        )
+    forked = await SQLiteTranscriptStore(engine).load("ses_forked")
+    assert forked[0].message == first.message
+
+
 async def test_resume_sends_a_recovered_initial_input_as_its_turns_dispatch_text(
     engine, session, tmp_path, published
 ) -> None:
@@ -3485,6 +3519,213 @@ async def test_a_silent_final_shows_nothing_and_completes(engine, session, tmp_p
     assert harness.controller.terminals[-1]["is_error"] is False
 
 
+@pytest.fixture()
+def speech_partner(engine, session):
+    from storage.models import state_meta
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_main', _SCOPES['avibe'])
+        conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+                                                value_json='{"enabled":true}', updated_at=NOW))
+
+
+def _settle_speech(engine, tid, outcome, evidence):
+    from storage.background_turn_runs import run_update_event_transaction
+
+    with run_update_event_transaction(engine) as conn:
+        result = message_deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by=None,
+                                                     evidence_kind='test', evidence=evidence)
+    return result
+
+
+@pytest.mark.parametrize('mark', [None, False, True])
+@pytest.mark.parametrize('body', ['private-final-491', ''])
+async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
+    engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
+):
+    """Freeze the old visible reply and blank retry; a live switch read would invert both."""
+    from storage import turn_speech
+    from storage.models import state_meta
+
+    continuation_policy(initial_delay_s=0)
+    key = state_meta.c.key == 'experimental.speaks_by_send.ses_main'
+    with engine.begin() as conn:
+        if mark is None:
+            conn.execute(state_meta.delete().where(key))
+        elif not mark:
+            conn.execute(state_meta.update().where(key).values(value_json='{"enabled":false}'))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
+                       session_id='ses_main')
+    request = harness.request('answer', message_kind='original')
+    tid = _turn(request.context)
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(key))
+        if not mark:
+            conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+                                                   value_json='{"enabled":true}', updated_at=NOW))
+        assert turn_speech.marked(conn, tid) is bool(mark)
+    await harness.agent.handle_message(request)
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error']
+    assert len(harness.provider.requests) == (1 if mark or body else 2)
+    [evidence] = harness.controller.terminal_evidence
+    assert not harness.rows('notify') and not harness.rows('error')
+    if mark:
+        assert not harness.rows('result') and evidence['result_text'] == ''
+        [hidden] = harness.rows('assistant')
+        assert hidden['content_text'] == ''
+        if body:
+            assert (await harness.context_rows())[-1].message.content[0] == text(body)
+            assert body not in repr(published) and body not in repr(evidence)
+    else:
+        [result] = harness.rows('result')
+        assert result['content_text'] == (body or 'second')
+        assert evidence['result_text'] == (body or 'second')
+        assert 'speech_footer' not in evidence and 'final_empty' not in evidence
+    assert _settle_speech(engine, tid, 'completed', evidence)['changed']
+    assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, tid)
+        assert turn_speech.marked(conn, tid) is bool(mark)
+        facts = json.loads(turn['terminal_evidence_json'])
+        assert 'speech' not in facts and 'at_rest' not in facts
+        assert facts['delegation_receipt_eligible'] is not bool(mark)
+
+
+@pytest.mark.parametrize('watch_steer', [False, True])
+@pytest.mark.parametrize('restart', [False, True])
+async def test_existing_partner_transitions_once_on_real_task_or_watch_before_letter_and_person(
+    engine, session, tmp_path, published, watch_steer, restart,
+):
+    from core.agent_input import SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+        messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
+                                author='agent', message_type='result', text='earlier visible answer')
+        turn_speech.set_enabled(conn, sid, True)
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
+    _wire_recovery_metadata(h, engine)
+    trigger = 'watch' if watch_steer else 'scheduled'
+    spec = {'task_trigger_kind': trigger, 'task_definition_id': 'nightly', 'task_execution_id': 'first_run'}
+    metadata = {'scheduled_provenance': {'platform_specific': spec}}
+    if watch_steer:
+        # The steer receipt wins before the starter's acceptance materializes.
+        first = h.request('starter')
+        tid = _turn(first.context)
+        with engine.begin() as conn:
+            assert message_deliveries.bind_native_start(conn, tid, expected_version=message_deliveries.get_turn(conn, tid)['version'],
+                runtime_key='runtime', runtime_turn_id=tid, native_turn_id='native')
+        did, attempt = h.open_steer('nightly work', tid, 'native', author='harness', metadata=metadata)
+        h.accept_steer(did, attempt, tid)
+        with engine.begin() as conn:
+            assert message_deliveries.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        # Resume consumes the accepted inputs via the real metadata reader.
+    else:
+        first = h.request('nightly work', author='harness', author_name=trigger, metadata=metadata)
+        did = first.context.platform_specific['delivery_id']
+        with engine.connect() as conn:
+            delivery = message_deliveries.get_delivery(conn, did)
+        first.input_metadata = await h.agent._input_metadata(delivery)
+        await h.agent.handle_message(first)
+    if restart:
+        h.new_agent()
+    letter = h.request('a letter', author='harness', author_name='agent_run', metadata={'scheduled_provenance': {
+        'platform_specific': {'task_trigger_kind': 'agent_run', 'source_kind': 'agent', 'source_actor': SESSION,
+                              'task_execution_id': 'second_run'}}})
+    with engine.connect() as conn:
+        delivery = message_deliveries.get_delivery(conn, letter.context.platform_specific['delivery_id'])
+    letter.input_metadata = await h.agent._input_metadata(delivery)
+    await h.agent.handle_message(letter)
+    await h.agent.handle_message(h.request('a person writes'))
+    inputs = [b.text for m in h.provider.requests[-1].messages if isinstance(m, UserMessage)
+              for b in m.content if isinstance(b, TextBlock)]
+    label = 'Watch' if watch_steer else 'Task'
+    [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
+    assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
+    with engine.connect() as conn:
+        assert turn_speech.first_input(conn, did)
+
+
+@pytest.mark.parametrize('reason', ['refusal', 'safety'])
+@pytest.mark.parametrize('body', ['', 'never show this refusal'])
+async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
+    final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
+    attempts = 2 if reason == 'refusal' and not body else 1
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
+    await h.agent.handle_message(h.request('answer', message_kind='original'))
+    assert len(h.provider.requests) == attempts
+    assert len(h.controller.terminals) == 1 and h.controller.terminals[0]['is_error']
+    [notice] = h.rows('notify')
+    assert not h.rows('result') and 'never show this refusal' not in repr(published)
+    assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+
+
+@pytest.mark.parametrize('missing', [
+    'core.speech.spoken', 'storage.message_deliveries.quiet_end', 'core.speech._say', 'core.speech_route.send_room',
+    'storage.agent_messages.speech_stamp', 'storage.job_watch_privacy.owner_command',
+])
+def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, missing):
+    from storage import turn_speech
+
+    with engine.begin() as conn:
+        assert json.loads(turn_speech.snapshot(conn, 'ses_main', 'vibey'))['speaks_by_send']
+        monkeypatch.delattr(missing)
+        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
+        turn_speech.set_enabled(conn, 'ses_main', False)
+        with pytest.raises(ValueError, match='invalid speech setting'):
+            turn_speech.set_enabled(conn, 'ses_main', True)
+
+
+def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
+    engine, speech_partner, tmp_path,
+):
+    """Two calls may share a response sequence; use ledger order, never the last reply fallback."""
+    from storage import session_delegations, turn_speech
+
+    harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
+    request = harness.request('answer', author='harness')
+    tid = _turn(request.context)
+    harness.controller._native_start(request.context)
+    cli_delivery, attempt = harness.open_steer('shell', tid, harness.controller.started[0], author='harness')
+    harness.accept_steer(cli_delivery, attempt, tid)
+    with engine.begin() as conn:
+        ids = [messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id='ses_main', platform='avibe',
+                                       author='agent', message_type='result', text=body)['id']
+               for body in ('first', 'last')]
+        before = conn.execute(select(messages.c.id, messages.c.read_at, messages.c.content_text).where(
+            messages.c.id.in_(ids))).all()
+    for number, (kind, dest, mid) in enumerate([
+        ('room', 'ses_main', ids[0]), ('session', SESSION, None), ('session', 'another', None),
+        ('room', 'ses_main', ids[1]), ('session', SESSION, None),
+    ], 41):
+        from storage.models import agent_messages
+        with engine.begin() as conn:
+            conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
+                room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
+    assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']
+    with engine.begin() as conn:
+        assert before == conn.execute(select(messages.c.id, messages.c.read_at, messages.c.content_text).where(
+            messages.c.id.in_(ids))).all()
+        for mid in ids:
+            content = conn.scalar(select(messages.c.content_json).where(messages.c.id == mid))
+            assert json.loads(content or '{}').get('result_footer') is None
+        for source, actor, delivery, expected in [
+            ('agent', SESSION, request.context.platform_specific['delivery_id'], [42, 45]),
+            ('cli', None, cli_delivery, []),
+        ]:
+            conn.execute(agent_runs.insert().values(
+                id=source, run_type='agent_run', status='completed', agent_name='vibey', session_id='ses_main',
+                source_kind=source, source_actor=actor, delivery_id=delivery,
+                created_at=NOW, updated_at=NOW, metadata_json='{}'))
+            assert turn_speech.run_outcome(conn, source) == dict(handle='main', numbers=expected, addressed=bool(actor))
+            assert session_delegations.dispatched_turn_reply(conn, source) == ''
+
+
 def _recorded_pushes(monkeypatch) -> list[dict]:
     """The Web Push payloads the dispatcher schedules, one per notifying row."""
     from core import web_push_notifications
@@ -3520,6 +3761,44 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
     assert harness.rows("result") == [] and [row["content_text"] for row in harness.rows("interim")] == [report]
     assert [name for name, _ in published if name == "message.updated"] == [] and pushes == []
     assert harness.controller.terminals[-1]["is_error"] is False and harness.controller.terminal_texts == [""]
+
+
+async def test_an_answer_before_the_question_does_not_settle_two_blank_ends(
+    engine, session, tmp_path, published, monkeypatch, continuation_policy
+) -> None:
+    """The first blank end is retried whatever came before. If the retry is blank too, a question asked after the
+    last answer gets the ordinary failure notice with its Retry, not a bare error row."""
+    _recorded_pushes(monkeypatch)
+    generating, steered = asyncio.Event(), asyncio.Event()
+
+    async def answer(_request, _cancel):
+        generating.set()
+        await steered.wait()
+        yield Done(assistant("4."))
+
+    continuation_policy(initial_delay_s=0)
+    harness = _Harness(engine, tmp_path, "avibe", [answer, [Done(assistant(""))], [Done(assistant(""))]])
+    harness.controller.session_turns.on_terminal_delivery_complete = lambda _context: None
+    request = harness.request("2+2?", message_kind="original")
+    turn_id = _turn(request.context)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await generating.wait()
+    native = harness.controller.started[0]
+    delivery_id, attempt_id = harness.open_steer("and 3+3?", turn_id, native)
+    await harness.agent.steer_active_turn(
+        SteerRequest(SESSION, turn_id, native, "and 3+3?", attempt_id=attempt_id),
+        ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
+    )
+    harness.accept_steer(delivery_id, attempt_id, turn_id)
+    steered.set()
+    await running
+
+    assert len(harness.provider.requests) == 3  # one retry, never a second
+    assert [row["content_text"] for row in harness.rows("result")] == ["4."]
+    assert harness.rows("error") == []
+    [notice] = harness.rows("notify")
+    facts = json.loads(notice["metadata_json"])
+    assert facts["event"] == "backend_failure" and facts["failure_id"] and facts["direct_empty_reply"] is True
 
 
 @pytest.mark.parametrize(
@@ -3577,6 +3856,24 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
     if stop_reason == "length":
+        from core.message_dispatcher import turn_owes_direct_reply
+
+        seen = []
+
+        def capture(_conn, _cursor, sql, params, _context, _many):
+            if "max(messages.context_seq)" in sql.lower():
+                seen.append((sql, params))
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            assert not await turn_owes_direct_reply(request.context, engine, turn_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        with engine.connect() as conn:
+            [(sql, params)] = seen
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+            assert "SEARCH messages" in plan and "ix_messages_turn_id" in plan, plan
+
         # Truncated narration was not a reply; a genuine blank stop after it must retry.
         [reply_row] = harness.rows("result")
         assert reply_row["content_text"] == "Recovered answer"
@@ -3820,7 +4117,9 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
     )
     section = (
         "<project_context>\nProject-specific instructions and guidelines:\n"
-        f"More general files come first; where two conflict, the later, more specific one wins.\n{subtree}\n\n"
+        "More general files come first; where two conflict, the later, more specific one wins. "
+        "These are copies: a file changed on disk since then replaces its copy here, "
+        f"in what it forbids and in what it allows.\n{subtree}\n\n"
         f'<project_instructions path="{global_path}">\nReport in Chinese.\n</project_instructions>\n\n'
         f'<project_instructions path="{tmp_path / "AGENTS.md"}">\nRun tests under the sandbox.\n'
         "</project_instructions>\n</project_context>"
@@ -4726,18 +5025,17 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
         # The dispatcher's display copy, as for any backend: the quick replies left the text.
         assert row["content_text"].startswith("Shipped.") and "[✅ Merge]" not in row["content_text"]
         assert "<envelope" not in row["content_text"]
-        assert body["envelope"]["subject"] == "Ship?"
+        assert "envelope" not in body
         if platform == "avibe":
             assert body["quick_replies"] == ["✅ Merge", "👀 Review"]
     elif platform == "telegram":
-        # IM narration has no Web interim bubble. Its one precommitted log row
-        # must own the envelope even with buttons disabled and delivery muted.
+        # Even muted narration is queryable before dispatch.
         from storage.models import session_envelopes
 
         assert "<envelope" not in row["content_text"]
-        assert body["envelope"]["subject"] == "Ship?"
+        assert "envelope" not in body
         with engine.connect() as conn:
-            assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == row["id"]
+            assert conn.execute(select(session_envelopes)).first() is None
         if not suppressed:
             sent = harness.controller.im_client.sent
             assert any("Shipped." in item for item in sent)
@@ -4783,9 +5081,9 @@ async def test_recovered_committed_final_reparses_an_envelope_before_display_ove
 
     row = next(row for row in harness.rows("result") if row["id"] == committed["id"])
     assert "<envelope" not in row["content_text"]
-    assert json.loads(row["content_json"])["envelope"]["subject"] == "Ask"
+    assert "envelope" not in json.loads(row["content_json"])
     with engine.connect() as conn:
-        assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == committed["id"]
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
 async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):
@@ -4796,15 +5094,13 @@ async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(eng
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(_SHIP))], [Done(assistant(raw))]])
     await harness.agent.handle_message(harness.request("ship it"))
     await harness.agent.handle_message(harness.request("shipped"))
-    [visible] = harness.rows("result")
+    assert len(harness.rows("result")) == 1
     [hidden] = harness.rows("assistant")
     assert hidden["content_text"] == "" and not _announced(published, hidden["id"])
-    assert json.loads(hidden["content_json"])["envelope"]["closes"] == "Ship?"
+    assert "envelope" not in json.loads(hidden["content_json"])
     assert (await harness.context_rows())[-1].message.content[0] == text(raw)
     with engine.connect() as conn:
-        row = conn.execute(select(session_envelopes)).mappings().one()
-    assert row["message_id"] == visible["id"]
-    assert row["closed_by_message_id"] == hidden["id"]
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
 async def _committed_final(harness: _Harness, body: str):
@@ -5031,10 +5327,9 @@ def _wire_tool_loop(protocol: str, body: dict) -> tuple[list[str], list[str]]:
         # with GPT's call, not with a thinking block of its own, so it goes out with thinking off.
         (("claude-sonnet-4-5", "gpt-6.1-sol", "claude-sonnet-4-5", "gpt-6.1-sol"), {"type": "disabled"}),
         # Two Claude models on one Source identity are still two origins, there and back; adaptive thinking stays on.
-        # On the return to Opus its own signed history is present. A new gateway thread pins the
-        # preserved-thinking default CPA would otherwise derive only on this full send.
-        (("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5"),
-         {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+        # A new gateway thread leaves thinking block binding to the engine, which derives it for both create and
+        # continue from the model and final thinking type.
+        (("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5"), {"type": "adaptive"}),
     ],
     ids=["claude-gpt-claude", "opus-fable"],
 )
@@ -6412,8 +6707,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert hop['first_output_ms'] == (400000 if shape == 'ping' else 290000)
 
 
+@pytest.mark.parametrize("protocol", ["openai_chat", "google"])
 async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
-    engine, session, tmp_path, published, continuation_policy, monkeypatch,
+    engine, session, tmp_path, published, continuation_policy, monkeypatch, protocol,
 ) -> None:
     """MH-RUNTIME-013: only the Turn resumes after output, not the Hub or a request retry."""
     from aiohttp import web
@@ -6434,8 +6730,8 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     # Keep the real HTTP idle and request-retry clocks, but don't charge runner
     # scheduling to the Turn's separate post-cut continuation window.
     monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
-    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
-    source.base_url = "https://example.invalid/v1"
+    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol=protocol, model_id="gemini-4-neon-high")
+    source.base_url = None if protocol == "google" else "https://example.invalid/v1"
     service = _vibey_service(tmp_path, [source])
     gateway = ModelHubTurnGateway(service)
     harness = _Harness(engine, tmp_path, "telegram", [], providers=registry_providers(media_loader=None))
@@ -6446,14 +6742,17 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     cancelled = asyncio.Event()
 
     async def respond(incoming: web.Request) -> web.StreamResponse:
-        sent.append((await incoming.json())["messages"])
+        sent.append((await incoming.json())["contents" if protocol == "google" else "messages"])
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(incoming)
         await response.write(b": metadata\n\n")
         if len(sent) == 2:
             # Metadata is not model output. This longer prelude must survive.
             await asyncio.sleep(idle * 1.2)
-        await response.write(b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}\n\n')
+        if protocol == "google":
+            await response.write(b'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]}}]}\n\n')
+        else:
+            await response.write(b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}\n\n')
         if len(sent) == 1:
             try:
                 await asyncio.Event().wait()
@@ -6464,11 +6763,13 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
         await asyncio.sleep(idle * 0.7)
         await response.write(b": keep-alive\n\n")
         await asyncio.sleep(idle * 0.7)
-        await response.write(_TEXT_STREAMS["openai_chat"][1].encode())
+        await response.write(_TEXT_STREAMS[protocol][1].encode())
         return response
 
     try:
         async with loopback_engine(tmp_path, service, respond):
+            if protocol == "google":
+                source.kind = "subscription"
             await asyncio.wait_for(harness.agent.handle_message(request), timeout=6)
     finally:
         await gateway.close()

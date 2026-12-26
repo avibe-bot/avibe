@@ -1,5 +1,6 @@
-import { useContext, useMemo, type ReactNode } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 
 import { ApiProvider } from '@/context/ApiContext';
 import { BotRosterProvider } from '@/context/BotRosterProvider';
@@ -11,7 +12,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
-import { useTranslation } from 'react-i18next';
+import { setArchiveRestoreUiEnabledForTests } from '@/components/workbench/sessionArchived';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
@@ -21,6 +22,12 @@ import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/cont
 import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
+import { ROOT, type TopicState } from '@/lib/topicList/state';
+import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
+import { countTopicUnread } from '@/lib/topicList/unread';
+import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
+import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
 import { unreadByCategory } from '@/lib/notificationPreferences';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
@@ -122,8 +129,13 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
     projectsLoaded: !fixtures.projectsLoading,
     projectsError: null,
     activate: () => () => {},
+    activateUnscoped: () => () => {},
     sessionsOf: (projectId: string) => ({
-      sessions: loading.has(projectId) ? null : fixtures.sessionsByProject?.[projectId] ?? [],
+      sessions: loading.has(projectId)
+        ? null
+        : projectId === UNSCOPED_SESSIONS_KEY
+          ? (fixtures.unscopedSessions ?? fixtures.sessionsByProject?.[projectId] ?? [])
+          : (fixtures.sessionsByProject?.[projectId] ?? []),
       loading: loading.has(projectId),
       loadingMore: loadingMore.has(projectId),
       cursor: more.has(projectId) ? 'more' : null,
@@ -138,6 +150,121 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
     isReorderingProjects: false,
     isSavingDefaultAgent: () => false,
   });
+}
+
+function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStore; unread: TopicUnread } {
+  const spec = fixtures.topicList && typeof fixtures.topicList === 'object' ? fixtures.topicList : null;
+  const enabled = Boolean(fixtures.topicList);
+  const initialOpen = useMemo(
+    () => spec?.open ?? fixtures.expandedProjects ?? [],
+    [fixtures.expandedProjects, spec?.open],
+  );
+  const initialOpenKey = initialOpen.join('\0');
+  const [openOverride, setOpenOverride] = useState<{ key: string; set: Set<string> } | null>(null);
+  const openSet = useMemo(
+    () => (openOverride?.key === initialOpenKey ? openOverride.set : new Set(initialOpen)),
+    [initialOpen, initialOpenKey, openOverride],
+  );
+
+  const toggle = useCallback(
+    (projectId: string) => {
+      setOpenOverride((prev) => {
+        const base = prev?.key === initialOpenKey ? prev.set : new Set(initialOpen);
+        const next = new Set(base);
+        if (next.has(projectId)) next.delete(projectId);
+        else next.add(projectId);
+        return { key: initialOpenKey, set: next };
+      });
+    },
+    [initialOpen, initialOpenKey],
+  );
+
+  return useMemo(() => {
+    if (!enabled) return { list: NO_TOPIC_LIST, unread: NOTHING_UNREAD };
+    const projects = fixtures.projectsLoading ? null : (fixtures.projects ?? []);
+    const rootRows = spec?.root ?? [];
+    const rootTotal = Math.max(spec?.rootTotal ?? rootRows.length, rootRows.length);
+    const byProject = spec?.byProject ?? {};
+    const totalByProject = spec?.totalByProject ?? {};
+    const shared = new Set(spec?.sharedProjects ?? []);
+
+    const groupOf = (place: TopicPlace): TopicGroup => {
+      if (place === null) {
+        return {
+          rows: rootRows,
+          total: rootTotal,
+          hasMore: rootTotal > rootRows.length,
+          loading: false,
+          loadingMore: false,
+          error: false,
+        };
+      }
+      const rows = byProject[place] ?? [];
+      const total = Math.max(totalByProject[place] ?? rows.length, rows.length);
+      return {
+        rows,
+        total,
+        hasMore: total > rows.length,
+        loading: false,
+        loadingMore: false,
+        error: false,
+      };
+    };
+
+    const groups: TopicState['groups'] = {
+      [ROOT]: {
+        sessions: rootRows,
+        total: rootTotal,
+        cursor: rootTotal > rootRows.length ? 'more' : null,
+        loading: false,
+        loadingMore: false,
+        error: false,
+      },
+    };
+    const unreadPlaces: Record<string, TopicPlace> = { ...(spec?.unreadPlaces ?? {}) };
+    for (const row of rootRows) unreadPlaces[row.id] = null;
+    const projectIds = new Set<string>([
+      ...(projects ?? []).map((p) => p.id),
+      ...Object.keys(byProject),
+    ]);
+    for (const projectId of projectIds) {
+      const rows = byProject[projectId] ?? [];
+      const total = Math.max(totalByProject[projectId] ?? rows.length, rows.length);
+      groups[projectId] = {
+        sessions: rows,
+        total,
+        cursor: total > rows.length ? 'more' : null,
+        loading: false,
+        loadingMore: false,
+        error: false,
+      };
+      for (const row of rows) unreadPlaces[row.id] = projectId;
+    }
+    const state: TopicState = {
+      groups,
+      unreadPlaces,
+      readUnread: {},
+      elsewhere: {},
+      arriving: {},
+      live: true,
+    };
+
+    const list: TopicListStore = {
+      projects,
+      projectsLoaded: !fixtures.projectsLoading,
+      projectsError: null,
+      group: groupOf,
+      isOpen: (projectId) => openSet.has(projectId),
+      toggle,
+      loadMore: () => undefined,
+      reload: () => undefined,
+      move: async (_sessionId, to, options) => {
+        if (to !== null && shared.has(to) && !options?.confirmShared) return 'ask-shared';
+        return 'moved';
+      },
+    };
+    return { list, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
+  }, [enabled, fixtures.projects, fixtures.projectsLoading, fixtures.unreadBySession, openSet, spec, toggle]);
 }
 
 /** One of the frame's `inboxStates`: the Inbox context this shell builds for the frame, with that
@@ -173,6 +300,11 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  useLayoutEffect(() => {
+    if (fixtures.archiveRestoreUi === undefined) return;
+    setArchiveRestoreUiEnabledForTests(fixtures.archiveRestoreUi);
+    return () => setArchiveRestoreUiEnabledForTests(null);
+  }, [fixtures.archiveRestoreUi]);
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(
@@ -182,6 +314,7 @@ export function DesignShell({
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
   const pendingDeviceRequests = useMemo(() => pendingDeviceRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
+  const { list: topicList, unread: topicUnread } = useTopicListFixture(fixtures);
   const status = useMemo(() => statusValue(fixtures), [fixtures]);
   const desktopNotifications = useMemo(() => notificationActions(fixtures.desktopNotifications), [fixtures.desktopNotifications]);
   const themeValue = useMemo(() => ({ mode: theme, resolvedTheme: theme, setMode: () => {}, cycleMode: () => {} }), [theme]);
@@ -192,7 +325,7 @@ export function DesignShell({
       instanceRole: fixtures.instanceRole === undefined ? ('owner' as const) : fixtures.instanceRole,
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
-      topicList: fixtures.topicList === true,
+      topicList: Boolean(fixtures.topicList),
       letters: fixtures.letters === true,
     }),
     [fixtures],
@@ -212,6 +345,8 @@ export function DesignShell({
                   <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
                   <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
                   <WorkbenchProjectsContext.Provider value={projects}>
+                  <TopicListContext.Provider value={topicList}>
+                  <TopicUnreadContext.Provider value={topicUnread}>
                     <DockContext.Provider value={dock}>
                       <ShowPageDragContext.Provider value={showPageDrag}>
                         <BotRosterProvider>
@@ -225,6 +360,8 @@ export function DesignShell({
                         </BotRosterProvider>
                       </ShowPageDragContext.Provider>
                     </DockContext.Provider>
+                  </TopicUnreadContext.Provider>
+                  </TopicListContext.Provider>
                   </WorkbenchProjectsContext.Provider>
                   </PendingDeviceRequestsContext.Provider>
                   </PendingVaultRequestsContext.Provider>

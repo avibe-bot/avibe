@@ -2134,8 +2134,9 @@ _UNSETTLED_ORDER = (literal_column("+agent_runs.created_at"), literal_column("+a
 class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureNoticeMixin):
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
-        track_changes: bool = True, present_harness_agents: bool = False,
+        track_changes: bool = True, present_harness_agents: bool = False, job_reader=None,
     ):
+        self._job_reader = job_reader
         self._idle_scheduled: dict[str, tuple[str | None, datetime]] = {}
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
@@ -2706,7 +2707,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
-    ) -> None:
+        advice: dict | None = None,
+    ) -> int | None:
+        from storage.agent_messages import enqueue_message_run
+
         values = self._run_values(payload)
         with run_update_event_transaction(self.engine) as conn:
             if if_absent or expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
@@ -2731,7 +2735,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
-            enqueue_run_in_connection(conn, values)
+            if values['source_kind'] == 'agent' and values.get('source_actor') and values['run_type'] == 'agent_run':
+                # Sample envelope time after any concurrent change of the receiver's card.
+                from storage.message_when import message_when
+
+                reserve_write_lock(conn)
+                number = enqueue_message_run(conn, values, admitted_at=_utc_now_iso())
+                if number and advice is not None and (line := message_when(conn, number)):
+                    advice['when'] = line
+                return number
+            return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(
         self,
@@ -7450,7 +7463,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     or exit_code is not None
                     or str(row.get("last_error") or "").strip()
                 )
-                retry_is_healthy = bool(row.get("enabled")) and exit_code in retry_codes
+                retry_is_healthy = (
+                    (
+                        bool(row.get("enabled"))
+                        or (
+                            row.get("retired_at") is None
+                            and not str(row.get("last_error") or "").strip()
+                        )
+                    )
+                    and exit_code in retry_codes
+                )
                 successful_exit_codes = {0, NO_EVENT_EXIT_CODE}
                 if row.get("mode") == "forever" and row.get("retired_at") and not row.get("enabled"):
                     successful_exit_codes.add(DONE_EXIT_CODE)
@@ -7536,6 +7558,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # exit — and the row must not claim a waiter is dead on the
                 # strength of never having looked.
                 row["process_alive"] = None if runtime is None else bool(runtime.get("running"))
+        if definition_type == 'watch':
+            from storage.job_watch_privacy import owner_command
+
+            owner_command(conn, rows, self._job_reader)
         if self._present_harness_agents:
             _present_harness_agents(conn, rows, definition_type=definition_type)
         if not self._include_private_metadata:

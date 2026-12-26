@@ -20,6 +20,7 @@
 // These live beside ChatPage rather than inside it (the harnessRuns.ts pattern)
 // so the decisions are unit-tested without mounting a 3000-line component — the
 // page just reads the answers.
+import { useSyncExternalStore } from 'react';
 import type { WorkbenchSession } from '../../context/ApiContext';
 import { isBotSessionId } from '../../lib/bots';
 
@@ -79,6 +80,101 @@ export const isSessionArchivedConflict = (status: number, body: unknown): boolea
 export const isSessionArchivedError = (err: unknown): boolean =>
   (err as { code?: unknown } | null | undefined)?.code === 'session_archived';
 
+/** Feature gate holding back the reversible-archive / Bring back UI until the
+ *  owner has reviewed the 归档和找回 scene. Flipping this ONE constant opens:
+ *  - the quiet "Archived · N" footer row at the end of phone & sidebar lists,
+ *  - the archived-chat Bring back bar/button, and
+ *  - the reversible archive confirmation wording (while false, ArchiveSessionDialog
+ *    keeps the shipped permanent wording). */
+export const ARCHIVE_RESTORE_UI_ENABLED = false;
+
+let archiveRestoreUiOverride: boolean | null = null;
+const archiveRestoreUiListeners = new Set<() => void>();
+
+/** Whether the reversible-archive / Bring back UI is open to users. */
+export const isArchiveRestoreUiEnabled = (): boolean =>
+  archiveRestoreUiOverride ?? ARCHIVE_RESTORE_UI_ENABLED;
+
+const subscribeArchiveRestoreUi = (listener: () => void): (() => void) => {
+  archiveRestoreUiListeners.add(listener);
+  return () => {
+    archiveRestoreUiListeners.delete(listener);
+  };
+};
+
+/** Reactive hook reading the single ``ARCHIVE_RESTORE_UI_ENABLED`` constant. */
+export const useArchiveRestoreUiEnabled = (): boolean =>
+  useSyncExternalStore(
+    subscribeArchiveRestoreUi,
+    isArchiveRestoreUiEnabled,
+    isArchiveRestoreUiEnabled,
+  );
+
+/** Test / design-canvas override; never called by product code. */
+export const setArchiveRestoreUiEnabledForTests = (enabled: boolean | null): void => {
+  if (archiveRestoreUiOverride === enabled) return;
+  archiveRestoreUiOverride = enabled;
+  for (const listener of Array.from(archiveRestoreUiListeners)) listener();
+};
+
+/** The scope_id prefix for Avibe project-bound sessions (mirrors
+ *  ``storage/project_access_service.py`` ``PROJECT_SCOPE_PREFIX``). */
+export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
+
+/** Whether a session can be brought back after archiving (mirrors
+ *  ``storage/workbench_sessions_service.py`` ``restore_session``).
+ *
+ *  One predicate owns BOTH the archive-confirmation question (reversible vs
+ *  permanent wording) and the archived-chat Bring back button:
+ *  - while ``ARCHIVE_RESTORE_UI_ENABLED`` is false, nothing promises or offers restore;
+ *  - once enabled, ordinary foreground chats and partner topics (``visibility === 'topic'``)
+ *    in a Project or in no Project (``scope_id === null``) CAN come back;
+ *  - background sessions, runtime-owned ``system`` sessions, Bot main chats,
+ *    chat-app sessions (non-project ``scope_id``), and rows marked
+ *    ``restorable: false`` CANNOT come back. */
+export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null): boolean => {
+  if (!isArchiveRestoreUiEnabled()) return false;
+  if (!session) return false;
+  if (session.restorable === false) return false;
+  if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
+  if (
+    session.visibility !== undefined &&
+    session.visibility !== 'foreground' &&
+    session.visibility !== 'topic'
+  ) {
+    return false;
+  }
+  if (session.scope_id !== null && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
+  return true;
+};
+
+/** Whether an archived session is structurally eligible for restore on the Web UI. */
+export const isSessionRestorableShape = (session: WorkbenchSession | null): boolean =>
+  Boolean(session && session.status === 'archived' && isSessionRestorableAfterArchive(session));
+
+/** Apply a server-confirmed restore to the loaded row.
+ *
+ *  Identity-stable when the row already says active or belongs to another
+ *  session, so a duplicate SSE after a local restore does not churn state. */
+export const markSessionRestored = (
+  prev: WorkbenchSession | null,
+  sessionId: string,
+  patch?: {
+    scope_id?: string | null;
+    project_id?: string | null;
+    visibility?: 'foreground' | 'background' | 'system' | 'topic';
+  },
+): WorkbenchSession | null => {
+  if (!prev || prev.id !== sessionId || prev.status !== 'archived') return prev;
+  return {
+    ...prev,
+    status: 'active',
+    ...(patch && 'scope_id' in patch ? { scope_id: patch.scope_id ?? null } : {}),
+    ...(patch && 'project_id' in patch ? { project_id: patch.project_id ?? null } : {}),
+    ...(patch?.visibility ? { visibility: patch.visibility } : {}),
+  };
+};
+
 /** Apply that server truth to the loaded row.
  *
  *  Identity-stable when the row already says archived (so it cannot spin a
@@ -120,9 +216,9 @@ export const transcriptSelectionActions = (
   readOnly: boolean,
 ): { quote: boolean; askInNew: boolean } => ({
   quote: !readOnly,
-  // "Ask in a new session" forks, and a Bot's conversation is not forked from the
-  // Web (docs/plans/bots.md D5, owner decision 2026-11-02).
-  askInNew: !readOnly && Boolean(session.native_session_id) && !isBotSessionId(session.id),
+  // "Ask in a new session" forks an ordinary chat. With a partner it begins a new topic
+  // instead, never a copy of it (owner, 2026-12-25); ChatPage offers that where topics are on.
+  askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.visibility === 'topic'),
 });
 
 /** Whether the chat surface is replaced by the session's framed Show Page.

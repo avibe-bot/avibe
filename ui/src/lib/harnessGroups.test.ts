@@ -60,8 +60,8 @@ describe('groupHarnessRuns', () => {
 
   // The notice's button says "Retried"; the input a Retry press admits draws no row, so it never
   // joins a run, and it stays an item only for the Activity chips anchored to it.
-  it('keeps the input a Retry press admits out of runs, as its own item', () => {
-    const retry: Row = { id: 'rt', type: 'harness', author: 'harness', source: 'harness', author_name: 'retry' };
+  it.each(['retry', 'failure_continuation'])('keeps input that draws nothing (%s) out of runs, as its own item', (author_name) => {
+    const retry: Row = { id: 'rt', type: 'harness', author: 'harness', source: 'harness', author_name };
 
     expect(shape(groupHarnessRuns([harness('h1'), harness('h2'), retry, harness('h3'), harness('h4')], { hasOlder: true })))
       .toEqual([['h1', 'h2'], 'rt', ['h3', 'h4']]);

@@ -48,7 +48,7 @@ from core.computer_use import (
     COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
     COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
-    COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+    COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
     ComputerUseState,
     ComputerUseStateError,
     ComputerUseStatus,
@@ -1595,7 +1595,7 @@ class ComputerUseServer:
                         )
                     if name not in surface.names:
                         service_snapshot_sha256 = (
-                            COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
+                            COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
                             if _windows_host()
                             else COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
                         )

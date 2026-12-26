@@ -166,7 +166,11 @@ LINK_REFUSALS = [
     ("expired", "expired before it was approved", "vibe remote rebind"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
-    ("name_taken", "became unavailable before the binding finished", "choose another"),
+    (
+        "name_taken",
+        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote rebind",
+        "vibe remote rebind",
+    ),
     ("binding_unavailable", "gave no reason", "vibe remote rebind"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
@@ -182,6 +186,8 @@ def test_each_link_refusal_says_what_is_true_and_the_way_out(terminal, monkeypat
 
     out = capsys.readouterr().out
     assert truth in out and way_out in out
+    if code == "name_taken":
+        assert remote_rebind.TEXT["name_taken"] == truth
     # A computer with nothing left on it has nothing to reset, so nothing is asked.
     assert not terminal.prompts and "reset" not in out.lower()
 

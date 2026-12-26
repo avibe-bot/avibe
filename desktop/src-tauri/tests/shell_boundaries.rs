@@ -371,6 +371,7 @@ fn desktop_update_commands_are_workbench_scoped() {
             "allow-desktop-update-skip",
             "allow-desktop-update-prereleases-set",
             "allow-desktop-update-auto-update-set",
+            "allow-desktop-update-rollback-dismiss",
             "allow-desktop-update-remote-decline"
         ])
     );
@@ -383,6 +384,7 @@ fn desktop_update_commands_are_workbench_scoped() {
         "updater::desktop_update_skip",
         "updater::desktop_update_prereleases_set",
         "updater::desktop_update_auto_update_set",
+        "updater::desktop_update_rollback_dismiss",
         "updater::desktop_update_remote_decline",
     ] {
         assert!(source.contains(command), "missing Workbench updater command {command}");
@@ -726,6 +728,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_update_skip",
         "desktop_update_prereleases_set",
         "desktop_update_auto_update_set",
+        "desktop_update_rollback_dismiss",
         "desktop_client_request",
         "desktop_claim_review",
         "desktop_account_recovery",

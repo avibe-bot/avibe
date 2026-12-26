@@ -14,7 +14,7 @@ Three properties matter:
    second uvicorn worker, no thread bridge.
 2. **Local-only.** POSIX binds a Unix socket. Windows binds an authenticated
    ephemeral listener on the literal IPv4 loopback address.
-3. **Restrictive discovery.** Unix sockets and Windows endpoint descriptors
+3. **Restrictive discovery.** Unix sockets and endpoint descriptors
    use the narrowest practical current-user permissions.
 
 The endpoint set is intentionally tiny; follow-ups can grow it without
@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
 from core import control_ipc
@@ -92,6 +93,27 @@ class _RequestBodyTooLarge(RuntimeError):
     """An internal request exceeded its route-specific hard limit."""
 
 
+def _unix_http_protocol():
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
+
+    class UnixHTTPProtocol(AutoHTTPProtocol):
+        def connection_made(self, transport):
+            super().connection_made(transport)
+            # Uvicorn copies state into each request. Share one lazy lookup
+            # across this connection, never across different connections.
+            from functools import cache
+
+            sock = transport.get_extra_info("socket")
+
+            @cache
+            def earlier_caller():
+                return control_ipc.earlier_unix_caller(sock)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+
+    return UnixHTTPProtocol
+
+
 def _create_controller_loop_server(config: Any) -> Any:
     """Create a uvicorn server without taking over process signal handlers."""
 
@@ -129,6 +151,69 @@ def default_socket_path() -> Path:
     return control_ipc.default_unix_socket_path()
 
 
+class _Refusals:
+    """The first refused call is logged at once, all that follow it in one line an hour.
+
+    Without a line nobody can tell whether an older program on this computer was shut out.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.timer: asyncio.TimerHandle | None = None
+        self.last = ""
+
+    def note(self, scope, why: str) -> None:
+        self.count += 1
+        # Never the value it sent. The path is the caller's text.
+        self.last = f"{scope['method']} {scope['path'][:80]!r} with {why}"
+        if self.timer is None:
+            self._log()
+
+    def _log(self) -> None:
+        self.timer = None
+        if self.count:
+            logger.warning("Internal API: refused %d call(s), the last one %s", self.count, self.last)
+            self.count = 0
+            self.timer = asyncio.get_running_loop().call_later(3600, self._log)
+
+
+def _control_auth(instance_id: str, bearer_token: str):
+    """Wrap all HTTP routes, including refusals, without buffering streams."""
+    refused = _Refusals()
+
+    def middleware(app):
+        async def authenticate(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            values = Headers(scope=scope).getlist("authorization")
+            earlier = scope.get("state", {}).get("avibe_earlier_caller")
+            if not values and earlier is not None and earlier():
+                return await app(scope, receive, send)
+            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
+            if not (
+                separator
+                and scheme.lower() == "bearer"
+                and credential.isascii()
+                and hmac.compare_digest(credential, bearer_token)
+            ):
+                refused.note(scope, "a wrong token" if values else "no token")
+                refusal = JSONResponse(
+                    status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
+                )
+                return await refusal(scope, receive, send)
+
+            async def stamped(message):
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
+                await send(message)
+
+            return await app(scope, receive, stamped)
+
+        return authenticate
+
+    return middleware
+
+
 def create_app(
     controller: "Controller",
     *,
@@ -154,35 +239,17 @@ def create_app(
         openapi_url=None,
     )
     if (instance_id is None) != (bearer_token is None):
-        raise ValueError("Windows control IPC requires both instance ID and bearer token")
+        raise ValueError("control IPC requires both instance ID and bearer token")
     if instance_id is not None and bearer_token is not None:
 
         @app.exception_handler(Exception)
-        async def _windows_control_ipc_server_error(_request: Request, _exc: Exception):
+        async def _control_ipc_server_error(_request: Request, _exc: Exception):
             return PlainTextResponse(
                 "Internal Server Error",
                 status_code=500,
                 headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: instance_id},
             )
 
-        @app.middleware("http")
-        async def _authenticate_windows_control_ipc(request: Request, call_next):
-            scheme, separator, credential = request.headers.get("authorization", "").partition(" ")
-            authorized = (
-                separator == " "
-                and scheme.lower() == "bearer"
-                and bool(credential)
-                and hmac.compare_digest(credential, bearer_token)
-            )
-            if not authorized:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "unauthorized"},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            response = await call_next(request)
-            response.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
-            return response
     from core.skill_observability import SkillObservationRecorder
 
     skill_recorder = SkillObservationRecorder()
@@ -543,7 +610,7 @@ def create_app(
         # it is the submission's answer; falling through means admitted.
         def _admit_delivery() -> Any:
             nonlocal delivery_id, delivery_owner_transferred, delivery_request
-            nonlocal decision, effective_delivery_intent, execution_id, scope_id, target_was_busy
+            nonlocal effective_delivery_intent, execution_id, scope_id, target_was_busy
             with run_update_event_transaction(get_cached_sqlite_engine()) as conn:
                 from sqlalchemy import select
                 from storage.agent_session_rows import reserve_write_lock
@@ -702,22 +769,12 @@ def create_app(
                             persisted_spec.get("task_execution_id") or execution_id
                         ).strip()
                 else:
-                    from core.partner_topics import admit_wake
-
-                    wake = admit_wake(conn, session_id, execution_id)
                     delivery_id = message_deliveries.new_delivery_id()
-                    if wake:
-                        delivery_id = message_deliveries.TOPIC_INPUT + delivery_id
-                        decision = decide_admission(replace(envelope, requested_intent='queue'))
-                        effective_delivery_intent = decision.intent
-                        # FIFO compares snapshots, not histories. Never merge wakes across rooms.
-                        envelope.metadata[SCHEDULED_PROVENANCE_KEY]['platform_specific']['wake_topic_id'] = wake['wake_topic_id']
                     reserve_input(
                         conn,
                         replace(envelope, scope_id=scope_id),
                         decision,
                         delivery_id=delivery_id,
-                        admission_context=wake,
                         dedupe_key=dedupe_key,
                     )
                 if execution_id and not delivery_owner_transferred:
@@ -733,11 +790,17 @@ def create_app(
                         },
                     ):
                         if agent_run_cancellation_won_in_connection(conn, execution_id):
+                            # The scheduler can still hold a stale copy after an unbound withdrawal.
+                            withdrawn = conn.exec_driver_sql(
+                                "SELECT 1 FROM agent_messages WHERE run_id=? AND held_state='withdrawn'",
+                                (execution_id,),
+                            ).first() is not None
                             message_deliveries.retire_not_written(
                                 conn,
                                 session_id,
                                 delivery_id,
                                 reason="agent_run_canceled",
+                                withdrawn=withdrawn,
                             )
                             return TurnSubmissionResult(
                                 route="enqueued",
@@ -1021,7 +1084,9 @@ def create_app(
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
-            payload["system_credentials"] = health.summary()
+            from vibe.system_secrets import controller_health
+            payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
+            payload['remote_restart_proof'] = True
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1041,6 +1106,12 @@ def create_app(
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
+
+    @app.post('/internal/restart/readiness')
+    async def _restart_readiness(request: Request) -> dict:
+        generation = (await _safe_json(request)).get('generation')
+        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
+        return {'ready': ready}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
@@ -1068,7 +1139,7 @@ def create_app(
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
             COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
-            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+            COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
         result = {
@@ -1084,6 +1155,8 @@ def create_app(
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
             result["computer_use_windows_schema"] = int(windows_computer_use_supported())
+            if result["computer_use_windows_schema"] == 1:
+                result["computer_use_desktop_profile"] = COMPUTER_USE_WINDOWS_DESKTOP_PROFILE
         return result
 
     @app.post("/internal/computer-use")
@@ -1730,7 +1803,18 @@ def create_app(
     @app.post("/internal/dispatch_async")
     async def _dispatch_async(request: Request) -> Any:
         """Admit one already-persisted Delivery on the controller loop."""
+        from storage.db import _is_sqlite_busy
 
+        try:
+            return await _dispatch_persisted(request)
+        except Exception as exc:
+            if _is_sqlite_busy(exc):
+                # Recheck durable owners, not the original HTTP request: the
+                # reservation may already have advanced when the write failed.
+                manager._schedule_delivery_recovery_recheck()
+            raise
+
+    async def _dispatch_persisted(request: Request) -> Any:
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
@@ -1945,6 +2029,8 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
+            from vibe.system_secrets import invalidate_remote_access_cache
+            invalidate_remote_access_cache()
             result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
@@ -2556,6 +2642,9 @@ def create_app(
         in_flight=in_flight,
     )
 
+    # Last registered is outermost, including the browser channel's AccountOutput.
+    if instance_id is not None and bearer_token is not None:
+        app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
 
@@ -2597,9 +2686,7 @@ async def serve(
 ) -> None:
     """Run the internal server forever on the current event loop.
 
-    Returns when the underlying uvicorn server exits. POSIX pre-binds the
-    existing restrictive UDS endpoint. Windows pre-binds an authenticated
-    ephemeral loopback listener and atomically publishes its descriptor before
+    Both hosts pre-bind their listener and publish a private descriptor before
     uvicorn starts accepting requests.
     """
 
@@ -2627,14 +2714,17 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)
-        bound = host.bind()
+        unix = isinstance(host, control_ipc.PosixUnixSocketHost)
+        bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
-            host.publish(bound)
+            if not unix:
+                host.publish(bound)
             _write_internal_server_status("ready")
             # Freeze the warmed controller heap once, by default. Armed only once this
             # listener is published, so the unfreeze command is reachable for as long
