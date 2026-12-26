@@ -1,0 +1,138 @@
+[
+  {
+    "markdown": "Plain words, 5 * 3 = 15 and snake_case_name stay.",
+    "words": "Plain words, 5 * 3 = 15 and snake_case_name stay."
+  },
+  {
+    "markdown": "**Bold**, *slanted*, __strong__, _soft_, ~~gone~~ and ~gone too~.",
+    "words": "Bold, slanted, strong, soft, gone and gone too."
+  },
+  {
+    "markdown": "**重点：**后面还有字，*强调。*继续",
+    "words": "重点：后面还有字，强调。继续"
+  },
+  {
+    "markdown": "大约~5分钟到~10分钟",
+    "words": "大约5分钟到10分钟"
+  },
+  {
+    "markdown": "# A heading\n\nand `__init__`, `*args`, `` a`b `` in a line.",
+    "words": "A heading and __init__, *args, a`b in a line.",
+    "picked": [
+      "__init__",
+      "*args"
+    ]
+  },
+  {
+    "markdown": "Example:\n\n```yaml\n- first\n- second\n# no heading\n**kwargs\n```\n\nafter",
+    "words": "Example: - first - second # no heading **kwargs after",
+    "picked": [
+      "- second",
+      "# no heading",
+      "**kwargs"
+    ]
+  },
+  {
+    "markdown": "Example:\n\n    - first\n    - second\n\nafter",
+    "words": "Example: - first - second after",
+    "picked": [
+      "- second",
+      "- first - second"
+    ]
+  },
+  {
+    "markdown": "Example:\n\n\t> tab\n\nafter",
+    "words": "Example: > tab after"
+  },
+  {
+    "markdown": "````\n```\n- not closed",
+    "words": "``` - not closed"
+  },
+  {
+    "markdown": "- one\n- two\n  - nested **bold**\n\n    ```bash\n    # deep\n    - x\n    ```\n1. three\n2) four",
+    "words": "one two nested bold # deep - x three four",
+    "picked": [
+      "- x",
+      "# deep"
+    ]
+  },
+  {
+    "markdown": "- item\n\n      - code in an item\n",
+    "words": "item - code in an item"
+  },
+  {
+    "markdown": "1. step\n\n   ~~~python\n   def f(*args):\n       return args[0]\n   ~~~\n",
+    "words": "step def f(*args): return args[0]"
+  },
+  {
+    "markdown": "> quoted\n> - mark\n>\n> ```\n> - literal\n> ```",
+    "words": "quoted mark - literal",
+    "picked": [
+      "- literal"
+    ]
+  },
+  {
+    "markdown": "- [ ] open\n- [x] done\n- [link](https://a.b)",
+    "words": "open done link"
+  },
+  {
+    "markdown": "| Test | State |\n| --- | :-: |\n| `a|b` | x |\n| Login \\| out | slow |",
+    "words": "Test | State `a | b` Login | out | slow"
+  },
+  {
+    "markdown": "Above\n\n---\n\nbelow\n***\nend - not a mark\n2020. a year",
+    "words": "Above below end - not a mark 2020. a year"
+  },
+  {
+    "markdown": "[label](https://a.b/c_(d)) and [ref][one] and [one] and <https://a.b/x_y>\n\n[one]: https://a.b",
+    "words": "label and ref and one and https://a.b/x_y"
+  },
+  {
+    "markdown": "Escaped \\*star\\*, \\# hash, &amp; and &lt;b&gt;",
+    "words": "Escaped *star*, # hash, & and <b>"
+  },
+  {
+    "markdown": "Tag <b>x</b> stays\n\n<div>\n- raw\n</div>",
+    "words": "Tag <b>x</b> stays <div> - raw </div>"
+  },
+  {
+    "markdown": "Title\n=====\n\nline one\nline two  \nline three",
+    "words": "Title line one line two line three"
+  },
+  {
+    "markdown": "A - b\n-c\n+d\n*e",
+    "words": "A - b -c +d *e"
+  },
+  {
+    "markdown": "**bold with `co*de` in it：**后面",
+    "words": "bold with co*de in it：后面"
+  },
+  {
+    "markdown": "**a * b：**后面，~~a ~ b~~",
+    "words": "a * b：后面，a ~ b"
+  },
+  {
+    "markdown": "__重点：__后面 ~~完成：~~后面 __init__：后",
+    "words": "__重点：__后面 ~~完成：~~后面 init：后"
+  },
+  {
+    "markdown": "foo*(bar)*baz and a**(b)**c, ***重点：***后",
+    "words": "foo*(bar)baz and a*(b)**c, 重点：后"
+  },
+  {
+    "markdown": "**“重点”**后，*a。*b，前**(b)**后",
+    "words": "“重点”后，a。b，前(b)后"
+  },
+  {
+    "markdown": "**👍**后 *好。*👍",
+    "words": "👍后 好。👍"
+  },
+  {
+    "markdown": "![a chart](https://a.b/c.png) and ![](https://a.b/d.png) and [![logo](https://a.b/l.png)](https://a.b)",
+    "words": "🖼 a chart and 🖼 https://a.b/d.png and 🖼 logo"
+  },
+  {
+    "markdown": "Run $<API_KEY> now, `$<API_KEY>` too",
+    "words": "Run $<API_KEY> now, $<API_KEY> too"
+  }
+]

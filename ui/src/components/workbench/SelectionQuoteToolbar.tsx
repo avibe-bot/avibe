@@ -19,11 +19,14 @@ type SelectionRect = {
 type SelectionState = {
   // What Quote and Ask in a new session take; empty for an image or a rule alone.
   text: string;
+  // The same, as the message it stands in has it.
+  words: string;
   // What Copy writes: the selected Markdown source, or the plain text when the
   // selection reaches no rendered Markdown.
   copyText: string;
   // The selection widened to the whole bubble(s); null outside any bubble.
   whole: Range | null;
+  from: string | null;
   top: number;
   bottom: number;
   left: number;
@@ -52,8 +55,32 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   height: rect.height,
 });
 
+/** The message whose bubble holds all of the selection. */
+const messageOf = (range: Range): string | null => {
+  const start = range.startContainer;
+  const bubble = (start instanceof Element ? start : start.parentElement)?.closest('[data-message-bubble], [data-own-bubble]');
+  if (!bubble) return null;
+  // A triple click ends at the start of what follows, and has none of it: the words decide, not where the range ends.
+  const inside = range.cloneRange();
+  if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
+  if (inside.toString().trim() !== range.toString().trim()) return null;
+  return bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+};
+
+/** The words to quote. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
+const wordsToQuote = (range: Range, text: string): string => {
+  const words = range.cloneContents();
+  const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
+  if (!mentions.length) return text;
+  for (const chip of mentions) {
+    const { botMention, agentMention, sessionMention } = chip.dataset;
+    chip.replaceWith(botMention ? `@<bot:${botMention}>` : agentMention ? `@<agent:${agentMention}>` : `#<${sessionMention}>`);
+  }
+  return words.textContent!.trim();
+};
+
 // A floating toolbar that appears over a text selection inside the chat
-// transcript. "Quote" appends the (quoted) selection to the current composer
+// transcript. "Quote" quotes the selection in the current composer
 // (only offered when the composer can accept it); "Ask in a new session" forks +
 // prefills the fork's draft (only offered when the session is forkable); "Copy"
 // copies the Markdown the selected part of the bubble was written in; "Select
@@ -66,7 +93,8 @@ export const SelectionQuoteToolbar: React.FC<{
   // Both write actions are optional and hidden rather than offered just to fail.
   // ``onQuote`` is omitted for a read-only (archived) transcript, whose composer
   // is disabled — inserting there would only leave an unsendable draft.
-  onQuote?: (text: string) => void;
+  // ``from`` is the message the words stand in, when they stand in one.
+  onQuote?: (text: string, from: string | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
@@ -129,8 +157,10 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     setSel({
       text,
+      words: wordsToQuote(range, text),
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
+      from: messageOf(range),
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -232,7 +262,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.text);
+    onQuote?.(sel.from ? sel.words : sel.text, sel.from);
     dismiss();
   };
   const runAsk = () => {

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { createRef, type ComponentProps, type MutableRefObject } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -202,5 +202,108 @@ describe('what a message answers', () => {
     ] as const) {
       expect([road, after[0].quote?.state, after[0].quote?.text]).toEqual([road, 'withdrawn', undefined]);
     }
+  });
+});
+
+describe('words of his in an answer', () => {
+  const answer = (text: string, sentences: object[]) => row('late', 3, {
+    author: 'agent', type: 'result', source: 'agent', text,
+    quote: { message_id: 'two', number: 7, author: 'user', author_name: null, at: at(2), state: 'ok', text: 'Words of two', answers: true, sentences } as WorkbenchMessage['quote'],
+  });
+  const TEXT = '> Words of one\nThe first.\n\n> Words of two\nThe second.\n\n> Words of nobody\nruns on';
+  const FOUND = [
+    { line: 0, lines: 1, text: 'Words of one', message_id: 'one' },
+    { line: 3, lines: 1, text: 'Words of two', message_id: 'two' },
+  ];
+  const quotes = () => Array.from(document.querySelectorAll<HTMLElement>('[data-message-quote]'));
+
+  it('are quoted where they stand, each leading to its own message, and nothing is said twice at the top', () => {
+    const goTo = vi.fn();
+    open([his('one', 1), his('two', 2), row('between', 3, {}), answer(TEXT, FOUND)], { onGoToMessage: goTo });
+    expect(quotes().map((each) => each.textContent?.trim())).toEqual(['Words of one', 'Words of two']);
+    // The answer below a quote is not a part of it. A quote of something else is ordinary Markdown.
+    expect(Array.from(document.querySelectorAll('blockquote:not([data-message-quote])'), (each) => each.textContent?.trim())).toEqual(['Words of nobody\nruns on']);
+    expect(screen.getByText('The first.').closest('blockquote')).toBeNull();
+    fireEvent.click(quotes()[0]);
+    fireEvent.keyDown(quotes()[1], { key: 'Enter' });
+    expect(goTo.mock.calls).toEqual([['one'], ['two']]);
+  });
+
+  it('leave a link in them its own tap', () => {
+    const goTo = vi.fn();
+    open([his('one', 1), answer('> See [the page](https://example.com)\nYes.', [{ line: 0, lines: 1, text: 'See the page', message_id: 'one' }])], { onGoToMessage: goTo });
+    fireEvent.click(screen.getByText('the page'));
+    expect(goTo).not.toHaveBeenCalled();
+    fireEvent.click(quotes()[0]);
+    expect(goTo).toHaveBeenCalledWith('one');
+  });
+
+  it('light up once in the message they lead to', () => {
+    vi.useFakeTimers();
+    const lit: string[] = [];
+    Object.assign(Range.prototype, {
+      getClientRects(this: Range) {
+        lit.push(this.toString());
+        return [];
+      },
+    });
+    const rows = [his('one', 1), his('two', 2), answer(TEXT, FOUND)];
+    const page = open(rows, { onGoToMessage: vi.fn() });
+    fireEvent.click(quotes()[0]);
+    page.show(rows, { jumpTarget: 'one' });
+    page.show(rows, { jumpTarget: null });
+    act(() => vi.advanceTimersByTime(1_000));
+    page.show(rows, { jumpTarget: 'one' });
+    page.show(rows, { jumpTarget: null });
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(lit).toEqual(['Words of one']);
+    Reflect.deleteProperty(Range.prototype, 'getClientRects');
+    vi.useRealTimers();
+  });
+});
+
+describe('a tap on a bubble', () => {
+  const bar = () => document.querySelector('[data-message-bar]');
+  const bubble = (id: string) => document.querySelector(`[data-message-id="${id}"] :is([data-message-bubble], [data-own-bubble])`)!;
+  const link = () => its('link', 3, undefined, {});
+  const tap = (target: Element) => {
+    fireEvent.pointerDown(target);
+    fireEvent.click(target);
+  };
+
+  it('brings the bar, and a second one takes it away', () => {
+    const quote = vi.fn();
+    open([his('one', 1), its('two', 2)], { onQuoteMessage: quote });
+    tap(bubble('one'));
+    expect(bar()?.textContent).toBe('引用复制');
+    tap(bubble('one'));
+    expect(bar()).toBeNull();
+    tap(bubble('two'));
+    fireEvent.click(screen.getByRole('button', { name: '引用' }));
+    expect(quote.mock.calls.map(([message]) => message.id)).toEqual(['two']);
+    expect(bar()).toBeNull();
+  });
+
+  it('leaves links, buttons and selected words their own', () => {
+    open([his('one', 1), { ...link(), text: 'See [the page](https://example.com) now' }], { onQuoteMessage: vi.fn() });
+    tap(screen.getByText('the page'));
+    expect(bar()).toBeNull();
+    window.getSelection()!.selectAllChildren(bubble('one'));
+    tap(bubble('one'));
+    expect(bar()).toBeNull();
+    window.getSelection()!.removeAllRanges();
+    tap(bubble('one'));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(bar()).toBeNull();
+  });
+
+  it('does nothing where he may only read, and on what cannot be quoted yet', () => {
+    open([his('one', 1)], { onQuoteMessage: vi.fn(), readOnly: true });
+    tap(bubble('one'));
+    expect(bar()).toBeNull();
+    cleanup();
+    open([{ ...his('one', 1), delivery_pending: true }], { onQuoteMessage: vi.fn() });
+    tap(bubble('one'));
+    expect(bar()).toBeNull();
   });
 });

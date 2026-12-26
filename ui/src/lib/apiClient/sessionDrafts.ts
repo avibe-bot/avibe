@@ -2,7 +2,9 @@ import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
+import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
+import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
   SessionDraftPersistence,
   type SessionDraftSaveResult,
@@ -14,6 +16,7 @@ import { isPartnerTopicId } from '../partnerTopicId';
 import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
+import type { MessageQuote } from './types';
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
@@ -38,8 +41,9 @@ function clearLegacySessionDraftReplyKeys(): void {
 
 export function sessionDraftServerState(payload: unknown): SessionDraftServerState {
   const row = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  const quote = row?.quote as MessageQuote | undefined;
   return {
-    text: typeof row?.text === 'string' ? row.text : '',
+    text: joinDraft(typeof row?.text === 'string' ? row.text : '', quote?.message_id ? quoteToSend(quote) : null),
     updatedAt: typeof row?.updated_at === 'string' && row.updated_at ? row.updated_at : null,
   };
 }
@@ -85,6 +89,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
   ): Promise<SessionDraftSaveResult> => {
     const controller = new AbortController();
     let timedOut = false;
+    const { text, quote } = splitDraft(draft.text);
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -95,10 +100,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: draft.text,
-            expected_updated_at: draft.expectedUpdatedAt,
-          }),
+          body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote }),
           signal: controller.signal,
         },
         `/api/sessions/${sessionId}/draft`,
@@ -115,9 +117,16 @@ export function createSessionDraftsController(transport: ApiTransport) {
       // whose returned draft text differs from the stored form of what we sent
       // (`storage/message_deliveries.py:4243`) as not saved so the local copy
       // stays dirty and syncs up once the chat is brought back.
-      const expectedStored = draft.text.trim() ? draft.text : '';
-      if (res.ok && hasServerDraft && server.text !== expectedStored) {
+      // Of a quote the instance says so itself: one that is missing from a draft it did store points at a message
+      // that can be quoted no more.
+      const stored = splitDraft(server.text);
+      if (res.ok && hasServerDraft && (stored.text !== (text.trim() ? text : '')
+        || (payloadJson.stored === false && stored.quote?.message_id !== quote?.message_id))) {
         return { ok: false };
+      }
+      // The instance finds the quoted words itself. What it holds then counts, also when it holds none.
+      if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
+        sessionDraftQuotes.read(sessionId, server.text, payloadJson.draft.quote);
       }
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }
@@ -166,6 +175,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       discards += 1;
       sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
+      sessionDraftQuotes.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       transport.clearReadCache();
     };

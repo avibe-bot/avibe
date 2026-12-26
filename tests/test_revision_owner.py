@@ -80,6 +80,14 @@ def _accept(conn, ids):
     return turn
 
 
+def _number(engine, mid):
+    """What a Bot calls its message by."""
+    from storage.room_numbers import number_for
+
+    with engine.connect() as conn:
+        return str(number_for(conn, SID, mid))
+
+
 async def _input(engine, ids):
     from types import SimpleNamespace
     from core.session_turns import SessionTurnManager
@@ -661,7 +669,7 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     head = _head(engine)
     assert (head['message_id'], head['freeze_delivery_id'], head['revision']) == (later['id'], queue[0], 1)
     fact, = (await _input(engine, queue))[0].replies
-    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('tap', mid, 2, 3)
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('tap', _number(engine, mid), 2, 3)
     assert not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, queue)
@@ -798,7 +806,7 @@ async def test_restored_origin_outlives_its_head(bot, question, queue, r, later)
     assert (await asyncio.to_thread(_post, mid, held=4, key='second')).status_code == 202
     prepared, lines = await _input(engine, queue[1:])
     fact, = prepared.replies
-    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', mid, r, 3)
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', _number(engine, mid), r, 3)
     assert lines[0].startswith('[Reply ') and 'latest' not in lines[0]
 
 
@@ -818,7 +826,7 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
         lines = prepared.render('then', None).splitlines()
         for i, member in enumerate(f8['members']):
             sample = member['slots']
-            line = expected[i].replace(sample['id'], mid).replace(sample['first_line'], 'held')
+            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(sample['first_line'], 'held')
             assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
 
 
