@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -40,7 +40,7 @@ from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
-from vibe.authorization import normalize_instance_role
+from vibe.authorization import is_personal_owner_grant, normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
 from vibe.i18n import notice_headers
 from vibe.shutdown_diagnostics import register_shutdown_hook
@@ -230,6 +230,25 @@ class AuthorizationResolution:
     refreshed: bool = False
     reason: str | None = None
     refresh_pending: bool = False
+    bounded_freshness: bool = False
+    claims_refresh_at: int | None = None
+
+    @classmethod
+    def from_grant(
+        cls, payload: dict[str, Any], *, policy: str | None, refreshed: bool = False,
+    ) -> AuthorizationResolution:
+        """Freeze the freshness decision with the validated grant, not the browser identity."""
+        owner = is_personal_owner_grant(
+            policy, payload["vibe_instance_role"], payload["vibe_instance_access_source"],
+        )
+        return cls(
+            "current",
+            payload=payload,
+            policy=policy,
+            refreshed=refreshed,
+            bounded_freshness=policy is not None and not owner,
+            claims_refresh_at=None if owner else session_authorization_refresh_deadline(payload),
+        )
 
     def live_retry_deadline(self, *, decided_at: float) -> float | None:
         """Revisit an unfinished refresh, never extend a positive grant."""
@@ -248,8 +267,8 @@ class AuthorizationResolution:
         deadlines = [_session_identity_deadline(config, identity)]
         if record.get('scope_kind') is None:
             deadlines.append(int(record['expires_at']))
-        if self.policy == 'organization' or (self.policy is None and _authorization_revision_sync_configured(config)):
-            due = session_authorization_refresh_deadline(self.payload or {})
+        if self.bounded_freshness or (self.policy is None and _authorization_revision_sync_configured(config)):
+            due = self.claims_refresh_at
             if due is None:
                 raise ValueError('missing claims deadline')
             if due > now:
@@ -8541,12 +8560,7 @@ def _fetch_authorization_context(
     payload = _validated_authorization_payload(config, identity, refreshed_record)
     if payload is None:
         return AuthorizationResolution("unavailable", reason="authorization_context_invalid")
-    return AuthorizationResolution(
-        "current",
-        payload=payload,
-        policy=instance_kind,
-        refreshed=True,
-    )
+    return AuthorizationResolution.from_grant(payload, policy=instance_kind, refreshed=True)
 
 
 def _refresh_authorization_context(
@@ -8609,11 +8623,8 @@ def _refresh_authorization_context(
                         current_record,
                     )
                     if current_payload is not None:
-                        return AuthorizationResolution(
-                            "current",
-                            payload=current_payload,
-                            policy=recent_result[2],
-                            refreshed=True,
+                        return AuthorizationResolution.from_grant(
+                            current_payload, policy=recent_result[2], refreshed=True,
                         )
         if (
             not force
@@ -8775,7 +8786,7 @@ def resolve_current_authorization(
             return AuthorizationResolution('revoked', reason='access_denied')
         if not allow_refresh or not _runtime_pairing_available(config):
             return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
-        # No recent result, personal background refresh, or organization outage grace.
+        # No recent result, owner background refresh, or outage grace.
         return _refresh_authorization_context(config, identity, record, now=current, force=True)
     if record is not None and record.get("authorization_state") == "revoked":
         claims = record.get("claims")
@@ -8854,7 +8865,8 @@ def resolve_current_authorization(
             reason="authorization_context_missing",
         )
 
-    if instance_kind == "personal":
+    grant = AuthorizationResolution.from_grant(payload, policy=instance_kind)
+    if instance_kind is not None and not grant.bounded_freshness:
         if (
             current_revision is not None
             and signed_revision is not None
@@ -8862,10 +8874,10 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
-            return AuthorizationResolution("current", payload=payload, policy="personal", refresh_pending=True)
-        return AuthorizationResolution("current", payload=payload, policy="personal")
+            return replace(grant, refresh_pending=True)
+        return grant
 
-    if instance_kind == "organization":
+    if grant.bounded_freshness:
         revision_unknown = current_revision is None or signed_revision is None
         revision_changed = (
             current_revision is not None
@@ -8882,10 +8894,8 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
-            return AuthorizationResolution(
-                "current",
-                payload=payload,
-                policy="organization",
+            return replace(
+                grant,
                 reason="authorization_refresh_scheduled",
                 refresh_pending=True,
             )
@@ -8895,32 +8905,30 @@ def resolve_current_authorization(
                 return refreshed
         if revision_unknown or revision_changed or scheduled_refresh:
             if within_grace:
-                return AuthorizationResolution(
-                    "current",
-                    payload=payload,
-                    policy="organization",
+                return replace(
+                    grant,
                     reason="authorization_grace",
                     refresh_pending=allow_refresh and (revision_changed or scheduled_refresh),
                 )
             return AuthorizationResolution(
                 "unavailable",
-                policy="organization",
+                policy=instance_kind,
                 reason="authorization_grace_expired",
             )
-        return AuthorizationResolution("current", payload=payload, policy="organization")
+        return grant
 
     # Pre-kind pairings keep the former strict freshness contract until a
     # successful backchannel response fills the kind. They fail unavailable,
     # never as a fake browser logout.
     if not _authorization_revision_sync_configured(config):
-        return AuthorizationResolution("current", payload=payload, policy=None)
+        return grant
     legacy_current = (
         current_revision is not None
         and signed_revision == current_revision
         and not _authorization_refresh_due(payload, now=current)
     )
     if legacy_current:
-        return AuthorizationResolution("current", payload=payload, policy=None)
+        return grant
     if allow_refresh:
         return _refresh_authorization_context(config, identity, record, now=current)
     return AuthorizationResolution("unavailable", reason="instance_kind_unavailable")

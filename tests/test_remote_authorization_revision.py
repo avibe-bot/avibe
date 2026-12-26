@@ -947,20 +947,24 @@ async def test_personal_owner_keeps_access_during_a_failed_background_refresh(mo
     assert len(attempts) == 1
 
 
-def test_organization_scheduled_refresh_does_not_block_when_revision_matches(
+@pytest.mark.parametrize("kind", ["organization", "personal"])
+def test_scheduled_refresh_does_not_block_when_revision_matches(
     monkeypatch,
     tmp_path,
+    kind,
 ):
     config = _paired_config(tmp_path)
-    base = int(time.time())
-    cookie = _organization_cookie(config)
+    cookie = (
+        _personal_cookie(config, role="viewer", source="email_domain")
+        if kind == "personal" else _organization_cookie(config)
+    )
     identity = remote_access.parse_session_identity(config, cookie)
     assert identity is not None
-    refresh_at = base + remote_access.ORGANIZATION_AUTHORIZATION_REFRESH_SECONDS + 1
+    refresh_at = identity["claims_issued_at"] + 12 * 3600
     assert remote_access_authorization_service.mark_matching_revision_checked(
         instance_id="inst_123",
         authorization_revision=41,
-        checked_at=refresh_at,
+        checked_at=refresh_at - 1,
     ) == 1
     monkeypatch.setattr(remote_access, "current_authorization_revision", lambda *args, **kwargs: 41)
     scheduled = []
@@ -977,16 +981,69 @@ def test_organization_scheduled_refresh_does_not_block_when_revision_matches(
         ),
     )
 
-    result = remote_access.resolve_current_authorization(
-        config,
-        identity,
-        now=refresh_at,
-    )
-
+    before = remote_access.resolve_current_authorization(config, identity, now=refresh_at - 1)
+    assert before.current and not scheduled
+    result = remote_access.resolve_current_authorization(config, identity, now=refresh_at)
     assert result.current is True
-    assert result.policy == "organization"
+    assert result.policy == kind
     assert result.reason == "authorization_refresh_scheduled"
     assert len(scheduled) == 1
+
+
+async def test_personal_guest_idle_terminal_ends_when_the_last_check_expires(monkeypatch, tmp_path):
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role="member", source="email")
+    fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+    checked = fence.baseline.record["last_checked_at"]
+    assert fence.grant_until == checked + 12 * 3600
+    now = checked + 6 * 3600
+    monkeypatch.setattr(time, "time", lambda: now)
+    await fence.check()  # The revision is unknown, the last second of grace is inclusive.
+    assert fence.resolution.reason == "authorization_grace"
+    assert fence.resolution.policy == "personal"
+    assert fence.grant_until == now + 1
+
+    # No new watermark, client traffic or issuer event wakes this terminal.
+    now += 1
+    monkeypatch.setattr(ui_server, "_AUTHORIZATION_REVISION_RECHECK_SECONDS", 0.01)
+    with pytest.raises(ShowAccessEnded) as ended:
+        await asyncio.wait_for(ui_server._monitor_instance_stream(fence), timeout=2)
+    assert ended.value.state == "unavailable"
+    assert ui_server._authorization_websocket_close_code(ended.value.state) == 4503
+
+
+def test_personal_guest_fresh_and_reused_grants_get_a_new_live_deadline(monkeypatch, tmp_path):
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role="owner", source="owner")
+    assert remote_access.binding_is_ready(config)  # Both callers share the same durable generation.
+    identity = remote_access.parse_session_identity(config, cookie)
+    now = identity["iat"] + 60
+    monkeypatch.setattr(time, "time", lambda: now)
+    remote_access._replace_authorization_revision(config, 42)
+    record = remote_access._load_authorization_record(config, identity, now=now)
+    calls = []
+
+    def refresh(_config, _method, _suffix, payload, **kwargs):
+        calls.append(payload["sub"])
+        return {
+            **payload,
+            "instance_kind": "personal",
+            "vibe_instance_id": "inst_123",
+            "vibe_instance_role": "member",
+            "vibe_instance_access_source": "email",
+            "vibe_instance_authorization_revision": 42,
+        }
+
+    monkeypatch.setattr(remote_access, "_device_json_request", refresh)
+    # Two callers saw the same old owner row before the first refresh committed.
+    for _ in range(2):
+        result = remote_access._refresh_authorization_context(config, identity, record, now=now)
+        assert result.current and result.refreshed and result.policy == "personal"
+        assert result.payload["vibe_instance_role"] == "member"
+        assert result.live_deadline(config, identity, record, now=now) == now + 12 * 3600
+    assert calls == ["user-1"]
 
 
 def test_organization_refresh_grace_expiry_and_recovery(monkeypatch, tmp_path):
@@ -1995,6 +2052,7 @@ def test_paired_session_requires_signed_current_revision(monkeypatch, tmp_path):
         "group_archival",
         "member_removal",
         "access_binding_removal",
+        "personal_email_removal",
     ],
 )
 def test_revision_advance_revokes_active_editor_http_session(
@@ -2006,7 +2064,10 @@ def test_revision_advance_revokes_active_editor_http_session(
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_config(tmp_path)
-    cookie = _organization_cookie(config)
+    cookie = (
+        _personal_cookie(config, role="member", source="email")
+        if hosted_change == "personal_email_removal" else _organization_cookie(config)
+    )
     payload = remote_access.parse_session_cookie(config, cookie)
     assert payload is not None
     assert context_from_session_payload(payload).can_chat is True
@@ -2023,6 +2084,8 @@ def test_revision_advance_revokes_active_editor_http_session(
     assert before.status_code == 400
 
     assert hosted_change
+    # The request must enforce the issuer's answer even if no background worker runs.
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", lambda *a, **kw: None)
     monkeypatch.setattr(
         remote_access,
         "_device_json_request",
@@ -2280,19 +2343,12 @@ def test_live_remote_authorization_rechecks_the_remote_entry_gate(monkeypatch, t
         InstanceStreamFence.admit(cookie, "alex.avibe.bot")
 
 
-def test_terminal_websocket_reports_stale_remote_session_after_accept(
-    monkeypatch,
-    tmp_path,
-):
-    """I1057-AC4: no terminal service starts before a state-specific close."""
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _paired_config(tmp_path)
-
+def _remote_terminal_socket(monkeypatch, cookie):
     class RecordingWebSocket:
         client = None
-        headers = {"host": "alex.avibe.bot"}
+        headers = {"host": "alex.avibe.bot", "origin": "https://alex.avibe.bot"}
         query_params = {}
+        cookies = {remote_access.SESSION_COOKIE_NAME: cookie}
 
         def __init__(self):
             self.calls = []
@@ -2303,13 +2359,76 @@ def test_terminal_websocket_reports_stale_remote_session_after_accept(
         async def close(self, code=1000):
             self.calls.append(("close", code))
 
-    websocket = RecordingWebSocket()
     monkeypatch.setattr(ui_server, "_terminal_enabled", lambda: True)
     monkeypatch.setattr(ui_server, "TERMINAL_SUPPORTED", True)
-    monkeypatch.setattr(ui_server, "_terminal_origin_allowed", lambda socket: True)
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *a: False)
-    websocket.cookies = {remote_access.SESSION_COOKIE_NAME: _organization_cookie(config)}
+    return RecordingWebSocket()
+
+
+@pytest.mark.parametrize(
+    "role, source, state, code",
+    [
+        ("owner", "email", "revoked", 4403),
+        ("member", "owner", "revoked", 4403),
+        ("member", "email", "changed", 1012),
+    ],
+)
+async def test_personal_guest_terminal_rechecks_access_before_handoff(
+    monkeypatch, tmp_path, role, source, state, code,
+):
+    from vibe.show_live_authority import ShowAccessEnded
+
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role=role, source=source)
+    websocket = _remote_terminal_socket(monkeypatch, cookie)
+    ended = []
+
+    def refresh(_config, _method, _suffix, payload, **kwargs):
+        if state == "revoked":
+            raise remote_access.BackendRequestError(403, {"error": "access_denied"})
+        return {
+            **payload,
+            "instance_kind": "personal",
+            "vibe_instance_id": "inst_123",
+            "vibe_instance_role": "viewer",
+            "vibe_instance_access_source": source,
+            "vibe_instance_authorization_revision": 42,
+        }
+
+    class Terminal:
+        def start_reaper(self):
+            pass
+
+        async def handle_websocket(self, socket, session_id, *, check_access, **kwargs):
+            remote_access._replace_authorization_revision(config, 42)
+            try:
+                await check_access()  # The terminal's actual InstanceStreamFence.
+            except ShowAccessEnded as exc:
+                ended.append(exc.state)
+                raise
+
+    # Background work cannot help the first handoff after the revision changes.
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", lambda *a, **kw: None)
+    monkeypatch.setattr(remote_access, "_device_json_request", refresh)
+    monkeypatch.setattr(ui_server, "get_terminal_service", Terminal)
+    await ui_server.terminal_websocket(websocket, "test")
+    assert ended == [state]
+    assert websocket.calls == [("accept", None), ("close", code)]
+    if state == "changed":
+        viewer = remote_access.parse_session_cookie(config, cookie)
+        assert viewer["vibe_instance_role"] == "viewer"
+        retry = _remote_terminal_socket(monkeypatch, cookie)
+        await ui_server.terminal_websocket(retry, "test")
+        assert retry.calls == [("close", 1008)]
+
+
+def test_terminal_websocket_reports_stale_remote_session_after_accept(
+    monkeypatch,
+    tmp_path,
+):
+    """I1057-AC4: no terminal service starts before a state-specific close."""
+
+    config = _paired_config(tmp_path)
+    websocket = _remote_terminal_socket(monkeypatch, _organization_cookie(config))
     monkeypatch.setattr(remote_access, "resolve_current_authorization",
                         lambda *args: remote_access.AuthorizationResolution("unavailable"))
     monkeypatch.setattr(
