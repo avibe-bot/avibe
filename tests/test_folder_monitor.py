@@ -169,14 +169,12 @@ async def test_folder_watch_resumes_same_activation_without_failure(start, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_task_defers_without_alert_while_a_write_flushes(tmp_path):
+async def test_task_defers_without_alert_while_a_write_flushes(start, tmp_path):
     """Do not occupy a shared start lane for the duration of a healthy flush."""
     import threading
     from core.folder_health import allow_processing_time, read_folder
 
-    service = fm.FolderMonitor(None)
     path = str(tmp_path)
-    service.known.add(path)
     entered, release = threading.Event(), threading.Event()
 
     def flush():
@@ -184,16 +182,20 @@ async def test_task_defers_without_alert_while_a_write_flushes(tmp_path):
         entered.set()
         release.wait(8)
 
-    writer = asyncio.create_task(read_folder(path, flush))
-    try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        assert await asyncio.wait_for(service.blocked(path), 4)
-        assert not writer.done() and folder_silence(path) is None
-        assert not service.waiting and not service.silent
-    finally:
-        release.set()
-        await writer
-    assert not await service.blocked(path)
+    async with start(path) as service:
+        # Its first round forgets folders nobody uses, so let that finish.
+        await until(lambda: path in service.known and path not in service.probes)
+        writer = asyncio.create_task(read_folder(path, flush))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.wait_for(service.blocked(path), 4)
+            assert not service.probes  # deferred by the flush, not by a first look
+            assert not writer.done() and folder_silence(path) is None
+            assert not service.waiting and not service.silent
+        finally:
+            release.set()
+            await writer
+        assert not await service.blocked(path)
 
 
 @pytest.mark.asyncio
