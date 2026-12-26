@@ -233,15 +233,16 @@ describe('ApiProvider session draft reconnect', () => {
   });
 
   it.each([
-    ['keeps no draft of this reader', {}, 'First line', true],
+    ['keeps no draft of this reader', {}, 'First line', true, { stored: false }],
+    ['stored it without the quote of a message taken back', {}, undefined, false],
     ['found the words between two cells', { quote: { message_id: 'report', selection: 'Login | slow', text: 'Login | slow', state: 'ok' } }, 'Login | slow', false],
-  ])('keeps a quote alone when the instance %s', async (_, held, shown, dirty) => {
-    apiFetch.mockImplementation(async () => Response.json({ ok: true, draft: { text: '', updated_at: 'rev-a', ...held } }));
+  ])('keeps a quote alone when the instance %s', async (_, held, shown, dirty, more = {}) => {
+    apiFetch.mockImplementation(async () => Response.json({ ok: true, ...more, draft: { text: '', updated_at: 'rev-a', ...held } }));
     render(<ApiProvider><CaptureApi /></ApiProvider>);
-    sessionDraftQuotes.set('session-a', { message_id: 'report', number: null, author: 'agent', author_name: null, at: 'then', state: 'ok', text: 'First line', selection: dirty ? null : 'Login slow' });
+    sessionDraftQuotes.set('session-a', { message_id: 'report', number: null, author: 'agent', author_name: null, at: 'then', state: 'ok', text: 'First line', selection: 'quote' in held ? 'Login slow' : null });
     expect(await capturedApi!.setSessionDraft('session-a', '')).toMatchObject({ ok: !dirty });
     expect(sessionDraftQuotes.get('session-a')?.text).toBe(shown);
-    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')?.dirty).toBe(dirty);
+    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')?.dirty ?? false).toBe(dirty);
   });
 
   it('rebases and retries text restored after a rejected send', async () => {

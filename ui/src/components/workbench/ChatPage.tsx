@@ -4972,7 +4972,10 @@ export const ChatPage: React.FC = () => {
       keep(null);
       // What did not leave comes back whole: the composer restores the words, and this the quote.
       const giveBack = () => {
-        if (reader === sessionDraftQuotes.reader() && !sessionDraftQuotes.get(sessionId)) keep(quote);
+        if (reader !== sessionDraftQuotes.reader() || sessionDraftQuotes.get(sessionId)) return;
+        // Saved as when he chose it: a message of pictures alone has no words whose return would save it.
+        if (sessionId === sessionIdRef.current) setDraftQuote(quote);
+        else keep(quote);
       };
       return sent.then((outcome) => {
         if (outcome === false) giveBack();
@@ -4982,7 +4985,7 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [api, sendMessage, sessionId],
+    [api, sendMessage, sessionId, setDraftQuote],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 

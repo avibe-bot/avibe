@@ -16659,11 +16659,11 @@ def sessions_draft_set(session_id: str):
             # recreate a draft on a session whose drafts were just reclaimed.
             if session.get("status") == "archived" and not is_partner_topic(session_id):
                 current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
-                return jsonify({"ok": True, "draft": _session_draft_payload(current)})
+                return jsonify({"ok": True, "stored": False, "draft": _session_draft_payload(current)})
             current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
             if not message_deliveries.owns_draft(getattr(g, "authorization_context", None)):
                 # Not stored: the page reads the blank answer as unsaved and keeps the text in its browser.
-                return jsonify({"ok": True, "draft": _session_draft_payload(current)})
+                return jsonify({"ok": True, "stored": False, "draft": _session_draft_payload(current)})
             current_updated_at = (current or {}).get("updated_at")
             if (
                 (not expected_supplied and current_updated_at is not None)

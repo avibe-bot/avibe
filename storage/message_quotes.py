@@ -53,7 +53,7 @@ def _display(row, body, *, old=False):
     text = row['content_text'] or body.get('text') or ''
     # Places saved before the page's own words were counted are counted the old way (``_quoted``).
     shown = (normalize_transcript_text(text, {**body, 'references': []}, render_link_labels=True) if old
-             else shown_words(_strip_find_result_footer(text, body))).strip()
+             else shown_words(_strip_find_result_footer(text, body), asks=row.get('author') == 'agent')).strip()
     attachments = body.get('attachments') or []
     if not shown and not attachments and _FIND_PROXY_IMG_RE.search(text):
         attachments = [{'kind': 'image'}]
@@ -72,6 +72,20 @@ def request_key(value):
     return None
 
 
+#: A mention is one word however it is spelled: ``@<agent:name>`` and ``@<name>``, ``#<session>`` and ``#session``.
+_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
+
+
+def _letters(text):
+    """The letters of the words, and where each stands."""
+    at, spans = 0, []
+    for mention in _MENTION.finditer(text):
+        spans += [(at, mention.start()), mention.span(1)]
+        at = mention.end()
+    places = [i for start, end in (*spans, (at, len(text))) for i in range(start, end) if text[i] not in ' |']
+    return ''.join(text[i] for i in places), places
+
+
 def _place(text, selection):
     """Where exactly these words stand: (start, how many).
 
@@ -82,12 +96,14 @@ def _place(text, selection):
         return None
     start = text.find(selection)
     if start < 0:
-        letters = [at for at, letter in enumerate(text) if letter not in ' |']
-        bare = selection.translate({ord(' '): None, ord('|'): None})
-        first = ''.join(text[at] for at in letters).find(bare) if bare else -1
+        letters, places = _letters(text)
+        bare, _ = _letters(selection)
+        first = letters.find(bare) if bare else -1
         if first < 0:
             return None
-        start, selection = letters[first], text[letters[first]:letters[first + len(bare) - 1] + 1]
+        start, end = places[first], places[first + len(bare) - 1] + 1
+        end = next((mention.end() for mention in _MENTION.finditer(text) if mention.start() < end <= mention.end()), end)
+        selection = text[start:end]
     return [start, min(len(selection), 501)]
 
 
@@ -235,11 +251,12 @@ def _blocks(text):
 
 
 def _stands_in(words, row):
-    """Exactly these words, as they were written or as the page shows them."""
-    body = json.loads(row['content_json'] or '{}')
-    if body.get('withdrawn'):
-        return False
-    return words in _fold(row['content_text'] or body.get('text') or '') or words in _fold(_display(row, body)[0])
+    """Exactly these words, as they were written or as the page shows them. A row is read once for all of them."""
+    if 'said' not in row:
+        body = json.loads(row['content_json'] or '{}')
+        row['said'] = () if body.get('withdrawn') else tuple(
+            _fold(text) for text in (row['content_text'] or body.get('text') or '', _display(row, body)[0]))
+    return any(words in said for said in row['said'])
 
 
 def _sentences(conn, sid, answer, answered):

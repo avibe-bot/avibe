@@ -106,5 +106,33 @@
   {
     "markdown": "**bold with `co*de` in it：**后面",
     "words": "bold with co*de in it：后面"
+  },
+  {
+    "markdown": "**a * b：**后面，~~a ~ b~~",
+    "words": "a * b：后面，a ~ b"
+  },
+  {
+    "markdown": "__重点：__后面 ~~完成：~~后面 __init__：后",
+    "words": "__重点：__后面 ~~完成：~~后面 init：后"
+  },
+  {
+    "markdown": "foo*(bar)*baz and a**(b)**c, ***重点：***后",
+    "words": "foo*(bar)baz and a*(b)**c, 重点：后"
+  },
+  {
+    "markdown": "**“重点”**后，*a。*b，前**(b)**后",
+    "words": "“重点”后，a。b，前(b)后"
+  },
+  {
+    "markdown": "**👍**后 *好。*👍",
+    "words": "👍后 好。👍"
+  },
+  {
+    "markdown": "![a chart](https://a.b/c.png) and ![](https://a.b/d.png) and [![logo](https://a.b/l.png)](https://a.b)",
+    "words": "🖼 a chart and 🖼 https://a.b/d.png and 🖼 logo"
+  },
+  {
+    "markdown": "Run $<API_KEY> now, `$<API_KEY>` too",
+    "words": "Run $<API_KEY> now, $<API_KEY> too"
   }
 ]
