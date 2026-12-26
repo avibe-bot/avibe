@@ -1,34 +1,16 @@
-// PR-gating home-media data-loss and duplicate-submission proofs.
-// Voice recording and directory-picker focus details live in media-nightly.spec.ts.
+// PR-gating data-loss and duplicate-submission proofs for the first message of a chat, on the page of a new topic
+// (`stageMedia`) and in the new-session sheet. Directory-picker focus details live in media-nightly.spec.ts.
 import { expect, test } from '../support/browserTest';
 import en from '../../src/i18n/en.json' with { type: 'json' };
 import { attach, file, input, open, send, writes } from './mediaSupport';
 
-test('draft files follow final project and Agent selection through picker cancellation and Settings', async ({ page }) => {
-  await open(page);
+test('words and a file stay through Settings and go once, into the Project the topic was opened for', async ({ page }) => {
+  await open(page, `#/?project=${encodeURIComponent('project-中文')}`);
   await input(page).fill('请阅读这份中文文件');
   await attach(page);
   await expect(page.getByText(file.name, { exact: true })).toBeVisible();
   expect(await writes(page, '/api/sessions')).toEqual([]);
   expect(await writes(page, '/attachments')).toEqual([]);
-  const openProject = () => page.getByRole('button', { name: en.projects.newProject, exact: true });
-  const projectChip = (name: string) => page.getByRole('button', { name, exact: true });
-  await openProject().click();
-  await expect.poll(async () => (await writes(page, '/api/browse')).at(-1)?.body.path).toBe('/fixture/中文项目');
-  await page.keyboard.press('Escape');
-  await expect(input(page)).toHaveValue('请阅读这份中文文件');
-  await openProject().click();
-  await page.getByRole('button', { name: /^另一个项目(?: |$)/ }).click();
-  await page.getByRole('button', { name: en.directoryBrowser.select, exact: true }).click();
-  await page.getByRole('button', { name: en.workbench.newProjectDialog.pickFolder, exact: false }).click();
-  await expect.poll(async () => (await writes(page, '/api/browse')).at(-1)?.body.path).toBe('/fixture/中文项目/另一个项目');
-  await page.getByRole('button', { name: en.directoryBrowser.select, exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: en.workbench.newProjectDialog.create, exact: true }).click();
-  await expect(projectChip('另一个项目')).toHaveClass(/bg-mint-soft/);
-  await page.getByRole('button', { name: /codex/ }).first().click();
-  await page.getByRole('button', { name: /^Agent/ }).click();
-  await page.getByRole('button', { name: /^claude/ }).click();
-  await page.keyboard.press('Escape');
   await page.getByTestId('settings-entry').click();
   await expect(page.getByText('Fixture Settings')).toBeVisible();
   await expect(input(page)).toHaveValue('请阅读这份中文文件');
@@ -38,7 +20,7 @@ test('draft files follow final project and Agent selection through picker cancel
   await send(page).dblclick();
   await expect(page.getByTestId('conversation')).toContainText('ses-1');
   expect(await writes(page, '/api/sessions')).toHaveLength(1);
-  expect((await writes(page, '/api/sessions'))[0].body).toMatchObject({ project_id: 'project-1', agent_name: 'claude' });
+  expect((await writes(page, '/api/sessions'))[0].body).toMatchObject({ project_id: 'project-中文' });
   expect(await writes(page, '/messages')).toHaveLength(1);
   expect(await page.getByTestId('handoff').textContent()).toBe('null');
 });
@@ -79,7 +61,7 @@ for (const mode of ['unknown', 'network'] as const) test(`ambiguous ${mode} resu
   expect(await writes(page, '/messages')).toHaveLength(1);
 });
 
-test('Settings opened during upload suspends submission and preserves the draft for explicit retry', async ({ page }) => {
+test('a send that has begun is finished once while Settings is open, and leaves nothing to send again', async ({ page }) => {
   await open(page);
   await input(page).fill('保留到返回');
   await attach(page);
@@ -88,11 +70,9 @@ test('Settings opened during upload suspends submission and preserves the draft 
   await expect.poll(async () => (await writes(page, '/attachments')).length).toBe(1);
   await page.getByTestId('settings-entry').click();
   await page.evaluate(() => window.homeMedia.releaseUpload());
-  await expect(input(page)).toHaveValue('保留到返回');
-  expect(await writes(page, '/messages')).toEqual([]);
+  await expect.poll(async () => (await writes(page, '/messages')).map((write) => write.body.text)).toEqual(['保留到返回']);
   await page.getByRole('button', { name: 'Back to app' }).click();
-  await send(page).click();
-  await expect(page.getByTestId('conversation')).toBeVisible();
+  await expect(page.getByTestId('conversation')).toContainText('ses-1');
   expect(await writes(page, '/attachments')).toHaveLength(1);
   expect(await writes(page, '/messages')).toHaveLength(1);
 });
