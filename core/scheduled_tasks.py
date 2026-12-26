@@ -6473,7 +6473,7 @@ class ScheduledTaskService:
         """
 
         config = getattr(self.controller, "config", None)
-        candidate = getattr(getattr(config, "runtime", config), "default_cwd", None)
+        candidate = getattr(getattr(config, "runtime", None), "default_cwd", None)
         if not isinstance(candidate, str) or not candidate.strip():
             return None
         resolved = os.path.abspath(os.path.expanduser(candidate.strip()))

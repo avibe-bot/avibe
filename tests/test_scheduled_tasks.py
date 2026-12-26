@@ -20732,6 +20732,18 @@ def test_an_escalating_command_runs_in_its_bound_sessions_workdir(
     )
 
 
+def test_command_without_folder_or_session_keeps_home_fallback_for_flat_config(tmp_path, monkeypatch):
+    # The running controller has a flat config, unlike the nested runtime below.
+    _command_task_env(tmp_path, monkeypatch)
+    store = ScheduledTaskStore()
+    task = _add_command_task(store, shell_command='echo done > marker', cwd=None)
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    service.controller.config = SimpleNamespace(language='en', default_cwd=str(tmp_path / 'missing'))
+
+    assert _fire_command_task(service, task)['status'] == 'succeeded'
+    assert (tmp_path / 'avibe_home' / 'marker').is_file()
+
+
 def test_a_command_with_nothing_to_inherit_runs_where_agent_work_runs(
     tmp_path: Path, monkeypatch
 ) -> None:
