@@ -22,8 +22,8 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations
 from storage.session_delegations import (
-    _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query, dispatched_turn_query,
-    has_dispatch_pair, pending_return_queries, pending_wake_queries,
+    _canceled_delivery_query, _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query,
+    dispatched_turn_query, has_dispatch_pair, pending_return_queries, pending_wake_queries,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -2039,7 +2039,7 @@ def test_hot_queries_are_index_keyed_without_history_sort(harness):
                *pending_return_queries("sesA", "sesB"),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),
-               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
+               _canceled_delivery_query("run_x"), dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.connect() as conn:
         for query in queries:
             sql = str(query.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
@@ -2086,7 +2086,7 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
                *(select(exists(query)) for query in (*pending_wake_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),
-               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
+               _canceled_delivery_query("run_x"), dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.begin() as conn:
         def probe_work():
             steps = 0
@@ -2268,6 +2268,80 @@ def test_a_dispatch_its_sender_cancelled_gets_no_receipt(harness):
         conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(status="canceled", cancel_requested=1))
     assert not h.lane._notify(_pair(h))
     assert _notices(h) == [] and _pair(h)["state"] == "unavailable"
+
+
+def _park_dispatch_for_outage(h):
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        deliveries.terminalize_turn(
+            conn, turn, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+            evidence={"output_provenance": {"unprocessed_model_route_failure": True, "outage_route": ["vibey", "m"]}},
+        )
+        delivery_id = conn.scalar(select(agent_runs.c.delivery_id).where(agent_runs.c.id == run.id))
+        carry = deliveries.get_delivery(conn, delivery_id)
+        assert carry["state"] == "queued" and deliveries.current_parked_carry(carry)["source_turn_id"] == turn
+    return run
+
+
+def test_canceled_outage_carry_clears_the_wait_once_after_restart(harness):
+    """HFR-490 / HFR-028: cancellation is final even when no successor Turn took the carry."""
+    from core.services.who import Roster
+
+    h = harness
+    run = _park_dispatch_for_outage(h)
+    [pending], _ = h.lane.scan(limit=10, occupied=frozenset(), cursor=None)
+    assert pending.cursor_only and not h.lane._notify(pending.observation)
+    assert _pair(h)["state"] == "open" and not _notices(h)
+    with h.engine.connect() as conn:
+        assert Roster(conn, "sesA", datetime.fromisoformat(NOW)).snapshot()["waiting_on"]["waits"] == ["#<sesB>"]
+    assert h.requests.cancel_run(run.id, suppress_callback=True)
+    saved = h.requests.get_run(run.id)
+    assert saved["status"] == "canceled" and saved["callback_status"] == "skipped"
+    assert not saved["result_text"]
+    with h.engine.connect() as conn:
+        retired = deliveries.get_delivery(conn, saved["delivery_id"])
+        assert retired["state"] == "retired" and retired["turn_id"] is None
+
+    h.engine.dispose()
+    restarted = ScheduledTaskService(h.service.controller, store=h.service.store, request_store=TaskExecutionStore())
+    try:
+        lane = DelegationSafetyNet(restarted)
+        [item], _ = lane.scan(limit=10, occupied=frozenset(), cursor=None)
+        assert not item.cursor_only
+        assert not lane._notify(item.observation)
+        assert _pair(h)["state"] == "unavailable"
+        with h.engine.connect() as conn:
+            assert Roster(conn, "sesA", datetime.fromisoformat(NOW)).snapshot()["waiting_on"]["waits"] == []
+        assert restarted.request_store.cancel_run(run.id, suppress_callback=True)
+        assert not lane._notify(item.observation)
+        assert lane.scan(limit=10, occupied=frozenset(), cursor=None) == ([], False)
+        asyncio.run(restarted._drain_callbacks())
+        assert not _notices(h) and not restarted.request_store.list_pending()
+    finally:
+        restarted.request_store.sqlite_backend.close()
+
+
+def test_canceled_outage_carry_cannot_answer_a_newer_dispatch(harness):
+    h = harness
+    old = _park_dispatch_for_outage(h)
+    assert h.requests.cancel_run(old.id)
+    [item], _ = h.lane.scan(limit=10, occupied=frozenset(), cursor=None)
+    assert not item.cursor_only
+    newer = _send(h)
+    _accept(h, newer)
+    assert h.requests.cancel_run(old.id)
+    assert not h.lane._notify(item.observation)
+    assert _pair(h)["run_id"] == newer.id and _pair(h)["state"] == "open"
+    # A non-sender cancellation can still have one failure callback in flight.
+    asyncio.run(h.service._drain_callbacks())
+    asyncio.run(h.service._drain_callbacks())
+    [notice] = h.requests.list_pending()
+    assert notice.parent_run_id == old.id and "canceled" in notice.prompt
+    _accept(h, notice)
+    assert _pair(h)["state"] == "open"
+    assert h.lane._notify(_pair(h))
+    assert [row["parent_run_id"] for row in _notices(h)] == [newer.id]
 
 
 def test_a_recipient_that_wrote_back_already_answered_the_pair(harness):

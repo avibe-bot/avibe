@@ -309,6 +309,7 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     notices = events(h, "waiting")
     member_id = h.requests.get_run(second.id)["delivery_id"]
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
+    assert all(_pair(h, sender=notice.session_id)["state"] == "open" for notice in notices)
     trial = claim(h) if path.startswith("claimed") else None
     stored, inline, returns = ACTORS[path]
     if path in {"claimed_late_person", "claimed_fence"}:
@@ -339,7 +340,8 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
         assert not h.requests.claim(notice.id)
         saved = h.requests.get_run(request.id)
         assert saved["status"] == "canceled" and saved["result_text"].startswith(stopped(stored))
-        assert not h.lane._notify(_pair(h, sender=notice.session_id))
+        pair = _pair(h, sender=notice.session_id)
+        assert pair["state"] == "answered" and not h.lane._notify(pair)
     # A sender who canceled got the outcome inline; other callers get one return each.
     sent = {row.session_id: row.prompt for row in events(h, "stopped")}
     assert sent.keys() == returns.keys()
