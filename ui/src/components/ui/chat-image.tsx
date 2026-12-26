@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { useImageViewer } from '@/components/ui/image-viewer-context';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
 import { toMediaThumbUrl } from '@/lib/mediaUrls';
+import { useImageRetry } from '@/lib/useImageRetry';
 import { cn } from '@/lib/utils';
 
 // When a markdown image is wrapped in a link (``[![](media)](href)``),
@@ -96,54 +97,71 @@ export const ChatImage: React.FC<{
   const viewer = useImageViewer();
   const linked = React.useContext(LinkedImageContext);
   const [measured, setMeasured] = React.useState<{ w: number; h: number } | null>(null);
+  const [heldHeight, setHeldHeight] = React.useState<{ src: string; px: number } | null>(null);
   const thumbSrc = React.useMemo(() => toMediaThumbUrl(src), [src]);
-  const [failedThumbSrc, setFailedThumbSrc] = React.useState<string | null>(null);
-  const fallbackToOriginal = failedThumbSrc === src;
-  const displaySrc = fallbackToOriginal ? src : thumbSrc;
-  const onError = React.useCallback(() => {
-    if (!fallbackToOriginal && thumbSrc !== src) {
-      setFailedThumbSrc(src);
-    }
-  }, [fallbackToOriginal, thumbSrc, src]);
+  const { displaySrc, attempt, onError: onRetryError, onLoad: onRetryLoad } = useImageRetry(src, thumbSrc);
 
   // Source priority: server-provided > measured-this-mount > cached-from-before.
   const cached = dimsCache.get(src);
   const w = width ?? measured?.w ?? cached?.w;
   const h = height ?? measured?.h ?? cached?.h;
   const box = reservedStyle(w, h);
+  const heldPx = !box && heldHeight?.src === src ? heldHeight.px : undefined;
+
+  // Hold the broken element's height across retry remounts when dimensions are unknown
+  // (e.g. an unresponsive folder had no stored ?w=&h=), so the row never collapses mid-retry.
+  const onError = React.useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>) => {
+      if (!box && displaySrc === src) {
+        const px = e.currentTarget.getBoundingClientRect().height;
+        if (px > 0) setHeldHeight((p) => (p?.src === src && p.px >= px ? p : { src, px }));
+      }
+      onRetryError();
+    },
+    [box, displaySrc, src, onRetryError],
+  );
 
   // Only measure while the box is still unknown; once reserved there's nothing to
   // learn. Measuring re-renders this instance to apply the box (same size it
   // already is → no shift) and seeds the cache for future mounts.
-  const onLoad = box
-    ? undefined
-    : (e: React.SyntheticEvent<HTMLImageElement>) => {
-        const img = e.currentTarget;
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          rememberDims(src, img.naturalWidth, img.naturalHeight);
-          setMeasured({ w: img.naturalWidth, h: img.naturalHeight });
-        }
-      };
+  const onLoad = React.useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>) => {
+      onRetryLoad();
+      setHeldHeight((p) => (p ? null : p));
+      if (box) return;
+      const img = e.currentTarget;
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        rememberDims(src, img.naturalWidth, img.naturalHeight);
+        setMeasured({ w: img.naturalWidth, h: img.naturalHeight });
+      }
+    },
+    [onRetryLoad, box, src],
+  );
 
   // Inside a markdown link: a bare capped image — no nested download anchor and
   // no lightbox click stealing the link.
   if (linked) {
     return (
       <img
+        key={attempt}
         src={displaySrc}
         alt={alt || ''}
         loading="lazy"
         onLoad={onLoad}
         onError={onError}
-        style={box ?? IMG_BOX}
+        style={box ?? (heldPx ? { ...IMG_BOX, minHeight: `${heldPx}px` } : IMG_BOX)}
         className={cn('my-1 align-bottom', box ? IMG_FILL_CLASS : IMG_CLASS, className)}
       />
     );
   }
 
   return (
-    <span className={cn('group relative my-1 inline-block max-w-full align-bottom', className)} style={box}>
+    <span
+      className={cn('group relative my-1 inline-block max-w-full align-bottom', className)}
+      style={box ?? (heldPx ? { minHeight: `${heldPx}px` } : undefined)}
+    >
       <img
+        key={attempt}
         src={displaySrc}
         alt={alt || ''}
         loading="lazy"

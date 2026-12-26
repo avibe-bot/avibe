@@ -588,4 +588,49 @@ describe('ImageViewerProvider — touch paging and dismissal', () => {
     await finish();
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('retries a failed lightbox image on backoff and focus, and cleans up on close', () => {
+    vi.useFakeTimers();
+    const addDoc = vi.spyOn(document, 'addEventListener');
+    const removeDoc = vi.spyOn(document, 'removeEventListener');
+    const addWin = vi.spyOn(window, 'addEventListener');
+    const removeWin = vi.spyOn(window, 'removeEventListener');
+    try {
+      mount();
+      fireEvent.click(screen.getByText('open'));
+
+      const mainImg = () => document.querySelector('.react-transform-component img') as HTMLImageElement;
+      const first = mainImg();
+      expect(first.getAttribute('src')).toBe(GALLERY[0]);
+
+      fireEvent.error(first);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      const second = mainImg();
+      expect(second).not.toBe(first);
+      expect(second.getAttribute('src')).toBe(GALLERY[0]);
+
+      fireEvent.error(second);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      const third = mainImg();
+      expect(third).not.toBe(second);
+      expect(third.getAttribute('src')).toBe(GALLERY[0]);
+
+      // Closing while a retry waits clears pending retry timers and removes all added listeners.
+      fireEvent.error(third);
+      fireEvent.click(screen.getByLabelText('Close'));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(removeDoc.mock.calls.filter(([t]) => t === 'visibilitychange').length).toBe(
+        addDoc.mock.calls.filter(([t]) => t === 'visibilitychange').length,
+      );
+      expect(removeWin.mock.calls.filter(([t]) => t === 'focus').length).toBe(
+        addWin.mock.calls.filter(([t]) => t === 'focus').length,
+      );
+      // Flush Radix Dialog's 0ms close tick; no 15s/45s retry timer remains.
+      act(() => { vi.advanceTimersByTime(10); });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
 });
