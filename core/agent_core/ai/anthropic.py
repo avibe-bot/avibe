@@ -1021,6 +1021,9 @@ class AnthropicAdapter(ProviderAdapter):
                 explicit_thread_refusal = False
                 silence_replay = (plain_replay == FIRST_BYTE_CUT.reason or portable_replay) and not continuations
                 recovering_thread = silence_replay or (unsupported_replay and not continuations)
+                # Keep the recovery transport and privacy guard, not the chat's terminal error policy.
+                # A checkpoint needs the plain request's real classification to choose its next cut.
+                checkpoint_replay = recovering_thread and not silence_replay and isinstance(session, threads.CheckpointThread)
                 if portable_replay:
                     wire = replace(wire, headers={**wire.headers, THREAD_RECOVERY_HEADER: "portable"})
                 elif recovering_thread and self._gateway:
@@ -1076,7 +1079,8 @@ class AnthropicAdapter(ProviderAdapter):
                     bound_pin_handback=speculative or silence_replay,
                     on_send=record_send if attempt else None,
                     on_http_error=record_http_error if attempt else None,
-                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) and not recovering_thread else None,
+                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement)
+                    and (not recovering_thread or checkpoint_replay) else None,
                     capture_artifact=not recovering_thread,
                     private_failure=(lambda: explicit_thread_refusal) if speculative else None,
                 )
@@ -1098,7 +1102,7 @@ class AnthropicAdapter(ProviderAdapter):
                             return
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
-                            if recovering_thread:
+                            if recovering_thread and not checkpoint_replay:
                                 yield ProviderError("thread_recovery_failed", "thread recovery failed: pin_unavailable", False)
                                 return
                             if speculative and not replacement:
@@ -1119,24 +1123,20 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
-                            if not portable_replay and event.refusal is not None and event.refusal.kind == "image":
+                            if (not portable_replay and not checkpoint_replay
+                                    and event.refusal is not None and event.refusal.kind == "image"):
                                 # A plain replay would send the same refused picture. Let the loop change it.
                                 yield event
                                 return
-                            if recovering_thread and event.kind != "aborted":
-                                # A rejected optional thread must not take away a checkpoint's ordinary
-                                # pre-output retry. Never retry a silence replay or retain provider prose.
-                                retry_checkpoint = (
-                                    isinstance(session, threads.CheckpointThread) and unsupported_replay
-                                    and not silence_replay and event.retryable and not (visible or assembler.streamed)
-                                    and not (event.partial and event.partial.content)
-                                )
+                            if recovering_thread and event.kind != "aborted" and (
+                                not checkpoint_replay or visible or assembler.streamed or (event.partial and event.partial.content)
+                            ):
                                 diagnostic = f"thread recovery failed: {event.kind}"
                                 yield replace(
                                     event,
-                                    kind=event.kind if retry_checkpoint else "thread_recovery_failed",
+                                    kind="thread_recovery_failed",
                                     message=diagnostic,
-                                    retryable=retry_checkpoint,
+                                    retryable=False,
                                     continuable=False,
                                     after_thinking=False,
                                     refusal=None,
@@ -1202,11 +1202,6 @@ class AnthropicAdapter(ProviderAdapter):
                                     # Unverified provenance or a format refusal of a full create needs the
                                     # ordinary path, not another pinned send with the same shape.
                                     plain_replay = failed
-                                if isinstance(session, threads.CheckpointThread) and (
-                                    explicit_thread_refusal or (attempt.mode == "create" and event.status in (400, 404)
-                                                                and plain_replay is not None)
-                                ):
-                                    session.refused = True
                                 break
                             if explicit_thread_refusal and event.kind != "aborted":
                                 yield replace(
@@ -1221,7 +1216,13 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.partial else None,
                                 )
                                 return
-                            if event.status == 400:
+                            if checkpoint_replay:
+                                diagnostic = f"thread recovery failed: {event.kind}"
+                                event = replace(
+                                    event, message=diagnostic,
+                                    partial=replace(event.partial, error_message=diagnostic) if event.partial else None,
+                                )
+                            elif event.status == 400:
                                 _log_refused_request_shape(sending, refused_body, continuations)
                             del refused_body
                             if repair != event.refusal:
@@ -1297,6 +1298,10 @@ class AnthropicAdapter(ProviderAdapter):
                 finally:
                     await driver.aclose()
                 if failed is not None:
+                    # Never gamble a checkpoint on a replacement create. A failed speculative
+                    # send falls back to ordinary full for this and all remaining rounds.
+                    if isinstance(session, threads.CheckpointThread):
+                        session.refused = True
                     attempt.record["failure"] = failed
                     replacement = True
                     if (

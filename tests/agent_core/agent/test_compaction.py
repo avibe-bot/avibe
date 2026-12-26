@@ -529,7 +529,7 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
-@pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format"])
+@pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format", "overflow", "lost_parent", "lost_format"])
 async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, case):
     from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
     from core.agent_core.ai import message_threads as mt
@@ -553,6 +553,18 @@ async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(
             if n == 2:
                 return httpx.Response(529, text="private overload detail")
             n = sum("thread" not in body for body in bodies) - 1
+        if case == "overflow":
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED)
+            if n == 2:
+                return httpx.Response(400, json=anthropic_error(WINDOW_REFUSAL))
+            n = 7  # The smaller checkpoint can answer immediately.
+        if case in ("lost_parent", "lost_format") and n > 1:
+            if n == 2:
+                return httpx.Response(404, text="parent expired")
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED if case == "lost_parent" else "thread: Extra inputs are not permitted")
+            n -= 1
         if case == "missing" and n == 2:
             return httpx.Response(404, json={"error": {"message": "thread not found"}})
         if n <= (1 if case == "missing" else 5):
@@ -588,13 +600,20 @@ async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(
     marks = [where.split(".")[0] for where, _ in _breakpoints(bodies[0])]
     assert marks == ["system", "messages", "messages"]
     assert len(bodies[0]["messages"][-3]["content"]) == 24
+    if case == "overflow":
+        assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        return
     if case in ("unsupported", "format"):
         assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
         assert len(bodies) == 9 and bodies[1] == bodies[2]
         assert all("thread" not in b and len(_breakpoints(b)) == 4 for b in bodies[1:])
         return
     assert bodies[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
-    if case == "missing":
+    if case in ("lost_parent", "lost_format"):
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        assert len(bodies) == 8 and all("thread" not in body for body in bodies[2:])
+    elif case == "missing":
         assert len(bodies[2]["messages"]) > len(bodies[0]["messages"])
         assert any(isinstance(event, CompactionFailed) for event in events)
     else:
