@@ -443,6 +443,36 @@ def test_relay_requests_use_frozen_vectors_and_do_not_expose_registration(caplog
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role, source, updates, status", [
+    ("owner", "owner", 2, "tracking"),
+    ("member", "email", 1, "stopped"),
+])
+async def test_personal_activity_after_revision_change(state, role, source, updates, status):
+    from tests.test_web_push_notifications import _paired_revision_config, _remote_authorization_record
+    from vibe import remote_access
+
+    config = _paired_revision_config(41, instance_kind="personal")
+    service, _, sent = service_for(state)
+    key = "remote:reader"
+    record = _remote_authorization_record(
+        key, instance_kind="personal", instance_role=role, instance_access_source=source, authorization_revision=41,
+    )
+    with state.begin() as conn:
+        conn.execute(web_push_subscriptions.update().values(user_key=key))
+    await service.handle("put", key, "activity-1", BODY, authorization=record)
+    service.pending_question = lambda sid: True
+    await service.tick()
+    assert len(sent) == 1
+
+    remote_access._replace_authorization_revision(config, 42)
+    service.pending_question = lambda sid: False
+    await service.tick()
+    activity = (await service.handle("get", key, "activity-1", {}))["body"]["activity"]
+    assert len(sent) == updates
+    assert activity["status"] == status
+
+
+@pytest.mark.asyncio
 async def test_current_project_and_remote_authority_are_rechecked_before_sending(state, monkeypatch):
     from core import web_push_notifications
     from storage import project_access_service

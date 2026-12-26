@@ -55,14 +55,14 @@ WEB_PUSH_DISPOSITION_HIDDEN = "hidden"
 
 WEB_PUSH_DISPOSITION_CONFIG_UNAVAILABLE = "config_unavailable"
 
-_ORGANIZATION_REVISION_DISPOSITIONS = {
+_REVISION_DISPOSITIONS = {
     "unsigned": (
         WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED,
-        "organization claims lack a signed authorization revision",
+        "claims lack a signed authorization revision",
     ),
     "unavailable": (
         WEB_PUSH_DISPOSITION_REVISION_UNAVAILABLE,
-        "organization authorization revision unavailable after one bounded retry",
+        "authorization revision unavailable",
     ),
     "mismatch": (
         WEB_PUSH_DISPOSITION_REVOKED,
@@ -197,6 +197,12 @@ def _notification_policy_for_record(
     return "personal"
 
 
+def _requires_revision_check(policy: str, context: AuthorizationContext) -> bool:
+    # Only the Personal instance owner keeps durable delivery across revision
+    # changes and outages. An owner role granted through another source can end.
+    return not (policy == "personal" and context.is_instance_owner and context.instance_access_source == "owner")
+
+
 def _paired_instance_id(config: Any) -> str | None:
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     if cloud is None or not cloud.enabled:
@@ -250,17 +256,10 @@ def _evaluate_record_authorization(
 ) -> OwnerAuthorizationDecision:
     """Authorize one persisted prompt snapshot under its notification policy.
 
-    Personal policy: the installed PWA's subscription is durable state, so
-    delivery follows the persisted signed snapshot. It is not gated on the
-    interactive authorization refresh cutoff or on Organization membership,
-    group, or authorization-revision state, and ordinary Personal
-    sliding-session renewal never strands the subscription (#1433/#1434).
-
-    Organization policy: current access is resolved at delivery time through
-    the instance authorization revision watermark. A confirmed change (signed
-    revision no longer current) stops delivery, while temporary revision or
-    control-plane unavailability gets exactly one bounded retry and is never
-    treated as confirmed revocation.
+    Notification delivery never uses the interactive refresh cutoff (#1433/#1434).
+    Personal guests and all Organization recipients need a current signed
+    revision. A mismatch stops delivery; an unavailable watermark can be
+    retried once and is not confirmed revocation.
     """
 
     from vibe import remote_access
@@ -446,7 +445,7 @@ def _evaluate_record_authorization(
                 reason="persisted snapshot lacks a binding to the current paired instance",
             )
         context = replace(context, instance_kind=paired_kind)
-    if policy == "personal":
+    if not _requires_revision_check(policy, context):
         return OwnerAuthorizationDecision(
             user_key=user_key,
             policy=policy,
@@ -455,21 +454,14 @@ def _evaluate_record_authorization(
             disposition=None,
             reason="personal access resolved from the persisted signed snapshot",
         )
-    if not _record_carries_signed_revision(record):
-        # Organization delivery-time verification is only possible against a
-        # signed revision; unsigned claims can never be confirmed current,
-        # whether or not revision sync is configured right now.
-        return OwnerAuthorizationDecision(
-            user_key=user_key,
-            policy=policy,
-            context=context,
-            authorized=False,
-            disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED,
-            reason="organization claims lack a signed authorization revision",
-        )
-    revision_state = remote_access.session_authorization_revision_state(config, record)
+    # Unsigned claims need a refresh even when revision sync is not configured.
+    revision_state = (
+        remote_access.session_authorization_revision_state(config, record)
+        if _record_carries_signed_revision(record)
+        else "unsigned"
+    )
     if revision_state == "not_configured":
-        # A revision-signed Organization snapshot proves the instance was
+        # A revision-signed snapshot proves the instance was
         # revision-synced when the snapshot was minted. Being unable to check
         # the watermark now — missing, unreadable, or unpaired local config —
         # is unavailability, not evidence that no sync ever applied, and must
@@ -487,9 +479,9 @@ def _evaluate_record_authorization(
             context=context,
             authorized=True,
             disposition=None,
-            reason="organization access current at delivery time",
+            reason="signed authorization revision is current at delivery time",
         )
-    disposition, reason = _ORGANIZATION_REVISION_DISPOSITIONS.get(
+    disposition, reason = _REVISION_DISPOSITIONS.get(
         revision_state,
         (WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, "unknown revision state"),
     )
@@ -516,7 +508,7 @@ def _resolve_owner_authorization_decisions(
     """Resolve per-owner notification authorization from persisted records.
 
     The bounded watermark refresh is shared by the whole owner set: one merged
-    prompt with several Organization owners performs at most one synchronous
+    prompt with several recipients performs at most one synchronous
     sync request per delivery, never one request timeout per owner.
     """
 
@@ -545,10 +537,10 @@ def _resolve_owner_authorization_decisions(
         allow_sync_retry
         and not config_load_failed
         and any(
-            _notification_policy_for_record(
-                config, record, snapshot_kind=snapshot_kind
+            _requires_revision_check(
+                _notification_policy_for_record(config, record, snapshot_kind=snapshot_kind),
+                context_from_session_payload(record),
             )
-            == "organization"
             for _user_key, record in records
         )
     ):
@@ -717,7 +709,7 @@ def evaluate_delivery_authorization_for_context(
             "reason": "local install namespace; no remote authorization gates apply",
         }
     record = web_push_authorization_context_record(user_key, context)
-    if record is None:
+    if record is None or context is None:
         return {
             "user_key": user_key,
             "policy": "unknown",
@@ -740,7 +732,7 @@ def evaluate_delivery_authorization_for_context(
         "disposition": decision.disposition,
         "reason": decision.reason,
     }
-    if decision.policy == "organization" and config is not None:
+    if config is not None and _requires_revision_check(decision.policy, context):
         from vibe import remote_access
 
         evaluation["revision_state"] = remote_access.session_authorization_revision_state(

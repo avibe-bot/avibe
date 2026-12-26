@@ -39,15 +39,12 @@ skip was only logged at debug level.
 
 ## Goal
 
-- Personal and Organization notification authorization use independent
-  policies, consistent with the #1433 direction.
-- Personal: no 12-hour refresh cutoff, no Organization membership/group/revision
-  gates; the installed PWA's subscription is durable state across
-  sliding-session renewal.
-- Organization: resolve current access at delivery time; confirmed revocation
-  stops delivery; temporary revision/control-plane unavailability is never
-  treated as confirmed revocation and gets a bounded retry plus an explicit,
-  visible disposition.
+- Normal delivery does not depend on the 12-hour interactive refresh cutoff.
+  On a Personal instance, only the owner (both instance role and access source
+  `owner`) keeps durable delivery without consulting the revision watermark.
+- Everyone else on a Personal instance, including an owner role granted by
+  another source, uses the same signed-revision check as every Organization
+  recipient. An unavailable watermark is not a confirmed revocation.
 - Test/status surface reports the same structured authorization state so a
   successful test send can be explained against the normal-only gates.
 
@@ -61,12 +58,20 @@ skip was only logged at debug level.
   - Policy selection per persisted record: paired `instance_kind` selects the
     policy; unknown (legacy) kinds fall back to the record's claim shape
     (organization-group claims → Organization, else Personal).
-  - Personal policy authorizes from the persisted signed snapshot alone.
-  - Organization policy maps `mismatch` → `revoked` (skip), `unsigned` →
-    `authorization_refresh_required` (skip), `unavailable` → one bounded
-    `sync_authorization_revision_once()` retry, then skip with
-    `revision_unavailable` if still unavailable. Per-delivery decision only:
-    subscriptions stay enabled and the next message retries.
+  - After binding and role checks, only a Personal owner snapshot authorizes
+    on its own. Ordinary delivery cannot verify a transfer offline, so a
+    snapshot captured before a transfer still identifies the former owner.
+  - For Personal guests and Organization recipients, `mismatch` → `revoked`,
+    `unsigned` → `authorization_refresh_required`. An unavailable watermark
+    (missing or over 60 seconds old) gets one bounded sync retry per normal
+    inbox delivery, then `revision_unavailable` if still unavailable. Badge
+    reconciliation, Live Activities and diagnostics check without syncing.
+    Diagnostics retain the instance policy and include `revision_state` for
+    Personal guests too.
+  - The revision is instance-wide. A change stops delivery for all affected
+    snapshots, even for guests who still have access. Subscriptions stay
+    enabled; a new prompt with the current revision can notify again. Skipped
+    replies are not queued for replay.
   - Structured dispositions (`sent`, `no_owner`,
     `authorization_refresh_required`, `revision_unavailable`, `revoked`,
     `no_subscription`, `provider_failure`, `suppressed_read`) recorded in a
@@ -121,10 +126,10 @@ skip was only logged at debug level.
 
 - [x] Core policy split, dispositions, bounded retry.
 - [x] Test/status diagnostics surface.
-- [x] Regression tests: 12-hour boundary, Personal/Organization isolation
-      (including unknown-kind fallback), confirmed revocation, revision
-      unavailability (recovery and skip), unsigned organization claims,
-      no-subscription disposition, provider delivery.
+- [x] Regression tests: Personal owner delivery past 12 hours without a
+      watermark, legacy kinds, guest and Organization revision checks,
+      unsigned claims, unavailability (recovery and skip), re-admission,
+      badge reconciliation, Live Activities and provider delivery.
 - [ ] #1433 remains the owner of the interactive session-surface policy split;
       once its policy owners land, the push-path selection here should delegate
       to them instead of reading `instance_kind` directly.
