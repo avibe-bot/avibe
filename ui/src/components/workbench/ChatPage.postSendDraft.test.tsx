@@ -611,6 +611,26 @@ describe('the message he quotes', () => {
     expect(above()).toBe('All seven are in.');
   });
 
+  it('is saved again when a picture without a word is refused with it, long after the box was emptied', async () => {
+    vi.useFakeTimers();
+    mocks.boxText = '';
+    const reply = deferred<Response>();
+    const { puts } = serve({ send: () => reply.promise as unknown as Response });
+    await mountChat();
+    choose();
+    let sending!: Promise<unknown>;
+    act(() => {
+      sending = Promise.resolve(mocks.composer!.onSend('', [{ status: 'ready', kind: 'image', name: 'a.png', token: 't' }] as never));
+      mocks.composer!.onDraftChange?.('');
+    });
+    await settle(1_000);
+    expect(puts.at(-1)).toMatchObject({ text: '', quote: null });
+    reply.resolve(Response.json({ error: 'busy', draft_advanced: false }, { status: 503 }));
+    await act(async () => void await sending);
+    await settle(1_000);
+    expect(puts.at(-1)).toMatchObject({ text: '', quote: { message_id: 'report' } });
+  });
+
   it('stands there again on another device, and goes when he puts it away', async () => {
     vi.useFakeTimers();
     const kept = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' };

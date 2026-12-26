@@ -181,6 +181,25 @@ describe('chat selection action gesture lifetime', () => {
     expect(screen.queryByRole('toolbar')).toBeNull();
   });
 
+  it('quotes a mention as whom it names, not as the name it shows', () => {
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}>
+          <div data-message-id="one"><div data-message-bubble="">
+            Ask <span data-bot-mention="main">Cheese</span> or <span data-agent-mention="vibey">Vibey</span> in <span data-session-mention="sesabc1234567">A title</span>.
+          </div></div>
+        </div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} onAskInNew={ask} />
+      </>,
+    );
+    selectContainer(containerRef.current!.querySelector<HTMLDivElement>('[data-message-bubble]')!);
+    const button = screen.getByRole('button', { name: 'chat.selection.quote' });
+    fireEvent.pointerDown(button, press);
+    fireEvent.pointerUp(button, press);
+    expect(quote.mock.calls).toEqual([['Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.', 'one']]);
+  });
+
   it('copies the Markdown the selection was rendered from', async () => {
     const container = mountBubble();
     const range = document.createRange();
