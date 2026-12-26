@@ -184,7 +184,9 @@ describe('drawVersion', () => {
       const before = Array.from({ length: 2 + roll(5) }, () => block[roll(block.length)]());
       const after = before.flatMap((each) => [[each], [each], [], [block[roll(block.length)]()], [each, words()], [each.replace(/plan|周一/, word)]][roll(6)]);
       const { page, anew } = draw(before.join('\n\n'), after.join('\n\n'));
-      const plain = [before, after].map((text) => squeeze(draw(null, text.join('\n\n')).page));
+      const [was, now] = [before, after].map((text) => draw(null, text.join('\n\n')).page);
+      const plain = [squeeze(was), squeeze(now)];
+      if (!anew && outline(was) !== outline(now)) expect(firstChange(page), `${before.join('\n\n')}\n=====\n${after.join('\n\n')}`).not.toBeNull();
       cleanup();
       expect(squeeze(page, 'out'), `${before.join('\n\n')}\n=====\n${after.join('\n\n')}`).toBe(plain[1]);
       if (anew) continue;
@@ -227,6 +229,24 @@ describe('drawVersion', () => {
     const { page, out, in: come } = draw('| plan | 5 minutes |\n|---|---|\n| relay | hourly |', '| plan | 15 minutes |\n|---|---|\n| relay | hourly |');
     expect([out, come]).toEqual([[], ['1']]);
     expect(page.querySelector('ins')?.closest('th')?.textContent).toBe('15 minutes');
+  });
+
+  it.each([
+    ['on its own', ''],
+    ['inside a line', '  '],
+  ])('marks code that was only indented otherwise, %s', (_name, indent) => {
+    const code = (log: string) => `${indent ? '- steps\n\n' : ''}${['```py', 'if ready:', '    send()', `${log}log()`, '```'].map((line) => indent + line).join('\n')}`;
+    const { page, anew, out, in: come } = draw(code('    '), code(''));
+    expect([anew, out, come]).toEqual([false, ['    '], []]);
+    expect(firstChange(page)?.closest('pre')).not.toBeNull();
+  });
+
+  it('marks words that only moved into the next cell, or into the line before', () => {
+    const cells = draw('| a | b |\n|---|---|\n| 1 | 23 |', '| a | b |\n|---|---|\n| 12 | 3 |');
+    expect([cells.out, cells.in]).toEqual([['2'], ['2']]);
+    const lines = draw('Two things are left to do\n\n- pictures\n- links', 'Two things are left to do\n\n- pictures links');
+    expect(firstChange(lines.page)).not.toBeNull();
+    expect(lines.page.querySelectorAll('li')).toHaveLength(2);
   });
 
   it('keeps the frame of a code block', () => {

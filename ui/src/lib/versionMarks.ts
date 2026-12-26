@@ -113,8 +113,15 @@ const piecesOf = (el: HTMLElement): HTMLElement[] => (isContainer(el) ? children
 const boxOf = (piece: Element) => piece.querySelector<HTMLInputElement>('input[type="checkbox"]');
 /** A list line's words are the same thing whether blank lines stand around them or not. */
 const kindOf = (el: Element) => (el.parentElement?.tagName === 'LI' && (el.tagName === 'P' || el.hasAttribute(LINE_WORDS)) ? 'words' : el.tagName);
-const keyOf = (el: Element) =>
-  `${kindOf(el)}|${Array.from(el.querySelectorAll('input'), (box) => (box.hasAttribute('checked') ? 'x' : 'o')).join('')}|${(el.textContent ?? '').replace(/\s+/g, ' ').trim()}`;
+/** The same key only where nothing is there to mark: a container goes by what it holds, a row by its cells,
+ *  code by every space and line break in it. */
+function keyOf(el: HTMLElement): string {
+  const cells = el.tagName === 'TR';
+  if (cells || isContainer(el)) return `${kindOf(el)}\u0001${childrenOf(el).map(keyOf).join('\u0002')}\u0003`;
+  const boxes = Array.from(el.querySelectorAll('input'), (box) => (box.hasAttribute('checked') ? 'x' : 'o')).join('');
+  const text = el.textContent ?? '';
+  return `${kindOf(el)}|${boxes}|${el.tagName === 'PRE' ? text : text.replace(/\s+/g, ' ').trim()}`;
+}
 
 /** A copy of the renderer's output, ready to compare: tick boxes as the bubble draws them, a list line's own
  *  words in one element, and every number of a numbered list written down, so that a line that went out
