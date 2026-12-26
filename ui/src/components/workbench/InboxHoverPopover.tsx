@@ -19,7 +19,7 @@ import { FlipList } from '../ui/flip-list';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { InboxRow } from './InboxRow';
 import { NotificationMenu } from './NotificationMenu';
-import { TopicRowsSkeleton } from './topics/TopicRow';
+import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
 import { useNotificationMode } from './useNotificationMode';
 
 // How many rows the peek holds, the newest first, as on the page.

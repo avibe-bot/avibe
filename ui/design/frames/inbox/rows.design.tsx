@@ -27,7 +27,7 @@ import { demoBots, demoProjects, inboxRow, type WorkbenchFixtures } from '../../
 import { settingsConfig } from '../settings/fixtures';
 import { accessRequest, vaultApi } from '../vault/fixtures';
 import { consolePage, workbenchFixtures } from '../workbench/fixtures';
-import { FrameInboxWrapper, PeekFrame } from './rowsHelpers';
+import { PeekFrame } from './rowsHelpers';
 
 const asked = typeof window === 'undefined' ? new URLSearchParams() : new URLSearchParams(window.location.search);
 const isEn = asked.get('lang') === 'en';
@@ -270,8 +270,8 @@ const phone = (
   height: 844,
   status: 'shipped',
   route: '/inbox',
-  fixtures,
-  render: () => <FrameInboxWrapper muted={muted ? { sessions: false } : undefined}>{phoneApp}</FrameInboxWrapper>,
+  fixtures: muted ? { ...fixtures, notificationPreferences: { sessions: false } } : fixtures,
+  render: () => phoneApp,
   ...extra,
 });
 
@@ -295,7 +295,7 @@ const designFrames = frames([
     status: 'shipped',
     route: '/inbox',
     fixtures: everything,
-    render: () => <FrameInboxWrapper>{desk()}</FrameInboxWrapper>,
+    render: desk,
   },
   {
     name: 'two-desk-hover',
@@ -307,7 +307,7 @@ const designFrames = frames([
     route: '/inbox',
     fixtures: everything,
     hover: '[data-inbox-session-id="ses_in_refunds"]',
-    render: () => <FrameInboxWrapper>{desk()}</FrameInboxWrapper>,
+    render: desk,
   },
   {
     name: 'two-peek',
@@ -317,11 +317,7 @@ const designFrames = frames([
     status: 'shipped',
     themes: ['light'],
     fixtures: plain,
-    render: () => (
-      <FrameInboxWrapper>
-        <PeekFrame />
-      </FrameInboxWrapper>
-    ),
+    render: () => <PeekFrame />,
   },
 ]);
 

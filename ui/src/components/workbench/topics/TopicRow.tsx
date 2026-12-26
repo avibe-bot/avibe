@@ -5,7 +5,6 @@ import { Ellipsis } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Input } from '@/components/ui/input';
-import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
@@ -16,7 +15,6 @@ import type { TopicRowData } from '@/lib/topicList/types';
 
 import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
 import { ConversationRowBody } from '../ConversationRowContent';
-import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
@@ -27,9 +25,6 @@ import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 export { TOPIC_LONG_PRESS_MS };
 /** Pointer travel threshold (px) that cancels a pending long press (scroll/drag). */
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
-
-const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
-const SENTENCE_WIDTHS = ['w-[56%]', 'w-[42%]', 'w-[50%]', 'w-[36%]', 'w-[46%]'];
 
 function useResponderName(topic: TopicRowData): string {
   const { botForHandle, displayName } = useBots();
@@ -309,32 +304,3 @@ export const TopicRow = memo(function TopicRow({
     </div>
   );
 });
-
-/** Skeleton rows matching `TopicRow`'s exact 54px (`min-h-[3.375rem]`) height, 24px face, and two-line layout. */
-export function TopicRowsSkeleton({ rows }: { rows: number }) {
-  const { t } = useTranslation();
-  return (
-    <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-0.5 rounded-lg">
-      {Array.from({ length: rows }, (_, index) => (
-        <div key={index} className="flex min-h-[3.375rem] items-center gap-2.5 px-3 py-2">
-          <Skeleton className="size-6 shrink-0 rounded-full" />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <div className="flex items-center gap-2">
-              <TextLine
-                textClass="flex-1 text-scope-row leading-5"
-                barClass={clsx('h-2.5', TITLE_WIDTHS[index % TITLE_WIDTHS.length])}
-              />
-            </div>
-            <div className="flex items-baseline gap-4">
-              <TextLine
-                textClass="min-w-0 flex-1 text-scope-body leading-4"
-                barClass={clsx('h-2', SENTENCE_WIDTHS[index % SENTENCE_WIDTHS.length])}
-              />
-              <TextLine textClass="shrink-0 text-scope-meta leading-4" barClass="h-2 w-7" />
-            </div>
-          </div>
-        </div>
-      ))}
-    </SkeletonShimmer>
-  );
-}

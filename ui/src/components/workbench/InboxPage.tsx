@@ -24,7 +24,7 @@ import type { InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxRow } from './InboxRow';
-import { TopicRowsSkeleton } from './topics/TopicRow';
+import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';

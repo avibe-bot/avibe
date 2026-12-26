@@ -1444,7 +1444,6 @@
   ],
   "inbox": [
     "workbench.search.entryAll",
-    "workbench.inbox.swipeRead",
     "workbench.inbox.filterLabel",
     "workbench.inbox.filterUnread",
     "workbench.inbox.filterAll",

@@ -1300,6 +1300,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         // that fence lives with the debt and not at this call site.
         heldAllRef.current = null;
         dismissHoldToast();
+        syncProjectedUnread();
         oweWholeUnread();
         discardAuthorizedFeed();
         // Dropping the window is also what makes this the authoritative page-one

@@ -347,4 +347,29 @@ describe('WorkbenchInboxProvider markAllRead 6 s hold with Undo', () => {
     expect(markSessionRead).toHaveBeenCalledWith('ses_stale', undefined, { handleError: false });
     expect(inbox().unreadBySession.ses_stale_new).toBe(4);
   });
+
+  it('reprojects server unread counts immediately when authorization changes cancel a hold and the replacement read fails', async () => {
+    const markSessionRead = vi.fn(async () => ({ updated: 1, unread_counts: {}, unread_by_session: {} }));
+    const { listInbox, inbox } = mountInbox(
+      [row('ses_a', 2, 'msg_a2')],
+      { ses_a: 2 },
+      markSessionRead,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole('button', { name: 'MarkAll' }));
+    expect(inbox().unreadBySession).toEqual({});
+    expect(screen.getByRole('status')).toBeTruthy();
+
+    // Next feed read fails when authorization changes; server counts must be reprojected immediately.
+    listInbox.mockRejectedValueOnce(new Error('network down'));
+    await act(async () => {
+      handlers?.onAuthorizationChanged?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(markSessionRead).not.toHaveBeenCalled();
+    expect(inbox().unreadBySession).toEqual({ ses_a: 2 });
+  });
 });
