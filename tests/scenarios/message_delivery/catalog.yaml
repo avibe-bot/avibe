@@ -640,5 +640,17 @@ scenarios:
       - tests/test_stop_keeps_unread.py::test_what_stays_as_it_was
       - tests/test_rooms.py::test_a_stop_puts_back_unread_words_in_their_room
       - tests/test_bot_conversation_reset.py::test_unread_words_run_once_after_a_stop_and_a_reset
+  - id: MESSAGE-DELIVERY-347
+    name: The last message of a chat that went out to the model wears the "seen" sign, from the moment the request leaves; one that is only accepted into a running Turn has none yet, and a page puts the sign into the face of what is answered after it
+    status: covered
+    kind: contract
+    layer: contract
+    test:
+      - tests/test_seen_sign.py::test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_none_before
+      - tests/test_seen_sign.py::test_no_answer_is_older_than_the_sign_of_its_message
+      - tests/test_seen_sign.py::test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote
+      - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
+      - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
+      - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
 next_priority:
   - MESSAGE-DELIVERY-342

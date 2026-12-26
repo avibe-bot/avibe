@@ -27,6 +27,7 @@ from core.agent_core.agent.events import (
     CompactionFailed,
     CompactionFinished,
     CompactionStarted,
+    InputsSent,
     ContextExhausted,
     MessageCommitted,
     RunEnded,
@@ -1706,6 +1707,18 @@ async def test_the_ladder_drops_mechanically_once_a_checkpoint_request_fails():
         assert dropped.payload["first_kept_seq"] > first_row.payload["first_kept_seq"]
     assert checkpoint_message(model.conversation_requests[-1]) == drops[-1].payload["summary"]
     assert events[-1].reason == "completed"
+
+
+async def test_an_input_a_drop_moved_out_is_not_among_what_the_request_takes_out():
+    # A Turn that ended before its request left keeps its input. If the next Turn has to drop it, the model never
+    # got it, and nobody may be told that it did.
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "unsent", input_row("unsent", tokens(20_000)).message)
+    model = Model([[Done(assistant("done"))]], [[ProviderError("server", "down", False)]] * 3)
+    events = await run(make_agent(model, store=store), tokens(20_000), row="new")
+    assert events[-1].reason == "completed"
+    assert "dropped" in [event.mode for event in events if isinstance(event, CompactionFinished)]
+    assert [event.message_ids for event in events if isinstance(event, InputsSent)] == [("new",)]
 
 
 #: A 16,000-token route answering at most 4,000 tokens (the Avibe Agent's budget, a quarter of the window).

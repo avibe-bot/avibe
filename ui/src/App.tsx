@@ -119,6 +119,7 @@ const AppsEditorPage = lazy(() =>
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
+const PhoneAppPage = lazy(() => import('./components/apps/PhoneAppPage').then((m) => ({ default: m.PhoneAppPage })));
 const LibraryAppBody = lazy(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => ({ default: m.LibraryApp })));
 const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
@@ -1057,7 +1058,7 @@ const AppsRouteFallback = () => {
 // /apps/library — the App Library route and the redirect target for the retired
 // /admin/show-pages page. On desktop the Library is a workbench window, so open
 // (or focus) it and hand back to the canvas; on mobile there are no windows, so
-// render the Library body full-screen (the same component, its page shell).
+// render the Library body full-screen (the same component, on a phone app's page).
 const LibraryRoute = () => {
   const isDesktop = useIsDesktop();
   const launchApp = useAppLaunch('library');
@@ -1081,11 +1082,11 @@ const LibraryRoute = () => {
 
   if (isDesktop) return null; // transient: the effect hands back to the workbench canvas
   return (
-    <div className="flex h-[calc(100dvh-9.5rem)] min-h-[420px] flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+    <PhoneAppPage appId="library">
       <Suspense fallback={<AppsRouteFallback />}>
         <LibraryAppBody initialTab={initialTab} />
       </Suspense>
-    </div>
+    </PhoneAppPage>
   );
 };
 

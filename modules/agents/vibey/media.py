@@ -35,7 +35,7 @@ from sqlalchemy.engine import Engine
 from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z
 from core.live_database_files import require_non_database_file
-from core.agent_core.tools.paths import folder_steps
+from core.attachment_io import attachment_bytes
 from core.agent_core.ai.provider import MediaUnavailable
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
@@ -55,21 +55,6 @@ _TEMP_NAME = re.compile(
 _ROOT_LOCK = threading.Lock()
 
 
-async def _read_picture(path: Path) -> bytes:
-    def chunks():
-        require_non_database_file(path)
-        with path.open('rb') as source:
-            parts = []
-            while chunk := source.read(1024 * 1024):
-                parts.append(chunk)
-                if len(chunk) == 1024 * 1024:
-                    yield
-            return parts
-
-    parts = await folder_steps(str(path.parent), chunks())
-    return await asyncio.to_thread(b''.join, parts) if len(parts) > 1 else b''.join(parts)
-
-
 class MediaSnapshots:
     """``MediaLoader`` for the provider adapters, plus the snapshot writer."""
 
@@ -82,7 +67,7 @@ class MediaSnapshots:
     async def load(self, media_token: str) -> tuple[bytes, str]:
         path, mime = await asyncio.to_thread(self._lookup, media_token)
         try:
-            data = await _read_picture(path)
+            data = await attachment_bytes(path)
         except OSError as exc:
             raise MediaUnavailable(f"media {media_token} cannot be read") from exc
         if path.parent == self._root and path.stem != await asyncio.to_thread(_digest, data):
@@ -133,7 +118,7 @@ class MediaSnapshots:
     async def snapshot_file(
         self, path: str, mime_type: str, *, session_id: str, name: Optional[str] = None
     ) -> ImageBlock:
-        data = await _read_picture(Path(path))
+        data = await attachment_bytes(Path(path))
         token = await self.snapshot(data, mime_type, session_id=session_id, name=name or Path(path).name)
         return ImageBlock(mime_type=mime_type, media_token=token, name=name or Path(path).name)
 

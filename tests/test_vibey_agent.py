@@ -4005,7 +4005,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
     rows = await harness.context_rows()
     assert [entry.kind for entry in rows] == ["input", "response", "input", "response"]
     assert harness.rows("interim") == [] and harness.rows("output") == []
-    assert [name for name, _ in published if name == "message.updated"] == []
+    assert [row for name, row in published if name == "message.updated" and row["author"] == "agent"] == []
     assert len(harness.controller.terminals) == 1 and harness.controller.terminals[0]["is_error"] is False
     sequence = [
         payload.get("id") if name == "message.new" else name
@@ -4773,7 +4773,7 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
     if case == "silent":
         assert (result["id"], result["content_text"]) == (shown["id"], reply)
         assert [row["content_text"] for row in harness.rows("output")] == ["An earlier phase."]
-        assert [name for name, _ in published if name == "message.updated"] == []
+        assert [row for name, row in published if name == "message.updated" and row["author"] == "agent"] == []
         assert harness.controller.terminal_texts[-1] == reply
         return
     assert result["id"] == final.row_id and result["content_text"].startswith(answer)

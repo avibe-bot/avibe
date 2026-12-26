@@ -36,6 +36,7 @@ from core.agent_core.agent.events import (
     ContextExhausted,
     ContextPart,
     ErrorOrigin,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     RunEndReason,
@@ -811,6 +812,21 @@ class Agent:
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
 
+    def _inputs_unanswered(self) -> tuple[str, ...]:
+        """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
+        ids = []
+        cut: Mapping[str, Any] | None = None  # The latest checkpoint's: what it moved out does not go out any more.
+        for row in reversed(self._rows):
+            if row.kind == "response" or row.session_id != self.session_id:
+                break
+            if row.kind == "compaction" and cut is None:
+                cut = row.payload
+            elif row.kind == "input" and (
+                cut is None or row.context_seq >= cut["first_kept_seq"] or row.context_seq in cut["kept_inputs"]
+            ):
+                ids.append(row.row_id)
+        return tuple(reversed(ids))
+
     def _validate_response(self, message: AssistantMessage, *, after: Sequence[Message] = ()) -> None:
         """A response is valid after the committed rows and then ``after`` (a side turn's own messages)."""
         entries = list(self._rows)
@@ -1228,6 +1244,8 @@ class Agent:
                     source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
                     trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
                     request = replace(request, image_trial=trial)
+                if purpose == "conversation" and (inputs := self._inputs_unanswered()):
+                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False

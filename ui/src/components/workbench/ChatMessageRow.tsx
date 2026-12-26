@@ -33,6 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import { SeenSign } from './SeenSign';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -250,6 +251,8 @@ export type MessageRowProps = {
   // A message the reader sent that the server has not answered yet: the bubble
   // is drawn as sending until the server's row takes its place.
   pending?: boolean;
+  /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
+  seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -405,6 +408,7 @@ const MessageRowInner = memo(function MessageRowInner({
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
+  seen,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -894,11 +898,12 @@ const MessageRowInner = memo(function MessageRowInner({
       <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
         {senderHead}
         <div
-          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
           {bodyNode}
           {attachmentsNode}
+          {seen && <SeenSign live={seen === 'live'} />}
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
