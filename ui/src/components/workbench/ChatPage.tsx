@@ -4864,6 +4864,8 @@ export const ChatPage: React.FC = () => {
   const goToMessage = useCallback((messageId: string) => {
     const next = new URLSearchParams(window.location.search);
     next.set('msg', messageId);
+    // He names a message now. The tap on a notification that opened this chat only ever leads to the latest one.
+    next.delete('from');
     setSearchParams(next, { replace: true });
   }, [setSearchParams]);
   const handleJumpHandled = useCallback(() => setJumpTarget(null), []);

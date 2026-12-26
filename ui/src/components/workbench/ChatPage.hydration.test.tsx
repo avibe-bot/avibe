@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { BrowserRouter, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { TurnActivityGroupWire } from '../../lib/agentActivity';
 import type { ModelRecoveryState, SessionRuntimeState } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -3215,5 +3215,33 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       cache: false,
     });
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
+  });
+
+  it('goes to a quoted message, twice too, in a chat that a notification opened', async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const answer = {
+      ...projectedMessage('msg-answer', 'The third one.', 'session-new'),
+      author: 'agent', type: 'result', source: 'agent',
+      quote: { message_id: 'msg-asked', number: 7, author: 'user', author_name: null, at: '2026-01-01T00:00:00Z', state: 'ok', text: 'Which picture?', answers: true },
+    };
+    mocks.api.getSessionBootstrap.mockResolvedValue({ ...bootstrapPayload('session-new'), messages: [answer] });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: [answer], next_before_id: null, next_after_id: null });
+    // The real address bar: the page reads it, and a notification's mark stays in it after the first jump.
+    window.history.replaceState(null, '', '/chat/session-new?msg=msg-answer&from=notification');
+    render(
+      <BrowserRouter>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </BrowserRouter>,
+    );
+    const around = () => mocks.api.listSessionMessages.mock.calls.filter(([, options]) => options?.aroundId === 'msg-asked').length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Which picture?' }));
+    await waitFor(() => expect(around()).toBe(1));
+    await waitFor(() => expect(window.location.search).toBe('')); // The first jump is over.
+    fireEvent.click(screen.getByRole('button', { name: 'Which picture?' }));
+    await waitFor(() => expect(around()).toBe(2));
+    cleanup();
+    window.history.replaceState(null, '', '/');
   });
 });
