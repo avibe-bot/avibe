@@ -2,13 +2,14 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchSession } from '../../context/ApiContext';
 import { ApiProvider } from '../../context/ApiContext';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import type { ComposerProps } from './Composer';
 
 const mocks = vi.hoisted(() => ({
@@ -108,8 +109,10 @@ vi.mock('./Composer', async () => {
         restoreUnsent: () => true,
         canRestoreUnsent: () => true,
         withdrawUnsent: () => true,
+        readText: () => 'typed so far',
+        focusInput: () => undefined,
       }));
-      return <div data-testid="composer" />;
+      return <div data-testid="composer">{props.above}</div>;
     },
   };
 });
@@ -184,6 +187,7 @@ beforeEach(async () => {
   setLocalSnapshotPrincipal('remote:user-a');
   mocks.apiFetch.mockReset();
   mocks.composer = null;
+  sessionDraftQuotes.discardAll();
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
     value: 'visible',
@@ -517,5 +521,100 @@ describe('ChatPage post-send draft persistence', () => {
       { text: 'follow up!', expected_updated_at: 'rev-clear-delayed' },
       { text: 'follow up! more', expected_updated_at: 'rev-followup-2' },
     ]);
+  });
+});
+
+describe('the message he quotes', () => {
+  const REPORT = {
+    id: 'report', session_id: SESSION, platform: 'avibe', author: 'agent', type: 'result', source: 'agent', author_id: null, author_name: null,
+    text: '**All** seven are in.\n\nTwo things are open.', content: {}, metadata: {}, created_at: '2026-12-03T00:59:00Z',
+    updated_at: '2026-12-03T00:59:00Z', delivered_at: null, read_at: '2026-12-03T00:59:00Z',
+  };
+  type Sent = { quote?: unknown; text: string };
+  const serve = (over: { draft?: object; send?: () => Response } = {}) => {
+    const puts: Sent[] = [];
+    const posts: Sent[] = [];
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) as Sent : { text: '' };
+      if (path.includes('/bootstrap')) return Response.json({ ...bootstrapPayload(), messages: [REPORT], ...(over.draft ? { draft: over.draft } : {}) });
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        posts.push(body);
+        return over.send?.() ?? Response.json({
+          ...REPORT, id: 'mine', author: 'user', type: 'user', source: 'user', text: body.text,
+          quote: { message_id: 'report', number: null, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'From the instance' },
+          draft_advanced: true, draft: { text: '', updated_at: 'rev-clear' },
+        }, { status: 202 });
+      }
+      if (path.endsWith('/draft') && method === 'PUT') {
+        puts.push(body);
+        return Response.json({ ok: true, draft: { text: body.text, updated_at: `rev-${puts.length}` } });
+      }
+      if (path.endsWith('/draft')) return Response.json({ text: '', updated_at: 'rev-clear' });
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+    return { puts, posts };
+  };
+  const bubble = () => document.querySelector('[data-message-id="report"] [data-message-bubble]')!;
+  const above = () => document.querySelector('[data-draft-quote]')?.textContent ?? null;
+  const settle = (ms: number) => act(async () => void await vi.advanceTimersByTimeAsync(ms));
+  const choose = () => {
+    fireEvent.click(bubble());
+    fireEvent.click(screen.getByRole('button', { name: 'chat.selection.quote' }));
+  };
+
+  it('waits above the box after a tap on the bubble, is kept with the draft, and goes with the next message once', async () => {
+    vi.useFakeTimers();
+    const { puts, posts } = serve();
+    await mountChat();
+    expect(above()).toBeNull();
+    choose();
+    expect(above()).toBe('All seven are in.');
+    expect(document.querySelector('[data-message-bar]')).toBeNull();
+    await settle(700);
+    expect(puts.map(({ text, quote }) => ({ text, quote }))).toEqual([{ text: 'typed so far', quote: { message_id: 'report', text: null } }]);
+    // The text alone changes: nothing is said of the quote, and the instance keeps it.
+    act(() => mocks.composer!.onDraftChange?.('typed so far, and more'));
+    await settle(700);
+    expect('quote' in puts[1]).toBe(false);
+
+    act(() => mocks.composer!.onDraftChange?.(''));
+    let sending!: Promise<unknown>;
+    act(() => {
+      sending = Promise.resolve(mocks.composer!.onSend('Which ones?'));
+    });
+    expect(above()).toBeNull();
+    expect(document.querySelectorAll('[data-own-bubble] [data-message-quote]')[0]?.textContent).toBe('All seven are in.');
+    await act(async () => void await sending);
+    await settle(700);
+    expect(posts.map((each) => each.quote)).toEqual([{ message_id: 'report', text: null }]);
+    expect(document.querySelector('[data-own-bubble] [data-message-quote]')?.textContent).toBe('From the instance');
+    await act(async () => void await mocks.composer!.onSend('And then?'));
+    expect('quote' in posts[1]).toBe(false);
+  });
+
+  it('comes back above the box when the message is refused', async () => {
+    vi.useFakeTimers();
+    serve({ send: () => Response.json({ error: 'busy' }, { status: 503 }) });
+    await mountChat();
+    choose();
+    await act(async () => void await mocks.composer!.onSend('Which ones?'));
+    await settle(1_000);
+    expect(above()).toBe('All seven are in.');
+  });
+
+  it('stands there again on another device, and goes when he puts it away', async () => {
+    vi.useFakeTimers();
+    const kept = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' };
+    const { puts } = serve({ draft: { text: 'typed so far', updated_at: 'rev-0', quote: kept } });
+    await mountChat();
+    expect(above()).toBe('things are open');
+    fireEvent.click(screen.getByRole('button', { name: 'chat.quote.drop' }));
+    expect(above()).toBeNull();
+    await settle(700);
+    expect(puts.map(({ text, quote }) => ({ text, quote }))).toEqual([{ text: 'typed so far', quote: null }]);
   });
 });
