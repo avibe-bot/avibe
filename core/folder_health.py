@@ -35,6 +35,10 @@ def folder_message(root: str | Path, language: str) -> str:
     return message
 
 
+class FolderFlushing(Exception):
+    """A prompt may use its last reading. The folder is busy, not silent."""
+
+
 class FolderTimeout(TimeoutError):
     def message(self, controller) -> str:
         return folder_message(self.args[0], getattr(getattr(controller, "config", None), "language", None) or "en")
@@ -124,7 +128,7 @@ def _silent_area(key: str) -> bool:
 _worker = threading.local()
 
 
-def allow_processing_time(seconds: float) -> None:
+def allow_processing_time(seconds: float, *, flushing: bool = False) -> None:
     """After a successful read, allow the active worker a longer total budget.
 
     Never revive an expired slot. The waiter rechecks remaining() when the
@@ -133,7 +137,13 @@ def allow_processing_time(seconds: float) -> None:
     owner = getattr(_worker, 'access', None)
     with _lock:
         if owner is not None and not owner.slot.done() and owner.remaining():
-            owner.timeout = max(owner.timeout, seconds)
+            if flushing:
+                # A disk can have its entire writeback queue ahead of fsync.
+                owner.began = time.monotonic()
+                owner.flushing = True
+                owner.timeout = seconds
+            else:
+                owner.timeout = max(owner.timeout, seconds)
 
 
 @contextmanager
@@ -203,7 +213,7 @@ class _Access:
         self.slots = _shared if shared else _reading
         # An opaque reservation has no path to report, not even the process cwd.
         self.key = os.path.abspath(root) if root is not None else None
-        self.writing = False
+        self.writing = self.flushing = False
         self.keys = (self.key,)
         self.timeout = self.step_timeout = timeout
         self.slot = Future()
@@ -373,6 +383,7 @@ def folder_step(*, publish=False) -> None:
             return
         owner.began = time.monotonic()
         owner.timeout = owner.step_timeout
+        owner.flushing = False
         if owner.parent or not owner.readers:
             return
         reader = next(iter(owner.readers))
@@ -405,9 +416,10 @@ async def _wait(future, timeout):
 async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, timeout: float = 3.0,
                       abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None,
                       quick: bool = False, cooperative: bool = False, destination: Path | None = None,
-                      opaque_key: tuple[Callable, str] | None = None) -> _T:
+                      opaque_key: tuple[Callable, str] | None = None, fallback_on_flush: bool = False) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
+    queued = time.monotonic() if fallback_on_flush else None
     if opaque_key is not None:
         # Admission only: no folder health reports, reader loans or token in errors.
         access.keys = (opaque_key,)
@@ -422,8 +434,17 @@ async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, t
             if previous is None:
                 break
             slot = previous.readers.get(access, previous.slot)
+            remaining = previous.remaining()
+            if queued is not None and previous.flushing:
+                # Only a waiting reader can leave early. Never expire the
+                # writer, announce a hang, or abandon a read already started.
+                budget = queued + timeout - time.monotonic()
+                if budget <= 0:
+                    previous.readers.pop(access, None)
+                    raise FolderFlushing
+                remaining = min(remaining, budget)
         try:
-            await _wait(slot, previous.remaining())
+            await _wait(slot, remaining)
         except BaseException:
             with _lock:
                 previous.readers.pop(access, None)

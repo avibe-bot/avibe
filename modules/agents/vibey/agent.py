@@ -116,7 +116,7 @@ from modules.agents.vibey.context import (
     mark_skill_loads,
 )
 from modules.agents.vibey.errors import error_text
-from core.folder_health import FolderTimeout, read_folder
+from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
 from modules.agents.vibey.prompt_snapshot import (
@@ -209,6 +209,7 @@ class _FolderInputs:
     rg: bool
     key: list[str] | None
     reuse: Prefix | None = None
+    defer_command_path: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -477,14 +478,25 @@ class VibeyAgent(BaseAgent):
         if turn.stop_requested:
             return await self._settle_stopped(turn)
         speaks_by_send = bool(context.platform_specific.get("speaks_by_send"))
-        folder = await self._prompt_inputs(
+        # Stop cancels this Turn's wait, never the other Session's flush.
+        inputs = asyncio.create_task(self._prompt_inputs(
             request, session_id, cwd, model=turn.router.preflight.endpoint.model_id, speaks_by_send=speaks_by_send,
-        )
+        ))
+        stopped = asyncio.create_task(turn.stop_event.wait())
+        try:
+            await asyncio.wait((inputs, stopped), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (inputs, stopped):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(inputs, stopped, return_exceptions=True)
         if turn.stop_requested:
             return await self._settle_stopped(turn)
+        folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
         self._start_agent(turn, cwd, folder.environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
+        turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
         )).state
@@ -2465,7 +2477,7 @@ class VibeyAgent(BaseAgent):
             rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
             return candidates, mcp, environment, files, rg, os.path.realpath(cwd) if cwd else ""
 
-        def render(result, unavailable):
+        def render(result, unavailable, *, saved_only=False):
             if result is not None:
                 candidates, mcp, environment, files, rg, resolved = result
                 sections, catalog = self._avibe_sections(
@@ -2475,18 +2487,30 @@ class VibeyAgent(BaseAgent):
                 return _FolderInputs(sections, catalog, files, environment, rg, key)
             previous = self.prompt_snapshots.load(session_id)
             prefix = with_folder(previous.snapshot.prefix, cwd, key) if previous else None
+            if saved_only and not prefix:
+                return None
             saved = [RenderedPromptBlock(item.id, item.content) for item in prefix.components
                      if item.id.startswith(("skills-", "mcp-")) or item.id == "vault-routing-prompt"] if prefix else []
             sections, _ = self._avibe_sections(
                 request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
                 notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
+            # Defer the normal PATH check to the command's own folder read.
+            # A busy workspace cannot tell us whether Git is missing.
             return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
-                                 key if prefix else None, prefix)
+                                 key if prefix else None, prefix, defer_command_path=saved_only)
 
         unavailable = cwd
         try:
-            result = await read_folder(cwd, read)
+            try:
+                result = await read_folder(cwd, read, fallback_on_flush=True)
+            except FolderFlushing:
+                # A first Turn must not miss its Project rules just because
+                # another Session is flushing a file. Only reuse a matching read.
+                saved = await asyncio.to_thread(render, None, cwd, saved_only=True)
+                if saved is not None:
+                    return saved
+                result = await read_folder(cwd, read)
         except (FolderTimeout, InterruptedError) as exc:
             result = None
             if isinstance(exc, FolderTimeout):

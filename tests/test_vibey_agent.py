@@ -1143,6 +1143,125 @@ async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
     assert len(observed) == 2 and h.provider.requests[2].system == original
 
 
+@pytest.mark.parametrize('case', ['saved', 'files', 'first', 'stop', 'silent'])
+async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, monkeypatch, case):
+    """Only a matching snapshot lets a Turn skip a busy flush. Never invent a folder outage."""
+    import os
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.tools.base import ToolContext
+    from core.agent_core.tools.write import WriteTool
+    from core.folder_health import folder_silence
+    from modules.agents.codex.agent import CodexAgent
+
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))] for _ in range(2)])
+    instructions = tmp_path / 'AGENTS.md'
+    if case in ('saved', 'files'):
+        import shutil
+        from core import git_runtime, ripgrep_runtime
+        from core.agent_core.tools.bash import BashTool
+        tools = tmp_path.parent / (tmp_path.name + '-managed')
+        personal = tmp_path.parent / (tmp_path.name + '-personal')
+        for directory in (tools, personal):
+            directory.mkdir()
+            for name in ('git', 'rg'):
+                binary = directory / (name + ('.exe' if os.name == 'nt' else ''))
+                binary.touch(mode=0o755)
+        monkeypatch.setenv('PATH', str(personal) if case == 'saved' else '')
+        monkeypatch.setattr(git_runtime.GitRuntimeManager, 'resolve_git_path', lambda self: tools / 'git')
+        monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, 'resolve_binary', lambda self: tools / 'rg')
+        shell = BashTool(h.jobs)
+        h.tools[:] = [shell]
+        paths = []
+
+        async def capture(command, *, env, **kwargs):
+            paths.append(env['PATH'])
+            raise OSError('stop at the job boundary')
+
+        monkeypatch.setattr(h.jobs, 'start', capture)
+        call = ToolCallBlock(id='which', name=shell.spec.name, arguments={'command': 'git --version'})
+        h.provider.scripts.insert(1, [Done(assistant('', calls=(call,)))])
+        instructions.write_text('previous local rule')
+        await h.agent.handle_message(h.request('one'))
+        assert 'previous local rule' in h.provider.requests[0].system
+    instructions.write_text('latest local rule')
+    started, release = threading.Event(), threading.Event()
+    real = os.fsync
+
+    def slow(fd):
+        if (threading.current_thread().name == 'folder-read' or threading.current_thread().name.startswith('file-job')) and not started.is_set():
+            started.set()
+            release.wait(10)
+        return real(fd)
+
+    monkeypatch.setattr(os, 'fsync', slow)
+    if case == 'silent':
+        monkeypatch.setattr('core.agent_core.tools.paths._FLUSH_SECONDS', .6)
+    ctx = ToolContext('other', 'writer', None, str(tmp_path), {}, CancelToken())
+    if case == 'files':
+        from core.file_browser_service import write_file
+        from core.file_browser_work import file_work
+        writer = asyncio.create_task(file_work(write_file, str(tmp_path / 'note'), 'saved', write=True))
+    else:
+        writer = asyncio.create_task(WriteTool().execute({'path': 'note', 'content': 'saved'}, ctx))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        request = h.request('two')
+        if case != 'silent':
+            asyncio.get_running_loop().call_later(4, release.set)
+        before = time.monotonic()
+        turn = asyncio.create_task(h.agent.handle_message(request))
+        if case == 'stop':
+            await asyncio.sleep(.3)
+            assert not turn.done()
+            await asyncio.wait_for(h.agent.handle_stop(AgentRequest(**{**request.__dict__, 'message': 'stop'})), 1)
+            await asyncio.wait_for(turn, 1)
+            assert not h.provider.requests and not release.is_set()
+            assert h.controller.terminals[-1]['settled_by'] == 'stopped'
+        elif case == 'first':
+            # Codex takes the same folder before assembling launch inputs. It
+            # has no saved reading and must wait, not refuse a healthy launch.
+            assert await CodexAgent._folder_call(request, instructions.read_text) == 'latest local rule'
+            assert release.is_set()
+            await turn
+            assert 'latest local rule' in h.provider.requests[-1].system
+        elif case in ('saved', 'files'):
+            # The model starts beside the flush; its command waits for the
+            # directory as usual. Inspect the actual job environment.
+            async def dispatched():
+                while len(h.provider.requests) < 2:
+                    await asyncio.sleep(.02)
+
+            await asyncio.wait_for(dispatched(), 5)
+            assert not release.is_set() and time.monotonic() - before >= 2.8
+            assert h.provider.requests[1].system == h.provider.requests[0].system
+            await asyncio.wait_for(turn, 6)
+            expected = personal if case == 'saved' else tools
+            assert len(paths) == 1
+            for name in ('git', 'rg'):
+                assert Path(shutil.which(name, path=paths[0])).parent == expected
+        else:
+            await asyncio.wait_for(turn, 5)
+            assert not release.is_set()
+            # With this short allowance the writer's own waiter may still be in
+            # its usual 3 s sleep, so the silence is reported up to 3 s later.
+            for _ in range(200):
+                if folder_silence(tmp_path) is not None:
+                    break
+                await asyncio.sleep(.02)
+            assert folder_silence(tmp_path).reason == 'hang'
+            assert 'does not answer' in h.provider.requests[-1].system
+        if case != 'silent':
+            assert folder_silence(tmp_path) is None
+            await asyncio.wait_for(asyncio.shield(writer), 6)
+    finally:
+        release.set()
+        result = await writer
+    if case != 'files':
+        assert result.is_error == (case == 'silent')
+    if case != 'silent':
+        assert (tmp_path / 'note').read_text() == 'saved'
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()

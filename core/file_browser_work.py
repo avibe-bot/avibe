@@ -91,7 +91,7 @@ def finishing():
     if _current.get() is None:
         yield
         return
-    allow_processing_time(30)
+    allow_processing_time(30, flushing=True)
     yield
     step()
 
