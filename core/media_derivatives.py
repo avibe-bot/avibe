@@ -157,19 +157,21 @@ def _ensure_cache_dir(cache_dir: Path | None = None) -> Path:
 
 
 @contextmanager
-def _cache_key_lock(cache_key: str):
-    """Serialize generation for one cache key without leaking lock entries."""
+def _cache_key_lock(cache_key: str, *, timeout: float = -1):
+    """Serialize generation; a timed-out waiter drops only its own reference."""
     with _KEY_LOCKS_GUARD:
         entry = _KEY_LOCKS.get(cache_key)
         if entry is None:
             entry = _KeyLockEntry(lock=threading.Lock())
             _KEY_LOCKS[cache_key] = entry
         entry.users += 1
-    entry.lock.acquire()
+    acquired = False
     try:
-        yield
+        acquired = entry.lock.acquire(timeout=timeout)
+        yield acquired
     finally:
-        entry.lock.release()
+        if acquired:
+            entry.lock.release()
         with _KEY_LOCKS_GUARD:
             entry.users -= 1
             if entry.users == 0:
@@ -450,6 +452,7 @@ def get_or_create_image_thumbnail(
     require_canonical: bool = False,
     cache_dir: Path | None = None,
     on_image_open: Callable[[], None] | None = None,
+    lock_timeout: float = -1,
 ) -> DerivativeResult | None:
     """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
 
@@ -476,8 +479,10 @@ def get_or_create_image_thumbnail(
     if cached is not None:
         return cached
 
-    with _cache_key_lock(cache_key):
-        if _is_negatively_cached(cache_key):
+    with _cache_key_lock(cache_key, timeout=lock_timeout) as acquired:
+        # A slow background encode is not a silent source. Let the route
+        # revalidate and stream the original while the warmup keeps its key.
+        if not acquired or _is_negatively_cached(cache_key):
             return None
         cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
         if cached is not None:

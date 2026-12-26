@@ -240,6 +240,9 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
                     candidate,
                     max_width=width,
                     require_canonical=True,
+                    # As for video, wait briefly for an existing warmup, not for
+                    # the whole encode; a miss falls back to the checked original.
+                    lock_timeout=1.5,
                     # Cached thumbnails never open the source. On a miss keep the
                     # short deadline until Pillow has actually read its header.
                     on_image_open=lambda: allow_processing_time(30),
