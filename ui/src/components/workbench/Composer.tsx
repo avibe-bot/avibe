@@ -84,6 +84,7 @@ import {
 import { Button } from '../ui/button';
 import { useImageViewer } from '../ui/image-viewer-context';
 import { inForegroundSurface } from './chatShortcuts';
+import { COMPOSER_COLUMN } from './composerColumn';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
@@ -2826,7 +2827,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     <div
       ref={composerRootRef}
       data-composer-root
-      className={cn('relative mx-auto flex w-full max-w-[1080px] flex-col gap-2', holdBusy && 'z-50', className)}
+      className={cn('relative', COMPOSER_COLUMN, holdBusy && 'z-50', className)}
     >
       {holdLayer}
       {mediaEnabled && attachments.length > 0 && (

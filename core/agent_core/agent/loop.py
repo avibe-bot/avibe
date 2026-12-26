@@ -513,7 +513,7 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None, person: bool = False) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
@@ -522,7 +522,7 @@ class Agent:
             queued = deepcopy(input)
             if admit is not None and not await admit():
                 return False
-            self._steers.append(queued)
+            self._steers.append(replace(queued, person_at=time.monotonic()) if person else queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -2008,6 +2008,7 @@ class Agent:
             dict(self.env),
             self._ctx.cancel,
             on_progress=progress,
+            person_waiting_since=lambda: next((i.person_at for i in self._steers if i.person_at is not None), None),
         )
         async def execute():
             from core.speech_route import ENV, shell_call

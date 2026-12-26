@@ -71,6 +71,8 @@ _CONTENT_REFUSAL_CODES = frozenset({
     "empty_message",
     "room_nothing_to_show",
 })
+_UNSENT_LIMIT = 20_000
+_UNSENT_CODES = frozenset({"room_background", "room_no_live_turn", "room_no_live_turn_generic"})
 ROOM_UNCERTAIN = (
     "Not certain: no clear answer came from the service. "
     "These words may already stand in {address}; if you send them again, they may stand there twice."
@@ -174,8 +176,15 @@ def print_put_away(payload: Mapping[str, Any]) -> None:
         print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
 
 
-def _error(line: str) -> int:
+def _error(line: str, *, unsent: str | None = None) -> int:
     print(_safe(" ".join(line.splitlines())), file=sys.stderr)
+    if unsent is not None:
+        body = unsent[:-2] if unsent.endswith("\r\n") else unsent.removesuffix("\n")
+        shown = body[:_UNSENT_LIMIT]
+        print("The words that were not sent:", file=sys.stderr)
+        print(shown, end="" if len(body) > _UNSENT_LIMIT and shown.endswith("\n") else "\n", file=sys.stderr)
+        if len(body) > _UNSENT_LIMIT:
+            print(f"[Truncated at {_UNSENT_LIMIT} characters; {len(body) - _UNSENT_LIMIT} more omitted.]", file=sys.stderr)
     return 1
 
 
@@ -189,8 +198,8 @@ def _room_refusal_text(
         return ROOM_REFUSALS["room_not_found"].format(address=addr)
     if code == "room_of_another":
         return ROOM_REFUSALS["room_of_another"].format(address=addr, handle=handle)
-    if code == "room_no_live_turn":
-        if handle:
+    if code in ("room_no_live_turn", "room_no_live_turn_generic"):
+        if code == "room_no_live_turn" and handle:
             return ROOM_REFUSALS["room_no_live_turn"].format(handle=handle)
         return ROOM_REFUSALS["room_no_live_turn_generic"]
     if code == "room_background":
@@ -286,11 +295,12 @@ def _refusal(
     later: bool = False,
     payload: Mapping[str, Any] | None = None,
     speech_call: bool = False,
+    unsent: str | None = None,
 ) -> int | None:
     msg = refusal_text(
         code, name, number, error, bots, later=later, payload=payload, speech_call=speech_call,
     )
-    return _error(f"Not sent: {msg}") if msg is not None else None
+    return _error(f"Not sent: {msg}", unsent=unsent if code in _UNSENT_CODES else None) if msg is not None else None
 
 
 def _has_caller() -> bool:
@@ -600,6 +610,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
             later=later,
             payload=payload,
             speech_call=bool(speech_call),
+            unsent=message,
         )
         return _uncertain(later=later, room_address=room_target) if rc is None else rc
     if payload.get("kind") == "room":
@@ -684,6 +695,7 @@ def _change(args: argparse.Namespace) -> int:
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
     operation = "room.withdraw" if args.withdraw else "room.rewrite"
     arguments = {"command": "room", "room_command": operation.partition(".")[2], "ref": ref}
+    text: str | None = None
     if args.edit:
         text, reason = _read_words(args.text_file)
         if reason:
@@ -709,15 +721,17 @@ def _change(args: argparse.Namespace) -> int:
                   else f"Changed {ref}. The number stays; nobody was notified.")
         print_put_away(payload)
         return 0
+    unsent = text if code in (_UNSENT_CODES | {"not_running"}) else None
     if code == "invalid_text":
         code = str(payload.get("reason") or "")
     sentence = _UNCHANGED.get(code)
     if sentence is None:
-        return _error(f"{refused}: {payload.get('error') or code or 'the request failed.'}")
+        msg = (_room_refusal_text(code, name, number, payload) if unsent is not None else None) or payload.get("error") or code or "the request failed."
+        return _error(f"{refused}: {msg}", unsent=unsent)
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
     return _error(f"{refused}: " + sentence.format(
         ref=_safe(ref), archived=archived_fact({**payload, "address": name}), back=way_back({**payload, "address": name}),
-        count=payload.get("count"), limit=payload.get("limit")) + anew)
+        count=payload.get("count"), limit=payload.get("limit")) + anew, unsent=unsent)
 
 
 def add_retired_room_parser(subparsers: Any) -> None:

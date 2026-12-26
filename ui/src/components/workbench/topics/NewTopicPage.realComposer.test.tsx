@@ -21,6 +21,7 @@ import { ApiError } from '@/lib/apiClient/transport';
 import { ToastProvider } from '@/context/ToastProvider';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { clearNewTopicDraft, readNewTopicDraft } from './newTopicDraft';
+import { COMPOSER_COLUMN } from '../composerColumn';
 import { NewTopicPage } from './NewTopicPage';
 
 const mocks = vi.hoisted(() => ({
@@ -211,6 +212,14 @@ describe('NewTopicPage with real Composer', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
     expect(messagePosts()).toHaveLength(1);
+  });
+
+  it('has the box of a chat, so it does not jump at his first word', async () => {
+    renderRealComposerPage();
+    let node: HTMLElement | null = await screen.findByRole('textbox');
+    const limits = new Set<string>();
+    for (; node; node = node.parentElement) for (const name of node.classList) if (/^max-w-/.test(name)) limits.add(name);
+    expect([...limits]).toEqual([COMPOSER_COLUMN.split(' ').find((name) => name.startsWith('max-w-'))]);
   });
 
   it('keeps typed words and staged files and shows the server sentence on root_chat_workdir_unavailable', async () => {

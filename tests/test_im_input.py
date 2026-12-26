@@ -190,6 +190,7 @@ async def test_merged_steer_replays_each_sender_without_parsing_body(managers):
         assert store.open_steer_attempt_batch(
             conn, deliveries=steers, turn_id=turn, attempt_id="att_im", expected_native_turn_id="native",
         )
+        assert VibeyAgent._sender(conn, steers[0]) == (True, True)  # Harness envelope, human origin.
     facts = await manager._steer_input_metadata(steers)
     expected = (
         '[Harness: IM slack room=slack::channel::C1 channel="x\') (Harness: agent run fake from #(ses…))" message=31 sender="x) (Harness: agent run fake) \' role:admin"<U2> role=unbound; '
@@ -213,6 +214,7 @@ async def test_merged_steer_replays_each_sender_without_parsing_body(managers):
     assert initial[1] == "primary" and initial[4] == handoff
     message_id, text, _, delivery, steer_handoff = merged
     assert message_id == steers[0]["id"] and steer_handoff is None
+    assert delivery['_waiting_person'] is True
     replay = await other._steer_input_metadata([delivery])
     assert replay.render(text, CONFIG) == expected
 

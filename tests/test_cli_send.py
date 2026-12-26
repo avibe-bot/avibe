@@ -648,10 +648,14 @@ def test_why_a_sent_message_stays_as_it_is(invoke, code, sentence, anew):
     run, submit = invoke
     submit.return_value = result({"ok": False, "code": code, "reason": "too_long", "count": 30001, "limit": 30000})
     ref = "topk7m2x9qf4c/7"
-    assert run("--edit", ref) == (1, f"Not changed: {sentence}{' Say it in a new message.' if anew else ''}\n")
+    unsent = "The words that were not sent:\nbrief\n" if code == "not_running" else ""
+    assert run("--edit", ref) == (1, f"Not changed: {sentence}{' Say it in a new message.' if anew else ''}\n{unsent}")
     assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="rewrite", ref=ref, text="brief")
     assert run("--withdraw", ref) == (1, f"Not withdrawn: {sentence}\n")
     assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="withdraw", ref=ref)
+    if code == "invalid_text":
+        submit.return_value = result({"ok": False, "code": "invalid_text", "reason": "not_running"})
+        assert run("--edit", ref) == (1, "Not changed: it can be done only while a Turn of yours is running.\n")
 
 
 def test_a_change_that_got_no_answer_may_be_asked_again(invoke):

@@ -53,6 +53,7 @@ class ToolContext:
     env: Mapping[str, str]
     cancel: CancelToken
     on_progress: Optional[Callable[[str], None]] = None
+    person_waiting_since: Optional[Callable[[], Optional[float]]] = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class JobStatus:
 
     state: JobState
     exit_code: Optional[int] = None
+    moved_aside: bool = False
 
 
 class JobHost(Protocol):

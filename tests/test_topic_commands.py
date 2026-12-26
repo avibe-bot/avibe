@@ -6,7 +6,11 @@ it stands on top of his list, unread, with that partner's first words, and the a
 import asyncio
 import io
 import json
+import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -252,7 +256,8 @@ async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaki
         assert await vibe('topic', *argv, words=words) == answer
     monkeypatch.delenv(ENV)
     assert await vibe('topic', 'new', '--title', 'T', words='x') == (
-        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.')
+        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\nx')
     assert before == (await vibe('topic'), owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'])
     monkeypatch.setenv('AVIBE_SESSION_ID', 'sesaaaaaaaaaa')
     assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: only a Bot has topics.'
@@ -429,3 +434,176 @@ async def test_a_notification_names_the_topic_it_links_to(talk, vibe, speaking, 
     payload = {'title': 'main', 'body': word['text'], 'session_id': speaking, 'message_id': word['id']}
     web_push_notifications._deliver_inbox_push(payload, web_push_notifications._new_delivery_attempt(payload), set(), None)
     assert [message['body'] for message in sent] == ['开好了 画画']
+
+
+@pytest.mark.asyncio
+async def test_refused_background_and_ended_turn_print_unsent_words_through_real_command(talk, speaking, monkeypatch, capsys, tmp_path):  # noqa: F811
+    """Refusing a background or ended-Turn send/edit/topic-new prints the exact unsent text to stderr; other refusals stay unchanged."""
+    engine, owner, _ = talk
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
+    real_submit = lambda payload, **_: asyncio.run(handle_control_request(controller, payload))
+    monkeypatch.setattr(internal_client, 'control_request_sync', real_submit)
+
+    async def raw(*argv, words=''):
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(words))
+        monkeypatch.setattr(sys, 'argv', ['vibe', *argv])
+        with pytest.raises(SystemExit) as done:
+            await asyncio.to_thread(cli.main)
+        out, err = capsys.readouterr()
+        return done.value.code, out, err
+
+    asked = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'][0]['number']
+    rc, out, err = await raw('send', speaking, words='initial reply\n')
+    assert (rc, err) == (0, '')
+    said = out.strip().split()[2].rstrip('.')
+    saved_token = os.environ[ENV]
+    before_msgs = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages']
+    before_topics = owner('GET', '/api/topic-list').get_json()['root']['rows']
+
+    rich = 'Line 1: 51 orders\nLine 2 with "double" and \'single\' quotes\n> quoted line\n\n---\n[👌 Continue] | [👀 Check]\n'
+    expected_tail = 'The words that were not sent:\n' + rich
+    text_file = tmp_path / 'msg.txt'
+    text_file.write_text(rich, encoding='utf-8')
+
+    # Ordinary refusals while the Turn is live stay byte-for-byte unchanged.
+    for argv, words, expected in (
+        (('send', speaking), '<silent>hide</silent>\n', 'Not sent: a message cannot contain <silent>. To say nothing, send nothing.\n'),
+        (('send', f'{speaking}/999999'), rich, f'Not sent: 999999 is not a message in {speaking}. The first line of an input shows the address to answer.\n'),
+        (('topic', 'new', '--title', 'T', '--project', 'Nope'), rich, 'Not opened: there is no Project "Nope". `vibe project list` shows them.\n'),
+        (('send', '--edit', f'{speaking}/{asked}'), rich, f'Not changed: {speaking}/{asked} is not a message of yours to the user.\n'),
+    ):
+        assert await raw(*argv, words=words) == (1, '', expected)
+
+    # 1. room_background: active Turn, command no longer in the foreground shell.
+    monkeypatch.delenv(ENV)
+    bg_send = f'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\n{expected_tail}'
+    bg_open = f'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n{expected_tail}'
+    assert await raw('send', 'main', words=rich) == (1, '', bg_send)
+    assert await raw('send', speaking, words=rich) == (1, '', bg_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', bg_send)
+    assert await raw('send', speaking, '--text-file', str(text_file)) == (1, '', bg_send)
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', bg_open)
+
+    # Boundary at 20,000 characters: exact limit stays whole; >20,000 is cut at the end and names the cut.
+    bg_head = 'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\nThe words that were not sent:\n'
+    exact = 'a' * 20_000
+    assert await raw('send', speaking, words=exact + '\n') == (1, '', bg_head + exact + '\n')
+    assert await raw('send', speaking, words=exact + 'Z\n') == (
+        1, '', bg_head + exact + '\n[Truncated at 20000 characters; 1 more omitted.]\n')
+    newline_edge = 'a' * 19_999 + '\nb\n'
+    assert await raw('send', speaking, words=newline_edge) == (
+        1, '', bg_head + 'a' * 19_999 + '\n[Truncated at 20000 characters; 1 more omitted.]\n')
+
+    # 2. room_no_live_turn_generic: mismatched AVIBE_SPEECH_CALL triggers speech_route's handle-less refusal.
+    monkeypatch.setenv(ENV, saved_token)
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_other')
+    generic_send = f'Not sent: this partner can speak only while a Turn of it is running.\n{expected_tail}'
+    assert await raw('send', speaking, words=rich) == (1, '', generic_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', generic_send)
+
+    # Direct generic code and handle-less code on topic new too.
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    for payload in ({'ok': False, 'code': 'room_no_live_turn'}, {'ok': False, 'code': 'room_no_live_turn_generic'}):
+        monkeypatch.setattr(internal_client, 'control_request_sync', lambda *_, _p=payload, **__: {'execution': 'executed', 'exit_code': 1, 'payload': _p})
+        assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (
+            1, '', f'Not opened: this partner can speak only while a Turn of it is running.\n{expected_tail}')
+    monkeypatch.setattr(internal_client, 'control_request_sync', real_submit)
+
+    # Stopped Turn is NOT one of the three refusals: stays byte-for-byte unchanged for send, --edit, and topic new.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET control_mode='stop_only', control_state='waiting_terminal'")
+    assert await raw('send', speaking, words=rich) == (1, '', 'Not sent: this Turn was stopped.\n')
+    assert await raw('send', '--edit', said, words=rich) == (1, '', 'Not changed: this Turn was stopped.\n')
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', 'Not opened: this Turn was stopped.\n')
+
+    # 3. room_no_live_turn (and --edit's not_running): Turn has ended.
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE session_turns SET state='terminal', terminal_outcome='completed', "
+            "terminal_at='2026-12-26T00:00:00Z', control_mode=NULL, control_state=NULL"
+        )
+    ended_send = f'Not sent: main can speak only while a Turn of main is running.\n{expected_tail}'
+    ended_open = f'Not opened: main can speak only while a Turn of main is running.\n{expected_tail}'
+    ended_edit = f'Not changed: it can be done only while a Turn of yours is running.\n{expected_tail}'
+    assert await raw('send', speaking, words=rich) == (1, '', ended_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', ended_send)
+    monkeypatch.delenv(ENV)
+    assert await raw('send', speaking, words=rich) == (1, '', ended_send)
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', ended_open)
+    assert await raw('send', '--edit', said, words=rich) == (1, '', ended_edit)
+    assert await raw('send', '--withdraw', said) == (1, '', 'Not withdrawn: it can be done only while a Turn of yours is running.\n')
+
+    # Nothing stored anywhere by any refused command.
+    assert owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'] == before_msgs
+    assert owner('GET', '/api/topic-list').get_json()['root']['rows'] == before_topics
+
+
+@pytest.mark.asyncio
+async def test_refused_heredoc_with_shell_values_prints_expanded_words(talk, speaking, tmp_path):  # noqa: F811
+    """A real shell command expanding $R in a heredoc keeps the expanded words on stderr when refused."""
+    shell = shutil.which('bash') or shutil.which('sh')
+    if not shell:
+        pytest.skip('POSIX shell unavailable')
+    _, owner, _ = talk
+    before_msgs = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages']
+    runner = tmp_path / 'run_vibe.py'
+    runner.write_text(
+        'import asyncio, sys\n'
+        'from types import SimpleNamespace\n'
+        'from core.handlers.cli_requests import handle_control_request\n'
+        'from vibe import cli, internal_client\n'
+        'controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))\n'
+        'internal_client.control_request_sync = lambda p, **_: asyncio.run(handle_control_request(controller, p))\n'
+        'sys.argv = ["vibe", *sys.argv[1:]]\n'
+        'cli.main()\n',
+        encoding='utf-8',
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = {
+        'PATH': os.environ.get('PATH', ''),
+        'HOME': str(tmp_path),
+        'AVIBE_HOME': os.environ['AVIBE_HOME'],
+        'AVIBE_SESSION_ID': 'ses_main',
+        'PYTHONPATH': repo_root,
+        'PYTHON': sys.executable,
+        'RUNNER': str(runner),
+        'TOPIC': speaking,
+    }
+    script = (
+        'R=$(printf "51 orders") && "$PYTHON" "$RUNNER" send "$TOPIC" <<MSG_END\n'
+        'Monthly total: $R\n'
+        'Quotes: "double" and \'single\'\n'
+        '> quoted line\n'
+        '\n'
+        '---\n'
+        '[👌 Continue] | [👀 Check]\n'
+        'MSG_END\n'
+    )
+    proc = subprocess.run([shell, '-c', script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 1
+    assert proc.stdout == ''
+    assert proc.stderr == (
+        'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\n'
+        'Monthly total: 51 orders\n'
+        'Quotes: "double" and \'single\'\n'
+        '> quoted line\n'
+        '\n'
+        '---\n'
+        '[👌 Continue] | [👀 Check]\n'
+    )
+    topic_script = (
+        'R=$(printf "51 orders") && "$PYTHON" "$RUNNER" topic new --title "Orders" <<MSG_END\n'
+        'Opened count: $R\n'
+        'MSG_END\n'
+    )
+    proc_topic = subprocess.run([shell, '-c', topic_script], env=env, capture_output=True, text=True, check=False)
+    assert proc_topic.returncode == 1
+    assert proc_topic.stdout == ''
+    assert proc_topic.stderr == (
+        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\n'
+        'Opened count: 51 orders\n'
+    )
+    assert owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'] == before_msgs
