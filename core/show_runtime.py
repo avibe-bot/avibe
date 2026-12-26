@@ -1164,7 +1164,9 @@ class ShowRuntimeManager:
         start_if_needed: bool = True,
         max_response_bytes: int | None = None,
     ) -> httpx.Response:
-        checked = await runtime_address(path, workspace_root=self.workspace_root, render_target=render_target)
+        checked = await runtime_address(
+            path, workspace_root=self.workspace_root, runtime_dir=self.runtime_dir, render_target=render_target,
+        )
         if checked is None:
             return httpx.Response(404)
         path = checked

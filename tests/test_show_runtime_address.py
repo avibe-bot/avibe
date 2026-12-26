@@ -47,6 +47,7 @@ def test_show_runtime_address_filter(runtime, surface):
     (page / name).write_bytes(b'picture')
     (page / '.notes').write_text('notes')
     for path in ('@id/@scope/module%2Bextra', '@id/__x00__virtual:avibe-show-hmr-transition-client',
+                 '@id/__x00__vite/wasm-helper.js', '@id/__x00__vite/dynamic-import-helper.js',
                  'src/main.tsx?import&t=1780732068677', 'index.html?html-proxy&index=0.js',
                  'app.js?worker_file&type=module', 'app.js?raw', 'app.js?url', quote(name),
                  'api/item?tag=%5Bblue%5D&tag=green'):
@@ -65,6 +66,11 @@ def test_show_runtime_address_filter(runtime, surface):
         assert client.get(base + sent, headers=headers, **kwargs).status_code == 200
         assert seen.pop() == ('GET', '/sessions/ses123/app/' + forwarded, None)
         assert client.get(base + 'absent/' + sent, headers=headers, **kwargs).status_code == 404
+    external = page.parent / 'second picture.png'
+    external.touch()
+    assert client.get(base + '@fs' + quote(external.as_posix()), **kwargs).status_code == 404
+    assert client.get(base + '@fs' + quote((page / name).as_posix()), **kwargs).status_code == 200
+    assert seen.pop()[1].endswith(quote(name))
     (page / 'docs').mkdir()
     (page / 'docs/index.html').touch()
     for path in ('docs', 'docs/'):
@@ -75,7 +81,7 @@ def test_show_runtime_address_filter(runtime, surface):
         assert seen.pop() == ('GET', '/sessions/ses123/app/', None)
     assert client.get(base + 'reports?tab=2', headers={'accept': 'text/markdown'}, **kwargs).status_code == 200
     assert seen.pop() == ('GET', '/sessions/ses123/render-markdown', '/reports?tab=2')
-    for path in ('@id/item[1]', '@id/item%60', '@id/item%255b', '@id/item%252525255D',
+    for path in ('@id/item[1]', '@id/item%60', '@id/item%255b', '__open-in-editor', '@fs/item.js?demo', '@id/item%252525255D',
                  '@id/' + 'a' * 513, 'item%60?import', 'item[1].js', 'item%5Cpath.js',
                  'other.js?v=%255b', 'other.js?t=1', 'other.js?import&import', 'other.js?extra',
                  'other.js?worker_file&type=demo', 'other.js?raw=1', 'other.js?inline&inline',

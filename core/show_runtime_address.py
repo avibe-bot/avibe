@@ -6,7 +6,12 @@ from pathlib import Path
 from urllib.parse import unquote
 
 
-_ID = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
+_ID = r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|%3A){0,127}"
+_HELPERS = {
+    "@id/__x00__virtual:avibe-show-hmr-transition-client",
+    "@id/__x00__vite/wasm-helper.js",
+    "@id/__x00__vite/dynamic-import-helper.js",
+}
 _MODULE = re.compile(r"[A-Za-z0-9_@./:+~-]{1,512}")
 _PARAMETER = re.compile(
     r"t=[0-9]{13}|v=[0-9a-fA-F]{1,64}|(?:import|direct|html-proxy)=?|index=[0-9]{1,6}\.(?:js|css)"
@@ -42,31 +47,50 @@ def decoded_path(value: str) -> str | None:
     return None
 
 
-async def _page_file(root: Path, asset: str, *, index: bool = False) -> bool:
+def _module_path(relative: str) -> str | None:
+    asset = decoded_path(relative)
+    if not asset or asset != unquote(relative) or asset.startswith("/") or "//" in asset.removeprefix("@fs/"):
+        return None
+    if asset == "@id/" or asset.partition("/")[0].lower() == "__open-in-editor":
+        return None
+    if "__x00__" in asset and asset not in _HELPERS:
+        return None
+    return asset
+
+
+async def _page_file(root: Path, asset: str, *, runtime_dir: Path | None = None) -> bool:
     from core.folder_health import read_folder
+
+    if asset.startswith("@fs/"):
+        name = Path(asset[4:])
+        name = name if name.is_absolute() else Path("/") / name
+        if runtime_dir and name.is_relative_to(runtime_dir):
+            root = runtime_dir
+        if not name.is_relative_to(root):
+            return False
+        candidates = (name,)
+    else:
+        candidates = (root / asset, root / "public" / asset)
 
     def exists():
         workspace = root.resolve(strict=True)
         return any(candidate.resolve().is_relative_to(workspace) and candidate.is_file()
-                   for base in (workspace / asset, workspace / "public" / asset)
-                   for candidate in ((base, base / "index.html") if index else (base,)))
+                   for base in candidates for candidate in (base, base / "index.html"))
 
     try:
-        if asset.startswith("@fs/"):
-            filename = Path(asset[4:])
-            filename = filename if filename.is_absolute() else Path("/") / filename
-            return await read_folder(filename.parent, filename.is_file)
         return await read_folder(root, exists)
     except (OSError, RuntimeError):
         return False
 
 
-async def runtime_address(path: str, *, workspace_root: Path | None = None, render_target: str | None = None,
-                    socket: bool = False) -> str | None:
+async def runtime_address(
+    path: str, *, workspace_root: Path | None = None, runtime_dir: Path | None = None,
+    render_target: str | None = None, socket: bool = False,
+) -> str | None:
     """Check the final wire spelling, retaining only runtime parameters on page files."""
     raw, _, query = path.partition("?")
     if socket:
-        if re.fullmatch(rf"/(?:show|p)/{_ID}/__vite_hmr", unquote(raw)) and (
+        if re.fullmatch(rf"/(?:show|p)/{_ID}/__vite_hmr", raw) and (
             not query or re.fullmatch(r"token=[a-zA-Z0-9_-]{1,128}", query)
         ):
             return path
@@ -82,30 +106,28 @@ async def runtime_address(path: str, *, workspace_root: Path | None = None, rend
     if render_target is not None:
         target = decoded_path(render_target.partition("?")[0])
         if target and target.startswith("/") and not target.startswith("//") and re.fullmatch(
-            rf"/sessions/{_ID}/render-markdown", unquote(path)
+            rf"/sessions/{_ID}/render-markdown", path
         ):
             return path
         return None
-    match = re.fullmatch(r"/sessions/([^/]+)/app/(.*)", raw)
-    if not match or not re.fullmatch(_ID, session := unquote(match[1])):
+    match = re.fullmatch(rf"/sessions/({_ID})/app/(.*)", raw)
+    if not match:
         return None
     relative = match[2]
-    asset = decoded_path(relative)
-    if asset is None or asset != unquote(relative) or asset.startswith("/") or "//" in asset.removeprefix("@fs/"):
+    if not relative:
+        return raw
+    asset = _module_path(relative)
+    if asset is None:
         return None
     # Node dispatches on the literal pathname before entering Vite.
     if relative == "api" or relative.startswith("api/"):
         return path
-    if not asset:
-        return raw
-    if asset == "@id/" or ("__x00__" in asset and asset != "@id/__x00__virtual:avibe-show-hmr-transition-client"):
-        return None
-    root = workspace_root / session
+    root = workspace_root / unquote(match[1])
     filtered = _asset_query(query) if query else ""
     if filtered != query or not _MODULE.fullmatch(asset):
         if asset.startswith("@id/") or "__vite-" in asset or (filtered != query and asset.startswith("@fs/")):
             return None
-        if not await _page_file(root, asset, index=True):
+        if not await _page_file(root, asset, runtime_dir=runtime_dir):
             return None
     if asset.lower().endswith((".html", ".htm")) and not asset.startswith(("@id/", "@fs/")) and not re.search(
         r"(?:^|&)(?:html-proxy|import|raw|url)(?:=|&|$)", filtered
@@ -134,9 +156,9 @@ async def hmr_message(text: str | None, *, editor_root: Path | None) -> str | No
         value = data.get(key)
         if not isinstance(value, str) or not value.startswith("/") or "//" in value:
             return None
-        asset, _, query = value[1:].partition("?")
-        name = decoded_path(asset)
-        if not name or _asset_query(query) != query:
+        asset, sep, query = value[1:].partition("?")
+        name = _module_path(asset)
+        if not name or (sep and not query) or _asset_query(query) != query:
             return None
         if not _MODULE.fullmatch(name) and (name.startswith(("@id/", "@fs/")) or not await _page_file(editor_root, name)):
             return None
