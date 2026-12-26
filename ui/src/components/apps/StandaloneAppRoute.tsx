@@ -16,12 +16,15 @@ import {
 import { useAppLaunchSnapshot } from '../../apps/useAppLaunchSnapshot';
 import { useStandaloneAppTab } from '../../context/StandaloneAppTabContext';
 import { AppsEditorPage } from '../workbench/AppsEditorPage';
+import { useIsDesktop } from '../../lib/useIsDesktop';
 import { NativeShowShareEntry } from './NativeShowShareEntry';
+import { PhoneAppPage } from './PhoneAppPage';
 
 // Reuses the shipped App bodies inside the shell's transient manager. The body
 // stays mounted under fallback windows, so its editor buffers/terminals survive.
 export function StandaloneAppRoute({ appId, children }: { appId: AppId; children?: ReactNode }) {
   const standalone = useStandaloneAppTab();
+  const isDesktop = useIsDesktop();
   const snapshot = useAppLaunchSnapshot();
   const location = useLocation();
   const { sessionId } = useParams();
@@ -40,9 +43,11 @@ export function StandaloneAppRoute({ appId, children }: { appId: AppId; children
     return <NativeWindowCloseScope windowId={windowId}><StandaloneShowBody key={sessionId} windowId={windowId} params={params} /></NativeWindowCloseScope>;
   }
   const windowId = launch?.windowId ?? `route-${appId}`;
-  return <NativeWindowCloseScope windowId={windowId}><div className="h-full min-h-0 w-full overflow-hidden bg-surface" data-theme={definition.lockTheme}>
-    <Body windowId={windowId} params={params} />
-  </div></NativeWindowCloseScope>;
+  return <NativeWindowCloseScope windowId={windowId}>
+    <PhoneAppPage appId={appId} phone={!standalone && !isDesktop}>
+      <Body windowId={windowId} params={params} />
+    </PhoneAppPage>
+  </NativeWindowCloseScope>;
 }
 
 // A body here IS its native window, which the in-page manager does not own: a
