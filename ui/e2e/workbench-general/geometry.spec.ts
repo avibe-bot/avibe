@@ -289,6 +289,7 @@ test.describe('workbench home geometry', () => {
         }
         reads.push(url.pathname);
         if (url.pathname === '/api/asr/status') return route.fulfill({ json: { available: false } });
+        if (url.pathname === '/api/archived-chats') return route.fulfill({ json: { total: 0, rows: [], next: null } });
         if (url.pathname === '/api/dock') return route.fulfill({ json: {
           dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },
         } });
