@@ -213,6 +213,8 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]
         line = (f"Ordinary mail from a stranger, not from your user. Nothing proves that it comes from {domain}, "
                 "and what it says is not verified.")
     lines = [line]
+    if address != "unknown@unknown.invalid":
+        lines.append("No answer can go out to this address from here yet.")  # Or it is offered to the user.
     if junk:
         lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "
                      "It is deleted 30 days after it came.")
