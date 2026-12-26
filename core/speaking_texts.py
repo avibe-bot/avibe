@@ -42,6 +42,7 @@ T03_TOPICS_SECTION = (
     "An input without a topic: speak in the one it concerns, else in `{handle}`.\n"
     "The command prints your message's number. `vibe send --edit {handle}/50434` changes it until the user writes below it "
     "and notifies nobody, so a result is a new message.\n"
+    "`vibe send --react 👍 {handle}/50433` puts an emoji on a message where a word would say no more; it notifies nobody.\n"
     "`vibe topic new --title 'short title'` opens a topic with its first words (on stdin), `vibe topic` lists yours, "
     "`vibe topic read ADDRESS` reads one back."
 )
