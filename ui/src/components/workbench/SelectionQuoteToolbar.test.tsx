@@ -329,21 +329,26 @@ describe('chat selection action gesture lifetime', () => {
   });
 
   it.each([
-    ['one bubble', 'Another bubble', 'two'],
-    ['two bubbles', null, null],
-  ])('names the message when the words stand in %s', (_, inside, from) => {
+    ['in one bubble', 0, 'one'],
+    ['in one bubble, up to the start of the next', 1, 'one'],
+    ['across a whole other one', 2, null],
+  ])('names the message when the words stand %s', (_, end, from) => {
     const containerRef = createRef<HTMLDivElement>();
     render(
       <>
         <div ref={containerRef}>
-          <div data-message-id="one"><div data-own-bubble=""><Markdown content={BUBBLE} /></div></div>
-          <div data-message-id="two"><div data-message-bubble=""><Markdown content="Another bubble" /></div><time>12:00</time></div>
+          {['one', 'two', 'three'].map((id) => (
+            <div key={id} data-message-id={id}><div data-message-bubble=""><Markdown content={`Words of ${id}`} /></div></div>
+          ))}
         </div>
         <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} />
       </>,
     );
+    const words = (id: string) => screen.getByText(`Words of ${id}`).firstChild!;
     const range = document.createRange();
-    range.selectNodeContents(inside ? screen.getByText(inside) : containerRef.current!);
+    range.setStart(words('one'), 0);
+    if (end) range.setEnd(words(end === 1 ? 'two' : 'three'), 0);
+    else range.setEnd(words('one'), 5);
     window.getSelection()!.removeAllRanges();
     window.getSelection()!.addRange(range);
     settle();

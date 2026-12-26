@@ -652,5 +652,14 @@ describe('the message he quotes', () => {
     expect(sessionDraftQuotes.get(SESSION)).toBeNull();
     sessionDraftQuotes.read(SESSION, sessionDraftQuotes.held(SESSION), quote);
     expect(sessionDraftQuotes.get(SESSION)?.text).toBe('His words');
+    // Taken back meanwhile: the same message, and nothing of its words.
+    sessionDraftQuotes.read(SESSION, sessionDraftQuotes.held(SESSION), { ...quote, state: 'withdrawn', text: undefined });
+    expect(sessionDraftQuotes.get(SESSION)?.state).toBe('withdrawn');
+    // Nor by a send of his that is refused only now.
+    const his = sessionDraftQuotes.reader();
+    sessionDraftQuotes.discardAll();
+    sessionDraftQuotes.reopen();
+    sessionDraftQuotes.giveBack(SESSION, quote, his);
+    expect(sessionDraftQuotes.get(SESSION)).toBeNull();
   });
 });

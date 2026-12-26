@@ -47,13 +47,14 @@ def _sources(conn, targets):
         mask.close()
 
 
-def _display(row, body):
+def _display(row, body, *, marks=False):
     from storage.messages_service import _FIND_PROXY_IMG_RE, normalize_transcript_text
 
     # Never substitute persisted display names: access to the referenced room can change.
     text = row['content_text'] or body.get('text') or ''
     shown = normalize_transcript_text(text, {**body, 'references': []}, render_link_labels=True)
-    shown = _DRAWN.sub('', shown).strip()
+    # Places saved before the marks were left out are counted with them (``_quoted``).
+    shown = (shown if marks else _DRAWN.sub('', shown)).strip()
     attachments = body.get('attachments') or []
     if not shown and not attachments and _FIND_PROXY_IMG_RE.search(text):
         attachments = [{'kind': 'image'}]
@@ -117,7 +118,7 @@ def capture(conn, sid, value, *, previous=None):
                             return old
             span = _place(_fold(text), selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'],
-                        version=body.get('revision') if row['author'] == 'agent' else None, span=span)
+                        version=body.get('revision') if row['author'] == 'agent' else None, span=span, form=2)
     return False
 
 
@@ -139,7 +140,7 @@ def _quoted(conn, sid, ref, row):
             row = dict(row, content_text=None)
         else:
             span = None
-    shown, attachments = _display(row, body)
+    shown, attachments = _display(row, body, marks=bool(span) and ref.get('form') != 2)
     if span:
         start, size = span
         text = _fold(shown)[start:start + size]
