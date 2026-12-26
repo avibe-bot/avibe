@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
   canManageBots: true,
+  botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
   askInNew: null as null | ((text: string) => void),
@@ -109,7 +110,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       ...actual.useBots(),
       enabled: true,
       loaded: true,
-      listed: true,
+      listed: mocks.botsListed,
       canManage: mocks.canManageBots,
       statusBySession: mocks.partnerStatus,
       bots: mocks.bot ? [mocks.bot] : [],
@@ -225,15 +226,15 @@ const cso = {
   handle: 'cso', display_name: 'Security', avatar: null, role: '', agent_name: 'cso', session_id: 'ses_cso',
   builtin: false, hide_details: false,
 } as Bot;
-const state = (foreground: 'running' | 'idle'): SessionRuntimeState => ({
+const state = (foreground: 'running' | 'idle', jobs: object[] = []): SessionRuntimeState => ({
   in_flight: foreground === 'running',
   foreground,
   native_turn_started: foreground === 'running',
   pending_input_count: 0,
-  background_activities: [],
+  background_activities: jobs,
   pending_activity_output_count: 0,
   connection: 'connected',
-} as SessionRuntimeState);
+} as unknown as SessionRuntimeState);
 const message = (id: string, session: string, fields: Partial<WorkbenchMessage>) => ({
   id, scope_id: null, session_id: session, platform: 'avibe', author: 'agent', type: 'result', source: 'agent',
   author_id: null, author_name: null, native_message_id: null, parent_native_message_id: null,
@@ -246,7 +247,7 @@ const Address = () => {
   return <output data-testid="address">{pathname + search}</output>;
 };
 
-const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle') => {
+const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}) => {
   const row = {
     title: 'Audit', status: 'active', project_id: null, agent_name: null, agent_backend: null, pinned: false, metadata: {}, ...session,
   } as WorkbenchSession;
@@ -255,15 +256,15 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     capabilities: { can_chat: true },
     agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
     default_agent_name: 'vibey',
-    config: { ui: {} },
+    config: { ui },
     messages,
     next_after_id: null,
     next_before_id: null,
-    turn_state: state(foreground),
+    turn_state: state(foreground, jobs),
     queued: [],
     draft: { text: '', updated_at: null },
   });
-  mocks.api.getTurnState.mockResolvedValue(state(foreground));
+  mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
   return render(
     <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
       <Routes>
@@ -309,6 +310,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   mocks.bot = null;
   mocks.canManageBots = true;
+  mocks.botsListed = true;
   mocks.partnerStatus = {};
   mocks.vaultRequests = {};
   mocks.capabilities.can_use_vault_secrets = false;
@@ -316,6 +318,13 @@ afterEach(async () => {
   await clearLocalSnapshots();
 });
 
+/** Whether 急停 stands in the ⋯, which it leaves as it was. */
+const offersStop = () => {
+  openMenu();
+  const offered = screen.queryByText('chat.stopNow') !== null;
+  openMenu();
+  return offered;
+};
 const openMenu = () => fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
 
 describe('a topic with a partner', () => {
@@ -327,7 +336,7 @@ describe('a topic with a partner', () => {
     const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
     expect(entries.map((entry) => entry.textContent)).toEqual([
       expect.stringContaining('chat.find.menuAction'),
-      'bots.conversation.editProfile', 'bots.conversation.hideDetails', 'bots.conversation.reset', 'chat.stopNow',
+      'bots.conversation.editProfile', 'bots.conversation.reset', 'chat.stopNow',
     ]);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
     // The server knows who works for this room.
@@ -358,8 +367,7 @@ describe('a topic with a partner', () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
-    expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
-    expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
+    expect(mocks.composer).toMatchObject({ disabled: false });
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.getByTestId('route-picker')).toBeTruthy();
     expect(screen.getByTestId('show-page-launch')).toBeTruthy();
@@ -405,9 +413,58 @@ describe('a topic with a partner', () => {
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });
 
-  it('names who is busy while the partner works on it', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-    expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
+  it.each([
+    ['its main chat', { id: 'ses_cso', visibility: 'foreground' as const }, true],
+    ['a topic', topic, false],
+  ])('says in %s alone that the partner works, and on what', async (_name, session, told) => {
+    const job = { id: 'job', backend: 'vibey', kind: 'command', description: 'Build', started_at: '2026-12-25T01:00:00Z', status: 'running' };
+    const { container } = mount(session, [message('m1', session.id, { text: 'I looked.' })], 'running', [job]);
+    await screen.findByText('I looked.');
+    await waitFor(() => expect(mocks.api.getWorkbenchPrefs).toHaveBeenCalled());
+    await act(async () => {});
+    expect(container.querySelector('.vr-typing-dot') !== null).toBe(told);
+    expect(mocks.composer!.busy).toBe(told);
+    expect(screen.queryByText(/chat\.activities\.running/) !== null).toBe(told);
+    openMenu();
+    expect(screen.queryByText('bots.conversation.hideDetails') !== null).toBe(told);
+    expect(screen.getByText('chat.stopNow')).toBeTruthy();
+  });
+
+  it('shows the steps in its main chat also before a word was said there', async () => {
+    mocks.api.getSessionActivity.mockResolvedValue({ groups: [{
+      id: 'topic:g1', anchor_message_id: null, anchor_position: 'after', open: false, status: 'done', steps: 3, duration_ms: 2000,
+    }] });
+    const { container } = mount({ id: 'ses_cso', visibility: 'foreground' }, [], 'idle', [], { show_agent_activity: true });
+    await waitFor(() => expect(container.textContent).toContain('chat.agentActivity.steps'));
+    expect(screen.queryByText('bots.conversation.emptyTitle')).toBeNull();
+  });
+
+  it('holds the place of the model picker while the partners are still being read', async () => {
+    mocks.bot = null;
+    mocks.botsListed = false;
+    const { container } = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(container.querySelector('[data-route-picker-skeleton]')).toBeTruthy();
+    cleanup();
+
+    mocks.botsListed = true;  // Read, and this one is gone.
+    const gone = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(gone.container.querySelector('[data-route-picker-skeleton]')).toBeNull();
+    expect(screen.queryByTestId('route-picker')).toBeNull();
+  });
+
+  it('leads by the face of the partner to its main chat, while there is such a partner', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    const face = screen.getByRole('link', { name: 'Security', description: 'bots.openConversation' });
+    expect(face.getAttribute('href')).toBe('/chat/ses_cso');
+    cleanup();
+
+    mocks.bot = null;
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    expect(await screen.findByRole('img', { name: 'cso' })).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
   });
 
   it.each([
@@ -476,12 +533,13 @@ describe('a topic with a partner', () => {
   it('follows the Turn, the queue and the model of the partner, told under the id of its Session', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
-    expect(mocks.composer!.busy).toBe(false);
+    expect(offersStop()).toBe(false);
     mocks.api.getTurnState.mockResolvedValue(state('running'));
     act(() => mocks.events!.onTurnStart({ session_id: 'ses_other' }));
-    expect(mocks.composer!.busy).toBe(false);
+    expect(offersStop()).toBe(false);
     act(() => mocks.events!.onTurnStart({ session_id: 'ses_cso' }));
-    await waitFor(() => expect(mocks.composer!.busy).toBe(true));
+    await act(async () => {});
+    expect(offersStop()).toBe(true);
     mocks.api.listSessionQueue.mockClear();
     act(() => mocks.events!.onQueueUpdated({ session_id: 'ses_cso' }));
     expect(mocks.api.listSessionQueue).toHaveBeenCalledWith(TOPIC, { cache: false });
@@ -491,7 +549,8 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText('Not this room')).toBeNull();
     mocks.api.getTurnState.mockResolvedValue(state('idle'));
     act(() => mocks.events!.onTurnEnd({ session_id: 'ses_cso' } as never));
-    await waitFor(() => expect(mocks.composer!.busy).toBe(false));
+    await act(async () => {});
+    expect(offersStop()).toBe(false);
   });
 
   it('offers people, partners and chats to mention', async () => {

@@ -14,10 +14,11 @@ from storage.models import (
     vault_requests, vault_secrets,
 )
 from storage.vault_crypto import Sealed
+from tests.ui_server_test_helpers import csrf_headers
 from tests.vault_passkey_change_helpers import ORIGIN, PATH, RP, SLOT, PasskeyChange, box, envelope
 from tests.vault_record_helpers import vault_member_request
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
-from vibe import api, vault_sandbox_release
+from vibe import api, ui_server, vault_sandbox_release
 from vibe.authorization import AuthorizationContext, http_authorization_policy
 
 PAST = "2000-01-01T00:00:00.000Z"
@@ -333,3 +334,81 @@ def test_owner_only_at_policy_http_api_and_storage_boundaries_and_strict_objects
             response = flow.client.post(PATH + action, content=raw, headers={**flow.headers, "Content-Type": "application/json"})
             assert response.status_code == 400 and response.headers["Cache-Control"] == "no-store"
     assert not meta(SLOT)
+
+
+class _SingleResidentAuthenticator:
+    """Models one platform keychain (e.g. Apple Passwords) enforcing WebAuthn excludeCredentials."""
+
+    def __init__(self) -> None:
+        self.by_account: dict[tuple[str, str], WebAuthnTestCredential] = {}
+        self.counter = 0
+
+    def credential_ids(self) -> set[str]:
+        return {cred.credential_id_b64 for cred in self.by_account.values()}
+
+    def create(self, options: dict) -> tuple[WebAuthnTestCredential, dict]:
+        webauthn = options["webauthn"]
+        excluded = {entry["id"] for entry in webauthn.get("excludeCredentials") or ()}
+        if excluded & self.credential_ids():
+            raise RuntimeError("InvalidStateError: authenticator already holds an excluded credential")
+        self.counter += 1
+        rp_id = webauthn["rp"]["id"]
+        user_id = webauthn["user"]["id"]
+        cred = WebAuthnTestCredential(rp_id=rp_id, origin=ORIGIN, credential_id=f"cred-{self.counter}".encode())
+        # Distinct (rp_id, user_id) stores a new passkey without overwriting the old one.
+        self.by_account[(rp_id, user_id)] = cred
+        payload = cred.registration_payload(challenge_id=options["challenge_id"], challenge_b64=webauthn["challenge"])
+        return cred, payload
+
+
+def test_same_authenticator_holding_old_key_completes_passkey_change_and_keeps_old_key():
+    flow = PasskeyChange()
+    auth_device = _SingleResidentAuthenticator()
+    auth_device.by_account[(RP, flow.old_user["id"])] = flow.old
+
+    auth_payload = flow.begin()
+    auth = flow.post("authorize", auth_payload)
+    options = auth["authz_registration_options"]
+
+    # Same authenticator already holding the old key creates the new key cleanly and keeps the old key.
+    created, reg_payload = auth_device.create(options)
+    assert "excludeCredentials" not in options["webauthn"]
+    assert created.credential_id_b64 != flow.old.credential_id_b64
+    assert auth_device.by_account[(RP, flow.old_user["id"])] is flow.old
+    assert auth_device.by_account[(RP, options["webauthn"]["user"]["id"])] is created
+
+    flow.handle = auth["vault_user_handle"]
+    flow.nonce = auth["server_nonce"]
+    flow.new = created
+    flow.replacement = {**created.wrap_meta(2), "vault_user_handle": flow.handle, "root_meta": box(b"f")}
+
+    # Even without excludeCredentials, /stage still refuses reusing an old credential_id.
+    reused_reg = flow.old.registration_payload(
+        challenge_id=options["challenge_id"], challenge_b64=options["webauthn"]["challenge"],
+    )
+    reused_wrap = json.dumps({**flow.old.wrap_meta(2), "vault_user_handle": flow.handle, "root_meta": box(b"f")})
+    rejected = flow.post(
+        "stage",
+        {"rotation_id": flow.rotation_id, "new_wrap_meta": reused_wrap, "tag1": flow.tag(reused_wrap), "registration": reused_reg},
+        409,
+    )
+    assert rejected["code"] == "root_mismatch"
+
+    # Full end-to-end stage + commit succeeds on the new credential while the old key remains on the authenticator.
+    raw = json.dumps(flow.replacement)
+    commit = flow.stage({"rotation_id": flow.rotation_id, "new_wrap_meta": raw, "tag1": flow.tag(raw), "registration": reg_payload})
+    result = flow.post("commit", commit)
+    assert result["changed"] is True
+    assert auth_device.by_account[(RP, flow.old_user["id"])] is flow.old
+    assert rows(vault_auth_factors)[0]["credential_id"] == created.credential_id_b64
+
+
+def test_first_passkey_creation_options_unchanged():
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client, base_url="http://localhost:8181")
+    resp = client.post("/api/vault/authz/factors/webauthn/options", headers=headers, json={})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["requires_existing_factor"] is False
+    assert set(body["webauthn"]) == {"rp", "user", "challenge", "pubKeyCredParams", "authenticatorSelection", "extensions"}
+    assert "excludeCredentials" not in body["webauthn"]

@@ -141,7 +141,7 @@ class PasskeyChange:
         user = options["webauthn"]["user"]
         assert user["id"] == self.handle != self.old_user["id"] and len(base64.b64decode(self.handle)) == 32
         assert user["name"].startswith("avibe-vault-") and user["name"] != self.old_user["name"]
-        assert {"id": self.old.credential_id_b64, "type": "public-key"} in options["webauthn"]["excludeCredentials"]
+        assert "excludeCredentials" not in options["webauthn"]
         self.replacement = {**self.new.wrap_meta(2), "vault_user_handle": self.handle}
         if "recovery" in self.base:
             self.replacement["recovery"] = self.base["recovery"]

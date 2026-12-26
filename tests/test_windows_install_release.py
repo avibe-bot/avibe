@@ -34,6 +34,44 @@ def test_both_installers_embed_the_canonical_release_resolver():
 
 
 @pytest.mark.parametrize("shell", SHELLS)
+def test_native_diagnostics_do_not_abort_activation_or_change_protocol_stdout(tmp_path, shell):
+    if shell is None or os.name != "nt":
+        pytest.skip("Windows PowerShell is required")
+    child = tmp_path / "native diagnostic.py"
+    child.write_text(
+        "import sys\n"
+        "print('retention notice', file=sys.stderr, flush=True)\n"
+        "print(sys.argv[1])\n"
+        "sys.exit(int(sys.argv[2]))\n",
+        encoding="utf-8",
+    )
+    source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+    script = tmp_path / "native-test.ps1"
+    script.write_text(
+        source + r'''
+foreach ($code in 7, 0) {
+    $result = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_CHILD, "2", "$code")
+    if ($result.Success -ne ($code -eq 0) -or $result.ExitCode -ne $code) { throw "wrong status $($result.ExitCode)" }
+    if ($result.Stdout -ne "2" -or $result.Stderr -ne "retention notice") { throw "mixed streams" }
+    if ($ErrorActionPreference -ne "Stop") { throw "changed caller error handling" }
+}
+$missing = Invoke-NativeCommand -FilePath (Join-Path $PWD 'missing.exe') -Arguments @()
+if ($missing.Success -or !$missing.ExitCode) { throw "failed launch reused a previous success" }
+exit 0
+''',
+        encoding="utf-8-sig",
+    )
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env.update(TEST_PYTHON=sys.executable, TEST_CHILD=str(child), USERPROFILE=str(tmp_path), HOME=str(tmp_path))
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "retention notice" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("case", ["download", "locked-dependency", "custom-source", "arm64", "python-cdn-retry"])
 def test_powershell_failure_preserves_launcher_and_has_no_implicit_source_fallback(tmp_path, shell, case):
     if shell is None:

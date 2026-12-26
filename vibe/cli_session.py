@@ -560,7 +560,7 @@ def _session_turn_running(conn, session_id: str, payload: dict) -> bool:
         return True
     open_turn = conn.execute(
         select(session_turns.c.id)
-        .where(session_turns.c.session_id == str(session_id))
+        .where(session_turns.c.session_id == (payload.get("person_id") or str(session_id)))  # In a topic, its partner's.
         .where(session_turns.c.state != "terminal")
         .limit(1)
     ).first()

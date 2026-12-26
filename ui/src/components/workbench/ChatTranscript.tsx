@@ -1031,7 +1031,8 @@ export const Transcript = memo(function Transcript({
     );
   };
   // With Harness rows hidden, a conversation that holds nothing else reads as new.
-  const empty = !skeleton && (showHarnessMessages ? messages.length === 0 : transcriptItems.length === 0 && !hasOlder) && !working;
+  const empty = !skeleton && (showHarnessMessages ? messages.length === 0 : transcriptItems.length === 0 && !hasOlder) && !working
+    && !(activity?.enabled && activity.topGroups.length > 0);  // Work that a topic began, before a word was said here.
   // Rows that replace the skeleton fade in where it was (ui/design: system/skeleton).
   const rowHandover = useSkeletonHandover(skeleton);
   // The end-of-history line answers "why did paging stop?" — a question only a

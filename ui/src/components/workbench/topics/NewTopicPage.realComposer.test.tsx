@@ -52,6 +52,7 @@ vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
 }));
 
 const stableApi = {
+  getSession: vi.fn(async (id: string) => ({ id, agent_name: id.slice(4), agent_backend: 'vibey', model: 'm', speed: null })),
   listVibeAgents: vi.fn(async () => ({
     agents: mocks.agents,
     default_agent_name: 'vibey',
