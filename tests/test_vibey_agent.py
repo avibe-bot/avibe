@@ -1242,6 +1242,12 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
         else:
             await asyncio.wait_for(turn, 5)
             assert not release.is_set()
+            # With this short allowance the writer's own waiter may still be in
+            # its usual 3 s sleep, so the silence is reported up to 3 s later.
+            for _ in range(200):
+                if folder_silence(tmp_path) is not None:
+                    break
+                await asyncio.sleep(.02)
             assert folder_silence(tmp_path).reason == 'hang'
             assert 'does not answer' in h.provider.requests[-1].system
         if case != 'silent':
