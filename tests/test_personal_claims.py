@@ -114,11 +114,16 @@ def claim_peer(pairing_host, monkeypatch):
     try:
         yield peer
     finally:
-        if redirect._flow is not None:
-            redirect._flow.cancel()
-        for thread in threads:
-            thread.join(5)
-            assert not thread.is_alive()
+        try:
+            if redirect._flow is not None:
+                try:
+                    redirect._flow.cancel()
+                except claims.ClaimError:
+                    pass
+        finally:
+            for thread in threads:
+                thread.join(5)
+                assert not thread.is_alive()
 
 
 @pytest.fixture
