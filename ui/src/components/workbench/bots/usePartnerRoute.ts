@@ -66,7 +66,8 @@ export function usePartnerRoute(sessionId: string | null): PartnerRoute {
         : api.getSession(sessionId, { cache: false, handleError: false }).catch(() => null),
       api.listVibeAgents({ includeDisabled: false, cache: false }).catch(() => null),
     ]);
-    if (row) installFromServer((prev) => (isCurrent() ? row : prev));
+    // A refusal is answered as a body too. It is no row, and the one shown stays.
+    if (row?.id === sessionId) installFromServer((prev) => (isCurrent() ? row : prev));
     if (list) setAgents(list.agents);
   }, [api, gate, installFromServer, sessionId]);
 

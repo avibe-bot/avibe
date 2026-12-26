@@ -140,6 +140,11 @@ describe('usePartnerRoute live updates on Home', () => {
     act(() => mocks.handlers?.onBotsChanged?.({ handle: 'cso' }));
     await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledTimes(2));
     expect(mocks.api.getMainSession).not.toHaveBeenCalled();
+    mocks.api.getSession.mockResolvedValue({ ok: false, code: 'internal_unavailable' });
+    act(() => mocks.handlers?.onBotsChanged?.({ handle: 'cso' }));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledTimes(3));
+    await act(async () => {});
+    expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('model of ses_cso');
     // What was read of one partner is never shown for another, nor for nobody.
     rerender(<Probe of={null} />);
     expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('');
