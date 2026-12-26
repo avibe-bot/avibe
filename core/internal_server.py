@@ -2446,7 +2446,8 @@ def create_app(
                 # never fires and the crash-recovery ``running → idle`` reset
                 # (broadcast to no subscriber) would otherwise stay invisible
                 # until a manual reload (Codex P2).
-                yield _sse_event("connected", {})
+                snapshot = getattr(getattr(controller, 'folder_monitor', None), 'snapshot', None)
+                yield _sse_event("connected", {"silent_folders": snapshot} if isinstance(snapshot, list) else {})
                 while True:
                     # Same rule as the UI server's browser feed: a subscriber
                     # that lost an event is not a subscriber any more. Ending it
@@ -2604,13 +2605,8 @@ def create_app(
         Stop button works with just the URL it already has."""
         if archive_turn_id is not None:
             # Recheck the exact target inside Stop, after joining outstanding
-            # writes. Archive already retired the quota queue. Unlike a Bot
-            # reset, this Stop must never grant replay of the stopped Turn.
-            try:
-                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
-            finally:
-                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
-                    manager._reset_stopped_turns.pop(session_id, None)
+            # writes. Archive already retired the quota queue.
+            result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
         else:
             result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)

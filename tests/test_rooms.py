@@ -866,21 +866,19 @@ async def test_a_return_bears_a_message_taken_back_in_an_earlier_version(talk): 
 
 
 @pytest.mark.asyncio
-async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
-    """MESSAGE-DELIVERY-345: He stopped the partner before it read his last message. After the reset it reads it, as said here."""
+async def test_a_stop_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
+    """MESSAGE-DELIVERY-346: He stopped the partner before it read his last message. It reads it next, as said here."""
     from core.agent_input import resolve_room_input
-    from storage.agent_transcript import _queue_reset_steers
 
     engine, owner, wakes = talk
     send(owner, here, 'First')
     tid = await begin(engine, wakes[0])
     late = send(owner, here, 'Late words', key='late')
     await hear(engine, tid, wakes[1])
-    assert end(engine, tid, 'canceled')
+    assert end(engine, tid, 'canceled', settled_by='stopped')
     said = shown(owner, here)
     with engine.begin() as conn:
-        assert _queue_reset_steers(conn, PERSON, tid, after=0)
-        again = store.get_delivery(conn, heard_id(here, late['id']) + '~reset')
+        again = store.get_delivery(conn, heard_id(here, late['id']) + '~carry')
         assert again['session_id'] == PERSON and again['room_id'] == (None if here == PERSON else here)
         entry = resolve_room_input(conn, PERSON, again, {'source': 'user', 'platform': 'avibe'})
         assert entry.address == ('main' if here == PERSON else here)
@@ -889,6 +887,10 @@ async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa
         assert accept(conn, 'turn_again')
         assert conn.exec_driver_sql('SELECT type FROM messages WHERE id=?', (again['id'],)).scalar() == 'agent_initiated'
     assert shown(owner, here) == said
+    # Now they are the work itself. A second Stop ends them for good.
+    assert end(engine, 'turn_again', 'canceled', settled_by='stopped')
+    with engine.connect() as conn:
+        assert store.list_queued(conn, PERSON) == []
 
 
 @pytest.mark.asyncio

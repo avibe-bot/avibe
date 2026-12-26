@@ -11,6 +11,7 @@ import { usePendingVaultRequestsList } from '../context/PendingVaultRequestsCont
 import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsContext';
 import { mainBotStartsAtRecognition } from '../lib/appVoice';
 import { MAIN_BOT_SESSION_ID, botSessionPath, type BotAvatar as BotAvatarSpec } from '../lib/bots';
+import { selectNothingWhileHeld } from '../lib/fingerHold';
 import { loadVoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
@@ -179,7 +180,14 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
           onHandsFree: hold.available !== false ? () => void hold.startLocked?.() : undefined,
           handsFreeLabel: t('voice.recordHandsFreeTo', { name }),
           // The whole button is the hold's: the iOS App may recognise a hold on it itself.
-          hold: { ...hold.bind, ref: hold.attachSurface },
+          hold: {
+            ...hold.bind,
+            onPointerDown: (event) => {
+              selectNothingWhileHeld(event);
+              hold.bind.onPointerDown(event);
+            },
+            ref: hold.attachSurface,
+          },
         }}
       />
       <MainBotHoldOverlay hold={hold} bot={{ name, avatar }} editInputRef={editInputRef} />

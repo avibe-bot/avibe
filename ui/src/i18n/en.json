@@ -8054,7 +8054,7 @@
         "noteMember": "Only the instance owner can change or reset it.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
-        "noteChanged": "The old passkey is inactive; you can remove it from your password manager.",
+        "noteChanged": "The new passkey is in use. Open the vault once on each of your devices before you delete the old one.",
         "noteInterrupted": "The last change didn't finish. Your old passkey still works as usual.",
         "noteInterruptedCreated": "The new passkey created then wasn't used; you can remove it.",
         "lostLink": "Lost your passkey?",

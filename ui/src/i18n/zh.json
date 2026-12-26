@@ -8054,7 +8054,7 @@
         "noteMember": "只有所有者能更换或重置。",
         "noteConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
         "notePasskeyChangeInFlight": "有一项更换通行密钥正在进行，完成后可以重置。",
-        "noteChanged": "旧通行密钥已停用，可以从密码管理器里删掉。",
+        "noteChanged": "新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。",
         "noteInterrupted": "上次更换没有完成，旧通行密钥照常能用。",
         "noteInterruptedCreated": "那次新建的通行密钥没有用上，可以删掉。",
         "lostLink": "通行密钥丢了？",
