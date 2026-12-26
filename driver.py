@@ -422,7 +422,8 @@ class Probe:
         save_ms = ms(start)
         for name, response, elapsed in [('skills', listed, list_ms), ('instructions', saved, save_ms)]:
             code = response.json().get('error', {}).get('code') if response.status_code == 423 else None
-            report('project_endpoint', operation=name, status=response.status_code, code=code, ms=elapsed)
+            report('project_' + name, status=response.status_code, silent=code == 'folder_silent',
+                   unchanged=code == 'folder_silent_unchanged', unknown=code == 'outcome_unknown', ms=elapsed)
             require(response.status_code == 423 and elapsed <= 3500)
             require(code == ('folder_silent' if name == 'skills' else 'folder_silent_unchanged'))
         require(self.mount.stopped())
