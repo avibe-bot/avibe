@@ -285,6 +285,13 @@ describe('drawVersion', () => {
     expect(drawVersion(page, paragraphs('cd'), paragraphs('ab')).anew).toBe(true);
   }, 60_000);
 
+  it('marks a short message that kept its beginning, though more than half of it is new', () => {
+    const { anew, out, in: come, page } = draw('进度：第 2 / 5 步 ✅✅ 图都换好了，接着写英文版的说明。', '进度：第 3 / 5 步 ✅✅✅ 英文写完，剩下核对链接。');
+    expect(anew).toBe(false);
+    expect([out.length > 0, come.length > 0]).toEqual([true, true]);
+    expect(newWords(page)).toBe('进度：第3/5步✅✅✅英文写完，剩下核对链接。');
+  });
+
   it('stands plain when almost everything is new', () => {
     const { anew, out, in: come, page } = draw('一二三四五六七八九十', '完全不同的另外一句话。');
     expect([anew, out, come, page.textContent]).toEqual([true, [], [], '完全不同的另外一句话。']);

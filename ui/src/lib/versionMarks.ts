@@ -169,13 +169,17 @@ function factsOf(el: HTMLElement): Facts {
 /** One wording grew out of the other: a few letters alone say nothing. */
 const holds = (a: string, b: string) => a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a)));
 
+/** Enough stayed to show the rest as an edit: half of the shorter wording, and of the longer one what a whole
+ *  version must keep, so that a word or two never stand for a paragraph. */
+const enoughKept = (kept: number, a: number, b: number) => kept * 2 >= Math.min(a, b) && kept >= Math.max(a, b) * ANEW_KEPT;
+
 /** How much speaks for `now` being `was`, edited: 0 when nothing does. */
 function likeness(was: Facts, now: Facts): number {
   if (was.kind !== now.kind || !was.words || !now.words) return 0;
   let shared = 0;
   for (const [letter, count] of was.counts) shared += Math.min(count, now.counts.get(letter) ?? 0);
   const longer = Math.max(was.words.length, now.words.length);
-  const like = shared * 2 >= longer
+  const like = enoughKept(shared, was.words.length, now.words.length)
     || holds(was.words, now.words)
     // A line is its own words, whatever list it holds; any other container is looked into anyway.
     || (was.lead ? holds(was.lead, now.lead) : isContainer(now.el) && shared * 2 >= Math.min(was.words.length, now.words.length));
@@ -278,8 +282,8 @@ function markPiece(now: HTMLElement, was: HTMLElement, { letters, words }: Compa
   const pairs = now.tagName === 'TR' ? childrenOf(now).map((cell, index) => [cell, childrenOf(was)[index]] as const) : [[now, was] as const];
   const compared = pairs.map(([cell, old]) => ({ cell, parts: diffLetters(old?.textContent ?? '', cell.textContent ?? '', letters, words) }));
   const kept = compared.reduce((sum, { parts }) => sum + parts.reduce((own, part) => own + (part.kind === 'same' ? wordsOf(part.text).length : 0), 0), 0);
-  const lengths = [wordsOf(was.textContent).length, wordsOf(now.textContent).length];
-  if (kept * 2 < Math.max(...lengths) && kept < Math.min(...lengths)) return null;
+  const [before, after] = [wordsOf(was.textContent).length, wordsOf(now.textContent).length];
+  if (!enoughKept(kept, before, after) && kept < Math.min(before, after)) return null;
   for (const { cell, parts } of compared) markLetters(cell, parts);
   const box = boxOf(now);
   if (box && box.hasAttribute('checked') !== boxOf(was)?.hasAttribute('checked')) {
