@@ -9,7 +9,6 @@ import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
 import regionUrl from '../../assets/annotation-region.svg';
 import { frames, type FrameSpec } from '../../frame';
 import { lab, labTime, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant } from '../../kit/seen-lab';
-import { DESIGN_NOW } from '../../shell/clock';
 import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import type { DesignResponder } from '../../shell/network';
 import { agentsApi } from '../../shell/teamFixtures';
@@ -101,7 +100,7 @@ const row = (author: 'user' | 'agent', text: string, extra: Partial<WorkbenchMes
     ...extra,
   });
 const stamp = (minutesAgo: number) => {
-  const when = new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
+  const when = new Date(Date.now() - minutesAgo * 60_000).toISOString();
   return { created_at: when, updated_at: when, delivered_at: when, read_at: when };
 };
 /** The conversation of an hour ago: it began two hours ago and ended one hour ago. */
@@ -180,6 +179,9 @@ let begun = false;
 function begin(opening: Opening) {
   if (begun) return;
   begun = true;
+  // A page to hold shows today's date under a message, as his own does: the real clock runs again.
+  const real = Object.getPrototypeOf(Date) as DateConstructor;
+  if (typeof real?.now === 'function') globalThis.Date = real;
   const tail = (opening.tail ?? []).map((each, index, all) => ({ row: mine(each.text, (all.length - index) * 0.4, each.extra), seen: each.seen }));
   lab.begin({
     sessionId: TOPIC_ID,

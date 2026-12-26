@@ -21,7 +21,6 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import type { WorkbenchMessage } from '@/context/ApiContext';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 
-import { DESIGN_NOW } from '../shell/clock';
 import { designNetwork } from '../shell/network';
 
 export type SeenVariant = 'emoji' | 'tick' | 'face' | 'bubble' | 'eyes';
@@ -62,9 +61,8 @@ interface LabSetup {
   makeAgent: (text: string) => WorkbenchMessage;
 }
 
-const started = performance.now();
-/** The design clock stands still; the lab's messages are stamped by the time that really passed. */
-export const labTime = () => new Date(DESIGN_NOW + Math.round(performance.now() - started)).toISOString();
+/** The lab's messages are stamped now (the frame lets the real clock run again). */
+export const labTime = () => new Date().toISOString();
 
 function createLab() {
   let setup: LabSetup | null = null;
@@ -239,17 +237,30 @@ function partsOf(root: HTMLElement, id: string): Parts | null {
   const meta = bubble.nextElementSibling as HTMLElement | null;
   return { column, bubble, meta: meta && !meta.dataset.seenMark ? meta : null };
 }
-/** A place at the right end of the line under the bubble; the line makes room for it. */
-function atLineEnd(el: HTMLElement, parts: Parts, size: number) {
+/** A place at the right end of the line under the bubble; the line makes room for it, and slides to do so. */
+function atLineEnd(el: HTMLElement, parts: Parts, size: number, move = false) {
   parts.column.style.position = 'relative';
   if (parts.meta) {
-    parts.meta.style.paddingRight = `${size + 6}px`;
-    parts.meta.dataset.seenPad = '';
+    if (parts.meta.dataset.seenPad === undefined) {
+      parts.meta.style.paddingRight = `${size + 6}px`;
+      parts.meta.dataset.seenPad = '';
+      if (move) play(parts.meta, [{ transform: `translateX(${size + 6}px)` }, { transform: 'none' }], 240);
+    }
     el.style.top = `${parts.meta.offsetTop + (parts.meta.offsetHeight - size) / 2}px`;
   } else {
     el.style.top = `${parts.bubble.offsetTop + parts.bubble.offsetHeight + 4}px`;
   }
   if (el.parentElement !== parts.column) parts.column.appendChild(el);
+}
+/** The lines that made room take it back, but for `keep`. */
+function giveBack(root: HTMLElement, keep: HTMLElement | null, move: boolean) {
+  for (const padded of root.querySelectorAll<HTMLElement>('[data-seen-pad]')) {
+    if (padded === keep) continue;
+    const by = parseFloat(padded.style.paddingRight) || 0;
+    padded.style.paddingRight = '';
+    delete padded.dataset.seenPad;
+    if (move && by) play(padded, [{ transform: `translateX(-${by}px)` }, { transform: 'none' }], 240);
+  }
 }
 
 const make = (className: string, kind: string) => {
@@ -288,22 +299,25 @@ const shrinkAway = (el: HTMLElement, move: boolean) => {
 
 // 5 · Two small eyes beside his bubble: they open, blink once, and look at his words. Drawn, not an emoji:
 // they take the theme's own colours and can move.
-const EYE = 10;
-const PUPIL = 4;
-const LOOK = 'translateX(1.5px)';
+const EYE_W = 9;
+const EYE_H = 12;
+const PUPIL = 5;
+const AHEAD = 'translateX(-1px)';
+const LOOK = 'translateX(1px)';
 function eyesMark(parts: Parts, move: boolean) {
   const el = make('pointer-events-none absolute flex items-center gap-0.5', 'eyes');
   for (let index = 0; index < 2; index += 1) {
     const eye = document.createElement('span');
-    eye.className = 'relative block shrink-0 rounded-full border border-edge bg-surface';
-    eye.style.width = `${EYE}px`;
-    eye.style.height = `${EYE}px`;
+    eye.className = 'relative block shrink-0 border border-muted bg-surface';
+    eye.style.width = `${EYE_W}px`;
+    eye.style.height = `${EYE_H}px`;
+    eye.style.borderRadius = '50%';
     const pupil = document.createElement('span');
     pupil.className = 'absolute block rounded-full bg-foreground';
     pupil.style.width = `${PUPIL}px`;
     pupil.style.height = `${PUPIL}px`;
-    pupil.style.left = `${(EYE - 2 - PUPIL) / 2}px`;
-    pupil.style.top = `${(EYE - 2 - PUPIL) / 2}px`;
+    pupil.style.left = `${(EYE_W - 2 - PUPIL) / 2}px`;
+    pupil.style.top = `${(EYE_H - 2 - PUPIL) / 2 + 1}px`;
     // At rest they look at his words.
     pupil.style.transform = LOOK;
     eye.appendChild(pupil);
@@ -321,7 +335,7 @@ function eyesMark(parts: Parts, move: boolean) {
         ],
         380,
       );
-      play(pupil, [{ transform: 'translateX(-1.5px)' }, { transform: 'translateX(-1.5px)', offset: 0.66 }, { transform: LOOK }], 380);
+      play(pupil, [{ transform: AHEAD }, { transform: AHEAD, offset: 0.66 }, { transform: LOOK }], 380);
     }
   }
   parts.column.appendChild(el);
@@ -332,7 +346,7 @@ function placeEyes(el: HTMLElement, parts: Parts) {
   parts.column.style.position = 'relative';
   el.style.right = `${parts.column.offsetWidth - parts.bubble.offsetLeft + 6}px`;
   // Level with the last line of his words.
-  el.style.top = `${parts.bubble.offsetTop + parts.bubble.offsetHeight - 26}px`;
+  el.style.top = `${parts.bubble.offsetTop + parts.bubble.offsetHeight - 28}px`;
 }
 const closeEyes = (el: HTMLElement, move: boolean) => {
   if (!move) return el.remove();
@@ -414,10 +428,7 @@ function clear(root: HTMLElement, memory: Memory) {
   memory.face?.unmount();
   memory.face = null;
   for (const el of root.querySelectorAll('[data-seen-mark]')) el.remove();
-  for (const el of root.querySelectorAll<HTMLElement>('[data-seen-pad]')) {
-    el.style.paddingRight = '';
-    delete el.dataset.seenPad;
-  }
+  giveBack(root, null, false);
   for (const el of root.querySelectorAll<HTMLElement>('[data-seen-pale]')) {
     el.style.opacity = '';
     delete el.dataset.seenPale;
@@ -498,13 +509,8 @@ function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { na
       // The same small face slides on from where it stood.
       const from = old ? old.getBoundingClientRect() : null;
       const el = old ?? faceMark(memory, partner);
-      for (const padded of root.querySelectorAll<HTMLElement>('[data-seen-pad]')) {
-        if (padded !== parts.meta) {
-          padded.style.paddingRight = '';
-          delete padded.dataset.seenPad;
-        }
-      }
-      atLineEnd(el, parts, 16);
+      giveBack(root, parts.meta, move);
+      atLineEnd(el, parts, 16, move);
       if (move) {
         if (from) {
           const to = el.getBoundingClientRect();
@@ -543,11 +549,9 @@ function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { na
     memory.face?.unmount();
     memory.face = null;
     old.remove();
-    for (const padded of root.querySelectorAll<HTMLElement>('[data-seen-pad]')) {
-      padded.style.paddingRight = '';
-      delete padded.dataset.seenPad;
-    }
   };
+  // The time under his words takes its room back while the face leaves.
+  giveBack(root, null, true);
   if (!face) return done();
   const from = centre(old.getBoundingClientRect());
   const to = centre(face.getBoundingClientRect());
@@ -595,7 +599,7 @@ function useSigns(page: RefObject<HTMLDivElement | null>, partner: { name: strin
 // ----- The strip above the page -----
 
 const chip = (on: boolean) =>
-  `shrink-0 rounded-full border px-3 py-2 text-xs leading-none ${on ? 'border-foreground bg-foreground text-background' : 'border-edge bg-field text-muted'}`;
+  `shrink-0 rounded-full border px-2.5 py-2 text-xs leading-none ${on ? 'border-foreground bg-foreground text-background' : 'border-edge bg-field text-muted'}`;
 
 export interface ReadyMessage {
   label: string;
@@ -640,7 +644,6 @@ function Strip({ state, ready }: { state: LabState; ready: ReadyMessage[] }) {
         </button>
       </div>
       <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">
-        <span className="shrink-0 text-xs text-muted">伙伴</span>
         {[false, true].map((busy) => (
           <button
             key={String(busy)}

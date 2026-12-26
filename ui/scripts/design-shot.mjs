@@ -202,15 +202,18 @@ async function seenWalk() {
       await page.waitForTimeout(2700); await snap('03-answered'); seen.answered = await marks();
     });
     await step('typed', async () => {
-      const field = page.locator('textarea:visible').first();
-      await field.fill('标题再短一点', { timeout: 3000 });
-      await field.press('Enter');
+      const field = page.locator('[contenteditable="true"]:visible').first();
+      await field.click({ timeout: 3000 });
+      await page.keyboard.type('标题再短一点');
+      await page.keyboard.press('Enter');
       await page.waitForTimeout(250);
-      if ((await field.inputValue()) !== '') await page.click('role=button[name="发送"]', { timeout: 3000 });
+      const typed = page.locator('[data-message-id]', { hasText: '标题再短一点' });
+      if ((await typed.count()) === 0) await page.click('role=button[name="发送"]', { timeout: 3000 });
       await page.waitForTimeout(120); await snap('04-typed-pending');
       await page.waitForTimeout(600); await snap('05-typed-sent');
       await page.waitForTimeout(1500); await snap('06-typed-seen'); seen.typed = await marks();
       await page.waitForTimeout(2800); await snap('07-typed-no-answer'); seen.noAnswer = await marks();
+      seen.typedRows = [String(await typed.count())];
     });
     await step('three', async () => {
       await chip('三条');
@@ -244,6 +247,13 @@ async function seenWalk() {
         if (el) el.scrollTop = el.scrollHeight / 2;
       });
       await page.waitForTimeout(500); await snap('17-scrolled-back'); seen.scrolled = await marks();
+    });
+    await step('reduced', async () => {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await chip('空闲');
+      await chip('短');
+      await page.waitForTimeout(1620); await snap('18-reduced-seen'); seen.reduced = await marks();
+      seen.said = [await page.evaluate(() => document.querySelector('[role="status"][aria-live]')?.textContent ?? '')];
     });
     await writeFile(join(dir, `${variant}.json`), JSON.stringify({ notes, seen }, null, 1));
     await page.close();
