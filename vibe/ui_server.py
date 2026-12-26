@@ -13234,6 +13234,10 @@ def _active_unmaterialized_input(conn, session_id: str, authorization_context=No
     )
     if not _queue_item_for_context(conn, session_id, payload, authorization_context):
         return None
+    from storage.messages_service import shown_types
+
+    if payload["type"] not in shown_types(conn, session_id, authorization_context):
+        return None
     payload = message_deliveries.public_delivery_payload(payload, conn, authorization_context)
     payload.update(
         projection="claimed_delivery",
@@ -13409,7 +13413,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
             conn,
             session_id=session_id,
             limit=50,
-            types=messages_service.TRANSCRIPT_TYPES,
+            types=messages_service.shown_types(conn, session_id, authorization_context),
             authorization_context=authorization_context,
             tail=True,
         )
@@ -14420,7 +14424,7 @@ def sessions_messages_list(session_id: str):
             around_turn_id=around_turn_id,
             around_run_id=around_run_id,
             limit=limit,
-            types=messages_service.TRANSCRIPT_TYPES,
+            types=messages_service.shown_types(conn, session_id, authorization_context),
             authorization_context=authorization_context,
             tail=tail,
         )

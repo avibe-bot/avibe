@@ -60,7 +60,7 @@ from storage.sender_identity import attach_sender_labels
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, INPUT_TURN_AUTHOR_TYPES, NOTIFY_TYPE, VAULT_TYPE
-from vibe.message_types import types_with
+from vibe.message_types import spec_for, types_with
 
 
 logger = logging.getLogger(__name__)
@@ -1094,6 +1094,27 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any], *, render_l
     return out
 
 
+def details_hidden(conn: Connection, session_id: str, context) -> bool:
+    """Whether this reader sees a partner's main chat as a talk between two, without what woke the partner in between.
+
+    That is "Hide details" (docs/plans/bots.md D5): on unless who manages the instance turned it off, and always on for
+    who only reads. Any other chat shows everything.
+    """
+    from storage.agent_session_rows import visible_bot_session_agent_id
+    from storage.models import agents
+
+    if (agent_id := visible_bot_session_agent_id(conn, session_id)) is None:
+        return False
+    if context is None or not context.can_manage_instance:
+        return True
+    return conn.scalar(select(func.json_extract(agents.c.metadata_json, '$.bot.hide_details')).where(agents.c.id == agent_id)) != 0
+
+
+def shown_types(conn: Connection, session_id: str, context) -> tuple[str, ...]:
+    """What the transcript of this chat draws for this reader. A page is counted in these, or it shows less than a page."""
+    return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden(conn, session_id, context) else TRANSCRIPT_TYPES
+
+
 def _is_searchable_transcript_row(
     row: Mapping[str, Any],
     metadata: Mapping[str, Any],
@@ -1101,7 +1122,7 @@ def _is_searchable_transcript_row(
     include_harness: bool,
 ) -> bool:
     msg_type = str(row.get("type") or "")
-    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
+    if not include_harness and msg_type in DETAIL_TYPES:
         return False
     if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
@@ -2056,6 +2077,8 @@ INBOX_ACTIVITY_TYPES = types_with("inboxActivity")
 # message. Ordinary failure notices do not count as unread replies; new workspace
 # notices opt in at write time, leaving historical notices unchanged.
 TRANSCRIPT_TYPES = types_with("transcript")
+# What woke an Agent, drawn as its trigger: left out where a chat hides its details. The page reads the same catalog.
+DETAIL_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)["render"] == "harness")
 _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
 _INBOX_SETTLES_REPLY_TYPES = types_with("inboxSettlesReply")
 _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
