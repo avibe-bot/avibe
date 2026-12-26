@@ -22,6 +22,7 @@ from tests.test_message_search import _insert_msg, _seed_scope, _seed_session
 from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
 from tests.test_partner_topic_revisions import _answers
 from tests.test_room_revisions import _call, _start
+from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.two_rooms import begin, step
 
 MIGRATION = next((migrations.alembic_dir() / "versions").glob("*_message_words.py"))
@@ -204,7 +205,7 @@ def test_nobody_reads_the_copy_itself(engine, table):
     for sql in (f"SELECT * FROM {table}", f"SELECT count(*) FROM {table}",
                 f"SELECT text FROM transcript WHERE text LIKE '%w%' AND EXISTS (SELECT 1 FROM {table})"):
         with pytest.raises(read_only_query.ReadOnlyQueryError, match="prohibited|not readable|not authorized"):
-            read_only_query.run_read_only_query(sql, db_path=Path(engine.url.database))
+            read_only_query.run_read_only_query(sql, db_path=Path(engine.url.database), page_request=PageRequest(page=1, limit=10))
 
 
 @pytest.mark.no_sqlite_template
