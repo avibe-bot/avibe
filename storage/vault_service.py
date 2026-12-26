@@ -46,6 +46,7 @@ from storage import (
     vault_bitcoin,
     vault_hd,
     vault_passkey_change as rotation,
+    vault_passkey_compat as compat,
     vault_policy,
     vault_protected_hd,
     vault_setup,
@@ -4103,6 +4104,8 @@ def _establish_vault_setup(
     conn: Connection, wrap_meta: Any, registration: dict[str, Any] | None, *, rp_id: str, origin: str,
 ) -> dict[str, Any]:
     """Called only after the first-write reservation, within the caller's transaction."""
+    if _live_compat(conn):
+        raise VaultAlreadyInitializedError("passkey_compat_in_flight")
     try:
         base = vault_setup.base_wrap_meta(wrap_meta)
         if base.get("rp_id", rp_id) != rp_id:
@@ -4128,6 +4131,8 @@ def _establish_vault_setup(
                 or vault_setup.registration_digest(registration) != existing.get("registration_sha256")):
             raise VaultAlreadyInitializedError("setup retry does not match the committed registration")
         return existing
+    if "passkey_compat" in base:
+        raise InvalidProtectedAuthzError("initial setup requires a single passkey wrap")
     if _legacy_protected_vmk_wrap_meta(conn) is not None:
         raise VaultAlreadyInitializedError("a protected Vault root already exists; unlock it instead of re-initializing")
     if _has_any_webauthn_factor(conn):
@@ -4209,6 +4214,8 @@ def purge_expired_passkey_change(conn: Connection) -> None:
 
 def _reserve_upgrade_target(conn: Connection, name: str) -> None:
     _reserve_signing_policy_target(conn, name)
+    if _live_compat(conn):
+        raise StandardUpgradeError("passkey_compat_in_flight", "passkey_compat_in_flight")
     state = _read_rotation(conn)
     if state and state["expires_at"] > _standard_upgrade_now_iso():
         raise StandardUpgradeError("passkey_change_in_flight", "passkey_change_in_flight")
@@ -4217,6 +4224,8 @@ def _reserve_upgrade_target(conn: Connection, name: str) -> None:
 def _rotation_root(conn: Connection, rp_id: str, count: int) -> _StandardUpgradeRootState:
     from vibe import vault_sandbox_release
 
+    if _live_compat(conn):
+        raise VaultPasskeyChangeError("passkey_compat_in_flight")
     if not vault_sandbox_release.supports_passkey_change():
         raise VaultPasskeyChangeError("sandbox_unsupported")
     if _conversion_in_flight(conn, _standard_upgrade_now_iso()):
@@ -4224,8 +4233,9 @@ def _rotation_root(conn: Connection, rp_id: str, count: int) -> _StandardUpgrade
     if not count:
         raise VaultPasskeyChangeError("no_protected_items")
     try:
+        _check_rotation_extensions(conn)
         root = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
-        rotation.validate_base(json.loads(root.canonical_base_json), rp_id)
+        rotation.validate_old_root(json.loads(root.canonical_base_json), rp_id)
         if len(root.factors) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", root.factors[0]["factorId"]):
             raise VaultPasskeyChangeError("factor_unavailable")
         if not root.requires_root_attestation:
@@ -4240,7 +4250,9 @@ def _rotation_root(conn: Connection, rp_id: str, count: int) -> _StandardUpgrade
         missing = (exc.code == "vault_standard_upgrade_legacy_registration_missing"
                    and (_read_vault_setup(conn) or {}).get("source") != "setup")
         raise VaultPasskeyChangeError("legacy_registration_missing" if missing else "factor_unavailable") from exc
-    except (ValueError, TypeError, RecursionError) as exc:
+    except rotation.UnsupportedRootExtension as exc:
+        raise VaultPasskeyChangeError("unsupported_root_extension") from exc
+    except (ValueError, TypeError, RecursionError, FieldsCorruptError) as exc:
         raise VaultPasskeyChangeError("factor_unavailable") from exc
 
 
@@ -4272,6 +4284,8 @@ def get_vault_passkey_status(
                 reason = "not_owner"
             elif protected_count:
                 reason = "protected_items_exist"
+            elif _live_compat(conn):
+                reason = "passkey_compat_in_flight"
             elif staged:
                 reason = "passkey_change_in_flight"
             elif _conversion_in_flight(conn, _standard_upgrade_now_iso()):
@@ -4302,6 +4316,9 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
     require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     purge_expired_passkey_change(conn)
+    _purge_expired_compat(conn)
+    if _live_compat(conn):
+        raise VaultPasskeyResetError("passkey_compat_in_flight", "passkey_compat_in_flight")
     if _read_rotation(conn):
         raise VaultPasskeyResetError("passkey_change_in_flight", "passkey_change_in_flight")
     with conn.begin_nested():
@@ -6282,7 +6299,7 @@ def _decode_canonical_b64(value: Any, *, exact_len: int | None = None, min_len: 
 
 
 def _parse_json_no_duplicate_keys(raw: str) -> Any:
-    if len(raw.encode("utf-8")) > vault_protected_hd.MAX_WRAP_BYTES:
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > vault_protected_hd.MAX_WRAP_BYTES:
         raise ValueError("JSON payload exceeds maximum allowed size")
 
     def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -7452,6 +7469,348 @@ def commit_standard_upgrade_key(
         }
 
 
+def _protected_wrap_rows(conn: Connection):
+    c = vault_secrets.c
+    return conn.execute(select(c.id, c.name, c.kind, c.signer_kind, c.public_meta, c.wrap_meta, c.fields, c.updated_at)
+                        .where(c.protection == "protected").order_by(c.name)).mappings()
+
+
+def _check_rotation_extensions(conn: Connection) -> None:
+    # Inspect before the narrower policy codec can turn an unsupported HD
+    # extension into a generic factor error. Never apply that codec to record_meta.
+    def check(raw):
+        meta = _parse_json_no_duplicate_keys(raw)
+        if not isinstance(meta, dict):
+            raise ValueError("invalid wrap")
+        rotation.check_root_keys({k: v for k, v in meta.items() if k not in vault_setup.RECORD_FIELDS}, allow_compat=True)
+
+    stored = _vault_setup_row(conn)
+    if stored:
+        setup = json.loads(stored.value_json)
+        if not isinstance(setup, dict) or not isinstance(setup.get("wrap_meta"), str):
+            raise ValueError("invalid setup")
+        check(setup["wrap_meta"])
+    for row in _protected_wrap_rows(conn):
+        check(row["wrap_meta"])
+        for extra in _extra_field_rows(dict(row), strict=True):
+            check(extra["wrap_meta"])
+
+
+def _compat_slot(conn: Connection) -> dict | None:
+    return _loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == compat.META_KEY)))
+
+
+def _compat_expired(slot: dict) -> bool:
+    expires = _parse_iso_datetime(slot["expires_at"])
+    return expires is None or expires <= datetime.now(timezone.utc)
+
+
+def _live_compat(conn: Connection) -> dict | None:
+    slot = _compat_slot(conn)
+    return slot if slot and not _compat_expired(slot) else None
+
+
+def _purge_expired_compat(conn: Connection) -> None:
+    # Ordinary polls stay read-only. On expiry, acquire the writer and reread
+    # before deleting: the observed slot could already have a successor.
+    slot = _compat_slot(conn)
+    if slot and _compat_expired(slot):
+        _reserve_vault_setup(conn)
+        slot = _compat_slot(conn)
+        if slot and _compat_expired(slot):
+            _retire_compat(conn, slot["tx_id"])
+
+
+def _retire_compat(conn: Connection, tx_id: str) -> None:
+    # Caller holds SQLite's writer. Never retire a successor, even after a stale poll.
+    slot = _compat_slot(conn)
+    if not slot or slot["tx_id"] != tx_id:
+        raise compat.Error("stale_tx")
+    c = vault_operation_challenges.c
+    conn.execute(vault_operation_challenges.delete().where(c.operation.in_(tuple(compat.DOMAINS)), c.secret_id == tx_id))
+    conn.execute(state_meta.delete().where(state_meta.c.key == compat.META_KEY))
+
+
+def _compat_blocker(conn: Connection) -> str | None:
+    if _live_compat(conn):
+        return "passkey_compat_in_flight"
+    change = _read_rotation(conn)
+    if change and change["expires_at"] > _standard_upgrade_now_iso():
+        return "passkey_change_in_flight"
+    if _conversion_in_flight(conn, _standard_upgrade_now_iso()):
+        return "conversion_in_flight"
+    # Registration uses ISO offsets; conversion uses UTC Z. Compare instants,
+    # not differently formatted strings. Include pre-rebox challenges too.
+    c = vault_operation_challenges.c
+    operations = (vault_standard_upgrade.OPERATION, vault_standard_upgrade.KEY_OPERATION,
+                  "register_webauthn_factor", AUTH_FACTOR_REGISTRATION_AUTHZ_OPERATION)
+    now = datetime.now(timezone.utc)
+    with conn.execute(select(c.operation, c.expires_at).where(
+        c.operation.in_(operations), c.consumed_at.is_(None), c.expires_at >= now.strftime("%Y-%m-%dT%H:%M:%S"),
+    )) as result:
+        for op, expiry in result:
+            if (_parse_iso_datetime(expiry) or now) > now:
+                return "conversion_in_flight" if op in operations[:2] else "registration_in_flight"
+    return None
+
+
+def _compat_factor(conn: Connection, rp_id: str, credential_id: str) -> dict:
+    matching = [row for row in _usable_webauthn_factor_rows(conn, rp_id=rp_id) if row["credential_id"] == credential_id]
+    if len(matching) != 1:
+        raise compat.Error("compat_unsupported_root")
+    return matching[0]
+
+
+def _compat_snapshot(conn: Connection, rp_id: str) -> tuple[dict, dict | None]:
+    """Unanimous base and one deterministic primary AAD sample, never value bytes."""
+    try:
+        setup = _read_vault_setup(conn)
+        base = None
+        sample = snapshot = None
+        count = 0
+
+        def include(raw: str) -> None:
+            nonlocal base
+            _parse_json_no_duplicate_keys(raw)
+            current = vault_protected_hd.root_meta(raw)
+            rotation.validate_old_root(current, rp_id)
+            if base is None:
+                base = current
+            elif vault_policy.canonical_json(base) != vault_policy.canonical_json(current):
+                raise ValueError("inconsistent roots")
+
+        if setup:
+            include(setup["wrap_meta"])
+        for row in _protected_wrap_rows(conn):
+            if _has_temporary_fields(row):
+                raise compat.Error("compat_unsupported_root")
+            include(row["wrap_meta"])
+            for extra in _extra_field_rows(dict(row), strict=True):
+                include(extra["wrap_meta"])
+            if count == 0:
+                kind = "hd" if row["signer_kind"] == vault_hd.SIGNER_KIND else "entry"
+                sample = {"record_name": row["name"], "record_type": kind, "wrap_meta": row["wrap_meta"]}
+                snapshot = {"record_id": row["id"], "record_name": row["name"], "record_type": kind,
+                            "envelope_sha256": vault_policy.identity_hash(sample)}
+            count += 1
+        if base is None:
+            raise compat.Error("compat_unsupported_root")
+        factor = _compat_factor(conn, rp_id, base["copies"][0]["credential_id"])
+        if setup and setup.get("factor_id") not in (None, factor["id"]):
+            raise compat.Error("compat_unsupported_root")
+        if not count and "root_meta" not in base:
+            raise compat.Error("compat_empty_unanchored_root")
+        provenance = {k: v for k, v in setup.items() if k != "wrap_meta"} if setup else None
+        return {
+            "had_setup": setup is not None, "setup_provenance_sha256": vault_policy.identity_hash(provenance) if setup else None,
+            "old_root_sha256": vault_policy.identity_hash(base), "protected_count": count, "sample_snapshot": snapshot,
+            "sample_record": sample, "had_root_meta": "root_meta" in base, "factor": vault_webauthn.pairing_factor(factor),
+            "wrap_meta": json.dumps(base, ensure_ascii=False, separators=(",", ":")),
+        }, setup
+    except (SigningPolicyError, FieldsCorruptError, TypeError, ValueError, RecursionError, KeyError) as exc:
+        raise compat.Error("compat_unsupported_root") from exc
+
+
+def _compat_read(conn: Connection, action: str, rp_id: str, binding: str, token: str | None) -> dict:
+    # SAVEPOINT pins a read snapshot even under sqlite3 legacy transaction control.
+    # Do not reserve a writer here: a timed-out commit may still be in flight.
+    with conn.begin_nested():
+        try:
+            snapshot, _ = _compat_snapshot(conn, rp_id)
+        except compat.Error as exc:
+            snapshot = {"wrap_meta": None, "old_root_sha256": None, "factor": None,
+                        "had_root_meta": False, "protected_count": _protected_item_count(conn)}
+            blocked = exc.code
+        else:
+            blocked = None
+        entries = json.loads(snapshot["wrap_meta"] or "{}").get("passkey_compat", [])
+        if action == "status":
+            return {"current_root_sha256": snapshot["old_root_sha256"], "compat_copy_ids": [e["copy_id"] for e in entries],
+                    "active_tx": compat.active_tx(_live_compat(conn), binding, token)}
+        blocked = blocked or _compat_blocker(conn)
+        if not blocked and len(entries) >= compat.MAX_COPIES:
+            blocked = "compat_capacity"
+        return {"eligible": not blocked, "blocked_reason": blocked, "max_compat": compat.MAX_COPIES,
+                "existing_compat": [{k: e[k] for k in ("copy_id", "device_class", "created_at")} for e in entries],
+                **{k: snapshot[k] for k in ("wrap_meta", "old_root_sha256", "had_root_meta", "protected_count", "factor")}}
+
+
+def _compat_challenge(conn: Connection, slot: dict, tap: str) -> dict:
+    ctx = compat.context(slot, tap, _id("vop"))
+    conn.execute(vault_operation_challenges.insert().values(
+        id=ctx["challengeId"], operation=ctx["kind"], secret_id=slot["tx_id"], challenge_hash=compat.challenge_hash(ctx),
+        origin=slot["origin"], rp_id=slot["rp_id"], created_at=_now(), expires_at=slot["expires_at"],
+    ))
+    slot["context_" + tap] = ctx
+    return ctx
+
+
+def _compat_assert(conn: Connection, slot: dict, payload: dict, tap: str, factor: dict) -> None:
+    assertion = payload["assertion_" + tap]
+    cid = payload["challenge_id_" + tap]
+    ctx = slot["context_" + tap]
+    if ctx != compat.context(slot, tap, cid):
+        raise compat.Error("authz_invalid", 403)
+    try:
+        challenge = _challenge_row(conn, cid, operation=ctx["kind"])
+        _reject_unusable_challenge(challenge)
+        if (challenge["secret_id"] != slot["tx_id"] or challenge["challenge_hash"] != compat.challenge_hash(ctx)
+                or any(slot[k] != challenge[k] for k in ("origin", "rp_id", "expires_at"))):
+            raise compat.Error("authz_invalid", 403)
+        compat.validate_assertion(assertion, factor["credential_id"])
+        proof = vault_webauthn.verify_assertion(
+            assertion, credential_id=factor["credential_id"], public_key=factor["public_key"], alg=factor["alg"],
+            stored_sign_count=factor["sign_count"], expected_challenge_hash=challenge["challenge_hash"],
+            expected_origin=slot["origin"], rp_id=slot["rp_id"],
+            expected_user_handles=_webauthn_assertion_user_handle_aliases(conn, {"assertion": assertion}),
+        )
+        _consume_challenge(conn, cid, factor_id=factor["id"])
+    except vault_webauthn.AssertionSignatureError as exc:
+        raise compat.Error("passkey_wrong_credential", 403) from exc
+    except (InvalidProtectedAuthzError, ValueError, TypeError, RecursionError) as exc:
+        raise compat.Error("authz_invalid", 403) from exc
+    now = _now()
+    conn.execute(vault_auth_factors.update().where(vault_auth_factors.c.id == factor["id"]).values(
+        sign_count=max(factor["sign_count"], proof.sign_count), last_used_at=now, updated_at=now,
+    ))
+
+
+def _compat_begin(conn: Connection, payload: dict, rp_id: str, origin: str, binding: str, host: str) -> dict:
+    blocker = _compat_blocker(conn)
+    if blocker:
+        raise compat.Error(blocker)
+    slot, _ = _compat_snapshot(conn, rp_id)
+    if slot["old_root_sha256"] != payload["expected_old_root_sha256"]:
+        raise compat.Error("vault_mutated_retry")
+    if len(json.loads(slot["wrap_meta"]).get("passkey_compat", [])) >= compat.MAX_COPIES:
+        raise compat.Error("compat_capacity")
+    expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+    slot.update(tx_id="vpc_" + secrets.token_urlsafe(16), state="awaiting_b1", rp_id=rp_id, origin=origin,
+                expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"), commit_b=payload["commit_b"],
+                device_class=payload["device_class"], replace_copy_id=None)
+    token = compat.bind(slot, "initiator", binding, host)
+    ctx = _compat_challenge(conn, slot, "b1")
+    _save_rotation_meta(conn, compat.META_KEY, slot)
+    return {"tx_id": slot["tx_id"], "initiator_token": token, "context_b1": ctx, "protected_count": slot["protected_count"]}
+
+
+def _compat_cutover(conn: Connection, slot: dict, payload: dict, *, stage: bool) -> dict:
+    try:
+        snapshot, setup = _compat_snapshot(conn, slot["rp_id"])
+    except compat.Error as exc:
+        raise compat.Abort("vault_mutated_retry") from exc
+    if any(snapshot[k] != slot[k] for k in ("had_setup", "setup_provenance_sha256", "old_root_sha256",
+                                             "protected_count", "sample_snapshot", "factor")):
+        raise compat.Abort("vault_mutated_retry")
+    if stage:
+        raw = payload["new_wrap_meta"]
+        parsed = _parse_json_no_duplicate_keys(raw)
+        candidate = vault_protected_hd.root_meta(raw)
+        if candidate != parsed:
+            raise compat.Error("invalid_request", 400)
+        rotation.validate_old_root(candidate, slot["rp_id"])
+        compat.check_append(json.loads(slot["wrap_meta"]), candidate, payload, slot["device_class"])
+        slot.update(new_wrap_meta=raw, added_copy_id=payload["added_copy_id"], tag1=payload["tag1"],
+                    new_root_sha256=vault_policy.identity_hash(candidate))
+        del slot["encrypted_vmk"]
+    elif not hmac.compare_digest(slot["tag1"], payload["tag2"]):
+        raise compat.Abort("tag_mismatch")
+    try:
+        updated = _rotate_protected_rows(conn, slot, preflight=stage)
+    except (VaultPasskeyChangeError, FieldsCorruptError, ValueError, TypeError, RecursionError) as exc:
+        raise compat.Abort("vault_mutated_retry") from exc
+    if stage:
+        _compat_challenge(conn, slot, "b2")
+        return {k: slot[k] for k in ("tx_id", "new_wrap_meta", "context_b2", "sample_record")}
+    if setup is not None:
+        setup["wrap_meta"] = slot["new_wrap_meta"]
+        _save_rotation_meta(conn, vault_setup.META_KEY, setup)
+    _retire_compat(conn, slot["tx_id"])
+    expired = _expire_rotated_requests(conn, "request-expired-passkey-compat-added")
+    audit(conn, "vault-passkey-compat-added", delivery={"protected_row_count": slot["protected_count"],
+          "updated_field_count": updated, "expired_request_count": expired})
+    return {"committed": True, "wrap_meta": slot["new_wrap_meta"], "added_copy_id": slot["added_copy_id"],
+            "expired_pending_requests": expired}
+
+
+def _advance_compat(conn: Connection, slot: dict, action: str, payload: dict, binding: str, host: str) -> dict:
+    try:
+        factor = _compat_factor(conn, slot["rp_id"], slot["factor"]["credential_id"])
+        if vault_webauthn.pairing_factor(factor) != slot["factor"]:
+            raise compat.Abort("vault_mutated_retry")
+    except (compat.Error, ValueError, TypeError, RecursionError) as exc:
+        raise compat.Abort("vault_mutated_retry") from exc
+    result = {"tx_id": slot["tx_id"]}
+    if action == "b1-authorize":
+        _compat_assert(conn, slot, payload, "b1", factor)
+        slot["assertion_b1"] = payload["assertion_b1"]
+    elif action == "helper-init":
+        if payload["expected_old_root_sha256"] != slot["old_root_sha256"] or payload["expected_commit_b"] != slot["commit_b"]:
+            raise compat.Error("stale_tx")
+        result["helper_token"] = compat.bind(slot, "helper", binding, host)
+        slot.update(epk_a=payload["epk_a"], r_a=payload["r_a"])
+    elif action == "reveal-b":
+        expected = compat.commitment(slot["old_root_sha256"], factor["credential_id"], payload["epk_b"], payload["r_b"])
+        if not hmac.compare_digest(slot["commit_b"], expected):
+            raise compat.Abort("commit_mismatch")
+        slot.update(epk_b=payload["epk_b"], r_b=payload["r_b"])
+        _compat_challenge(conn, slot, "a")
+    elif action == "transfer":
+        _compat_assert(conn, slot, payload, "a", factor)
+        slot.update(assertion_a=payload["assertion_a"], transfer_nonce=payload["transfer_nonce"], encrypted_vmk=payload["encrypted_vmk"])
+    elif action == "stage":
+        result = _compat_cutover(conn, slot, payload, stage=True)
+    elif action == "commit":
+        _compat_assert(conn, slot, payload, "b2", factor)
+        return _compat_cutover(conn, slot, payload, stage=False)
+    slot["state"] = compat.TRANSITIONS[action][2]
+    _save_rotation_meta(conn, compat.META_KEY, slot)
+    return result
+
+
+def vault_passkey_compat(
+    conn: Connection, action: str, payload: Any, *, origin: str, rp_id: str, vault_host: str,
+    binding: str, token: str | None, user_context: Any,
+) -> dict | compat.Abort:
+    require_instance_owner_access(user_context=user_context)
+    if not binding:
+        raise compat.Error("authz_invalid", 403)
+    if action in ("prepare", "status"):
+        _purge_expired_compat(conn)
+        return _compat_read(conn, action, rp_id, binding, token)
+    _reserve_vault_setup(conn)
+    slot = _compat_slot(conn)
+    if slot and _compat_expired(slot):
+        _retire_compat(conn, slot["tx_id"])
+        slot = None
+    if action == "cancel" and (not slot or not isinstance(payload, dict) or payload.get("expected_tx_id") != slot["tx_id"]):
+        return compat.Abort("stale_tx")
+    try:
+        compat.validate_payload(action, payload)
+        if action == "begin":
+            return _compat_begin(conn, payload, rp_id, origin, binding, vault_host)
+        if not slot or slot["tx_id"] != payload.get("tx_id", payload.get("expected_tx_id")):
+            return compat.Abort("stale_tx")
+        if action == "cancel":
+            _retire_compat(conn, slot["tx_id"])
+            return {"cancelled": True}
+        phase, role, _ = compat.TRANSITIONS[action]
+        if phase != slot["state"] or origin != slot["origin"] or rp_id != slot["rp_id"]:
+            raise compat.Error("state_changed")
+        if role and not compat.has_role(slot, role, binding, token):
+            raise compat.Error("authz_invalid", 403)
+        try:
+            with conn.begin_nested():
+                return _advance_compat(conn, slot, action, payload, binding, vault_host)
+        except compat.Abort as exc:
+            # First undo *all* transition writes (including a partial splice), then
+            # retire under the same writer. API raises only after outer COMMIT.
+            _retire_compat(conn, slot["tx_id"])
+            return exc
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise compat.Error("invalid_request", 400) from exc
+
+
 def _registration_options(
     conn: Connection, *, operation: str, webauthn_user_handle: bytes, rp_id: str, origin: str,
     expires_at: str, requires_existing_factor: bool,
@@ -7508,6 +7867,9 @@ def create_webauthn_registration_options(
     user_context: Any = None,
 ) -> dict[str, Any]:
     require_instance_owner_access(user_context=user_context)
+    _reserve_vault_setup(conn)
+    if _live_compat(conn):
+        raise InvalidProtectedAuthzError("passkey_compat_in_flight")
     webauthn_user_handle = _load_or_create_webauthn_user_handle(conn)
     existing_factors = _usable_webauthn_factor_rows(conn, rp_id=rp_id)
     # Only first setup needs a longer registration window, not existing-factor proofs.
@@ -7609,6 +7971,8 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, lo
     raw = payload["new_wrap_meta"]
     try:
         base = rotation.replacement_base(raw, _parse_json_no_duplicate_keys(raw), state)
+    except rotation.UnsupportedRootExtension as exc:
+        raise VaultPasskeyChangeError("unsupported_root_extension") from exc
     except (ValueError, TypeError, RecursionError) as exc:
         raise VaultPasskeyChangeError("root_mismatch") from exc
     registration = payload["registration"]
@@ -7647,7 +8011,7 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, lo
     return {"verify_context": context, "staged_new_wrap_meta": raw, "sample_record": sample}
 
 
-def _rotate_protected_rows(conn: Connection, state: dict) -> int:
+def _rotate_protected_rows(conn: Connection, state: dict, *, preflight: bool = False) -> int:
     new_base = json.loads(state["new_wrap_meta"])
 
     def splice(raw: str) -> str:
@@ -7664,9 +8028,7 @@ def _rotate_protected_rows(conn: Connection, state: dict) -> int:
 
     c = vault_secrets.c
     updated = 0
-    rows = conn.execute(select(c.id, c.name, c.kind, c.public_meta, c.wrap_meta, c.fields, c.updated_at).where(
-        c.protection == "protected",
-    )).mappings().all()
+    rows = _protected_wrap_rows(conn).all()
     for row in rows:
         extras = _extra_field_rows(dict(row), strict=True)
         values = {"wrap_meta": splice(row["wrap_meta"]), "updated_at": _next_updated_at(row["updated_at"])}
@@ -7674,14 +8036,14 @@ def _rotate_protected_rows(conn: Connection, state: dict) -> int:
             for field in extras:
                 field["wrap_meta"] = splice(field["wrap_meta"])
             values["fields"] = json.dumps(extras, ensure_ascii=False)
-        conn.execute(vault_secrets.update().where(c.id == row["id"]).values(**values))
+        if not preflight:
+            conn.execute(vault_secrets.update().where(c.id == row["id"]).values(**values))
         updated += 1 + len(extras)
     return updated
 
 
-def _expire_rotated_requests(conn: Connection) -> int:
+def _expire_rotated_requests(conn: Connection, reason: str = "request-expired-passkey-rotated") -> int:
     c = vault_requests.c
-    reason = "request-expired-passkey-rotated"
     protected = set(conn.scalars(select(vault_secrets.c.name).where(vault_secrets.c.protection == "protected")))
     # A selector request can have no direct name and still cover a rotated member.
     rows = [dict(row) for row in conn.execute(select(c.id, c.secret_name, c.request_type, c.delivery).where(
@@ -7808,6 +8170,8 @@ def register_webauthn_factor(
 ) -> dict[str, Any]:
     require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
+    if _live_compat(conn):
+        raise InvalidProtectedAuthzError("passkey_compat_in_flight")
     if not isinstance(payload, dict):
         raise InvalidProtectedAuthzError("WebAuthn factor registration payload must be an object")
     challenge_id = str(payload.get("challenge_id") or "").strip()

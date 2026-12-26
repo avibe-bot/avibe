@@ -97,7 +97,7 @@ from modules.agents.catalog import (
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
-from vibe import declared_proxy, ui_network_access
+from vibe import declared_proxy, ui_network_access, vault_sandbox_release
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
@@ -378,7 +378,10 @@ class _UIApp(CompatApp):
 
         async def send_with_cache_policy(message):
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).setdefault("Cache-Control", _API_CACHE_DEFAULT)
+                if scope["path"].startswith("/api/vault/passkey-compat/") or scope["path"] == "/api/vault/passkey-diagnostics":
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                else:
+                    MutableHeaders(scope=message).setdefault("Cache-Control", _API_CACHE_DEFAULT)
             await send(message)
 
         await super().__call__(scope, receive, send_with_cache_policy)
@@ -587,8 +590,10 @@ VAULT_SANDBOX_FRAME_SOURCE = f"{VAULT_SANDBOX_ORIGIN}/v/{_VAULT_SANDBOX_RELEASE[
 # agent (a backend process, never in the browser) can never reach them — those guarantees hold
 # regardless of self. Forcing a top-level popup on every unlock to close a
 # browser-XSS-social-engineering gap would wreck UX for a strictly secondary threat.
+_PAIRING_PROFILE = vault_sandbox_release.pairing_profile()
+_PAIRING_GET = f' "{_PAIRING_PROFILE["origin"]}"' if _PAIRING_PROFILE else ""
 VAULT_SANDBOX_PERMISSIONS_POLICY = (
-    f'publickey-credentials-get=(self "{VAULT_SANDBOX_ORIGIN}"), '
+    f'publickey-credentials-get=(self "{VAULT_SANDBOX_ORIGIN}"{_PAIRING_GET}), '
     f'publickey-credentials-create=(self "{VAULT_SANDBOX_ORIGIN}"), '
     f'clipboard-write=(self "{VAULT_SANDBOX_ORIGIN}")'
 )
@@ -3796,6 +3801,8 @@ def _merge_csp_frame_src(existing: str | None) -> str:
     # releases must not let parent XSS embed a weaker release. First-party Show
     # and file frames keep 'self'; Show documents have their own policy below.
     required = ["'self'", VAULT_SANDBOX_FRAME_SOURCE]
+    if _PAIRING_PROFILE:
+        required.append(f"{_PAIRING_PROFILE['origin']}/v/{_PAIRING_PROFILE['buildHash']}/")
     if not existing:
         return f"frame-src {' '.join(required)}"
     directives = [part.strip() for part in existing.split(";") if part.strip()]
@@ -7286,6 +7293,55 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
             ))
         except ValueError as exc:
             return _vault_error_response(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+# One Owner per instance. Bound all sessions together, without recording
+# remote addresses, device identifiers or submitted diagnostic content.
+_DIAGNOSTIC_TIMES: list[float] = []
+_DIAGNOSTIC_LOCK = threading.Lock()
+
+
+def _diagnostic_limited() -> bool:
+    with _DIAGNOSTIC_LOCK:
+        now = time.monotonic()
+        _DIAGNOSTIC_TIMES[:] = [stamp for stamp in _DIAGNOSTIC_TIMES if stamp > now - 60]
+        if len(_DIAGNOSTIC_TIMES) >= 30:
+            return True
+        _DIAGNOSTIC_TIMES.append(now)
+        return False
+
+
+@app.get("/api/vault/passkey-compat/prepare", include_in_schema=False)
+@app.get("/api/vault/passkey-compat/status", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/begin", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/b1-authorize", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/helper-init", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/reveal-b", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/transfer", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/stage", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/commit", include_in_schema=False)
+@app.post("/api/vault/passkey-compat/cancel", include_in_schema=False)
+@app.post("/api/vault/passkey-diagnostics", include_in_schema=False)
+async def vault_passkey_request(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, binding = _vault_owner_session_binding()
+        if binding is None:
+            return _vault_owner_only_response()
+        action = request.path.rsplit("/", 1)[-1]
+        if action == "passkey-diagnostics" and _diagnostic_limited():
+            return jsonify({"ok": False, "code": "rate_limited"}), 429
+        try:
+            return jsonify(await asyncio.to_thread(
+                api.vault_passkey_request, action, request.json if request.method == "POST" else None,
+                vault_host=_effective_normalized_host(), binding=binding,
+                token=request.headers.get("X-Avibe-Compat-Token"), user_context=context,
+            ))
+        except api.VaultApiError as exc:
+            return _vault_no_store_error(exc)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 

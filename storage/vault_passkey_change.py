@@ -7,7 +7,7 @@ import re
 import secrets
 from typing import Any
 
-from storage import vault_policy, vault_protected_hd, vault_setup, vault_webauthn
+from storage import vault_passkey_compat, vault_policy, vault_protected_hd, vault_setup, vault_webauthn
 
 META_KEY = "vault.passkey_change_staged.v1"
 AUTHORIZE = "vault-passkey-rotate-authorize"
@@ -74,10 +74,35 @@ def fresh_handle(old_scope: str | None, current: bytes | None) -> bytes:
     raise ValueError("no distinct handle")
 
 
-def validate_base(base: dict, rp_id: str) -> None:
-    # The shared projection allows extensions and multiple copies. Rotation does not.
-    if (set(base) - {"v", "copies", "rp_id", "vault_user_handle", "root_meta"}
-            or base.get("rp_id", rp_id) != rp_id or len(base["copies"]) != 1
+class UnsupportedRootExtension(ValueError):
+    pass
+
+
+def check_root_keys(base: dict, *, allow_compat: bool) -> None:
+    allowed = {"v", "copies", "rp_id", "vault_user_handle", "root_meta"}
+    if allow_compat:
+        allowed.add("passkey_compat")
+    if set(base) - allowed:
+        raise UnsupportedRootExtension("unknown root extension")
+    try:
+        vault_policy.canonical_json(base)
+    except vault_policy.PolicyContextError as exc:
+        raise UnsupportedRootExtension("unrepresentable root extension") from exc
+
+
+def validate_old_root(base: dict, rp_id: str) -> None:
+    check_root_keys(base, allow_compat=True)
+    _validate_primary(base, rp_id)
+    vault_passkey_compat.validate_entries(base)
+
+
+def validate_new_root(base: dict, rp_id: str) -> None:
+    check_root_keys(base, allow_compat=False)
+    _validate_primary(base, rp_id)
+
+
+def _validate_primary(base: dict, rp_id: str) -> None:
+    if (base.get("rp_id", rp_id) != rp_id or len(base["copies"]) != 1
             or set(base["copies"][0]) != {"kind", "kdf", "credential_id", "prf_salt", "nonce", "wrapped"}):
         raise ValueError("unsupported rotation root")
     handle = base.get("vault_user_handle", "legacy")
@@ -97,9 +122,9 @@ def validate_base(base: dict, rp_id: str) -> None:
 
 
 def replacement_base(raw: str, parsed: dict, state: dict) -> dict:
-    base = vault_setup.base_wrap_meta(parsed)
-    vault_protected_hd.root_meta(raw)  # Strict, canonical fixed-length copy encodings.
-    validate_base(base, state["rp_id"])
+    base = vault_protected_hd.root_meta(raw)  # Strict, canonical fixed-length copy encodings.
+    validate_new_root(base, state["rp_id"])
+    vault_setup.base_wrap_meta(parsed)
     if (base != parsed or base.get("rp_id") != state["rp_id"]
             or base.get("vault_user_handle") != state["new_user_handle"]
             or ("root_meta" in base) != state["had_root_meta"]
