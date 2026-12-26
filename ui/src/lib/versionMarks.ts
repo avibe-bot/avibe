@@ -92,6 +92,72 @@ export function diffLetters(
   return parts;
 }
 
+// ----- What a person can read -----
+
+/** A glyph that says something by itself: a Chinese, Japanese or Korean character, an emoji. */
+const GLYPH = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{So}]/gu;
+const WORD = /(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{N}])+/gu;
+const SENTENCE_END = /[。！？；!?;]+|\.(?=\s|$)|\n+/gu;
+/** Unchanged between two changes, fewer glyphs than this are chance, not something that stayed. */
+const FEWEST_GLYPHS = 4;
+/** More marks than this in one sentence cannot be read: the sentence is marked as a whole. */
+const MOST_MARKS = 4;
+
+const joined = (parts: Part[], side: 'out' | 'in') => parts.filter((part) => part.kind === 'same' || part.kind === side).map((part) => part.text).join('');
+const asOneChange = (parts: Part[]): Part[] =>
+  (['out', 'in'] as const).map((kind): Part => ({ kind, text: joined(parts, kind) })).filter((part) => part.text);
+
+/** Whether an unchanged run says something by itself: four glyphs, or a word that is whole in it. */
+function standsAlone(text: string, before: Part[], after: Part[]): boolean {
+  if ((text.match(GLYPH)?.length ?? 0) >= FEWEST_GLYPHS) return true;
+  const cutBefore = before.some((part) => part.kind !== 'same' && /[\p{L}\p{N}]$/u.test(part.text));
+  const cutAfter = after.some((part) => part.kind !== 'same' && /^[\p{L}\p{N}]/u.test(part.text));
+  return Array.from(text.matchAll(WORD)).some((word) => !(cutBefore && word.index === 0) && !(cutAfter && word.index + word[0].length === text.length));
+}
+
+/** One sentence: what stayed by chance between two changes goes into the change. */
+function readableSentence(parts: Part[]): Part[] {
+  const out: Part[] = [];
+  let change: Part[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.kind !== 'same') {
+      change.push(part);
+      continue;
+    }
+    const next: Part[] = [];
+    for (let n = i + 1; n < parts.length && parts[n].kind !== 'same'; n += 1) next.push(parts[n]);
+    if (change.length && next.length && !standsAlone(part.text, change.slice(-2), next)) {
+      change.push(part);
+      continue;
+    }
+    out.push(...asOneChange(change), part);
+    change = [];
+  }
+  out.push(...asOneChange(change));
+  return out.filter((part) => part.kind !== 'same').length > MOST_MARKS ? asOneChange(parts) : out;
+}
+
+/** The same change, for a reader: no single letters standing between marks, sentence by sentence. */
+export function readable(parts: Part[]): Part[] {
+  const sentences: Part[][] = [[]];
+  for (const part of parts) {
+    if (part.kind !== 'same') {
+      sentences[sentences.length - 1].push(part);
+      continue;
+    }
+    let from = 0;
+    for (const end of part.text.matchAll(SENTENCE_END)) {
+      const to = end.index + end[0].length;
+      sentences[sentences.length - 1].push({ kind: 'same', text: part.text.slice(from, to) });
+      sentences.push([]);
+      from = to;
+    }
+    if (from < part.text.length) sentences[sentences.length - 1].push({ kind: 'same', text: part.text.slice(from) });
+  }
+  return sentences.flatMap(readableSentence);
+}
+
 const OUT = ['text-muted', 'line-through'];
 const IN = ['rounded-sm', 'bg-mint/25'];
 
@@ -284,7 +350,7 @@ function markPiece(now: HTMLElement, was: HTMLElement, { letters, words }: Compa
   const kept = compared.reduce((sum, { parts }) => sum + parts.reduce((own, part) => own + (part.kind === 'same' ? wordsOf(part.text).length : 0), 0), 0);
   const [before, after] = [wordsOf(was.textContent).length, wordsOf(now.textContent).length];
   if (!enoughKept(kept, before, after) && kept < Math.min(before, after)) return null;
-  for (const { cell, parts } of compared) markLetters(cell, parts);
+  for (const { cell, parts } of compared) markLetters(cell, now.tagName === 'PRE' ? parts : readable(parts));
   const box = boxOf(now);
   if (box && box.hasAttribute('checked') !== boxOf(was)?.hasAttribute('checked')) {
     box.classList.add('rounded-sm', 'ring-3', 'ring-mint/50');

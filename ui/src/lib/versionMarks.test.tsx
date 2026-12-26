@@ -3,7 +3,7 @@ import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { Markdown } from '../components/ui/markdown';
-import { diffLetters, drawVersion, firstChange } from './versionMarks';
+import { diffLetters, drawVersion, firstChange, readable } from './versionMarks';
 
 afterEach(cleanup);
 
@@ -51,6 +51,37 @@ describe('diffLetters', () => {
 
   it('counts two very long texts as replaced instead of comparing every letter', () => {
     expect(diffLetters('a'.repeat(5000), 'b'.repeat(5000)).map((part) => part.kind)).toEqual(['out', 'in']);
+  });
+});
+
+describe('readable', () => {
+  /** ~taken out~ and [come in], as a person would read it. */
+  const read = (before: string, after: string) =>
+    readable(diffLetters(before, after)).map(({ kind, text }) => (kind === 'same' ? text : kind === 'out' ? `~${text}~` : `[${text}]`)).join('');
+
+  it.each([
+    ['single characters both happen to hold', '没有另发新消息，只替换这一条的内容。', '再更新一次，下一次就是最终版本。', '~没有另发新消息，只替换这一条的内容~[再更新一次，下一次就是最终版本]。'],
+    ['what really stayed, beside them', '编辑测试：第 3 次编辑 ✅✅✅ 没有另发新消息，只替换内容。', '编辑测试：第 4 次编辑 ✅✅✅ 再更新一次，换个说法。', '编辑测试：第 ~3~[4] 次编辑 ✅✅✅ ~没有另发新消息，只替换内容~[再更新一次，换个说法]。'],
+    ['a part of a word, not a whole one', 'Send the draft on Monday', 'Send my draft by Friday', 'Send ~the~[my] draft ~on Mon~[by Fri]day'],
+    ['a small change', '周一发，三张图', '周一发，四张图', '周一发，~三~[四]张图'],
+  ])('keeps no %s', (_name, before, after, expected) => {
+    expect(read(before, after)).toBe(expected);
+  });
+
+  it('marks a sentence as a whole when it would carry more marks than anybody reads, and only that one', () => {
+    const before = 'We met on Monday. The red car and the old house and the big tree and the wet road are here. All is well.';
+    const after = 'We met on Monday. The new car and the tall house and the dead tree and the dry road are here. All is well.';
+    expect(read(before, after)).toBe(
+      'We met on Monday.~ The red car and the old house and the big tree and the wet road are here.~[ The new car and the tall house and the dead tree and the dry road are here.] All is well.',
+    );
+  });
+
+  it('never loses or moves a letter of either version', () => {
+    for (const [before, after] of [['甲乙丙，丁戊。己庚', '甲丑丙，寅戊。己卯！'], ['', 'a b'], ['a. b! c', ''], ['x1 y2 z3', 'x4 y5 z6 w']]) {
+      const parts = readable(diffLetters(before, after));
+      const side = (kind: string) => parts.filter((part) => part.kind === 'same' || part.kind === kind).map((part) => part.text).join('');
+      expect([side('out'), side('in')]).toEqual([before, after]);
+    }
   });
 });
 
