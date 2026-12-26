@@ -309,11 +309,11 @@ async def test_multi_tool_turn_scales_at_one_dirty_commit_per_tool_call(
 
     # 10 tool calls in 1 response:
     # - 1 consume_input + 1 tool response + 10 tool_result (with folded metadata_json)
-    #   + 1 final response + 1 final display mirror + Turn lifecycle <= 18 dirty commits.
+    #   + 1 final response + 1 final display mirror + 1 seen sign (once a message) + Turn lifecycle <= 18 dirty commits.
     # Pre-fix would execute 20 extra standalone publish_tool_projection commits + 40 session touches!
     assert counter.update_messages_metadata == num_tools + 1  # 10 folded tool updates + 1 final result row
     assert counter.dirty_commits <= num_tools + 8
-    assert counter.commits <= num_tools + 10
+    assert counter.commits <= num_tools + 11
     assert counter.update_agent_sessions == 1  # only the final result message; 0 across all 10 tools!
 
 
