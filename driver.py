@@ -167,7 +167,8 @@ TOOLS = {
 
 
 class StandIn:
-    def __init__(self):
+    def __init__(self, folder):
+        self.folder = folder
         self.started_tool = {}
         self.tool_results = {}
         self.seen = set()
@@ -230,6 +231,8 @@ class StandIn:
             self.closed.set()
             return stream
         answer = self.answers.setdefault(key, 'Answer' + secrets.token_hex(12))
+        if key == 'linked':
+            answer += f"\n\n![picture]({(self.folder / 'picture.png').as_uri()})\n\n[report]({(self.folder / 'read.txt').as_uri()})"
         await chunk({'content': answer})
         await chunk({}, 'stop')
         await stream.write(b'data: [DONE]\n\n')
@@ -280,6 +283,7 @@ class Probe:
         self.sent = {}
         self.tasks = {}
         self.latency = {}
+        self.linked = ''
 
     async def request(self, path, payload=None):
         response = (await self.client.get(path) if payload is None
@@ -323,6 +327,8 @@ class Probe:
                 self.admitted.add(key)
             if (row.get('type') == 'result' and key in self.model.answers
                     and self.model.answers[key] in (row.get('text') or '')):
+                if key == 'linked':
+                    self.linked = row['text']
                 self.results.add(key)
                 self.latency[key] = ms(self.sent[key])
 
@@ -387,6 +393,61 @@ class Probe:
         require(not (backing / 'written.txt').exists() and not (backing / 'command.txt').exists())
         require((backing / 'edit.txt').read_text() == 'edit-original\n')
 
+    async def healthy_files(self):
+        stage('healthy_files')
+        target = Path(os.environ['HOME']).parent / 'elsewhere' / 'healthy.txt'
+        target.write_text('before')
+        start = monotonic()
+        listing = await self.client.get('/api/files/list', params={'path': str(target.parent)})
+        listed = ms(start)
+        require(listing.status_code == 200 and any(e['name'] == target.name for e in listing.json()['entries']))
+        start = monotonic()
+        saved = await self.client.put('/api/files/write', json={'path': str(target), 'content': 'saved'})
+        written = ms(start)
+        report('files', list_ms=listed, save_ms=written, status=saved.status_code, waiting=self.mount.waiting_count())
+        require(saved.status_code == 200 and saved.json()['ok'] and target.read_text() == 'saved')
+        require(listed < 1000 and written < 1000 and self.mount.stopped())
+
+    async def picture_and_thaw(self, sid):
+        stage('link_frozen')
+        await self.idle(sid)
+        await self.until_answer(sid, 'linked')
+        await self.idle(sid)
+        media = re.findall(r'/api/media/([a-zA-Z0-9_-]+)', self.linked)
+        report('linked_media', count=len(media), frozen=self.mount.stopped())
+        require(self.mount.stopped() and len(set(media)) == 2)
+        stage('picture_chat')
+        browser = await asyncio.create_subprocess_exec(
+            os.environ['PROBE_NODE'], 'picture.mjs', str(self.client.base_url).rstrip('/'), sid,
+            self.model.answers['linked'], media[0], cwd=Path.cwd() / 'ui', stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            async with asyncio.timeout(130):
+                ready = False
+                while line := await browser.stdout.readline():
+                    text = line.decode().strip()
+                    if text == 'READY':
+                        require(not ready and self.mount.stopped())
+                        ready = True
+                        await self.healthy_files()
+                        stage('picture_thaw')
+                        self.mount.thaw()
+                    elif text.startswith('PASS '):
+                        print('PAGE', text[:230], flush=True)
+                    elif text.startswith('ERROR stage='):
+                        print('PAGE', text.split(':')[0][:55], flush=True)
+                code = await browser.wait()
+                report('page_done', code=code, ready=ready)
+                require(ready and code == 0)
+        finally:
+            if browser.returncode is None:
+                browser.kill()
+                await browser.wait()
+        download = await self.client.get('/api/media/' + media[1])
+        require(download.status_code == 200 and download.content == b'read-sentinel\n')
+        report('linked_file_thawed', bytes=len(download.content))
+
     async def wave(self, projects, other, red):
         stage('frozen')
         await self.mount.freeze()
@@ -441,7 +502,7 @@ class Probe:
         if not red:
             require(keys <= self.model.notes)
             await self.tools(projects, True)
-            self.mount.thaw()
+            await self.picture_and_thaw(projects[6])
         stage('folder_recovery')
         await self.idle(projects[0])
         await self.until_answer(projects[0], 'reopened')
@@ -472,7 +533,7 @@ async def wait_exit(process, seconds):
 async def run(repo, root, mount, red):
     import httpx
     from aiohttp import web
-    model = StandIn()
+    model = StandIn(mount.root)
     app = web.Application(client_max_size=8 * 1024 * 1024)
     app.router.add_post('/v1/chat/completions', model.respond)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1)
@@ -584,8 +645,9 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='fp-', dir='/tmp') as temp:
         root = Path(temp)
+        node, browsers = os.environ['PROBE_NODE'], os.environ['PROBE_BROWSERS']
         os.environ.clear()
-        os.environ.update(environment(root, repo))
+        os.environ.update(environment(root, repo), PROBE_NODE=node, PLAYWRIGHT_BROWSERS_PATH=browsers)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
         try:
             asyncio.run(asyncio.wait_for(run(repo, root, mount, red), timeout=240))

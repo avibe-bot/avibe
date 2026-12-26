@@ -41,6 +41,8 @@ def main():
         skill.write_text('---\nname: parked\ndescription: test-only skill\n---\nhello\n')
         (real / 'AGENTS.md').write_text('local sentinel\n')
         (real / 'read.txt').write_text('read-sentinel\n')
+        from PIL import Image
+        Image.new('RGB', (96, 64), (60, 110, 170)).save(real / 'picture.png')
         (real / 'edit.txt').write_text('edit-original\n')
         server = subprocess.Popen(['bindfs', '-f', '--no-allow-other', '-o', 'attr_timeout=0,entry_timeout=0,negative_timeout=0', str(real), str(root)])
         try:

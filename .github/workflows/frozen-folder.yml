@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e9a568fc774ca2a23e0a49a45390f67d84f81954
+          ref: 706c32ee3d56189cbbc232213e58ec45760e6168
           path: frozen-product
           persist-credentials: false
       - name: Prepare synthetic offline test
@@ -27,8 +27,21 @@ jobs:
           sudo apt-get -y -qq install bindfs fuse3
           pipx install uv
           uv sync --locked --no-install-project --python 3.12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.1'
+      - name: Build the pinned Workbench and provision headless Chromium
+        working-directory: frozen-product/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npx --no-install playwright install --only-shell chromium
+          cp ../../picture.mjs ./picture.mjs
       - name: Freeze, observe and release
         env:
           EXPECT_RED: '0'
         working-directory: frozen-product
-        run: bash scripts/ci_loopback_only.sh .venv/bin/python -I -B ../frozen_mount.py
+        run: |
+          export PROBE_NODE="$(command -v node)"
+          export PROBE_BROWSERS="$HOME/.cache/ms-playwright"
+          bash scripts/ci_loopback_only.sh .venv/bin/python -I -B ../frozen_mount.py
