@@ -15,12 +15,15 @@ from tests.test_vibey_agent import engine  # noqa: F401
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("disposition", "handoff"), [("not_sent", True), ("not_sent", False), ("unknown", False)])
-async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, handoff):
+@pytest.mark.parametrize(("disposition", "handoff", "words"), [
+    ("not_sent", True, "original user message"), ("not_sent", False, "original user message"),
+    ("unknown", False, "original user message"), ("not_sent", True, "broken \ud83d pair \ud83d\ude00"),
+])
+async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, handoff, words):
     base = _request(
         "openai_responses",
         base_url="http://127.0.0.1/vibey/v1",
-        messages=(UserMessage((TextBlock("original user message"),)),),
+        messages=(UserMessage((TextBlock(words),)),),
     )
     ep = replace(
         base.endpoint,
@@ -37,6 +40,9 @@ async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, 
     async def handle(packet):
         paths.append(packet.url.path)
         bodies.append(json.loads(packet.content))
+        assert packet.headers["content-type"] == "application/json"
+        if words.startswith("broken"):
+            assert "broken � pair 😀" in packet.content.decode()
         assert packet.headers["x-avibe-turn-id"] == "turn_same"
         if packet.url.path.endswith("/native"):
             assert packet.headers["x-avibe-responses-grant"] == "synthetic-grant"

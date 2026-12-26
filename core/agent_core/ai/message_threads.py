@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -14,6 +13,7 @@ from config.paths import get_state_dir
 from core.anthropic_thread_errors import thread_error_fields
 from core.agent_core.ai._common import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, WireRequest, _header_value
 from core.agent_core.ai.provider import ModelEndpoint
+from core.agent_core.ai.wire_json import encoded
 
 BETA = "message-threads-2026-08-12"
 MIN_PARENT_TOKENS = 20_000
@@ -26,11 +26,6 @@ MAX_ENTRIES = 4096
 # so an engine without the newer thread rule cannot repeat the same refusal every turn.
 REFUSED_CONFIGS: set[tuple[bytes, bytes]] = set()
 MAX_REFUSED_CONFIGS = 256
-
-
-def encoded(obj: Any) -> bytes:
-    # Same encoder options as httpx's compact JSON body.
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
 def digest(obj: Any) -> bytes:
