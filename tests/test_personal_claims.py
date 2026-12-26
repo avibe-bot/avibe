@@ -97,11 +97,33 @@ class Peer:
 @pytest.fixture
 def claim_peer(pairing_host, monkeypatch):
     peer = Peer()
+    redirect = claims.RedirectClaims()
+    threads = []
+    real_thread = claims.threading.Thread
+
+    def tracked_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
     monkeypatch.setattr(remote_access, "_validated_backend_connection", peer.connection)
     monkeypatch.setattr(remote_access, "_validated_backend_proxy_url", lambda _: None)
     monkeypatch.setattr(claims._Flow, "_wait", lambda self, delay, **kw: peer.delays.append(delay))
-    monkeypatch.setattr(claims, "redirect_claims", claims.RedirectClaims())
-    return peer
+    monkeypatch.setattr(claims, "redirect_claims", redirect)
+    monkeypatch.setattr(claims.threading, "Thread", tracked_thread)
+    try:
+        yield peer
+    finally:
+        try:
+            if redirect._flow is not None:
+                try:
+                    redirect._flow.cancel()
+                except claims.ClaimError:
+                    pass
+        finally:
+            for thread in threads:
+                thread.join(5)
+                assert not thread.is_alive()
 
 
 @pytest.fixture
