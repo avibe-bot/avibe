@@ -4,7 +4,7 @@ import { Compass, Download, Info, Loader2, Lock, Plus, RefreshCw, Terminal, Wand
 import clsx from 'clsx';
 import { useSearchParams } from 'react-router-dom';
 
-import { useApi } from '../../context/ApiContext';
+import { ApiError, useApi } from '../../context/ApiContext';
 import type { SkillBrief, SkillCheckItem, SkillScope, WorkbenchProject } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
@@ -92,16 +92,24 @@ export const SkillsPage: React.FC = () => {
   }, [api]);
 
   const listReq = useRef(0);
+  const loadedTarget = useRef<string | null>(null);
   const refresh = useCallback(async () => {
+    const target = scope === 'global' ? 'global' : `project:${projectId ?? ''}`;
     // Global tab → just global skills. Project tab → list everything for the
     // project (cwd) so we can split project-local vs inherited-from-global.
     if (scope === 'project' && !projectId) {
       setSkills([]);
+      loadedTarget.current = null;
       return;
     }
     // Token guard: a slower list for a previous project/scope must not land
     // after a faster one for the current selection and replace its rows.
     const reqId = (listReq.current += 1);
+    if (loadedTarget.current !== target) {
+      setSkills([]);
+      setSelectedKey(null);
+      loadedTarget.current = null;
+    }
     setLoading(true);
     setError(null);
     setNotInstalled(false);
@@ -114,12 +122,15 @@ export const SkillsPage: React.FC = () => {
       if (res.ok) {
         setSkills(res.skills ?? []);
         setProjectNoFolder(Boolean(res.project_no_folder));
+        loadedTarget.current = target;
       } else if (res.error?.code === 'askill_not_found') {
         setNotInstalled(true);
         setSkills([]);
+        loadedTarget.current = null;
       } else {
         setError(res.error?.message ?? 'Failed to list skills');
         setSkills([]);
+        loadedTarget.current = null;
       }
     } catch (err) {
       if (reqId === listReq.current) setError(errorMessage(err) ?? String(err));
@@ -137,7 +148,7 @@ export const SkillsPage: React.FC = () => {
   // Fetch update status (askill check) once the list loads so rows can show an
   // "update available" badge. Best-effort; failures just clear it.
   useEffect(() => {
-    if (!canManage || notInstalled || (scope === 'project' && !projectId)) {
+    if (!canManage || notInstalled || loading || error || skills.length === 0 || (scope === 'project' && !projectId)) {
       setCheckMap({});
       return;
     }
@@ -164,7 +175,7 @@ export const SkillsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, scope, projectId, skills, notInstalled, canManage]);
+  }, [api, scope, projectId, skills, loading, error, notInstalled, canManage]);
 
   const matches = useCallback(
     (skill: SkillBrief) => {
@@ -210,7 +221,7 @@ export const SkillsPage: React.FC = () => {
         showToast(res.error?.message ?? selected.name, 'error');
       }
     } catch (err) {
-      showToast(errorMessage(err) ?? String(err), 'error');
+      if (!(err instanceof ApiError)) showToast(errorMessage(err) ?? String(err), 'error');
     }
   };
 
@@ -227,7 +238,7 @@ export const SkillsPage: React.FC = () => {
         showToast(res.error?.message ?? selected.name, 'error');
       }
     } catch (err) {
-      showToast(errorMessage(err) ?? String(err), 'error');
+      if (!(err instanceof ApiError)) showToast(errorMessage(err) ?? String(err), 'error');
     } finally {
       setUpdating(false);
     }
@@ -393,7 +404,7 @@ export const SkillsPage: React.FC = () => {
             {installingAskill ? t('skills.installing') : t('skills.installAskill')}
           </Button> : null}
         </div>
-      ) : (
+      ) : error && skills.length === 0 ? null : (
         // `minmax(0,1fr)` (not bare `1fr`) lets the list column shrink below its
         // content's intrinsic width; otherwise a long row keeps the column from
         // shrinking and pushes the fixed detail card past the viewport edge. The

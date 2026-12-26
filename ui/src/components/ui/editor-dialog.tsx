@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 
@@ -60,6 +60,7 @@ export const EditorDialog: React.FC<EditorDialogProps> = ({
   const { t } = useTranslation();
   const [draft, setDraft] = useState(value);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   // Reseed the draft each time the modal opens, so a cancelled edit never leaks
   // into the next open and an external change to ``value`` between opens is
@@ -68,23 +69,30 @@ export const EditorDialog: React.FC<EditorDialogProps> = ({
   useEffect(() => {
     if (open) {
       setDraft(value);
+      savingRef.current = false;
       setSaving(false);
     }
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
   }, [open]);
 
   const handleSave = () => {
+    if (savingRef.current) return;
     const result = onSave(draft);
     if (result instanceof Promise) {
       // Async commit (e.g. persisting to a backend): show progress and keep the
       // dialog open on failure so the draft isn't lost.
+      savingRef.current = true;
       setSaving(true);
       result.then(
         () => {
+          savingRef.current = false;
           setSaving(false);
           onClose();
         },
-        () => setSaving(false),
+        () => {
+          savingRef.current = false;
+          setSaving(false);
+        },
       );
     } else {
       onClose();

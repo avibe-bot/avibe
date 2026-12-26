@@ -6,6 +6,7 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
@@ -16,6 +17,8 @@ const api = {
   listProjects: vi.fn(),
   listSkills: vi.fn(),
   checkSkills: vi.fn(),
+  removeSkill: vi.fn(),
+  updateSkill: vi.fn(),
   listMcpServers: vi.fn(),
   discoverMcp: vi.fn(),
   connectWorkbenchEvents: vi.fn(),
@@ -258,5 +261,63 @@ describe('skillsLinkFromParams', () => {
       skill: 'repo-conventions',
     });
     expect(link('scope=other').scope).toBe('global');
+  });
+});
+
+describe('SkillsPage silent folder handling', () => {
+  it('clears another project’s skills, hides the empty notice, and skips checkSkills when switching to a silent project', async () => {
+    const silentMsg = en.apps.fileBrowser.errors.folder_silent;
+    api.listSkills.mockImplementation(async (params: { scope: string; projectId?: string }) => {
+      if (params.projectId === 'proj_b') throw new ApiError(silentMsg, 423, 'folder_silent');
+      return { ok: true, skills: [skill('alpha-only', 'project')] };
+    });
+
+    renderPage('/skills?scope=project&project=proj_a');
+    await screen.findByText('alpha-only');
+    await waitFor(() => expect(api.checkSkills).toHaveBeenCalled());
+    api.checkSkills.mockClear();
+
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'beta' }));
+
+    expect(await screen.findByText(silentMsg)).toBeTruthy();
+    expect(screen.queryByText('alpha-only')).toBeNull();
+    expect(screen.queryByText(en.skills.empty)).toBeNull();
+    expect(api.checkSkills).not.toHaveBeenCalled();
+  });
+
+  it('keeps the current project’s skills on a silent refresh and avoids a duplicate ApiError toast on remove/update', async () => {
+    const silentMsg = en.apps.fileBrowser.errors.folder_silent;
+    const unknownMsg = en.apps.fileBrowser.errors.outcome_unknown;
+    api.checkSkills.mockResolvedValue({
+      ok: true,
+      skills: [{ name: 'repo-conventions', scope: 'project', status: 'update_available' }],
+    });
+    api.removeSkill.mockRejectedValue(new ApiError(unknownMsg, 423, 'outcome_unknown'));
+    api.updateSkill.mockRejectedValue(new ApiError(unknownMsg, 423, 'outcome_unknown'));
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    try {
+      renderPage('/skills?scope=project&project=proj_a&skill=repo-conventions');
+      await screen.findByText('repo-conventions');
+      const updateBtn = await screen.findByRole('button', { name: en.skills.detail.update });
+
+      fireEvent.click(updateBtn);
+      await waitFor(() => expect(api.updateSkill).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole('button', { name: en.skills.detail.remove }));
+      await waitFor(() => expect(api.removeSkill).toHaveBeenCalledTimes(1));
+
+      // Row and detail panel stay intact, and ApiError (already toasted by transport) does not re-toast.
+      expect(screen.getByText('repo-conventions')).toBeTruthy();
+      expect(screen.getByText(en.skills.detail.subtitleProject.replace('{{project}}', 'alpha'))).toBeTruthy();
+      expect(screen.queryByText(unknownMsg)).toBeNull();
+
+      api.listSkills.mockRejectedValueOnce(new ApiError(silentMsg, 423, 'folder_silent'));
+      fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
+      expect(await screen.findByText(silentMsg)).toBeTruthy();
+      expect(screen.getByText('repo-conventions')).toBeTruthy();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });
