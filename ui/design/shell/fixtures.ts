@@ -130,8 +130,6 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
-  /** Enable the reversible-archive / Bring back UI inside this design frame while held back in shipped builds. */
-  archiveRestoreUi?: boolean;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.

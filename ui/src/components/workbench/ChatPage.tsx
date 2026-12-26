@@ -88,7 +88,8 @@ import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
-import { isArchiveRestoreUiEnabled, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
+import { isPartnerTopicId } from '../../lib/partnerTopicId';
+import { isEndedTopic, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
@@ -430,8 +431,9 @@ export const ChatPage: React.FC = () => {
   // session archived.
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
-  const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
-  const writable = canChat && !readOnly;
+  const endedTopic = isEndedTopic(session);
+  const closed = readOnly && !endedTopic;
+  const writable = canChat && !closed;
   // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
   // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
   // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
@@ -498,10 +500,10 @@ export const ChatPage: React.FC = () => {
   // already forced offline. Fall back to the transcript instead.
   //
   // Derived rather than an effect on purpose: the fallback lands in the SAME
-  // render that flips ``readOnly``. An effect would first commit one frame with
+  // render that flips ``closed``. An effect would first commit one frame with
   // the chat surface still hidden and the iframe already gone — a blank chat.
   const showPageAccessDenied = showPageRestoreAccess === 'deny';
-  const showPageActive = isShowPageActive(readOnly, showPageMode, showPageAccessDenied);
+  const showPageActive = isShowPageActive(closed, showPageMode, showPageAccessDenied);
   // The voice chord belongs to the active Chat page, not to whichever child
   // happens to hold focus. Capture lets it win before the rich editor handles a
   // user-configured chord such as Ctrl+Z. Starting remains limited to a writable,
@@ -1671,7 +1673,7 @@ export const ChatPage: React.FC = () => {
         // rename or a re-route.
         setError(
           isSessionArchivedError(err)
-            ? t(isArchiveRestoreUiEnabled() ? 'chat.archived.editBlockedReversible' : 'chat.archived.editBlocked')
+            ? t(isPartnerTopicId(patchedId) ? 'topics.ended' : 'chat.archived.editBlockedReversible')
             : (errorMessage(err) ?? String(err)),
         );
         return false;
@@ -1793,16 +1795,15 @@ export const ChatPage: React.FC = () => {
           draftTimerRef.current = null;
         }
         draftPendingRef.current = null;
-        if (isArchiveRestoreUiEnabled() && pendingText) {
+        if (pendingText) {
           api.cacheSessionDraft(archivedSessionId, pendingText);
         }
       }
-      if (!isArchiveRestoreUiEnabled()) {
-        setInitialDraft(null);
+      if (!isPartnerTopicId(archivedSessionId)) { // An ended topic keeps its page, also the one he is looking at.
+        showPageRequestRef.current += 1;
+        setShowPageBusy(false);
+        writeChatViewMode(archivedSessionId, 'chat');
       }
-      showPageRequestRef.current += 1;
-      setShowPageBusy(false);
-      writeChatViewMode(archivedSessionId, 'chat');
       sessionRowRefreshGateRef.current.invalidate();
       installServerSession((prev) => markSessionArchived(prev, archivedSessionId));
       void refreshSessionRow();
@@ -3051,17 +3052,6 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master: leave the
-            // chat when archived elsewhere so the reader is not stranded in a
-            // read-only chat without Bring back.
-            cb.cancelPendingDraftSave(data.session_id);
-            showPageRequestRef.current += 1;
-            setShowPageBusy(false);
-            writeChatViewMode(data.session_id, 'chat');
-            cb.goBack();
-            return;
-          }
           // Stay on the chat when it is archived so the reader can keep reading
           // or bring it back; preserve any unsent draft locally in this browser
           // and stop the debounced PUT /draft (on an archived chat the server
@@ -3070,9 +3060,11 @@ export const ChatPage: React.FC = () => {
             api.cacheSessionDraft(data.session_id, draftPendingRef.current.text);
           }
           cb.cancelPendingDraftSave(data.session_id);
-          showPageRequestRef.current += 1;
-          setShowPageBusy(false);
-          writeChatViewMode(data.session_id, 'chat');
+          if (!isPartnerTopicId(data.session_id)) {
+            showPageRequestRef.current += 1;
+            setShowPageBusy(false);
+            writeChatViewMode(data.session_id, 'chat');
+          }
           sessionRowRefreshGateRef.current.invalidate();
           cb.installServerSession((prev) => markSessionArchived(prev, data.session_id));
           void cb.refreshSessionRow();
@@ -3433,18 +3425,6 @@ export const ChatPage: React.FC = () => {
         if (isSessionArchivedConflict(response.status, body)) {
           cancelPendingDraftSave(sessionId);
           const isVoice = metadata?.input === 'voice';
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master's terminal
-            // 409 handling (clear draft caches, return undefined so Composer does
-            // not repopulate the disabled box), with the single exception of a
-            // spoken message so the voice take is kept instead of silently lost.
-            api.convergeSessionArchived(sessionId);
-            if (sessionId === sessionIdRef.current) {
-              setWorking(false);
-              setError(t('chat.archived.sendBlocked'));
-            }
-            return isVoice ? false : undefined;
-          }
           // Archive is reversible: keep the user's unsent text in this browser's
           // local draft cache so it stands in the input after Bring back, without
           // overwriting a follow-up draft typed while the send was out (keep A
@@ -3459,7 +3439,8 @@ export const ChatPage: React.FC = () => {
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
-            setError(t('chat.archived.sendBlocked'));
+            // A topic takes his words unless its Project is archived.
+            setError(t(isPartnerTopicId(sessionId) ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.sendBlocked'));
           }
           return false;
         }
@@ -3705,7 +3686,7 @@ export const ChatPage: React.FC = () => {
   // chat's remembered surface.
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
-      if (!canOpenShowPage || readOnly) return 'failed';
+      if (!canOpenShowPage || closed) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -3735,7 +3716,7 @@ export const ChatPage: React.FC = () => {
           // remembered view, the page opens as before and his next open offers
           // it. Never on a read-only (archived) session: the header withdraws
           // the toggle there, so this backstops a raced invocation.
-          const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
+          const offerPrompt = !closed && (res.existed === false || showPagePromptPendingRef.current.has(sid));
           const staged = offerPrompt && fromUser
             && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
           if (staged) showPagePromptPendingRef.current.delete(sid);
@@ -3764,7 +3745,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, t, i18n],
+    [canCreateShowPage, canOpenShowPage, closed, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
@@ -3788,7 +3769,7 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     const sid = sessionId;
     if (!sid || session?.id !== sid || showPageRestoreAttemptRef.current === sid) return;
-    if (readOnly) {
+    if (closed) {
       showPageRestoreAttemptRef.current = sid;
       writeChatViewMode(sid, 'chat');
       setShowPageViewResolved(true);
@@ -3812,7 +3793,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, closed, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -4595,10 +4576,17 @@ export const ChatPage: React.FC = () => {
   const handleSessionOpen = useCallback((id: string) => {
     navigateRef.current(`/chat/${encodeURIComponent(id)}`);
   }, [navigateRef]);
-  const handleSessionArchived = useCallback(() => {
-    if (sessionIdRef.current) cancelPendingDraftSave(sessionIdRef.current);
-    navigateRef.current('/inbox');
-  }, [cancelPendingDraftSave, navigateRef]);
+  const onScreenRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    onScreenRef.current = sessionId;
+    return () => { onScreenRef.current = undefined; };
+  }, [sessionId]);
+  const handleSessionArchived = useCallback((archivedId: string) => {
+    if (onScreenRef.current !== archivedId) return; // He has gone on to another chat or page; he stays there.
+    cancelPendingDraftSave(archivedId);
+    if (partnerTopic) goBack(); // To the list it was opened from, where 撤销 brings it back.
+    else navigateRef.current('/inbox');
+  }, [cancelPendingDraftSave, goBack, navigateRef, partnerTopic]);
   const handleSessionPatched = useCallback((changes: Partial<WorkbenchSession>, patchedSessionId: string) => {
     if (patchedSessionId !== sessionIdRef.current) return;
     sessionRowRefreshGateRef.current.invalidate();
@@ -4972,7 +4960,7 @@ export const ChatPage: React.FC = () => {
       toggleToolCalls,
     ],
   );
-  const canShowTranscriptFooter = Boolean(sessionId && !readOnly && capabilities.can_use_vault_secrets);
+  const canShowTranscriptFooter = Boolean(sessionId && !closed && capabilities.can_use_vault_secrets);
   const transcriptFooter = useMemo(
     () =>
       canShowTranscriptFooter ? (
@@ -5407,7 +5395,7 @@ export const ChatPage: React.FC = () => {
             botName={conversationBotName}
           />
         )}
-        {sessionId && !readOnly && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
+        {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
           <VaultApprovalFloat offscreen={offscreenApprovals} pending={pendingApprovals} onResolved={refreshVaultRequests} />
         ) : null}
         {/* key by session so the composer remounts per session — its draft-seeding
@@ -5416,19 +5404,20 @@ export const ChatPage: React.FC = () => {
             composer when the bootstrap lands, and the bootstrap's draft reaches it
             only while the reader has not touched it (see Composer ``initialDraft``). */}
         <AttachmentDownloadAnchor>
-        {readOnlyReason === 'archived' && archiveRestoreUiEnabled ? (
+        {readOnlyReason === 'archived' && !endedTopic ? (
           <ArchivedChatBar
-            canRestore={archivedRestore.canRestore}
+            topic={partnerTopic}
+            canRestore={archivedRestore.canRestore && !partnerTopic}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}
-            projectArchived={archivedRestore.projectArchived}
+            projectArchived={archivedRestore.projectArchived || partnerTopic}
             projectName={archivedRestore.projectName}
             refused={archivedRestore.refused}
             notFound={archivedRestore.notFound}
             error={archivedRestore.error}
             onRestore={() => void archivedRestore.restore()}
           />
-        ) : (writable || readOnlyReason !== null) && <Compose
+        ) : (writable || (closed && readOnlyReason !== null)) && <Compose
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
@@ -5440,7 +5429,8 @@ export const ChatPage: React.FC = () => {
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}
           onSearchSessions={searchSessions}
-          readOnlyReason={readOnlyReason}
+          readOnlyReason={endedTopic ? null : readOnlyReason}
+          ended={endedTopic}
           botName={heardByName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}

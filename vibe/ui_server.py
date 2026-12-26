@@ -14048,9 +14048,17 @@ async def sessions_restore(session_id: str):
     return await _restore_session(session_id, wrapped=True)
 
 
+def _publish_restored(session: dict) -> None:
+    from vibe.sse_broker import broker
+
+    broker.publish("session.activity", {
+        "session_id": session["id"], "event": "restored", "visibility": session["visibility"],
+        "scope_id": session["scope_id"], "project_id": session["project_id"],
+    })
+
+
 async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
-    from vibe.sse_broker import broker
 
     engine = await asyncio.to_thread(_projects_engine)
     try:
@@ -14065,10 +14073,7 @@ async def _restore_session(session_id: str, *, wrapped: bool):
     except PermissionError:
         return jsonify({"code": "forbidden"}), 403
     if session.pop("restored", False):
-        broker.publish("session.activity", {
-            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
-            "scope_id": session["scope_id"], "project_id": session["project_id"],
-        })
+        _publish_restored(session)
     return jsonify({"session": session} if wrapped else session)
 
 
@@ -15417,7 +15422,7 @@ async def sessions_messages_create(session_id: str):
 
     # A stale tab cannot start a turn in an archived or runtime-owned Session,
     # even though the reserved workspace-notifications row appears in the inbox.
-    if session.get("status") == "archived":
+    if session.get("status") == "archived" and not where.topic:  # An ended topic comes back with his words, below.
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
         return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
@@ -15545,10 +15550,11 @@ async def sessions_messages_create(session_id: str):
         return {"_response": {"body": body, "status": status}}
 
     quota_wake = False
+    reopened = None
 
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
-        nonlocal reserved_answer, quota_wake, message_kind
+        nonlocal reserved_answer, quota_wake, message_kind, reopened
 
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
@@ -15563,9 +15569,10 @@ async def sessions_messages_create(session_id: str):
             retry_language = settings_service.load_config_or_default().language
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            if workbench_sessions_service.is_session_archived(conn, session_id):
-                return None
             authorization = getattr(g, "authorization_context", None)
+            ended = workbench_sessions_service.is_session_archived(conn, session_id)
+            if ended and not where.topic:
+                return None
             reply = None if retry_for else revision_replies.admission(session_id, authorization, held)
             if continue_agent is None:
                 current_session = workbench_sessions_service.get_session(
@@ -15617,6 +15624,11 @@ async def sessions_messages_create(session_id: str):
                     message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
                 )
 
+            def bring_back():
+                nonlocal reopened
+                if ended and (reopened := workbench_sessions_service.reopen_topic(conn, session_id, authorization)) is None:
+                    raise workbench_sessions_service.SessionArchivedError(session_id)  # Its Project is archived.
+
             # Bound answers own operation-level receipts.
             dedupe_key = composer_key("owner" if owner_resend else reader) if reserved_answer is None else None
             if dedupe_key is not None:
@@ -15628,6 +15640,7 @@ async def sessions_messages_create(session_id: str):
                     retried = message_deliveries.reserve_rejected_composer_delivery(conn, existing)
                     if retried is None:
                         return _replay(existing, conn)
+                    bring_back()
                     # Only the request that reclaimed the definitive rejection may
                     # wake the controller. This is not a second submit or draft clear.
                     return {
@@ -15635,6 +15648,7 @@ async def sessions_messages_create(session_id: str):
                         "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id, authorization)),
                         "draft_advanced": False,
                     }
+            bring_back()
             delivery_id = heard_id(session_id, message_deliveries.new_delivery_id())
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {
@@ -15811,6 +15825,8 @@ async def sessions_messages_create(session_id: str):
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
         return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+    if reopened is not None:
+        _publish_restored(reopened)
     # A page knows only the shown id. The controller and the Delivery know the one it was taken under.
     taken = heard_id(session_id, str(message["id"]))
     if switched.get("session") is not None:
@@ -16141,7 +16157,7 @@ async def sessions_reset(session_id: str):
         return jsonify({"ok": False, "code": "not_found"}), 404
     except PermissionError as err:
         return _coded_error_response("agent_access_forbidden", str(err), 403)
-    if session.get("status") == "archived":
+    if session.get("status") == "archived" and not is_partner_topic(session_id):  # It is the partner that forgets.
         return _session_archived_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
     if (person := await _person_of(session_id)) is None:
         return _nobody_there()
@@ -16563,7 +16579,7 @@ def sessions_draft_set(session_id: str):
             # Archive is terminal: drop a late/debounced draft save (e.g. the
             # composer flushing as it unmounts right after archive) so it can't
             # recreate a draft on a session whose drafts were just reclaimed.
-            if session.get("status") == "archived":
+            if session.get("status") == "archived" and not is_partner_topic(session_id):
                 current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
                 return jsonify({"ok": True, "draft": _session_draft_payload(current)})
             current = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
@@ -18638,6 +18654,8 @@ async def _show_event_response_from_payload(
     event_payload, error_response = await asyncio.to_thread(append_event)
     if error_response is not None:
         return error_response
+    if restored := event_payload.pop("restored", None):
+        _publish_restored(restored)
     _publish_show_session_event(event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
@@ -18703,6 +18721,8 @@ def record_local_show_event(
         event_payload = store.append(session_id, payload, reserve_dispatch=True)
     finally:
         store.close()
+    if restored := event_payload.pop("restored", None):
+        _publish_restored(restored)
     _publish_show_session_event(event_payload)
     if show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after the manager accepts or queues the

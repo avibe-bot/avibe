@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -12,7 +12,6 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
-import { setArchiveRestoreUiEnabledForTests } from '@/components/workbench/sessionArchived';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
@@ -300,11 +299,6 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
-  useLayoutEffect(() => {
-    if (fixtures.archiveRestoreUi === undefined) return;
-    setArchiveRestoreUiEnabledForTests(fixtures.archiveRestoreUi);
-    return () => setArchiveRestoreUiEnabledForTests(null);
-  }, [fixtures.archiveRestoreUi]);
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(
