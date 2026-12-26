@@ -148,9 +148,9 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
     last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
-        f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
+        f'Ended {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
-    assert speaking not in await vibe('topic') and '1 archived: vibe topic --archived' in await vibe('topic')
+    assert speaking not in await vibe('topic') and '1 ended: vibe topic --archived' in await vibe('topic')
     # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
     when = r'on \d\d-\d\d \d\d:\d\d'
     for who, again in (('main', None), ('the user', lambda: owner('DELETE', f'/api/sessions/{speaking}'))):
@@ -158,7 +158,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
             await vibe('topic', 'restore', speaking)
             assert again().status_code == 200
         assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200  # Put away already: this changes nothing.
-        fact, by = rf'{speaking} was archived by {who} {when}', rf'archived by {who.replace("main", "you")} {when}'
+        fact, by = rf'{speaking} was ended by {who} {when}', rf'ended by {who.replace("main", "you")} {when}'
         assert re.match(rf'{speaking} "Voice cards": you, \d\d:\d\d; {by}$', (await vibe('topic', '--archived')), re.M)
         assert re.match(rf'{speaking} "Voice cards"; {by}$', await vibe('topic', 'read', speaking), re.M)
         assert re.fullmatch(rf'Not sent: {who.replace("main", "you")} ended this topic at \d\d:\d\d\. An answer they asked for still belongs in it: send it '
@@ -169,18 +169,18 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
             assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                                 await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
-        link = rf'{fact}: {"they" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
+        link = rf'{fact}\. `vibe topic restore {speaking}` brings it back\.'
         assert re.fullmatch(rf'Sent as main/\d+\.\n{link}', said)
         assert re.fullmatch(rf'Changed main/\d+\..*\n{link}', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
     many = ' '.join(f'#<topaaaaaaaa{a}{b}>' for a in 'bcdef' for b in 'bcdef')  # However many it links to, none is left out.
-    assert re.search(rf'\n{speaking} was archived by the user', await vibe('send', 'main', words=f'{many} #<{speaking}>'))
+    assert re.search(rf'\n{speaking} was ended by the user', await vibe('send', 'main', words=f'{many} #<{speaking}>'))
     theirs = create(owner)  # What another partner put away is not "by you".
     with engine.begin() as conn:
         workbench_sessions_service.set_partner_topic_archived(
             conn, theirs, True, authorization_context=instance_owner_context(), by_partner=True)
-    assert re.search(rf'^{theirs} .*; archived by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
+    assert re.search(rf'^{theirs} .*; ended by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
     assert (await vibe('send', speaking, words='late')).startswith('Not sent: this topic was ended. An answer they asked for ')
@@ -203,15 +203,15 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
     assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
     with engine.begin() as conn:
         projects_service.archive_project(conn, project['id'])
-    fact = rf'{speaking} was archived by the user on \S+ \S+'
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: they can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
+    fact = rf'{speaking} was ended by the user on \S+ \S+'
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', await vibe('send', 'main', words=f'#<{speaking}>'))
     for flag in ((), ('--reopen',)):
         assert re.fullmatch(r'Not sent: the user ended this topic at \d\d:\d\d, and its Project is archived\.', await vibe('send', speaking, *flag, words='x'))
     for argv, begins in ((('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is archived.'
+    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is ended.'
 
 
 @pytest.mark.asyncio
@@ -221,7 +221,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     send(owner, other, 'For research', key='other')
     assert await vibe('send', other, words='hi') == (
         f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
-    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not archived')):
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not ended')):
         rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
         assert await vibe('topic', verb, other, *rest) == (
             f'{not_done}: {other} is a topic of research, and only research changes it.')
@@ -234,7 +234,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
     # Archived, it can be brought back by its own partner alone, so nobody else is told how.
     assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: they can read it, not write in it\.',
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was ended by the user on \S+ \S+\.',
                         await vibe('send', 'main', words=f'See #<{other}>.'))
 
 

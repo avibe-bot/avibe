@@ -161,8 +161,8 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
     """One plain fact about a topic that was put away: by whom and when, as far as that is known."""
     address, by, at = _safe(str(topic.get("address") or "")), topic.get("by"), topic.get("at")
     if not by or not at:
-        return f"{address} is archived"
-    return f"{address} was archived by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
+        return f"{address} is ended"
+    return f"{address} was ended by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
 
 
 def way_back(topic: Mapping[str, Any]) -> str:
@@ -171,10 +171,9 @@ def way_back(topic: Mapping[str, Any]) -> str:
 
 
 def print_put_away(payload: Mapping[str, Any]) -> None:
-    """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
+    """After words that were sent: which of the topics they link to are ended."""
     for topic in payload.get("put_away") or ():
-        reader = "they" if topic.get("by") == "user" and topic.get("at") else "the user"
-        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
+        print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
 def _error(line: str) -> int:
