@@ -191,6 +191,8 @@ pub struct DesktopUpdateState {
 pub struct Updater {
     state: Mutex<State>,
     busy: AtomicBool,
+    bootstrap_verified: AtomicBool,
+    pending_check: Mutex<Option<UpdateStatusRecord>>,
     /// Index into `update::sources` of the source that last completed a
     /// download; the next download tries it first.
     source: AtomicUsize,
@@ -224,42 +226,126 @@ fn check_record(state: &State, current: &str, checked_at: SystemTime) -> Option<
     ))
 }
 
+/// Whether reconciling `update-status.json`'s `current` to the running app must
+/// wait until this launch proves `Ready`. A newly installed app that has not yet
+/// reached `Ready` may still roll back to a pre-fix app whose own startup does
+/// not rewrite `current`, so `update-status.json` keeps the previous app's
+/// `current` until `on_bootstrap_ready` runs.
+fn defer_current_reconciliation_until_ready(
+    state: &State,
+    current: &str,
+    rollback: Option<&avibe_runtime_host::update_rollback::UpdateRollbackRecord>,
+) -> bool {
+    if state
+        .remote_request
+        .as_ref()
+        .is_some_and(|req| req.phase == RemoteRequestPhase::Restarting && req.target == current)
+    {
+        return true;
+    }
+    if rollback.is_some_and(|rec| rec.to_version == current) {
+        return true;
+    }
+    false
+}
+
+fn should_defer_reconcile(app: &AppHandle, updater: &Updater, state: &State, current: &str) -> bool {
+    if updater.bootstrap_verified.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let rollback = read_rollback_record(app);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let rollback = {
+        let _ = app;
+        None
+    };
+    defer_current_reconciliation_until_ready(state, current, rollback.as_ref())
+}
+
+fn status_for_publish_reconciled(
+    state: &State,
+    current: &str,
+    previous: Option<UpdateStatusRecord>,
+    checked_at: SystemTime,
+    defer_reconcile: bool,
+) -> Option<UpdateStatusRecord> {
+    // A local install or an unverified pre-Ready update launch is an overlay on
+    // the last check; neither may overwrite `current` before `Ready` is proved.
+    if state.install.is_some() || defer_reconcile {
+        return previous;
+    }
+    check_record(state, current, checked_at)
+        .or_else(|| previous.map(|record| record.reconcile_running_version(current)))
+}
+
+#[cfg(test)]
 fn status_for_publish(
     state: &State,
     current: &str,
     previous: Option<UpdateStatusRecord>,
     checked_at: SystemTime,
 ) -> Option<UpdateStatusRecord> {
-    // A local install is an overlay on the last check, including while an
-    // error/deferral is settling. Neither edge performed a new check.
+    status_for_publish_reconciled(state, current, previous, checked_at, false)
+}
+
+fn reconcile_persisted_record_on_ready(
+    state: &State,
+    current: &str,
+    previous: Option<UpdateStatusRecord>,
+    pending_check: Option<UpdateStatusRecord>,
+) -> Option<UpdateStatusRecord> {
     if state.install.is_some() {
-        return previous;
+        return None;
     }
-    check_record(state, current, checked_at).or_else(|| {
-        previous.map(|mut record| {
-            // On startup the running app itself confirms its old offer was installed.
-            // Keep the original check time; a rollback still has that offer.
-            if record.install.as_ref().is_some_and(|install| {
-                install.restarting_at.is_some()
-                    && install.target == current
-                    && record.latest.as_deref() == Some(current)
-            }) {
-                record.current = current.to_owned();
-                record.has_update = false;
-                record.phase = UpdateStatusPhase::Current;
-            }
-            record
-        })
-    })
+    let base = match (pending_check, &previous) {
+        (Some(check), _) => check,
+        (None, Some(prev)) => prev.clone().reconcile_running_version(current),
+        (None, None) => return None,
+    };
+    let remote_request = state
+        .remote_request
+        .clone()
+        .or_else(|| previous.as_ref().and_then(|p| p.remote_request.clone()));
+    let control_request = state
+        .control_request
+        .clone()
+        .or_else(|| previous.as_ref().and_then(|p| p.control_request.clone()));
+    let mut reconciled = base
+        .with_remote(true, remote_request)
+        .with_auto_update(Some(state.auto_update))
+        .with_control(control_request);
+    reconciled.install = state.install.clone();
+    (previous.as_ref() != Some(&reconciled)).then_some(reconciled)
+}
+
+fn reconcile_persisted_status_on_ready(app: &AppHandle) {
+    let Some(updater) = app.try_state::<Updater>() else {
+        return;
+    };
+    let state = updater.state.lock().expect("updater state");
+    let pending_check = updater.pending_check.lock().expect("pending check").take();
+    let current = app.package_info().version.to_string();
+    let Some(reconciled) =
+        reconcile_persisted_record_on_ready(&state, &current, updater.status.read().ok().flatten(), pending_check)
+    else {
+        return;
+    };
+    if let Err(error) = updater.status.write(&reconciled) {
+        eprintln!("desktop update status: {error}");
+    }
 }
 
 fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
     let updater = app.state::<Updater>();
-    status_for_publish(
+    let current = app.package_info().version.to_string();
+    let defer_reconcile = should_defer_reconcile(app, &updater, state, &current);
+    status_for_publish_reconciled(
         state,
-        &app.package_info().version.to_string(),
+        &current,
         updater.status.read().ok().flatten(),
         SystemTime::now(),
+        defer_reconcile,
     )
 }
 
@@ -288,9 +374,15 @@ fn publish_status(app: &AppHandle) {
 fn publish_check(app: &AppHandle) {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
-    let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
+    let current = app.package_info().version.to_string();
+    let Some(record) = check_record(&state, &current, SystemTime::now()) else {
         return;
     };
+    if should_defer_reconcile(app, &updater, &state, &current) {
+        *updater.pending_check.lock().expect("pending check") = Some(record);
+        return;
+    }
+    *updater.pending_check.lock().expect("pending check") = None;
     let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
@@ -698,6 +790,9 @@ fn surface_unnotified_rollback(
 
 pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
     let current = app.package_info().version.to_string();
+    if let Some(updater) = app.try_state::<Updater>() {
+        updater.bootstrap_verified.store(true, Ordering::SeqCst);
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let rollback = read_rollback_record(app);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -715,6 +810,9 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
         settle_restarting_remote_for_target(app, &current, Settlement::Completed);
         promote_startup_failed_remote_for_target(app, &current, RemoteRequestPhase::Completed, None);
     }
+    // Reconcile persisted update-status.json synchronously before rollback
+    // cleanup runs, without re-dating `checked_at` on later recovery Ready.
+    reconcile_persisted_status_on_ready(app);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
@@ -994,6 +1092,8 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             rolled_back_from: None,
         }),
         busy: AtomicBool::new(remote_busy),
+        bootstrap_verified: AtomicBool::new(false),
+        pending_check: Mutex::new(None),
         source: AtomicUsize::new(0),
         channel_path,
         skipped_path: app.path().app_local_data_dir()?.join("update-skipped.json"),
@@ -1254,6 +1354,8 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 rolled_back_from: None,
             }),
             busy: AtomicBool::new(false),
+            bootstrap_verified: AtomicBool::new(false),
+            pending_check: Mutex::new(None),
             source: AtomicUsize::new(0),
             channel_path: path.join("channel.json"),
             skipped_path: path.join("skipped.json"),
@@ -1760,7 +1862,14 @@ fn set_auto_update(app: &AppHandle, enabled: bool) -> Result<bool, String> {
         // A policy save is not a check. Keep the offer and its original time;
         // before the first check there is still no conclusion to publish.
         if let Some(record) = updater.status.read().ok().flatten() {
-            if let Err(error) = updater.status.write(&record.with_auto_update(Some(enabled))) {
+            let current = app.package_info().version.to_string();
+            let record = if should_defer_reconcile(app, &updater, &state, &current) {
+                record
+            } else {
+                record.reconcile_running_version(&current)
+            }
+            .with_auto_update(Some(enabled));
+            if let Err(error) = updater.status.write(&record) {
                 eprintln!("desktop automatic-update policy status: {error}");
             }
         }
@@ -3769,5 +3878,230 @@ mod tests {
         assert!(crate::update_install::install_fs_lock().try_lock().is_ok());
         assert!(mark_rollback_notified_if_unlocked(&store, "3.2.15-rc.17"));
         assert!(store.read().unwrap().unwrap().notified_at.is_some());
+    }
+
+    #[test]
+    fn startup_publish_reconciles_remote_update_newer_offer_and_way_back() {
+        let checked_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_232_913);
+        let completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_232_974);
+        let idle_state = |remote_request| State {
+            phase: Phase::Idle,
+            latest: None,
+            channel: Channel::Test,
+            manifest: None,
+            availability_interactive: false,
+            auto_update: false,
+            install: None,
+            remote_request,
+            active_request: None,
+            control_request: None,
+            update_hold: None,
+            rolled_back_from: None,
+        };
+
+        // 1. Page-driven update (no LocalInstall) from rc.24 to rc.25: new rc.25 App updates
+        //    `current`, clears the consumed rc.25 offer, and keeps the completed remote receipt.
+        let completed = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Completed,
+            None,
+            None,
+            completed_at,
+        );
+        let stale_rc24 = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.25".to_owned()),
+            Channel::Test,
+            checked_at,
+        )
+        .with_remote(true, Some(completed.clone()));
+        let state = idle_state(Some(completed.clone()));
+        let published = overlay_status(
+            status_for_publish(&state, "3.2.15-rc.25", Some(stale_rc24.clone()), completed_at).unwrap(),
+            &state,
+        );
+        assert_eq!(published.current, "3.2.15-rc.25");
+        assert_eq!(published.phase, UpdateStatusPhase::Current);
+        assert!(!published.has_update);
+        assert_eq!(published.checked_at, stale_rc24.checked_at);
+        assert_eq!(published.remote_request, Some(completed));
+
+        // 2. A newer offer (rc.26) stays Available when the running App is rc.25.
+        let newer = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.24",
+            Some("3.2.15-rc.26".to_owned()),
+            Channel::Test,
+            checked_at,
+        );
+        let state_none = idle_state(None);
+        let published_newer = overlay_status(
+            status_for_publish(&state_none, "3.2.15-rc.25", Some(newer), completed_at).unwrap(),
+            &state_none,
+        );
+        assert_eq!(published_newer.current, "3.2.15-rc.25");
+        assert_eq!(published_newer.phase, UpdateStatusPhase::Available);
+        assert!(published_newer.has_update);
+        assert_eq!(published_newer.latest.as_deref(), Some("3.2.15-rc.26"));
+
+        // 3. Way back: restored rc.24 replaces rc.25 in `current` and preserves rolled_back receipt.
+        let rolled_back = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000025",
+            "3.2.15-rc.25",
+            RemoteRequestPhase::Failed,
+            None,
+            Some("rolled_back".to_owned()),
+            completed_at,
+        );
+        let state_rolled_back = idle_state(Some(rolled_back.clone()));
+        let published_way_back = overlay_status(
+            status_for_publish(&state_rolled_back, "3.2.15-rc.24", Some(published), completed_at).unwrap(),
+            &state_rolled_back,
+        );
+        assert_eq!(published_way_back.current, "3.2.15-rc.24");
+        assert_eq!(published_way_back.phase, UpdateStatusPhase::Current);
+        assert!(!published_way_back.has_update);
+        assert_eq!(published_way_back.latest, None);
+        assert_eq!(published_way_back.remote_request, Some(rolled_back));
+
+        // 4. Unverified newly installed release (PendingVerification / Restarting) must NOT
+        //    overwrite `current` before Ready, so rolling back to a pre-fix App leaves the
+        //    pre-fix version in `update-status.json` even without a follow-up check.
+        let pending_rb =
+            avibe_runtime_host::update_rollback::UpdateRollbackRecord::pending("3.2.15-rc.26", "3.2.15-rc.27", None);
+        let pre_fix_record = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.26",
+            Some("3.2.15-rc.27".to_owned()),
+            Channel::Test,
+            checked_at,
+        );
+        let restarting = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000027",
+            "3.2.15-rc.27",
+            RemoteRequestPhase::Restarting,
+            None,
+            None,
+            completed_at,
+        );
+        let state_restarting = idle_state(Some(restarting));
+        assert!(defer_current_reconciliation_until_ready(
+            &state_restarting,
+            "3.2.15-rc.27",
+            Some(&pending_rb),
+        ));
+        assert!(defer_current_reconciliation_until_ready(
+            &idle_state(None),
+            "3.2.15-rc.27",
+            Some(&pending_rb),
+        ));
+        let pre_ready = status_for_publish_reconciled(
+            &state_restarting,
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            completed_at,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pre_ready.current, "3.2.15-rc.26",
+            "pre-Ready must keep previous current"
+        );
+        assert_eq!(pre_ready.phase, UpdateStatusPhase::Available);
+        assert!(pre_ready.has_update);
+
+        // Even when a startup check finishes (Phase::Current) before Ready, or when
+        // macOS rollback transitions to Swapping, pre-Ready must still protect `current=A`.
+        let mut checked_pre_ready_state = idle_state(None);
+        checked_pre_ready_state.phase = Phase::Current;
+        let swapping_rb = pending_rb
+            .clone()
+            .transition(avibe_runtime_host::update_rollback::UpdateRollbackState::Swapping);
+        assert!(defer_current_reconciliation_until_ready(
+            &checked_pre_ready_state,
+            "3.2.15-rc.27",
+            Some(&swapping_rb),
+        ));
+        let pre_ready_after_check = status_for_publish_reconciled(
+            &checked_pre_ready_state,
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            completed_at,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pre_ready_after_check.current, "3.2.15-rc.26");
+
+        // Once bootstrap proves Ready, reconcile_persisted_record_on_ready updates `current`
+        // while keeping the original `checked_at` (never re-dating to Ready time).
+        let post_ready = reconcile_persisted_record_on_ready(
+            &checked_pre_ready_state,
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            None,
+        )
+        .expect("stale current must reconcile on Ready");
+        assert_eq!(post_ready.current, "3.2.15-rc.27");
+        assert_eq!(post_ready.phase, UpdateStatusPhase::Current);
+        assert!(!post_ready.has_update);
+        assert_eq!(post_ready.checked_at, pre_ready.checked_at);
+
+        // A later recovery Ready hours after a check must neither re-date nor rewrite.
+        assert!(
+            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(post_ready), None)
+                .is_none(),
+            "already-reconciled status must not be re-dated or rewritten on later Ready"
+        );
+
+        // A real check (e.g. discovering a newer rc.28 offer) that finished before Ready is
+        // preserved in memory with its own check time and published when Ready arrives.
+        let pre_ready_offer_at = checked_at + Duration::from_secs(45);
+        let pending_newer = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.27",
+            Some("3.2.15-rc.28".to_owned()),
+            Channel::Test,
+            pre_ready_offer_at,
+        );
+        let published_pending = reconcile_persisted_record_on_ready(
+            &idle_state(None),
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            Some(pending_newer.clone()),
+        )
+        .expect("pending pre-Ready check must publish on Ready");
+        assert_eq!(published_pending.current, "3.2.15-rc.27");
+        assert_eq!(published_pending.phase, UpdateStatusPhase::Available);
+        assert!(published_pending.has_update);
+        assert_eq!(published_pending.latest.as_deref(), Some("3.2.15-rc.28"));
+        assert_eq!(published_pending.checked_at, pending_newer.checked_at);
+
+        // If init transiently missed reading update-status.json (state.remote_request == None),
+        // Ready must preserve any persisted terminal receipt instead of wiping it with None.
+        let completed_rc27 = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000027",
+            "3.2.15-rc.27",
+            RemoteRequestPhase::Completed,
+            None,
+            None,
+            completed_at,
+        );
+        let persisted_completed = pre_fix_record.with_remote(true, Some(completed_rc27.clone()));
+        let preserved =
+            reconcile_persisted_record_on_ready(&idle_state(None), "3.2.15-rc.27", Some(persisted_completed), None)
+                .expect("reconcile with recovered receipt");
+        assert_eq!(preserved.current, "3.2.15-rc.27");
+        assert_eq!(preserved.remote_request, Some(completed_rc27));
+
+        // Restored old version (from_version == current, RolledBack) does NOT defer reconciliation.
+        let rolled_back_rb =
+            pending_rb.transition(avibe_runtime_host::update_rollback::UpdateRollbackState::RolledBack);
+        assert!(!defer_current_reconciliation_until_ready(
+            &idle_state(None),
+            "3.2.15-rc.26",
+            Some(&rolled_back_rb),
+        ));
     }
 }
