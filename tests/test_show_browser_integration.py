@@ -149,8 +149,9 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
     # 1. Ordinary React page from the stock template.
     record("template", "sestpl01")
 
-    # 2. React page using npm packages (clsx, lucide-react, postcss) plus a module
-    # importing a Node built-in so Vite serves /@id/__vite-browser-external.
+    # 2. React page using runtime npm packages (clsx, lucide-react, motion/react,
+    # @/components/ui/badge) plus a module importing a Node built-in so Vite serves
+    # the empty browser stand-in (/@id/__vite-browser-external).
     npm_dir, _ = record("npm_packages", "sesnpm02")
     (npm_dir / "src/nodeCompat.ts").write_text(
         'import nodePath from "path"\n'
@@ -162,17 +163,17 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
             """\
             import clsx from "clsx"
             import { Check } from "lucide-react"
-            import postcss from "postcss"
+            import { motion } from "motion/react"
+            import { Badge } from "@/components/ui/badge"
             import { nodeStandinReady } from "../nodeCompat"
 
             export default function NpmPage() {
               const label = clsx("npm-packages", "ready")
-              const root = postcss.parse(".demo { color: red; }")
               return (
                 <main>
-                  <h1>NPM Packages Show Page</h1>
-                  <p id="npm-label">{label}</p>
-                  <p id="shim-status">postcss-nodes:{root.nodes.length}:standin:{String(nodeStandinReady)}</p>
+                  <motion.h1 initial={{ opacity: 1 }} animate={{ opacity: 1 }}>NPM Packages Show Page</motion.h1>
+                  <Badge id="npm-label">{label}</Badge>
+                  <p id="shim-status">standin:{String(nodeStandinReady)}</p>
                   <Check aria-label="check-icon" size={16} />
                 </main>
               )

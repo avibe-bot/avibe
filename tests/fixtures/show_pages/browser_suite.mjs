@@ -108,7 +108,7 @@ async function checkNpmPackages(browser, engine, surface, url) {
   await openAndCheck(browser, `${engine}:2-npm:${surface}`, url, async (page, { seenUrls }) => {
     await waitForText(page, "h1", "NPM Packages Show Page")
     await waitForText(page, "#npm-label", "npm-packages ready")
-    await waitForText(page, "#shim-status", "postcss-nodes:1:standin:true")
+    await waitForText(page, "#shim-status", "standin:true")
     await page.waitForSelector('svg[aria-label="check-icon"]', { timeout: 15_000 })
     const standinSeen = seenUrls.some((entry) => entry.url.includes("__vite-browser-external") && entry.status === 200)
     assert(standinSeen, `Expected 200 OK request for __vite-browser-external stand-in on ${url}`)
