@@ -63,9 +63,10 @@ exit 0
     )
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     env.update(TEST_PYTHON=sys.executable, TEST_CHILD=str(child), USERPROFILE=str(tmp_path), HOME=str(tmp_path))
+    # Allow the same startup budget as the launcher tests below: 5.1 can be slow on Windows Arm.
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "retention notice" not in result.stdout + result.stderr

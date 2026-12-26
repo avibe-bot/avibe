@@ -14,9 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Any, Mapping
+from typing import Any, Generator, Mapping
 
-from core.read_attribution import track_read_op
 from core.agent_core.tools.shell import SHELL_ADVICE
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -28,17 +27,17 @@ from core.agent_core.tools.edit_diff import (
     apply_edits,
     display_diff,
 )
+from core.folder_health import FolderTimeout
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.paths import (
     NotRegularFile,
     errno_name,
-    file_mutation_lock,
+    Mutation,
     database_refusal,
     open_regular,
     read_at_most,
     resolve_to_cwd,
     target_kind,
-    to_thread_joined,
 )
 from core.agent_core.tools.text import decode_file, encode_file, model_text
 from core.agent_core.tools.truncate import format_size
@@ -184,10 +183,9 @@ def _line_count(text: str) -> int:
     return text.count("\n") + text.count("\r") - text.count("\r\n") + 1
 
 
-@track_read_op("tool_edit_io")
 def _plan_edits(
     absolute: str, edits: list[Edit], path: str
-) -> tuple[int, bytes, str, str, FileIdentity, tuple[int, ...], tuple[tuple[int, int], ...]]:
+) -> Generator[None, None, tuple[int, bytes, str, str, FileIdentity, tuple[int, ...], tuple[tuple[int, int], ...]]]:
     """Read the file and compute its new bytes: ``(size, data, view_before, view_after, identity, counts, changed)``.
 
     One descriptor gives the size and the contents, read up to the limit, so a file that grew after an
@@ -202,7 +200,7 @@ def _plan_edits(
         size = identity.size
         if size > MAX_EDIT_BYTES:
             raise _TooLarge(size)
-        raw = read_at_most(fd, MAX_EDIT_BYTES)
+        raw = yield from read_at_most(fd, MAX_EDIT_BYTES)
     finally:
         os.close(fd)
     if len(raw) > MAX_EDIT_BYTES:
@@ -232,12 +230,14 @@ class EditTool:
         except ToolInputError as exc:
             return error_result(str(exc))
 
-        async with file_mutation_lock(absolute):
+        mutation = Mutation(os.path.dirname(absolute))
+
+        def edit():
             if ctx.cancel.cancelled:
                 return error_result("Operation aborted")
             # Pi's access check, extended to every kind of file and checked without opening it (a FIFO would block).
             try:
-                await asyncio.to_thread(require_non_database_file, absolute)
+                require_non_database_file(absolute)
                 kind = target_kind(absolute)
             except LiveDatabaseRead as exc:
                 return error_result(database_refusal(exc, 'edit', path))
@@ -250,14 +250,16 @@ class EditTool:
             if not (os.access(absolute, os.R_OK) and may_write(absolute)):
                 return error_result(f"Could not edit file: {path}. Error code: EACCES.")
             try:
-                size, data, base, new_content, identity, counts, changed = await to_thread_joined(
-                    _plan_edits, absolute, edits, path
+                size, data, base, new_content, identity, counts, changed = yield from mutation.chunks(
+                    "tool_edit_io", _plan_edits(absolute, edits, path)
                 )
                 if len(data) > MAX_EDIT_BYTES:
                     raise ResultTooLarge()
                 if ctx.cancel.cancelled:
                     return error_result("Operation aborted")
-                await to_thread_joined(write_bytes, absolute, data, identity)
+                yield from mutation.chunks("tool_write_io", write_bytes(absolute, data, identity, mutation=mutation))
+            except FolderTimeout:
+                raise
             except _TooLarge as exc:
                 # The whole file and several copies would sit in the process every Session shares.
                 return error_result(
@@ -293,8 +295,14 @@ class EditTool:
             except OSError as exc:
                 return error_result(f"Could not edit file: {path}. Error code: {errno_name(exc)}.")
 
+            return size, data, base, new_content, counts, changed, write_receipt(absolute, data)
+
+        outcome = await mutation.run(absolute, path, edit)
+        if isinstance(outcome, ToolResult):
+            return outcome
+        size, data, base, new_content, counts, changed, receipt = outcome
         result = edit_summary(path, edits, counts, changed)
-        details = {"file_write": await to_thread_joined(write_receipt, absolute, data)}
+        details = {"file_write": receipt}
         if max(size, len(data)) > MAX_DIFF_BYTES:
             # The diff is for display only, and difflib is superlinear on large inputs.
             return text_result(result, details={**details, "diff_skipped": True})

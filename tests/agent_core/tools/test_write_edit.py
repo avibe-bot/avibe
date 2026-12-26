@@ -371,7 +371,7 @@ async def test_an_edit_publishes_only_over_the_file_it_read(tmp_path, make_ctx, 
     real_plan = edit_module._plan_edits
 
     def plan_then_change(*args):
-        planned = real_plan(*args)
+        planned = yield from real_plan(*args)
         if change == "replaced":
             (tmp_path / "d" / "new").write_text("unrelated text\n", encoding="utf-8", newline="")
             os.replace(tmp_path / "d" / "new", real)
@@ -423,8 +423,8 @@ async def test_write_revalidates_the_target_right_before_replacing_it(tmp_path, 
     (tmp_path / "f").write_text("old\n", encoding="utf-8", newline="")
     real_prepare = write_module._prepare_target
 
-    def prepare_then_swap(absolute):
-        refusal = real_prepare(absolute)
+    def prepare_then_swap(absolute, mutation):
+        refusal = real_prepare(absolute, mutation)
         os.remove(absolute)
         if swap == "fifo":
             os.mkfifo(absolute)

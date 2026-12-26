@@ -1190,6 +1190,8 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
+When reading a working directory hangs (for example, while macOS is waiting on a folder permission prompt), is interrupted (`EINTR`), or the drive is known to be disconnected, new Tasks wait and resume once the folder is readable again. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
+
 ### `vibe send`
 
 Send a numbered message to an existing Bot or Session of this Avibe. The message
@@ -1629,6 +1631,8 @@ user wants a managed background task with a guaranteed follow-up message.
 per-cycle timeout, while any positive value is persisted unchanged. A waiter exit
 listed in `--retry-exit-code` means "still waiting": the watch records it as
 `last_exit_code` and keeps `last_error` for real failures.
+
+When reading a working directory hangs, is interrupted (`EINTR`), or the drive is known to be disconnected, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with that state does not count as a failure. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
 
 ### `vibe version`
 

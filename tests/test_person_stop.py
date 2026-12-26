@@ -70,7 +70,7 @@ async def test_stop_history_precedes_the_next_request(engine, session, tmp_path,
     with engine.begin() as conn:
         turn = _stop(conn, turn_id)
         assert not store.terminalize_turn(conn, turn_id, outcome="completed", settled_by=None, evidence_kind="late")["changed"]
-        assert len(conn.execute(select(message_deliveries.c.id)).all()) == 2
+        assert len(conn.execute(select(message_deliveries.c.id)).all()) == (2 if late else 3)
     if late:
         assert len(await harness.context_rows()) == 3
         harness.accept_steer(steer, attempt, turn_id)
@@ -80,9 +80,14 @@ async def test_stop_history_precedes_the_next_request(engine, session, tmp_path,
     assert len(harness.provider.requests) == 1
     await harness.agent.handle_message(harness.request(next_input))
     history = harness.provider.requests[-1].messages
-    assert [row.content[-1].text for row in history[-3:]] == ["Include tests", _fact(turn), next_input]
+    # What the model had not read when the Stop came stands behind it, once: as the input that waits.
+    assert [row.content[-1].text for row in history[-2:]] == [_fact(turn), next_input]
     assert history[-2] == UserMessage((text(_fact(turn)),))
-    assert history[-4].tool_call_id == "call_1"
+    assert history[-3].tool_call_id == "call_1"
+    assert "Include tests" not in str(history)
+    with engine.connect() as conn:
+        waiting, = store.list_queued(conn, session)
+        assert (waiting["id"], waiting["text"], waiting["type"]) == (f"{steer}~carry", "Include tests", "agent_initiated")
     assert json.loads(turn["terminal_evidence_json"])["ending"] == {
         "cause": "person_stop", "at": turn["terminal_at"], "turn_id": turn_id,
     }
