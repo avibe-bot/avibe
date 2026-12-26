@@ -1451,6 +1451,7 @@ class VibeyAgent(BaseAgent):
                 scratch_dir=str(self._state_dir / "scratch" / session_id),
                 checkpoint_dir=str(self._state_dir / "checkpoints" / session_id),
                 checkpoint_store=None if (self._state_dir.parent / "disable-checkpoint-work").exists() else self._transcript,
+                service_stopping=lambda: getattr(self.controller, "shutdown_requested", False) is True,
             ),
         )
         # Job-backed tools receive the loop's tracking wrapper, so Stop kills foreground commands.

@@ -408,6 +408,10 @@ class _Outcome:
     overflow: bool = False
 
 
+class _ResumeUnavailable(Exception):
+    """No model call or publication happened. Take the normal path once, without saved work."""
+
+
 class _SideTurnTooLarge(Exception):
     """A side turn's request that cannot fit the window; it is never sent."""
 
@@ -2307,13 +2311,22 @@ class Agent:
         if pending is not None:
             # As for a fresh checkpoint, an overflowing normal request still gets the smaller
             # retry. A resumed rolling attempt already occupies a place on that ladder.
-            ladder.compacted = True
             normal = pending.detail.mode == "normal"
+            probing = normal and pending.detail.reason == "threshold" and self._length_action == "grow"
+            try:
+                outcome = await self._checkpoint(system, selected, pending, emit, plan=plan, image_sizes=image_sizes)
+            except _ResumeUnavailable as exc:
+                await self._discard_checkpoint()
+                await emit(CompactionFailed, reason=pending.detail.reason, error=str(exc))
+                ladder.refused = refused
+                return True  # recompose, with the resume check already spent and the ladder untouched
+            ladder.compacted = True
             if not normal:
                 ladder.rolls = MAX_ROLLS if pending.skip_units else 1
-            outcome = await self._checkpoint(system, selected, pending, emit, plan=plan, image_sizes=image_sizes)
             if outcome.ok:
                 return True
+            if probing and not outcome.overflow and plan.can_fit and not refused:
+                return False  # an optional output probe says nothing about a smaller summary
             ladder.summary_failed = not (normal and outcome.overflow)
             if ladder.summary_failed and plan.can_fit and not refused:
                 return False
@@ -2743,10 +2756,15 @@ class Agent:
                     and base.point <= view.context_seq and base.cut >= view.pinned
                     and view.units[base.count - 1].seq <= base.point):
                 await self._prefetch_typed(view)
+                if self._typed_failure is not None:
+                    # A busy host isn't evidence of an edit. Retry the missing rows once.
+                    await self._prefetch_typed(view)
                 turn = self._checkpoint_turn(request, selected, view, plan, base.cut, mode=base.mode,
                                              reason=base.reason, skip_units=base.skip, resume=step)
+                if turn.refused:
+                    return None
                 stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, turn.prompt))
-                if not turn.refused and stamp == step.fingerprint:
+                if stamp == step.fingerprint:
                     return turn
             await self._discard_checkpoint()
         except (_Aborted, asyncio.CancelledError):
@@ -3177,7 +3195,7 @@ class Agent:
                 if saved and saved.complete:
                     reply = SideReply(so_far[-1], rounds, saved.usage, saved.files, closed)
                 elif saved and seeds and not seeded:
-                    error = "Checkpoint scratch could not be restored."
+                    raise _ResumeUnavailable("cannot restore checkpoint scratch")
                 while turn.refused is None and reply is None and error is None:
                     try:
                         async with self._model(
@@ -3197,6 +3215,10 @@ class Agent:
                         produced.extend(item.message for item in self._attempts[mark:] if item.message is not None)
                         mark = len(self._attempts)
                     if isinstance(terminal, ProviderError):
+                        if turn.freeze and self.context.service_stopping():
+                            # Gateway teardown can win the race against cancellation. Keep the
+                            # open Turn and its step; never run overflow relief during shutdown.
+                            raise _Aborted()
                         overflow = terminal.kind == "overflow"
                         error = f"{terminal.kind}: {terminal.message}"
                         break
@@ -3275,15 +3297,29 @@ class Agent:
                 error = turn.refused
             folded = None
             if reply is not None:
-                outcome = await turn.fold(reply)
+                try:
+                    outcome = await turn.fold(reply)
+                except (_Aborted, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    # The first commit failure leaves a complete step to retry. If replay
+                    # itself fails (e.g. unpublishable text), never wedge every later Turn.
+                    # Its key's continued presence proves publication did not commit.
+                    if not saved or not saved.complete or self.context.service_stopping():
+                        raise
+                    raw = await self._scope.call(lambda: self.context.checkpoint_store.checkpoint_work(self.session_id))
+                    if raw is None:
+                        raise
+                    raise _ResumeUnavailable("cannot publish saved checkpoint") from exc
                 folded, error = outcome.row, outcome.error
             if reply is None or error is not None:
                 finished["error"] = error
                 return SideTurnResult("failed", None, error, overflow)
             finished.update(outcome="completed", folded_event_id=folded.row_id if folded is not None else None)
             return SideTurnResult("completed", folded, None)
-        except (_Aborted, asyncio.CancelledError):
-            aborted = True  # the cancelled run scope admits no further store write
+        except (_Aborted, asyncio.CancelledError, _ResumeUnavailable):
+            # A cancelled run admits no audit; an unavailable resume spent no attempt or probe.
+            aborted = True
             raise
         except BaseException as failure:
             if finished["outcome"] != "completed" and finished["error"] is None:

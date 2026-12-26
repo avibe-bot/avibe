@@ -412,6 +412,8 @@ class ContextConfig:
     clear_tool_results: bool = False
     clock: Callable[[], float] = field(default=time.time, repr=False)
     checkpoint_store: CheckpointStore | None = None
+    #: Shutdown can close the gateway before the running Agent receives cancellation.
+    service_stopping: Callable[[], bool] = field(default=lambda: False, repr=False)
 
 
 # --- token estimate (context.md section 2) -----------------------------------------

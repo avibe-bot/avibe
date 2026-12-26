@@ -384,6 +384,127 @@ async def test_work_lookup_is_one_keyed_query_per_run(engine, session, tmp_path)
     assert "SEARCH state_meta" in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan
 
 
+async def test_service_shutdown_gateway_failure_keeps_last_complete_step(engine, session, tmp_path, monkeypatch):
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("", calls=[mind_edit(tmp_path)]))])
+    await _turn(harness, tokens(23_700))
+    stopping = asyncio.Event()
+    seen = []
+
+    async def gateway(request, cancel):
+        seen.append(await harness.agent._transcript.checkpoint_work(SESSION))
+        harness.controller.shutdown_requested = True
+        yield ProviderError("server", "gateway closed", False)
+
+    cut = harness.agent._cut_by_service_stop
+
+    def observe(turn):
+        if cut(turn):
+            stopping.set()
+            return True
+        return False
+
+    monkeypatch.setattr(harness.agent, "_cut_by_service_stop", observe)
+    harness.provider.scripts.extend([gateway, [ProviderError("server", "gateway closed", False)]])
+    request = harness.request(tokens(26_500))
+    task = asyncio.create_task(harness.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(stopping.wait(), 8)
+        assert not task.done() and not harness.rows("notify")
+        assert seen[0] and await harness.agent._transcript.checkpoint_work(SESSION) == seen[0]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    from storage import message_deliveries
+
+    harness.controller.shutdown_requested = False
+    turn_id = request.context.platform_specific["turn_token"]
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert message_deliveries.rotate_restart_generation(
+            conn, turn_id, expected_version=int(turn["version"]), streak=1, response_seq=0,
+        )
+    request.context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+    harness.new_agent()
+    harness.provider.scripts.clear()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await harness.agent.handle_message(replace(request, message="", user_message=""))
+    assert _texts(harness, "result") == ["noted", "answered"]
+    assert any(isinstance(m, ToolResultMessage) for m in harness.provider.requests[-2].messages)
+
+
+async def test_repeated_publication_failure_cannot_wedge_the_next_turn(engine, session, tmp_path):
+    bad = CHECKPOINT.replace("tersely", "tersely \ud83d")
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant(bad))])
+    await _turn(harness, tokens(23_700))
+    await _turn(harness, tokens(26_500))
+    assert Step.decode(await harness.agent._transcript.checkpoint_work(SESSION), SESSION).complete
+    harness.new_agent()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, "new input")
+    assert _texts(harness, "result") == ["noted", "answered"]
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is None
+    assert len([row for row in await harness.context_rows() if row.kind == "compaction"]) == 1
+
+
+async def test_unrestorable_scratch_still_gets_ordinary_overflow_relief(engine, session, tmp_path):
+    boundary = Barrier()
+    path = tmp_path / "agent_core" / "scratch" / SESSION / "notes.md"
+    write = ToolCallBlock("one", "write", {"path": str(path), "content": "note"})
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("", calls=[write, mind_edit(tmp_path)]))], boundary.stream)
+    await interrupt(harness, boundary)
+    path.unlink()
+    path.mkdir()
+    harness.new_agent()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, tokens(9_000))
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["mode"] == "rolling" and row.payload["checkpoint"]
+    assert _texts(harness, "result") == ["noted", "answered"]
+
+
+async def test_resumed_grow_probe_can_still_roll_after_parent_overflow(engine, session, tmp_path):
+    boundary = Barrier()
+    length = [Done(assistant("x", stop_reason="length"))]
+    harness = setup_checkpoint(engine, tmp_path, length, [Done(assistant("ok1"))])
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": None}
+    await _turn(harness, tokens(80_000))
+    await _turn(harness, tokens(90_000))
+    assert (await harness.agent._transcript.load_for_run(SESSION)).checkpoint_lengths["action"] == "grow"
+    harness.provider.scripts.extend([[Done(assistant("", calls=[mind_edit(tmp_path)]))], boundary.stream])
+    request = harness.request("three")
+    await boundary.stop(harness, request, asyncio.create_task(harness.agent.handle_message(request)))
+    harness.new_agent()
+    harness.provider.scripts.extend([length, [ProviderError("overflow", "prompt is too long", False, status=400)],
+                                     [Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, "four")
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["mode"] == "rolling" and row.payload["checkpoint"]
+    assert _texts(harness, "result") == ["noted", "ok1", "answered"]
+
+
+async def test_transient_lookup_failure_is_not_a_changed_projection(engine, session, tmp_path, monkeypatch):
+    boundary = Barrier()
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("", calls=[mind_edit(tmp_path)]))], boundary.stream)
+    await interrupt(harness, boundary)
+    harness.new_agent()
+    lookup = harness.agent.context_host.user_messages
+    failed = False
+
+    def busy_once(ids):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("busy")
+        return lookup(ids)
+
+    monkeypatch.setattr(harness.agent.context_host, "user_messages", busy_once)
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, "new input")
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert failed and "blue umbrella" in row.payload["mind"]
+    assert _texts(harness, "result") == ["noted", "answered"]
+
+
 class Fault(Exception):
     pass
 
