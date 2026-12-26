@@ -7230,6 +7230,12 @@
     "contextEditedShortBadge": "已编辑",
     "messageEditedTag": "已编辑",
     "rewrittenMark": "改过",
+    "versions": {
+      "place": "第 {{at}} 版，共 {{total}} 版",
+      "anew": "重写",
+      "older": "上一版",
+      "newer": "下一版"
+    },
     "withdrawnStamp": "{{time}} 撤回",
     "withdrawnStampNoTime": "撤回",
     "rewrittenSinceLastLooked": "你上次看过之后改写过",

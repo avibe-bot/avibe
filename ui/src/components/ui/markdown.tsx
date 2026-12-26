@@ -755,7 +755,7 @@ const MarkdownStaticPreNode: NonNullable<Components['pre']> = ({ children, node 
 };
 
 const MarkdownStaticInputNode: NonNullable<Components['input']> = ({ checked }) => (
-  <span aria-hidden="true">{checked ? '☑ ' : '☐ '}</span>
+  <span aria-hidden="true" data-task-box={checked ? 'checked' : ''}>{checked ? '☑ ' : '☐ '}</span>
 );
 
 const INTERACTIVE_COMPONENTS: Components = {

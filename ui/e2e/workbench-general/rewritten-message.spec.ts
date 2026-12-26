@@ -1105,3 +1105,182 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
     }
   }
 });
+
+test.describe('the earlier versions behind the mark (a finger, 390x844)', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  type Version = { revision: number; at: string; text: string; content: Record<string, unknown> };
+  const STEPS = ['列出这一版改了什么', '提纲', '话题那段', '余额那段', '急停那段', '配图，浅色深色各一张', '英文版', '核对链接和版本号'];
+  const progress = (done: number) =>
+    `更新说明，我按这个顺序做：\n\n${STEPS.map((step, index) => `- [${index < done ? 'x' : ' '}] ${step}`).join('\n')}`;
+  const long = (change: boolean) =>
+    `### 话题\n\n${Array.from({ length: 14 }, (_, n) => `第 ${n + 1} 段：一个话题里，你和一个伙伴聊一件事；原来的会话都还在，只是换了个地方。`).join('\n\n')}\n\n` +
+    `| 来源 | 显示什么 | 多久更新 | 说明 | 备注和其他 |\n|---|---|---|---|---|\n| 订阅余额 | 剩余额度和重置时间 | 每 ${change ? '15' : '5'} 分钟 | 每次请求之后也会更新 | 只有所有者看得到 |\n\n最后一段没有变。`;
+  const versionsOf = (texts: string[], contents: Record<string, unknown>[] = []): Version[] =>
+    texts.map((text, n) => ({ revision: n + 1, at: localIso(2026, 11, 20, 15, 44, n), text, content: contents[n] ?? {} }));
+
+  const VERSIONS: Record<string, Version[]> = {
+    short: versionsOf(['好，周一发之前我再对一遍。', '好，周一上午发之前我再对一遍。']),
+    list: versionsOf(Array.from({ length: 8 }, (_, n) => progress(n + 1))),
+    long: versionsOf(['### 话题\n\n很短的第一版。', long(false), long(true)]),
+    ask: versionsOf(['发吗？', '现在发吗？'], [{ quick_replies: ['发'] }, { quick_replies: ['发', '再等等'] }]),
+  };
+
+  async function serve(page: Page, theme: 'light' | 'dark' = 'light') {
+    const { emitMessageUpdated } = await serveReviseChat(page, {
+      lang: 'zh',
+      messages: Object.entries(VERSIONS).map(([id, versions], n) => {
+        const newest = versions[versions.length - 1];
+        const created = localIso(2026, 11, 20, 15, 40, n);
+        return makeMessage(id, 'agent', newest.text, created, {
+          revision: newest.revision, revised_at: newest.at, seen_revision: newest.revision, read_at: newest.at, content: newest.content,
+        });
+      }),
+    });
+    await page.route(`**/api/sessions/${BOT_SESSION_ID}/messages/*/versions`, (route) => {
+      const id = new URL(route.request().url()).pathname.split('/').at(-2)!;
+      return route.fulfill({ json: { message_id: id, total: VERSIONS[id].length, versions: VERSIONS[id] } });
+    });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await open(page, `/chat/${BOT_SESSION_ID}`, { lang: 'zh', theme });
+    return emitMessageUpdated;
+  }
+  const mark = (page: Page, id: string) => page.locator(`[data-message-id="${id}"] [data-message-rewritten]`);
+  const sheet = (page: Page) => page.getByRole('dialog');
+  async function openVersions(page: Page, id: string) {
+    await mark(page, id).scrollIntoViewIfNeeded();
+    await mark(page, id).tap();
+    await expect(sheet(page).getByRole('slider')).toBeVisible();
+  }
+  /** One finger, through the browser's own touch handling: it decides what scrolls and what is a gesture. */
+  async function drag(page: Page, from: [number, number], to: [number, number]) {
+    const cdp = await page.context().newCDPSession(page);
+    const send = (type: 'touchStart' | 'touchMove' | 'touchEnd', points: [number, number][]) =>
+      cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
+    await send('touchStart', [from]);
+    for (let step = 1; step <= 10; step += 1) {
+      await send('touchMove', [[from[0] + ((to[0] - from[0]) * step) / 10, from[1] + ((to[1] - from[1]) * step) / 10]]);
+    }
+    await send('touchEnd', []);
+    await cdp.detach();
+  }
+  async function shot(page: Page, name: string) {
+    if (!SHOTS_DIR) return;
+    mkdirSync(SHOTS_DIR, { recursive: true });
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(SHOTS_DIR, `versions-${name}.png`) });
+  }
+
+  test('the mark is a 44 px target that takes nothing from the buttons above it', async ({ page }) => {
+    await serve(page);
+    const reach = async (id: string) => {
+      await expect(async () => {
+        await mark(page, id).evaluate((element) => element.scrollIntoView({ block: 'center' }));
+        await page.waitForTimeout(100);
+        await expect(mark(page, id)).toBeInViewport({ timeout: 1 });
+      }).toPass();
+      return mark(page, id).evaluate((element) => {
+        const box = element.getBoundingClientRect();
+        const x = box.left + box.width / 2;
+        const hit = (y: number) => element.contains(document.elementFromPoint(x, y));
+        let [top, bottom] = [box.top, box.bottom];
+        while (hit(top - 1)) top -= 1;
+        while (hit(bottom + 1)) bottom += 1;
+        const buttons = Array.from(element.closest('[data-message-id]')!.querySelectorAll('button')).filter((each) => each !== element);
+        const covered = buttons.filter((each) => {
+          const own = each.getBoundingClientRect();
+          return [own.top + 1, own.bottom - 1].some((y) => !each.contains(document.elementFromPoint(own.left + 12, y)));
+        });
+        return { height: Math.round(bottom - top), line: box.height, buttons: buttons.length, covered: covered.length };
+      });
+    };
+    const plain = await reach('short');
+    expect(plain.height).toBeGreaterThanOrEqual(43);
+    expect(plain.line).toBeLessThanOrEqual(15);
+    const asking = await reach('ask');
+    // It reaches down, away from the buttons; under the newest message the composer begins a little sooner.
+    expect(asking.height).toBeGreaterThanOrEqual(35);
+    expect(asking.buttons).toBeGreaterThanOrEqual(2);
+    expect(asking.covered).toBe(0);
+  });
+
+  for (const theme of ['light', 'dark'] as const) {
+    test(`a tap opens the newest version, a swipe and the track go through the others ${theme}`, async ({ page }) => {
+      const emit = await serve(page, theme);
+      await openVersions(page, 'short');
+      await expect(sheet(page)).toContainText('第 2 版，共 2 版2026-12-20 15:44:01');
+      await expect(sheet(page).locator('[data-version-page] ins')).toHaveText('上午');
+      await shot(page, `short-${theme}`);
+      await page.keyboard.press('Escape');
+
+      await openVersions(page, 'list');
+      await expect(sheet(page).locator('[data-version-page] input[data-changed-piece]')).toHaveCount(1);
+      await shot(page, `list-${theme}`);
+      const next = sheet(page).getByRole('button', { name: '下一版' });
+      const place = (await next.boundingBox())!;
+      const body = (await sheet(page).locator('[data-version-body]').boundingBox())!;
+      const middle = body.y + body.height / 2;
+      await drag(page, [100, middle], [260, middle + 8]);
+      await expect(sheet(page)).toContainText('第 7 版，共 8 版');
+      await drag(page, [260, middle], [100, middle + 8]);
+      await expect(sheet(page)).toContainText('第 8 版，共 8 版');
+      const track = (await sheet(page).getByRole('slider').boundingBox())!;
+      await page.touchscreen.tap(track.x + 4, track.y + 22);
+      await expect(sheet(page)).toContainText('第 1 版，共 8 版');
+      expect(await next.boundingBox()).toEqual(place);
+
+      // Rewritten once more while he reads: nothing moves but the count.
+      const added = { revision: 9, at: localIso(2026, 11, 20, 15, 50, 0), text: `${progress(8)}\n\n都做完了。`, content: {} };
+      VERSIONS.list.push(added);
+      try {
+        await emit(makeMessage('list', 'agent', added.text, localIso(2026, 11, 20, 15, 40, 1), { revision: 9, revised_at: added.at, seen_revision: 8, read_at: added.at }));
+        await expect(sheet(page)).toContainText('第 1 版，共 9 版');
+      } finally {
+        VERSIONS.list.pop();
+      }
+      await expect(sheet(page).locator('[data-version-segment="new"]')).toHaveCount(1);
+      expect(await next.boundingBox()).toEqual(place);
+      await shot(page, `news-${theme}`);
+    });
+  }
+
+  test('a long one opens where the change is, its table scrolls by itself, and a pull at the top closes it', async ({ page }) => {
+    await serve(page);
+    await openVersions(page, 'long');
+    const change = sheet(page).locator('[data-version-page] ins');
+    await expect(change).toHaveText('1');
+    await expect(change).toBeInViewport();
+    await shot(page, 'long');
+    // The wide table takes the sideways finger for itself.
+    const table = sheet(page).locator('[data-version-page] .vr-table-scroll');
+    const row = (await table.boundingBox())!;
+    await drag(page, [300, row.y + row.height / 2], [90, row.y + row.height / 2]);
+    await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(50);
+    await expect(sheet(page)).toContainText('第 3 版，共 3 版');
+    // It never gets shorter, and a short version starts at its top.
+    const height = (await sheet(page).boundingBox())!.height;
+    await sheet(page).getByRole('button', { name: '上一版' }).tap();
+    await sheet(page).getByRole('button', { name: '上一版' }).tap();
+    await expect(sheet(page).locator('[data-version-page]')).toContainText('很短的第一版。');
+    expect((await sheet(page).boundingBox())!.height).toBe(height);
+    const body = (await sheet(page).locator('[data-version-body]').boundingBox())!;
+    await drag(page, [200, body.y + 40], [206, body.y + 420]);
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(mark(page, 'long')).toBeVisible();
+  });
+
+  test('on a desktop it is a dialog, and what a version offered cannot be pressed', async ({ page }) => {
+    await page.setViewportSize(DESKTOP);
+    await serve(page);
+    await mark(page, 'ask').click();
+    const buttons = sheet(page).locator('[data-version-buttons]');
+    await expect(buttons).toHaveText('发再等等');
+    await expect(buttons.getByRole('button')).toHaveCount(0);
+    await shot(page, 'desktop');
+    await page.keyboard.press('ArrowLeft');
+    await expect(sheet(page)).toContainText('第 1 版，共 2 版');
+    await page.keyboard.press('Escape');
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(mark(page, 'ask')).toBeFocused();
+  });
+});
