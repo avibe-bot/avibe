@@ -1318,9 +1318,10 @@ class ShowPageStore:
     def _require_project_edit_access(connection: Connection, session_id: str, user_context: Any) -> None:
         """Require Editor access to the Project that owns this session."""
 
-        if user_context.is_instance_owner and _reads_room(connection, session_id, user_context):
-            return
         from storage import project_access_service
+
+        if project_access_service.manages(user_context) and _reads_room(connection, session_id, user_context):
+            return
         from storage.agent_session_rows import is_bot_session
 
         if is_bot_session(connection, session_id) or not project_access_service.role_allows(

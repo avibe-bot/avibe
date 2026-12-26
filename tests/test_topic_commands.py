@@ -341,7 +341,7 @@ async def test_an_opening_without_an_answer_is_never_called_refused(vibe, monkey
 @pytest.mark.asyncio
 async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monkeypatch):  # noqa: F811
     _pair_instance()
-    for role, source in (('viewer', 'email'), ('member', 'invitation'), ('owner', 'organization_group')):
+    for role, source in (('viewer', 'email'), ('member', 'email'), ('owner', 'organization_group')):
         snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
         for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
             monkeypatch.setenv(key, value)

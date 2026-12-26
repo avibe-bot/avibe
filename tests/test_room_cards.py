@@ -382,9 +382,10 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
     assert owner('GET', '/api/sessions/' + here + '/bootstrap').status_code == 200
     for command in ('path', 'status', 'marks'):
         assert cli.build_parser().parse_args(['show', command, '--topic', here]).topic == here
-    # Who only reads the instance learns nothing of it.
+    # Who only reads the instance learns nothing of it, not even that it is there.
     viewer = management_http('viewer')
-    assert viewer('GET', f'/api/show-pages/{here}').status_code == 404 and viewer('GET', f'/show/{here}/').status_code == 404
+    assert [viewer('GET', f'/api/show-pages/{sid}').status_code for sid in (here, 'top0000000000')] == [403, 403]
+    assert viewer('GET', f'/show/{here}/').status_code == 404
     assert here not in viewer('GET', '/api/show-pages').text
     for manager in (management_http('member'), management_http('owner')):
         assert here in manager('GET', '/api/show-pages').text
