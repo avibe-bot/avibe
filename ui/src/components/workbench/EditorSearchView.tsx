@@ -180,24 +180,28 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
   }, []);
 
   const applyPartialOutcome = useCallback(
-    (e: unknown) => {
+    (e: unknown, kind: 'replace' | 'undo') => {
       if (!(e instanceof FilesApiError) || e.code !== 'outcome_unknown') return;
       const partial = e.partial;
       const files = partial?.files_changed ?? partial?.changed?.length ?? 0;
+      const skippedCount = partial?.skipped?.length ?? 0;
       if (partial?.undo_token && files > 0) {
         setUndo({
           token: partial.undo_token,
           files,
           total: partial.total_replacements ?? 0,
-          skipped: partial.skipped?.length ?? 0,
+          skipped: kind === 'replace' ? skippedCount : 0,
         });
       } else {
         setUndo(null);
       }
+      if (kind === 'undo' && skippedCount > 0) {
+        setNotice(t('apps.editor.search.undoSkipped', { n: skippedCount }));
+      }
       const changedPaths = [...(partial?.changed?.map((c) => c.path) ?? []), ...(partial?.restored ?? [])];
       if (changedPaths.length > 0) onFilesChanged?.(changedPaths);
     },
-    [onFilesChanged],
+    [onFilesChanged, t],
   );
 
   const doReplace = useCallback(async () => {
@@ -228,7 +232,7 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       onFilesChanged?.(res.changed.map((c) => c.path));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
-      applyPartialOutcome(e);
+      applyPartialOutcome(e, 'replace');
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.replaceFailed')));
     } finally {
       setBusy(false);
@@ -249,7 +253,7 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       if (res.skipped?.length) setNotice(t('apps.editor.search.undoSkipped', { n: res.skipped.length }));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
-      applyPartialOutcome(e);
+      applyPartialOutcome(e, 'undo');
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.undoFailed')));
     } finally {
       setBusy(false);

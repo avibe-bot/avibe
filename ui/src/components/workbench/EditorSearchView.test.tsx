@@ -186,6 +186,46 @@ describe('EditorSearchView partial replace and undo on outcome_unknown', () => {
     await waitFor(() => expect(mocks.undoReplace).toHaveBeenNthCalledWith(2, 'tok_remaining_f3'));
   });
 
+  it('surfaces skipped files via undoSkipped notice rather than replace-bar skipped text when undo goes silent', async () => {
+    mocks.replaceInFiles.mockResolvedValueOnce({
+      changed: [
+        { path: '/Users/demo/Docs/f1.txt', rel: 'f1.txt', replacements: 4 },
+        { path: '/Users/demo/Docs/f2.txt', rel: 'f2.txt', replacements: 5 },
+        { path: '/Users/demo/Docs/f3.txt', rel: 'f3.txt', replacements: 3 },
+      ],
+      skipped: [],
+      total_replacements: 12,
+      files_changed: 3,
+      truncated: false,
+      undo_token: 'tok_all_3',
+    });
+    // Undo skips f1 (modified after replace), goes silent at f2, and returns a new token for f3 only.
+    mocks.undoReplace.mockRejectedValueOnce(
+      new FilesApiError('outcome_unknown', 'server fallback', false, {
+        restored: [],
+        skipped: [{ path: '/Users/demo/Docs/f1.txt', reason: 'modified' }],
+        files_changed: 1,
+        total_replacements: 3,
+        undo_token: 'tok_remaining_f3',
+      }),
+    );
+
+    await openAndSearch();
+    fireEvent.click(screen.getByLabelText(i18n.t('apps.editor.search.replaceAll')));
+    expect(await screen.findByText(i18n.t('apps.editor.search.replaced', { total: 12, files: 3 }))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('apps.editor.search.undo') }));
+    expect(
+      await screen.findByText(
+        "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
+      ),
+    ).toBeTruthy();
+    // Bar shows only the remaining replaceable count (no replaceSkipped suffix); notice carries undoSkipped.
+    expect(screen.getByText(i18n.t('apps.editor.search.replaced', { total: 3, files: 1 }))).toBeTruthy();
+    expect(screen.queryByText(new RegExp(i18n.t('apps.editor.search.replaceSkipped', { n: 1 }).replace(/[()]/g, '\\$&')))).toBeNull();
+    expect(screen.getByText(i18n.t('apps.editor.search.undoSkipped', { n: 1 }))).toBeTruthy();
+  });
+
   it('behaves unchanged when an older server returns outcome_unknown without partial fields', async () => {
     mocks.replaceInFiles.mockRejectedValueOnce(new FilesApiError('outcome_unknown', 'server fallback', false));
 
