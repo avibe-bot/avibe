@@ -197,10 +197,11 @@ describe('ordinary mail in 通讯录', () => {
     fireEvent.click(buttons[0]);
     await waitFor(() => expect(state.posts).toEqual([['quiet/hand_over', { id: 'st_deals@bulk.example', all: true }]]));
     view.unmount();
-    letter('help@avibe-login.example', 'scam', { proof: 'domain', known: false }, { text: 'avibe.bot/login (≠ https://avibe-login.example/a7?x=1&y=2)' });
+    letter('help@avibe-login.example', 'scam', { proof: 'domain', known: false }, { text: 'avibe.bot/login (≠ https://avibe-login.example/a7?x=1&y=2)\nevil.example (实际打开的是 https://avibe.bot/login)' });
     open('/contacts?letter=st_help@avibe-login.example');
     expect(await screen.findByText('看着像骗子，没有告诉发布负责人。是模型判断的，可能会错。')).toBeTruthy();
-    expect(screen.getByText('avibe.bot/login (实际打开的是 https://avibe-login.example/a7?x=1&y=2)')).toBeTruthy();
+    // Our word about a link is an element of its own. The same sentence in the letter is only its text.
+    expect([...document.querySelectorAll('[data-link-remark]')].map((el) => el.textContent)).toEqual(['(实际打开的是 https://avibe-login.example/a7?x=1&y=2)']);
     fireEvent.click(screen.getByRole('button', { name: '不是垃圾，交给发布负责人' }));
     await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example' }]));
   });

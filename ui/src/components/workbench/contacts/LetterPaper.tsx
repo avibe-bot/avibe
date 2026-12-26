@@ -37,9 +37,18 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
   const moreLine = moreLabel ?? t('contacts.mailFriends.quiet.letter.more', { count: more });
 
   // avibe.bot marks a link whose words name another place than it leads to.
+  // What is said about it stands apart from the letter's own words, or anybody could write the same sentence.
   const plain = sanitizeDisplayText(text);
   const shown = attachments
-    ? plain.replace(/\(≠ (https?:\/\/[^\s()]+)\)/g, (_, url: string) => t('contacts.mailFriends.paper.reallyOpens', { url, interpolation: { escapeValue: false } }))
+    ? plain.split(/\(≠ (https?:\/\/[^\s()]+)\)/).map((part, i) =>
+        i % 2 ? (
+          <bdi key={i} data-link-remark="" className="break-all rounded bg-field px-1 py-0.5 text-xs font-medium text-gold-ink">
+            {t('contacts.mailFriends.paper.reallyOpens', { url: part, interpolation: { escapeValue: false } })}
+          </bdi>
+        ) : (
+          part
+        ),
+      )
     : plain;
   const files = attachments?.files ?? [];
   const left = attachments?.missing ?? [];

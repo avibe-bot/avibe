@@ -259,6 +259,7 @@ def test_only_the_gateway_and_only_on_its_own_rows(homes, post):  # noqa: F811
     post(LETTERS["plain"] + b"more")
     post(**{"from": "main@harbor.avibe.email"})
     post(**{"from": "x@avibe.email"})
+    post(spam=["pass"], virus={})
     assert _rows(homes, "Two") == [] and not homes.relay.strangers
     # The same seal on a row that does not say so.
     post(pull=False)

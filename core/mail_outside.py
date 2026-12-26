@@ -212,7 +212,7 @@ class OutsideStore:
         uid = ulid(now)
         try:
             letter = parse_outside(content)
-        except (ValueError, RecursionError):
+        except (ValueError, TypeError, RecursionError):
             logger.warning("An outside letter broke the format and was dropped")
             return Arrived(uid, now, None)
         files, whole = mail_files.save(uid, letter.files, letter.text) if letter.virus != "fail" else ([], None)

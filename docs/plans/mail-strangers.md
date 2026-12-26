@@ -40,4 +40,10 @@ of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary
   `junk` in `mail_friend_work` stands for each letter still to be looked at, for six hours. `advertising` or `scam` moves a letter that is still unread
   into 垃圾箱. No answer, or another word, changes nothing. It can never raise a letter.
 - FILES lie in `state/mail/files/<letter>`, readable by this user alone, under a name made harmless. A directory without a letter
-  goes with the hourly sweep, also while every mailbox is closed. Not while `letters.preview` itself is away: then nothing runs. The owner's pages name them and never show a path or a link.
+  goes with the hourly sweep, also while every mailbox is closed. Not while `letters.preview` itself is away: then nothing runs. The owner's pages name them and never show a path or a link. They carry no
+  download mark of macOS, so the system itself does not warn when one is opened.
+- A LINK whose words name another place than it leads to is marked by avibe.bot with `≠`, which no mail can write itself. The page
+  shows the remark apart from the letter's words. In the text a partner reads it stands among them, and a writer can type the same
+  sentence.
+- SWITCH IT ON only where the version before already knows ordinary mail: an older one says above such a letter that it comes from
+  another Avibe whose address is verified.
