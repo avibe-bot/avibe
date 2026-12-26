@@ -272,6 +272,16 @@ def test_the_set():
     assert known("👍🏿") == "👍" and known("❤") == "❤️" and known(" ✅ ") == "✅"
 
 
+def test_the_page_offers_the_same_ones():
+    import re
+    from pathlib import Path
+
+    page = (Path(__file__).parents[1] / "ui/src/lib/reactionEmojis.ts").read_text(encoding="utf-8")
+    listed, at_hand = page.split("];", 1)
+    assert [emoji for group in re.findall("'([^']+)'", listed) for emoji in group.split()] == [e for g in GROUPS for e in g.split()]
+    assert re.findall("'([^']+)'", at_hand.split("AT_HAND", 1)[1]) == list(AT_HAND)
+
+
 def test_the_partner_is_told_of_it_in_one_sentence():
     from core.speaking_texts import speaking_section
 

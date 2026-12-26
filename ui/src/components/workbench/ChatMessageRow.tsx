@@ -33,7 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
-import { SeenSign } from './SeenSign';
+import { MessageMarks } from './MessageMarks';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -254,6 +254,8 @@ export type MessageRowProps = {
   pending?: boolean;
   /** What it points at stands at the top of its bubble. */
   quoteShown?: boolean;
+  /** He taps an emoji that stands on the message. */
+  onReact?: (message: WorkbenchMessage, emoji: string) => void;
   /** Go from this message to the one it quotes, and to the words there. */
   onOpenQuote?: (messageId: string, quotedId: string, words?: string) => void;
   /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
@@ -415,6 +417,7 @@ const MessageRowInner = memo(function MessageRowInner({
   pending = false,
   quoteShown = false,
   onOpenQuote,
+  onReact,
   seen,
   enterClassName,
   visitRevisions,
@@ -621,6 +624,7 @@ const MessageRowInner = memo(function MessageRowInner({
       onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id, quoted.picked ? quoted.text : undefined) : undefined}
     />
   ) : null;
+  const reactHere = onReact ? (emoji: string) => onReact(message, emoji) : undefined;
   const openSentence = useCallback(
     (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.text),
     [message.id, onOpenQuote],
@@ -927,7 +931,7 @@ const MessageRowInner = memo(function MessageRowInner({
           {quoteNode}
           {bodyNode}
           {attachmentsNode}
-          {seen && <SeenSign live={seen === 'live'} />}
+          <MessageMarks own reactions={message.reactions} seen={seen} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
@@ -1103,7 +1107,7 @@ const MessageRowInner = memo(function MessageRowInner({
       {!isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
-          className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
+          className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
           style={messageFontStyle}
         >
           {quoteNode}
@@ -1119,6 +1123,7 @@ const MessageRowInner = memo(function MessageRowInner({
               onRevisionShown={onRevisionShown}
             />
           )}
+          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
         </div>
       ) : null}
       {quickRepliesNode}

@@ -219,7 +219,7 @@ def test_a_partner_reads_of_topics_only_where_they_are_on():
     commands = re.findall(r"`vibe ((?:send|topic)[^`]*)`", speaking_texts.speaking_section("product", topics=True))
     parsed = [parser.parse_args([word.strip("'") for word in re.findall(r"'[^']*'|\S+", command)]) for command in commands if command != "send"]
     assert [(a.command, getattr(a, "topic_command", None)) for a in parsed] == [
-        ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
+        ("send", None), ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
 
 
 def test_checkpoint_request_matches_contract_and_includes_full_reply_only_when_marked():

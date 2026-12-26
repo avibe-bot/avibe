@@ -11,7 +11,7 @@ const SIZE = 24;
 const SLIDE_MS = 390;
 export const SEEN_EYES = '👀';
 /** What the sign stands in, on its bubble and on its way. */
-export const SEEN_PILL = 'grid h-6 min-w-6 place-items-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
+export const SEEN_PILL = 'flex h-6 min-w-6 items-center justify-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
 
 const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'agentNotice'].includes(chatRowKind(message).kind);
 
@@ -51,7 +51,7 @@ function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLEl
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
-  ghost.append(...Array.from(sign.childNodes, (node) => node.cloneNode(true)));
+  ghost.append(...Array.from((sign.querySelector('[data-eyes]') ?? sign).childNodes, (node) => node.cloneNode(true)));
   column.appendChild(ghost);
   const arrived = `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${face.offsetWidth / SIZE || 1})`;
   // The face comes as the eyes arrive, and so does the name beside it, whose place they cross.

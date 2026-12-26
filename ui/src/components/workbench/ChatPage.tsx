@@ -57,6 +57,8 @@ import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
 import { sameQuote } from '../../lib/draftWithQuote';
+import { nativeHapticImpact } from '../../lib/native';
+import { afterMyTap } from '../../lib/reactions';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
@@ -4951,6 +4953,26 @@ export const ChatPage: React.FC = () => {
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
   const handleEnableActivity = useCallback(() => setAgentActivityVisibility(true), [setAgentActivityVisibility]);
   const handleDisableActivity = useCallback(() => setAgentActivityVisibility(false), [setAgentActivityVisibility]);
+  // The emoji stands there with the tap. A later tap on the same message is the one that counts, also when an
+  // earlier answer comes after it.
+  const reactionTapRef = useRef(new Map<string, number>());
+  const reactToMessage = useCallback((message: WorkbenchMessage, emoji: string) => {
+    if (!sessionId) return;
+    const sid = sessionId;
+    const tap = (reactionTapRef.current.get(message.id) ?? 0) + 1;
+    reactionTapRef.current.set(message.id, tap);
+    const { mine, reactions } = afterMyTap(message, emoji);
+    const show = (next: WorkbenchMessage['reactions']) => {
+      if (sessionIdRef.current !== sid || reactionTapRef.current.get(message.id) !== tap) return;
+      setMessages((rows) => rows.map((row) => (row.id === message.id ? { ...row, reactions: next } : row)));
+    };
+    show(reactions);
+    void nativeHapticImpact('light');
+    api.reactToMessage(sid, message.id, mine).then((saved) => show(saved.reactions), () => {
+      show(message.reactions);
+      if (sessionIdRef.current === sid) showToast(t('chat.react.failed'), 'error');
+    });
+  }, [api, sessionId, showToast, t]);
   const handleComposerSend = useCallback(
     (
       text: string,
@@ -5476,6 +5498,7 @@ export const ChatPage: React.FC = () => {
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
           onQuoteMessage={quoteMessage}
+          onReact={reactToMessage}
           onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!writable}
           followingTailRef={followingTailRef}

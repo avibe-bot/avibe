@@ -2,13 +2,14 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchSession } from '../../context/ApiContext';
 import { ApiProvider } from '../../context/ApiContext';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+import { AT_HAND } from '../../lib/reactionEmojis';
 import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { UNACKNOWLEDGED_SEND_PREFIX } from '../../lib/unacknowledgedSends';
 import type { ComposerProps } from './Composer';
@@ -536,12 +537,13 @@ describe('the message he quotes', () => {
     updated_at: '2026-12-03T00:59:00Z', delivered_at: null, read_at: '2026-12-03T00:59:00Z',
   };
   type Sent = { quote?: unknown; text: string; expected_updated_at?: string | null };
-  const serve = (over: { draft?: object; send?: () => Response } = {}) => {
+  const serve = (over: { draft?: object; send?: () => Response; react?: (emoji: string | null) => Response | Promise<Response> } = {}) => {
     const puts: Sent[] = [];
     const posts: Sent[] = [];
     mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       const method = (init?.method ?? 'GET').toUpperCase();
       const body = init?.body ? JSON.parse(String(init.body)) as Sent : { text: '' };
+      if (path.endsWith('/report/reaction')) return over.react!((body as unknown as { emoji: string | null }).emoji);
       if (path.includes('/bootstrap')) return Response.json({ ...bootstrapPayload(), messages: [REPORT], ...(over.draft ? { draft: over.draft } : {}) });
       if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
         posts.push(body);
@@ -762,5 +764,40 @@ describe('the message he quotes', () => {
     expect(document.querySelector('[data-message-id="mine"]')).not.toBeNull();
     expect(above()).toBe(shown);
     expect(mocks.withdrawUnsent).toHaveBeenCalledTimes(since === undefined ? 1 : 0);
+  });
+
+  it('wears his emoji with the tap, and the last tap counts whatever answer comes last', async () => {
+    vi.useFakeTimers();
+    const answers: Array<[string | null, (value: Response) => void]> = [];
+    serve({ react: (emoji) => new Promise((resolve) => { answers.push([emoji, resolve]); }) });
+    await mountChat();
+    const [thumb, heart] = AT_HAND;
+    const tap = (emoji: string) => {
+      fireEvent.click(bubble());
+      fireEvent.click(within(document.querySelector<HTMLElement>('[data-message-bar]')!).getByRole('button', { name: emoji }));
+    };
+    const worn = () => Array.from(document.querySelectorAll('[data-reaction]'), (each) => each.getAttribute('data-reaction'));
+    tap(thumb);
+    expect(worn()).toEqual([thumb]);
+    await settle(700);
+    tap(heart);
+    expect(worn()).toEqual([heart]);
+    expect(answers.map(([emoji]) => emoji)).toEqual([thumb, heart]);
+    await act(async () => {
+      answers[1][1](Response.json({ reactions: [{ emoji: heart, by: 'user', mine: true }] }));
+      answers[0][1](Response.json({ reactions: [{ emoji: thumb, by: 'user', mine: true }] }));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(worn()).toEqual([heart]);
+    await settle(700);
+    tap(heart);
+    expect(worn()).toEqual([]);
+    expect(answers[2][0]).toBeNull();
+    // Refused: what stood there stands there again.
+    await act(async () => {
+      answers[2][1](Response.json({ error: 'busy' }, { status: 503 }));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(worn()).toEqual([heart]);
   });
 });

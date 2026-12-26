@@ -962,7 +962,6 @@
     "bots.notForDefaultAgent",
     "bots.dialog",
     "bots.avatarPicker",
-    "bots.emojiPicker",
     "bots.limit",
     "bots.agents",
     "bots.settings.memoryFolder",

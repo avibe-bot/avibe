@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, GitFork, MessageSquarePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
 import { Button } from '../ui/button';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
+import { AT_HAND } from '../../lib/reactionEmojis';
 import { copyTextToClipboard } from '../../lib/utils';
+import { Drawing } from './MessageMarks';
 
 type SelectionRect = {
   top: number;
@@ -95,12 +97,14 @@ export const SelectionQuoteToolbar: React.FC<{
   // is disabled — inserting there would only leave an unsendable draft.
   // ``from`` is the message the words stand in, when they stand in one.
   onQuote?: (text: string, from: string | null) => void;
+  /** The emojis at hand above the actions, when the words stand in one message; `null` is the way to all of them. */
+  onReact?: (from: string, emoji: string | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
   /** With a partner it begins a new topic; an ordinary chat is forked into a new session. */
   newTopic?: boolean;
-}> = ({ containerRef, onQuote, onAskInNew, newTopic = false }) => {
+}> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false }) => {
   const { t } = useTranslation();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
@@ -248,7 +252,7 @@ export const SelectionQuoteToolbar: React.FC<{
       setWidth(toolbarRef.current.offsetWidth);
       setHeight(toolbarRef.current.offsetHeight || TOOLBAR_H);
     }
-  }, [sel, onQuote, onAskInNew, isTouch]);
+  }, [sel, onQuote, onReact, onAskInNew, isTouch]);
 
   if (!sel) return null;
   // Quote and Ask in a new session carry text, so an image or a rule alone offers neither.
@@ -427,6 +431,11 @@ export const SelectionQuoteToolbar: React.FC<{
     ));
   }
 
+  const from = onReact ? sel.from : null;
+  const reactWith = (emoji: string | null) => () => {
+    if (from) onReact?.(from, emoji);
+    dismiss();
+  };
   const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
 
   return createPortal(
@@ -435,8 +444,27 @@ export const SelectionQuoteToolbar: React.FC<{
       role="toolbar"
       onTouchEnd={handleTouchEnd}
       style={{ position: 'fixed', top, left, maxWidth: 'calc(100vw - 16px)', transform: 'translateX(-50%)', zIndex: 60 }}
-      className="flex items-center overflow-x-auto rounded-lg border border-edge bg-popover shadow-elevation-2"
+      className="flex flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
+      {from && (
+        <div className="flex items-center justify-between border-b border-border px-1">
+          {[...AT_HAND, null].map((emoji) => (
+            <Button
+              key={emoji ?? 'more'}
+              variant="ghost"
+              aria-label={emoji ?? t('chat.react.more')}
+              className="grid size-10 place-items-center rounded-full p-0 text-xl leading-none text-muted"
+              onPointerDown={handlePointerDown}
+              onPointerUp={(e) => handlePointerUp(e, reactWith(emoji))}
+              onKeyDown={(e) => handleKeyDown(e, reactWith(emoji))}
+              onClick={(e) => handleClick(e, reactWith(emoji))}
+            >
+              {emoji ? <Drawing emoji={emoji} size={26} /> : <SmilePlus className="size-4" />}
+            </Button>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action
           never leaves a dangling divider at the edge of the bar. */}
       {quote && (
@@ -496,6 +524,7 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
+      </div>
     </div>,
     document.body,
   );

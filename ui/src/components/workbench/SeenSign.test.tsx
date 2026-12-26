@@ -108,7 +108,7 @@ describe('the sign on the last message that went out to the model', () => {
     expect(page.signed()).toEqual([]);
     page.show([his('one', 1, 2)]);
     expect(page.signed()).toEqual(['one']);
-    expect(document.querySelector('[data-seen-sign]')?.getAttribute('aria-label')).toBe('已看到');
+    expect(document.querySelector('[data-seen-sign] [role="img"]')?.getAttribute('aria-label')).toBe('已看到');
     // The page still holds the older row as it was.
     page.show([his('one', 1, 2), his('two', 3)]);
     expect(page.signed()).toEqual(['one']);
