@@ -27,13 +27,15 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from core.folder_health import read_folder
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Engine
 
 from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z
-from core.live_database_files import read_non_database_bytes, require_non_database_file
+from core.live_database_files import require_non_database_file
+from core.agent_core.tools.paths import folder_steps
 from core.agent_core.ai.provider import MediaUnavailable
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
@@ -53,6 +55,21 @@ _TEMP_NAME = re.compile(
 _ROOT_LOCK = threading.Lock()
 
 
+async def _read_picture(path: Path) -> bytes:
+    def chunks():
+        require_non_database_file(path)
+        with path.open('rb') as source:
+            parts = []
+            while chunk := source.read(1024 * 1024):
+                parts.append(chunk)
+                if len(chunk) == 1024 * 1024:
+                    yield
+            return parts
+
+    parts = await folder_steps(str(path.parent), chunks())
+    return await asyncio.to_thread(b''.join, parts) if len(parts) > 1 else b''.join(parts)
+
+
 class MediaSnapshots:
     """``MediaLoader`` for the provider adapters, plus the snapshot writer."""
 
@@ -63,7 +80,14 @@ class MediaSnapshots:
     # --- MediaLoader ---------------------------------------------------------
 
     async def load(self, media_token: str) -> tuple[bytes, str]:
-        return await asyncio.to_thread(self._load, media_token)
+        path, mime = await asyncio.to_thread(self._lookup, media_token)
+        try:
+            data = await _read_picture(path)
+        except OSError as exc:
+            raise MediaUnavailable(f"media {media_token} cannot be read") from exc
+        if path.parent == self._root and path.stem != await asyncio.to_thread(_digest, data):
+            raise MediaUnavailable(f"media {media_token} no longer matches its snapshot")
+        return data, mime
 
     def refused_images(self, identity: str, add: set[str] | None = None) -> set[str]:
         """One bounded, atomic record outside the transcript, invisible to older readers."""
@@ -84,30 +108,32 @@ class MediaSnapshots:
                 }))
             return {digest for source, digest in pairs if source == identity}
 
-    def _load(self, media_token: str) -> tuple[bytes, str]:
+    def _lookup(self, media_token: str) -> tuple[Path, str]:
         with self._engine.connect() as conn:
             row = media_service.get_by_token(conn, media_token)
         if row is None or row.get("revoked_at"):
             raise MediaUnavailable(f"media {media_token} is not available")
-        path = Path(row["local_path"])
-        try:
-            data = read_non_database_bytes(path)
-        except OSError as exc:
-            raise MediaUnavailable(f"media {media_token} cannot be read") from exc
-        if path.parent == self._root and path.stem != hashlib.sha256(data).hexdigest():
-            raise MediaUnavailable(f"media {media_token} no longer matches its snapshot")
-        return data, str(row.get("content_type") or "")
+        return Path(row['local_path']), str(row.get('content_type') or '')
 
     # --- snapshots -----------------------------------------------------------
 
     async def snapshot(self, data: bytes, mime_type: str, *, session_id: str, name: Optional[str] = None) -> str:
         """Store ``data`` immutably and return its token for ``session_id``."""
-        return await asyncio.to_thread(self._snapshot, data, mime_type, session_id, name)
+        if mime_type not in IMAGE_MIME_TYPES:
+            raise ValueError(f"unsupported image type: {mime_type}")
+        digest = await asyncio.to_thread(_digest, data)
+
+        def store():
+            path = self._store(data, mime_type, digest)
+            return path, media_service.prepare_reply_file(str(path), 'image')
+
+        path, prepared = await read_folder(self._root, store)
+        return await asyncio.to_thread(self._register, path, prepared, mime_type, session_id, name)
 
     async def snapshot_file(
         self, path: str, mime_type: str, *, session_id: str, name: Optional[str] = None
     ) -> ImageBlock:
-        data = await asyncio.to_thread(read_non_database_bytes, path)
+        data = await _read_picture(Path(path))
         token = await self.snapshot(data, mime_type, session_id=session_id, name=name or Path(path).name)
         return ImageBlock(mime_type=mime_type, media_token=token, name=name or Path(path).name)
 
@@ -119,7 +145,7 @@ class MediaSnapshots:
 
         return sink
 
-    def _store(self, data: bytes, mime_type: str) -> Path:
+    def _store(self, data: bytes, mime_type: str, digest: str | None = None) -> Path:
         """The content-addressed file holding ``data``. An entry already at that name is reused only while it is a
         regular file that still holds those bytes: history reads these paths directly, and their owner can change
         them. Anything else is replaced by one atomic rename, which never follows the entry it replaces, so nothing is
@@ -127,16 +153,15 @@ class MediaSnapshots:
         made new again, under the lock the sweep removes a file under, so ``sweep`` never takes a file a save is about
         to register."""
         with _ROOT_LOCK:
-            return self._store_locked(data, mime_type)
+            return self._store_locked(data, mime_type, digest or _digest(data))
 
-    def _store_locked(self, data: bytes, mime_type: str) -> Path:
-        digest = hashlib.sha256(data).hexdigest()
+    def _store_locked(self, data: bytes, mime_type: str, digest: str) -> Path:
         path = self._root / f"{digest}.{_EXTENSIONS[mime_type]}"
         # A refusal must not fall through to repair/replacement.
         require_non_database_file(path)
         try:
             info = os.lstat(path)
-            if stat.S_ISREG(info.st_mode) and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            if stat.S_ISREG(info.st_mode) and info.st_size == len(data) and path.read_bytes() == data:
                 if info.st_mtime < time.time() - SWEEP_GRACE_S / 2:
                     os.utime(path, follow_symlinks=False)
                 return path
@@ -207,10 +232,7 @@ class MediaSnapshots:
             return None
         return info.st_size if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff else None
 
-    def _snapshot(self, data: bytes, mime_type: str, session_id: str, name: Optional[str]) -> str:
-        if mime_type not in IMAGE_MIME_TYPES:
-            raise ValueError(f"unsupported image type: {mime_type}")
-        path = self._store(data, mime_type)
+    def _register(self, path: Path, prepared, mime_type: str, session_id: str, name: Optional[str]) -> str:
         with self._engine.begin() as conn:
             scope_id = conn.execute(
                 select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id)
@@ -224,4 +246,9 @@ class MediaSnapshots:
                 local_path=str(path),
                 file_name=name or path.name,
                 content_type=mime_type,
+                prepared=prepared,
             )
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
