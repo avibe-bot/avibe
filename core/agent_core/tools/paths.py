@@ -15,14 +15,18 @@ import ipaddress
 import os
 import re
 import stat
+import sys
+import threading
+import time
 import unicodedata
-from contextlib import asynccontextmanager
 from concurrent.futures import Executor, Future
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Optional, TypeVar
 from urllib.parse import unquote
 
-from core.agent_core.tools import windows_files
-from core.agent_core.tools.args import ToolInputError
+from core.agent_core.tools import folder_words, windows_files
+from core.agent_core.tools.args import ToolInputError, error_result
+from core.agent_core.tools.base import ToolResult
+from core.folder_health import FolderTimeout, read_folder
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 
 T = TypeVar("T")
@@ -285,37 +289,74 @@ def errno_name(error: OSError) -> str:
     return errno.errorcode.get(error.errno or 0, "EIO")
 
 
-class _PathLock:
-    __slots__ = ("lock", "users")
-
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.users = 0
-
-
-_locks: dict[str, _PathLock] = {}
-
-
-@asynccontextmanager
-async def file_mutation_lock(path: str) -> AsyncIterator[None]:
-    """Serialize ``write`` and ``edit`` on one file, keyed by its canonical path.
-
-    Different files proceed in parallel. The key follows symlinks, so two names
-    for one file share a lock, and so do two spellings of one name on Windows, where names are
-    case-insensitive and a file that does not exist yet keeps the spelling it was named with.
-    """
-    key = os.path.normcase(os.path.realpath(path))
-    entry = _locks.get(key)
-    if entry is None:
-        entry = _locks[key] = _PathLock()
-    entry.users += 1
+def folder_root(absolute: str, cwd: str) -> str:
+    """Lexical only: even resolving a symlink can block."""
     try:
-        async with entry.lock:
-            yield
-    finally:
-        entry.users -= 1
-        if entry.users == 0:
-            del _locks[key]
+        if os.path.commonpath((cwd, absolute)) == os.path.normpath(cwd):
+            return cwd
+    except ValueError:  # different drives
+        pass
+    return os.path.dirname(absolute)
+
+
+def folder_error(error: FolderTimeout, template: str, path: str = '') -> ToolResult:
+    text = template.format(folder=error.args[0], file=path, n=error.seconds)
+    if sys.platform == 'darwin':
+        text += ' ' + folder_words.MAC_QUESTION
+    return error_result(text)
+
+
+_mutations = threading.Condition()
+_owners: dict[str, 'Mutation'] = {}
+
+
+class Mutation:
+    """A worker owns the canonical file until cleanup, even after the caller times out."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self.began = 0.0
+        self.expired = self.publishing = False
+
+    def _check(self) -> None:
+        elapsed = time.monotonic() - self.began
+        if self.expired or elapsed >= 3:
+            raise FolderTimeout(self.root, started=False, seconds=int(elapsed))
+
+    def publish(self) -> None:
+        # Last check before rename (Windows: first in-place write). No syscall under the condition.
+        with _mutations:
+            self._check()
+            self.publishing = True
+
+    def _run(self, absolute: str, operation: Callable[[], T]) -> T:
+        self.began = time.monotonic()  # Queue time behind healthy operations isn't a stall.
+        key = os.path.normcase(os.path.realpath(absolute))
+        with _mutations:
+            while owner := _owners.get(key):
+                owner._check()
+                self._check()
+                _mutations.wait(3)
+            self._check()
+            _owners[key] = self
+        try:
+            return operation()
+        finally:
+            with _mutations:
+                del _owners[key]
+                _mutations.notify_all()
+
+    async def run(self, absolute: str, path: str, operation: Callable[[], T]) -> T | ToolResult:
+        async def guarded():
+            try:
+                return await read_folder(self.root, lambda: self._run(absolute, operation))
+            except FolderTimeout as exc:
+                with _mutations:
+                    self.expired = True
+                    _mutations.notify_all()
+                return folder_error(exc, folder_words.WRITE_UNKNOWN if self.publishing else folder_words.NOT_WRITTEN, path)
+
+        return await run_to_end(guarded())
 
 
 async def read_in_worker(func: Callable[..., T], /, *args: Any) -> T:
@@ -341,7 +382,7 @@ async def read_in_worker(func: Callable[..., T], /, *args: Any) -> T:
 
 
 async def to_thread_joined(func: Callable[..., T], /, *args: Any) -> T:
-    """``asyncio.to_thread`` for work inside ``file_mutation_lock``: a cancel waits for the thread.
+    """``asyncio.to_thread`` for owned work: a cancel waits for the thread.
 
     Cancelling an await does not stop its worker thread, so without the wait a write could land after
     the lock was released and overwrite the next writer's result. The cancel is re-raised once the

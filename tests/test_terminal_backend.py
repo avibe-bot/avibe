@@ -1959,7 +1959,9 @@ async def _new_session_applies_initial_cwd_plain_shell(monkeypatch, tmp_path):
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=False, has_session=False, initial_cwd=str(workdir)
     )
-    assert _resolved(captured["cwd"]) == workdir.resolve()
+    # The loop must not enter the directory, even during pre-exec child setup.
+    assert captured['cwd'] is None
+    assert captured['cmd'][-3:] == [str(workdir.resolve()), '/bin/sh', '-l']
 
 
 def test_invalid_initial_cwd_falls_back_to_home_plain_shell(monkeypatch, tmp_path):
@@ -2005,8 +2007,11 @@ async def _tmux_new_session_starts_in_initial_cwd(monkeypatch, tmp_path):
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=True, has_session=False, initial_cwd=str(workdir)
     )
-    assert "-c" not in captured["cmd"]
-    assert _resolved(captured["cwd"]) == workdir.resolve()
+    assert captured['cwd'] is None
+    cmd = captured['cmd']
+    tmux = cmd.index('/usr/bin/tmux')
+    assert '-c' not in cmd[tmux:]
+    assert cmd[tmux - 1] == str(workdir.resolve())
 
 
 def test_tmux_reattach_ignores_initial_cwd(monkeypatch, tmp_path):
