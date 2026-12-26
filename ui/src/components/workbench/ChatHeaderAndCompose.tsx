@@ -27,7 +27,7 @@ import { ShowPageShareControl } from './ShowPageShareControl';
 import { ShowPageAnnotateControl } from './ShowPageAnnotateControl';
 import { ShowPageLaunchControl } from './ShowPageLaunchControl';
 import type { AnnotationBridge } from './useShowPageAnnotation';
-import { showPageControlActions, type SessionReadOnlyReason } from './sessionArchived';
+import { isEndedTopic, showPageControlActions, type SessionReadOnlyReason } from './sessionArchived';
 import { InstallHint } from '../InstallHint';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -329,7 +329,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
-  const showPageActions = showPageControlActions(sessionReadOnly, showPageMode);
+  const showPageActions = showPageControlActions(sessionReadOnly && !isEndedTopic(session), showPageMode);
   const showLaunchControl = showPageActions.visualize && (showPageMode || canOpenShowPage);
   // Share lives ONLY while the page is framed (owner ruling 2026-08-17): the
   // chat header never carries it, for anyone — access-only managers reach it

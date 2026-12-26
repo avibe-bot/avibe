@@ -1982,6 +1982,25 @@ describe('ChatPage live archive and restore transitions', () => {
     expect(mocks.composer!.placeholder).not.toBe('topics.endedPlaceholder');
   });
 
+  it.each(['active', 'archived'] as const)('leads to the page of an %s topic and back, also when it is ended meanwhile', async (status) => {
+    const PARTNER_TOPIC = 'topk7m2x9qf4c';
+    const row = { id: PARTNER_TOPIC, visibility: 'topic', partner: 'product', scope_id: null, project_id: null } as const;
+    const frame = () => document.querySelector(`iframe[data-avibe-show-session="${PARTNER_TOPIC}"]`);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], { session: { ...row, status } }),
+    );
+    mocks.api.ensureShowPage.mockReset().mockResolvedValue({ ok: true, existed: true, visibility: 'private' });
+    mount(null, `/chat/${PARTNER_TOPIC}`);
+    await screen.findByText('partner topic note');
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).not.toBeNull());
+    act(() => mocks.events!.onSessionActivity?.({ session_id: PARTNER_TOPIC, event: 'archived', visibility: 'topic', scope_id: null } as never));
+    expect(frame()).not.toBeNull();
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).toBeNull());
+    expect(composerState()).toBe('false');
+  });
+
   it('uses chat.archived.editBlockedReversible when re-routing an archived chat', async () => {
     mocks.api.getSessionBootstrap.mockResolvedValue(
       bootstrap([message('m1', 'live msg', { session_id: RESTORABLE_SESSION })], {

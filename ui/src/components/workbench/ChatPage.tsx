@@ -1799,9 +1799,11 @@ export const ChatPage: React.FC = () => {
           api.cacheSessionDraft(archivedSessionId, pendingText);
         }
       }
-      showPageRequestRef.current += 1;
-      setShowPageBusy(false);
-      writeChatViewMode(archivedSessionId, 'chat');
+      if (!isPartnerTopicId(archivedSessionId)) { // An ended topic keeps its page, also the one he is looking at.
+        showPageRequestRef.current += 1;
+        setShowPageBusy(false);
+        writeChatViewMode(archivedSessionId, 'chat');
+      }
       sessionRowRefreshGateRef.current.invalidate();
       installServerSession((prev) => markSessionArchived(prev, archivedSessionId));
       void refreshSessionRow();
@@ -3058,9 +3060,11 @@ export const ChatPage: React.FC = () => {
             api.cacheSessionDraft(data.session_id, draftPendingRef.current.text);
           }
           cb.cancelPendingDraftSave(data.session_id);
-          showPageRequestRef.current += 1;
-          setShowPageBusy(false);
-          writeChatViewMode(data.session_id, 'chat');
+          if (!isPartnerTopicId(data.session_id)) {
+            showPageRequestRef.current += 1;
+            setShowPageBusy(false);
+            writeChatViewMode(data.session_id, 'chat');
+          }
           sessionRowRefreshGateRef.current.invalidate();
           cb.installServerSession((prev) => markSessionArchived(prev, data.session_id));
           void cb.refreshSessionRow();
