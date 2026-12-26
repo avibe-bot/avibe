@@ -74,7 +74,7 @@ class WeChatCdnTests(unittest.IsolatedAsyncioTestCase):
                 "modules.im.wechat_cdn.upload_buffer_to_cdn", new=AsyncMock(return_value="download-param")
             ) as mock_upload:
                 with patch("os.urandom", side_effect=[bytes.fromhex("11" * 16), bytes.fromhex("22" * 16)]):
-                    with patch.object(Path, "read_bytes", return_value=b"png"):
+                    with patch.object(wechat_cdn, "attachment_bytes", new=AsyncMock(return_value=b"png")):
                         result = await wechat_cdn.upload_image_to_cdn(
                             base_url="https://ilinkai.weixin.qq.com",
                             token="token",
@@ -99,7 +99,7 @@ class WeChatCdnTests(unittest.IsolatedAsyncioTestCase):
                 "modules.im.wechat_cdn.upload_buffer_to_cdn", new=AsyncMock(return_value="download-param")
             ) as mock_upload:
                 with patch("os.urandom", side_effect=[bytes.fromhex("11" * 16), bytes.fromhex("22" * 16)]):
-                    with patch.object(Path, "read_bytes", return_value=b"doc"):
+                    with patch.object(wechat_cdn, "attachment_bytes", new=AsyncMock(return_value=b"doc")):
                         with self.assertLogs("modules.im.wechat_cdn", level="INFO") as captured:
                             result = await wechat_cdn.upload_file_to_cdn(
                                 base_url="https://ilinkai.weixin.qq.com",

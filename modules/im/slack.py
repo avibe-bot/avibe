@@ -1,5 +1,5 @@
 import asyncio
-from core.live_database_files import require_non_database_file
+from core.attachment_io import attachment_bytes
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import hashlib
 import json
@@ -58,6 +58,7 @@ from modules.agents.native_sessions.types import NativeResumeSession
 
 logger = logging.getLogger(__name__)
 
+_MAX_UPLOAD_BYTES = 1024 ** 3  # Slack files_upload_v2 checks path size before buffering.
 _SLACK_SECTION_TEXT_LIMIT = 3000
 _SLACK_MARKDOWN_TEXT_LIMIT = 12000
 _BARE_HTTP_URL_RE = re.compile(r"https?://[^\s<>\|]+")
@@ -1220,11 +1221,10 @@ class SlackBot(BaseIMClient):
         filename = os.path.basename(file_path)
         display_title = title or filename
 
-        await asyncio.to_thread(require_non_database_file, file_path)
         result = await self.web_client.files_upload_v2(
             channel=context.channel_id,
             thread_ts=context.thread_id,
-            file=file_path,
+            file=await attachment_bytes(file_path, max_bytes=_MAX_UPLOAD_BYTES),
             filename=filename,
             title=display_title,
         )
