@@ -1235,6 +1235,7 @@
       "installing": "安装中…",
       "installed": "{{name}} 已就绪。",
       "installFailed": "安装失败。",
+      "emojiCredit": "表情图 <set>Noto Emoji</set> · Google · <license>CC BY 4.0</license> · 有改动",
       "backendsTitle": "Agent 后端",
       "backendsDetail": "Claude · OpenCode · Codex · Antigravity —— 在 Backends 标签页管理。",
       "manageBackends": "前往 Backends",
@@ -7340,7 +7341,6 @@
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "more": "更多表情",
-      "changed": "有改动",
       "failed": "表情没有放上，请重试。"
     },
     "quote": {

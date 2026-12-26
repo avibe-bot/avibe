@@ -9,7 +9,7 @@ import { afterMyTap } from '../../src/lib/reactions';
 import { AT_HAND } from '../../src/lib/reactionEmojis';
 import type { MessageReaction } from '../../src/context/ApiContext';
 
-function Fixture() {
+export function Fixture() {
   const [reactions, setReactions] = useState<MessageReaction[]>([{ emoji: AT_HAND[0], by: 'user' }]);
   const tap = (emoji: string) => setReactions((had) => afterMyTap({ reactions: had }, emoji).reactions);
   return (
