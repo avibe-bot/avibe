@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -11,7 +11,7 @@ import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { BotAvatar } from '../ui/bot-avatar';
 import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
-import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { QuotedSentence, VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { TopicOpenedLine } from './TopicOpenedLine';
@@ -33,7 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
-import { SeenSign } from './SeenSign';
+import { MessageMarks } from './MessageMarks';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -254,8 +254,10 @@ export type MessageRowProps = {
   pending?: boolean;
   /** What it points at stands at the top of its bubble. */
   quoteShown?: boolean;
-  /** Go from this message to the one it quotes. */
-  onOpenQuote?: (messageId: string, quotedId: string) => void;
+  /** He taps an emoji that stands on the message. */
+  onReact?: (message: WorkbenchMessage, emoji: string) => void;
+  /** Go from this message to the one it quotes, and to the words there. */
+  onOpenQuote?: (messageId: string, quotedId: string, words?: string) => void;
   /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
   seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
@@ -415,6 +417,7 @@ const MessageRowInner = memo(function MessageRowInner({
   pending = false,
   quoteShown = false,
   onOpenQuote,
+  onReact,
   seen,
   enterClassName,
   visitRevisions,
@@ -612,10 +615,20 @@ const MessageRowInner = memo(function MessageRowInner({
   // original line breaks stay visible (a harness prompt often mixes authored
   // Markdown with line-oriented waiter output); agent/system replies are
   // authored Markdown and must not get stray hard breaks.
-  const quoted = quoteShown ? message.quote : undefined;
+  // Where the answer itself quotes his words, these say what it answers, each at its place in the text.
+  const sentences = agentAuthored && message.quote?.state === 'ok' && message.quote.sentences?.length ? message.quote.sentences : undefined;
+  const quoted = quoteShown && !sentences ? message.quote : undefined;
   const quoteNode = quoted ? (
-    <MessageQuote quote={quoted} onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id) : undefined} />
+    <MessageQuote
+      quote={quoted}
+      onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id, quoted.picked ? quoted.text : undefined) : undefined}
+    />
   ) : null;
+  const reactHere = onReact ? (emoji: string) => onReact(message, emoji) : undefined;
+  const openSentence = useCallback(
+    (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.text),
+    [message.id, onOpenQuote],
+  );
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
@@ -643,6 +656,8 @@ const MessageRowInner = memo(function MessageRowInner({
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
       stableBlocks={isAgentRevisionEligible}
+      sentences={sentences}
+      onOpenSentence={openSentence}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -667,7 +682,8 @@ const MessageRowInner = memo(function MessageRowInner({
           : 'opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100',
       )}
     >
-      <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
+      {/* One that was changed and went to the end stands there since then. */}
+      <span className="whitespace-nowrap">{formatLocalDateTime((agentAuthored && message.delivered_at) || message.created_at)}</span>
       {!isWithdrawn && resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
     </span>
   );
@@ -906,16 +922,17 @@ const MessageRowInner = memo(function MessageRowInner({
         />
       ) : null;
     const userInner = (
-      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
+      <div className="group/message relative flex max-w-[min(92%,860px)] flex-col items-end gap-1">
         {senderHead}
         <div
+          data-own-bubble=""
           className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
           {quoteNode}
           {bodyNode}
           {attachmentsNode}
-          {seen && <SeenSign live={seen === 'live'} />}
+          <MessageMarks own reactions={message.reactions} seen={seen} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
@@ -1064,7 +1081,7 @@ const MessageRowInner = memo(function MessageRowInner({
   const agentInner = (
     <div
       data-message-withdrawn={isWithdrawn ? '' : undefined}
-      className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1"
+      className="group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1"
     >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
       <div
@@ -1091,7 +1108,7 @@ const MessageRowInner = memo(function MessageRowInner({
       {!isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
-          className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
+          className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
           style={messageFontStyle}
         >
           {quoteNode}
@@ -1107,6 +1124,7 @@ const MessageRowInner = memo(function MessageRowInner({
               onRevisionShown={onRevisionShown}
             />
           )}
+          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
         </div>
       ) : null}
       {quickRepliesNode}

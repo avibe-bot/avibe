@@ -22,13 +22,13 @@
       ],
       "expected": {
         "A": [
-          "[Reply: the device held msg_000648a1f3c2e0b19d4e7a2@3, your latest version of it.]"
+          null
         ],
         "B": [
-          "[Reply: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2, its latest revision.]"
+          null
         ],
         "C": [
-          "[Reply: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed except the iOS job (red); ready to ship?\"), its latest revision.]"
+          null
         ]
       }
     },
@@ -155,10 +155,10 @@
           null
         ],
         "B": [
-          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+          null
         ],
         "C": [
-          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+          null
         ]
       }
     },
@@ -224,10 +224,10 @@
           null
         ],
         "B": [
-          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+          null
         ],
         "C": [
-          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+          null
         ]
       }
     },
@@ -391,15 +391,15 @@
       "expected": {
         "A": [
           null,
-          "[Reply 2 of 2: the device held msg_000648a1f3c2e0b19d4e7a2@3, your latest version of it.]"
+          null
         ],
         "B": [
           null,
-          "[Reply 2 of 2: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2, its latest revision.]"
+          null
         ],
         "C": [
           null,
-          "[Reply 2 of 2: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"), its latest revision.]"
+          null
         ]
       }
     },

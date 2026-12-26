@@ -787,7 +787,7 @@ authentication failure.
 | `:path` | `/3/device/<protected device token>` |
 | `apns-push-type` | `alert` |
 | `apns-topic` | Allowlisted installation topic |
-| `apns-priority` | `10` for absent, `normal`, or `high` urgency; `5` for `low` or `very-low` |
+| `apns-priority` | `5` for `low` urgency, `10` for every other. `very-low` is quiet by its body, not by coming late: it is tried once, so held back it would be lost |
 | `apns-expiration` | `0` for `TTL: 0`; otherwise current Unix time plus TTL |
 | `apns-collapse-id` | If Web Push `Topic` exists, `base64url_no_pad(SHA-256(registration_id_bytes || 0x00 || UTF-8(Topic)))`; otherwise omitted. The result is 43 ASCII bytes, below APNs's 64-byte limit. |
 
@@ -796,6 +796,14 @@ The compact UTF-8 APNs body has exactly this shape:
 ```json
 {"aps":{"alert":{"loc-key":"AVIBE_PUSH_FALLBACK"},"mutable-content":1,"sound":"default"},"avibe":{"v":1,"kid":"<registration_id>","ct":"<base64url body>"}}
 ```
+
+For `Urgency: very-low`, and for no other, `"interruption-level":"passive"`
+stands in place of `"sound":"default"`: new words for a notification that
+already rang take its place without a sound, and the screen stays dark. It is
+said here so that every App version is quiet. An instance sends it with the
+`Topic` of the message, a hash that is the same for the first notification and
+each change, and with `TTL: 0`: a phone that is off keeps the first one, which
+rings, and not the quiet one after it.
 
 It never exposes title, body, URL, badge, account, or instance origin outside
 the ciphertext.
@@ -870,6 +878,9 @@ The instance MUST:
 | Fixed APNs envelope with 19-byte fallback key and 43-byte `kid` | 165 |
 | Maximum APNs payload | 4036 |
 | Margin below APNs 4096-byte limit | 60 |
+
+The quiet form for `Urgency: very-low` (section 5.6) is 13 bytes longer: 4049 at
+most, with a margin of 47.
 
 The theoretical maximum under this exact envelope is 2844 plaintext bytes and
 4095 APNs bytes. The 2800-byte invariant keeps a 60-byte implementation margin.

@@ -87,7 +87,7 @@ async def test_a_partner_opens_a_topic_with_its_first_words(talk, vibe, speaking
     assert (first['id'], first['unread'], first['sentence']['text']) == (topic, 1, '先画一只猫？')
     # Its own latest word there, so it can still change it.
     assert await vibe('send', '--edit', f'{topic}/{number}', words='先画一只狗？\n') == (
-        f'Changed {topic}/{number}. The number stays; nobody was notified.')
+        f'Changed {topic}/{number}. The user has not read it yet.')
 
 
 @pytest.mark.asyncio

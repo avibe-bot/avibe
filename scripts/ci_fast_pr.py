@@ -43,6 +43,7 @@ SENSITIVE_REQUEST_MARKER = re.compile(r'\.github/sensitive-requests/(?!\.)[^/\\\
 # Exact UI source paths read directly by Python unit tests. Any edit to these,
 # ui/src/i18n/, or *.fixture.json keeps unit-test-shards in scope on PRs.
 UI_PYTHON_CONTRACT_FILES = frozenset({
+    'ui/src/lib/reactionEmojis.ts',
     'ui/src/components/onboarding/collaborationTimeline.ts',
     'ui/src/components/settings/PlatformConfigEmbed.tsx',
     'ui/src/components/settings/SettingsPlatformsPage.tsx',

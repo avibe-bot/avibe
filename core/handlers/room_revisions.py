@@ -14,7 +14,7 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from core.send_address import AddressError, parse_address
 from core.vibe_agents import VibeAgentAccessError
-from storage import message_deliveries, message_revisions as revisions
+from storage import message_deliveries, message_reactions, message_revisions as revisions
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
@@ -124,9 +124,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return {**json.loads(saved), 'changed': False, 'replayed': True}
     cut = latest(conn, [(sid, None)])
     number = revisions.visible_revision(target, author, cut)
-    head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id, reason FROM message_revision_heads
-        WHERE session_id=? AND message_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
-        (sid, mid, author, generation, cut.event_id if cut else None)).first()
+    head = revisions.standing(conn, sid, mid, author, generation, cut.event_id if cut else None, number)
     if head and head.state == 'unsupported' and head.reason:
         return _refused('unsupported_content')
     if not head or number is None or head.revision != number:
@@ -143,6 +141,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
     if head.freeze_delivery_id or revisions.pending_person(
             conn, bot_sid, sid if sid != bot_sid else None, target.displayed_at):
         return _refused('frozen')
+    if emoji := message_reactions.of_a_person(conn, mid):
+        return _refused('reacted', emoji=emoji)  # It is his answer to these words, not to others.
     if head.state != 'live':
         return _refused('superseded', ref=ref)
     if base > number:
@@ -151,12 +151,13 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return _refused('stale', ref=ref, current_ref=f'{mid}@{number}')
     if 'code' in display:
         return display
-    if not revisions.unanswered(conn, sid, target, cut):
-        return _refused('superseded', ref=ref)
+    if closed := revisions.closed_by(conn, sid, target, cut):
+        return _refused(closed, ref=ref)
     changed = revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
     if changed is None:
         raise RuntimeError('Missing display under writer')
-    receipt = revisions.change_receipt(mid, changed, bool(display.get('withdrawn')))
+    receipt = json.loads(conn.exec_driver_sql('SELECT receipt_json FROM message_revisions WHERE message_id=? AND revision=?',
+                                              (mid, changed)).scalar_one())
     if numbered:
         receipt['ref'] = ref
     return receipt

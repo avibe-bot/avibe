@@ -13,7 +13,7 @@ Sets (``render(..., set=...)``):
     B  Product's strings (lines-pr2-product.md). THE DEFAULT.
     C  B plus the held version's first line, quoted after the id: ``{id} ("{first_line}")``.
 
-Slots: ``{id}`` stored message id; ``{r}`` the verified held revision, already resolved through
+Slots: ``{id}`` the message's number in its room, its stored id where it has none; ``{r}`` the verified held revision, already resolved through
 ``frozen_from`` (a revision a freeze created is never named; it renders as the version it
 restores); ``{k}`` the newer revision (the Bot's own, from the split record); ``{T}``
 admission time of the reply; ``{i}``/``{n}`` position and count of owner messages merged in
@@ -27,16 +27,15 @@ A Bot reads the line after that, so the tail needs no check that the row exists 
 
 Cases, and where each applies (the caller picks the key from stored facts; ``render`` returns
 ``None`` where no line is owed, so a caller may call it for every owner message):
-    current    the verified held revision is the message's newest AND the message was
-               revised (r > 1). r == 1 (never revised): None. A tap on a current message
-               is the same case.
+    current    the verified held revision is the message's newest, by a reply or a tap. None:
+               what the user saw is what the Bot said last, so there is nothing to tell.
     split      typed reply; held r < the message's newest k, and this reply split the message.
     tap        a tap on a button of the held revision r, r < k, on a split or an older message.
                ``split`` False drops the tail.
     withdrawn  k is a withdrawal of the message (the Bot withdrew after the version held).
     unknown    NO verified held version came with the reply (none sent, unknown, foreign,
-               malformed) on a message that WAS revised: B/C a line saying so; A none.
-               Slot ``revised`` (bool) is required: False (never revised) -> None.
+               malformed) on a message that WAS revised: None. Only an older version is told.
+               Slot ``revised`` (bool) is required.
     stale_older  typed reply; verified held r < k, but this reply did not split the message:
                an older message, or one an earlier reply already split.
 
@@ -56,7 +55,7 @@ CASES = ("current", "split", "tap", "withdrawn", "unknown", "stale_older")
 # Every template begins "[{label}{sent}: ..." so one label rule and one time rule cover all.
 # ``{sent}`` is " sent {T}" or "". ``{quote}`` is "" (A, B) or ' ("...")' (C, after {id}).
 _A = {
-    "current": "[{label}: the device held {id}@{r}, your latest version of it.]",
+    "current": None,
     "split": "[{label}{sent}: the device held {id}@{r}. Its revision {k} is newer; it was shown after this message.]",
     "tap": "[{label}{sent}: a tap on a button of {id}@{r}, which the device held. Its revision {k} is newer{tail}.]",
     "withdrawn": "[{label}{sent}: the device held {id}@{r}. Your withdrawal of it, revision {k}, is newer{tail}. Revision {r} stays displayed.]",
@@ -64,16 +63,15 @@ _A = {
     "stale_older": "[{label}{sent}: the device held {id}@{r}. Its revision {k} is newer.]",
 }
 _B = {
-    "current": "[{label}: the sending device had revision {r} of your message {id}, its latest revision.]",
+    "current": None,
     "split": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer and is shown below the user's reply.]",
     "tap": "[{label}{sent}: a tap on a button of revision {r} of your message {id}. Revision {k} is newer{tail}.]",
     "withdrawn": "[{label}{sent}: the sending device had revision {r} of your message {id}. Your withdrawal of it (revision {k}) is newer; revision {r} stays displayed.]",
-    "unknown": "[{label}: it is not recorded which revision of your message {id} the sending device had.]",
+    "unknown": None,
     "stale_older": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer.]",
 }
-# C is B with the held version's first line quoted after the id (not on ``unknown``: no held version).
-_C = {case: (text if case == "unknown" else text.replace("{id}", "{id}{quote}"))
-      for case, text in _B.items()}
+# C is B with the held version's first line quoted after the id.
+_C = {case: text and text.replace("{id}", "{id}{quote}") for case, text in _B.items()}
 TABLE = {"A": _A, "B": _B, "C": _C}
 
 # Tails that depend on ``split`` (the case key does not carry it).
@@ -133,10 +131,6 @@ def render(case, slots, set="B", include_time_info=True):
     missing = [key for key in required if key not in slots]
     if missing:
         raise ValueError(f"case {case!r} needs slots {missing}")
-    if case == "unknown" and not slots["revised"]:
-        return None
-    if case == "current" and _positive_int(slots, "r") <= 1:
-        return None
     template = TABLE[set][case]
     if template is None:
         return None
@@ -145,7 +139,7 @@ def render(case, slots, set="B", include_time_info=True):
         if key in slots:
             values[key] = _positive_int(slots, key)
     values["sent"] = f" sent {slots['T']}" if case in _NEEDS_TIME and include_time_info else ""
-    quote = first_line_quote(slots.get("first_line")) if set == "C" and case != "unknown" else ""
+    quote = first_line_quote(slots.get("first_line")) if set == "C" else ""
     values["quote"] = f' ("{quote}")' if quote else ""
     values["tail"] = _TAIL[set][bool(slots.get("split", True))]
     return template.format(**values)

@@ -78,6 +78,21 @@ export function latestHeldBotRevision(
   return null;
 }
 
+/**
+ * The versions this surface held of the other Bot messages since the person's last word: the partner may have changed
+ * each of them. `answered` is the one `held_revision` names.
+ */
+export function otherHeldRevisions(messages: readonly WorkbenchMessage[], answered: HeldRevision | null): HeldRevision[] {
+  const held: HeldRevision[] = [];
+  for (let i = messages.length - 1; i >= 0 && held.length < MAX_SEEN_REVISIONS_PER_REQUEST; i -= 1) {
+    const row = messages[i];
+    if (row.author === 'user') break;
+    const one = chatRowKind(row).kind === 'agent' && row.id !== answered?.message_id ? heldRevisionForMessage(row, true) : null;
+    if (one) held.push(one);
+  }
+  return held;
+}
+
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {
@@ -138,6 +153,10 @@ const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
 export const withoutReturnedWords = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => (
   quoteAfter(held, next) === next.quote ? next : { ...next, quote: held.quote }
 );
+const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(read.reactions ?? []) !== JSON.stringify(held.reactions ?? [])
+);
+
 const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
 );
@@ -200,6 +219,7 @@ export function patchReadProvenance(
     (existing.author_id == null && incoming.author_id != null) ||
     (existing.seen_at == null && incoming.seen_at != null) ||
     quoteChanged(existing, incoming) ||
+    reactionsChanged(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -223,6 +243,7 @@ export function patchReadProvenance(
       ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
+      ...(reactionsChanged(existing, incoming) ? { reactions: incoming.reactions } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }

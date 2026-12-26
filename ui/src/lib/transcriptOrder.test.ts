@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { WorkbenchMessage } from '../context/ApiContext';
 import {
+  applyMessageUpdate,
   byCreatedThenId,
   isTranscriptWindowDisjoint,
   mergeAnchorWindow,
@@ -326,5 +327,21 @@ describe('reconcileWorkbenchClaimedDeliveries', () => {
     ]);
     // Nothing was ever said there, and its reset was undone.
     expect(reconcileWorkbenchClaimedDeliveries([held[2]], [], [held[2]])).toEqual([]);
+  });
+});
+
+describe('applyMessageUpdate', () => {
+  const said = (id: string, at: number, over: Partial<WorkbenchMessage> = {}) => ({ ...mk(id, t(at)), author: 'agent', revision: 1, text: id, ...over }) as WorkbenchMessage;
+  const rows = [said('a', 1), said('b', 2), said('c', 3)];
+
+  it('takes a message that went to the end there, with its new words', () => {
+    const next = applyMessageUpdate(rows, said('a', 1, { revision: 2, text: 'new', delivered_at: t(9) }), false);
+    expect(ids(next)).toEqual(['b', 'c', 'a']);
+    expect(next[2].text).toBe('new');
+  });
+
+  it('leaves one that only changed its words where it stands, and forgets one the window cannot show', () => {
+    expect(ids(applyMessageUpdate(rows, said('a', 1, { revision: 2, text: 'new' }), false))).toEqual(['a', 'b', 'c']);
+    expect(ids(applyMessageUpdate(rows, said('a', 1, { revision: 2, delivered_at: t(9) }), true))).toEqual(['b', 'c']);
   });
 });
