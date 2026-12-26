@@ -10,7 +10,7 @@ import threading
 import time
 
 from core.chat_discovery import get_state_meta, set_state_meta
-from core.folder_health import folder_silence, on_folder_change, read_folder, report_folder
+from core.folder_health import folder_message, folder_silence, on_folder_change, read_folder, report_folder
 from core.inbox_events import bus
 from core.process_isolation import isolated_subprocess_kwargs
 from storage.db import get_cached_sqlite_engine
@@ -260,7 +260,8 @@ class FolderMonitor:
             first = rows[0]
             label = os.path.basename(first['folder']) + (f' +{len(rows)-1}' if len(rows) > 1 else '')
             prompt = first['reason'] == 'macos_prompt_possible'
-            text = self.controller._t('harness.folderMacQuestion' if prompt else 'harness.folderUnreadable', folder=label)
+            text = (folder_message(label, self.controller._get_lang()) if prompt
+                    else self.controller._t('error.folderSilent', folder=label))
             sent = push_folder_alert(text, lambda: all(self.current(r) for r in rows))
         finally:
             if not self.loop.is_closed():

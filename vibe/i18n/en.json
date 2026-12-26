@@ -309,8 +309,6 @@
   "harness": {
     "retried": "Retried",
     "quotaContinuation": "Continued by itself",
-    "folderUnreadable": "Avibe can't read “{folder}” right now.",
-    "folderMacQuestion": "Avibe can't read “{folder}” right now. Check your Mac's screen for a system question waiting for an answer.",
     "turnCarry": {
       "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters — {inputs}",
       "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again — {inputs}",

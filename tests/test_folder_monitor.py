@@ -28,7 +28,7 @@ def start(monkeypatch):
     async def monitor(*paths, detached=()):
         roots = {str(p) for p in paths}
         monkeypatch.setattr(fm, '_in_use', lambda: roots)
-        service = fm.FolderMonitor(SimpleNamespace(_t=lambda key, **kwargs: t(key, 'en', **kwargs)))
+        service = fm.FolderMonitor(SimpleNamespace(_get_lang=lambda: 'en', _t=lambda key, **kwargs: t(key, 'en', **kwargs)))
         # A mounted image was seen on another device before the test removed it.
         service.devices.update({str(path): '-1' for path in detached})
         try:
