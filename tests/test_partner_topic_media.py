@@ -37,20 +37,20 @@ def post(owner, sid, files, *, text='', voice=False):
         'text': text, 'metadata': metadata, 'content': {'attachments': files}})
 
 
-def assert_private(engine, owner, member, sid, token):
+def assert_private(engine, owner, viewer, sid, token):
     with engine.connect() as conn:
         assert media_service.referenced_session_ids(conn, token) == [sid]
         assert not resolve_attachment_specs(conn, session_id='ses_main', attachments=[{'token': token}])
     assert owner('GET', f'/api/media/{token}').status_code == 200
-    assert member('GET', f'/api/media/{token}').status_code == 404
+    assert viewer('GET', f'/api/media/{token}').status_code == 404
 
 
 @pytest.mark.asyncio
 async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, management_http, tmp_path):
     engine, owner, wakes = talk
-    member = management_http('member')
+    viewer = management_http('viewer')
     a, b = create(owner, 'main'), create(owner, 'main')
-    assert member('POST', f'/api/sessions/{a}/attachments', payload={}).status_code == 404
+    assert viewer('POST', f'/api/sessions/{a}/attachments', payload={}).status_code in (403, 404)
     pic = upload(owner, a, 'photo.png', 'image/png', _png_bytes(3, 4))
     doc, other = upload(owner, a), upload(owner, b)
     # A file stays with the chat it was given in: nowhere else does its token stand for anything.
@@ -83,9 +83,9 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     rendered = await h.agent._render_input('ses_main', 'look', recovered[2], None)
     snapshot = rendered.content[-1].media_token
     for sid, token in ((a, pic['token']), (a, doc['token']), (b, other['token']), (a, snapshot)):
-        assert_private(engine, owner, member, sid, token)
+        assert_private(engine, owner, viewer, sid, token)
     assert end(engine, tid)
-    assert 'private.txt' not in member('GET', '/api/sessions/ses_main/messages').text
+    assert 'private.txt' not in viewer('GET', '/api/sessions/ses_main/messages').text
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     assert owner('GET', doc['url']).status_code == 404
@@ -109,7 +109,7 @@ async def test_showing_a_topic_upload_grants_only_the_destination_chat(talk, man
     from storage import messages_service
 
     engine, owner, wakes = talk
-    member = management_http('member')
+    viewer = management_http('viewer')
     a, b = create(owner, 'main'), create(owner, 'main')
     data = _png_bytes(3, 4)
     pic = upload(owner, a, 'diagram.png', 'image/png', data)
@@ -123,18 +123,18 @@ async def test_showing_a_topic_upload_grants_only_the_destination_chat(talk, man
     context = MessageContext(user_id='workbench', channel_id='ses_main', platform='avibe',
                              platform_specific={'agent_session_id': 'ses_main'})
     await persist_agent_message_async(context, 'result', link)
-    rows = member('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    rows = viewer('GET', '/api/sessions/ses_main/messages').get_json()['messages']
     main = linked_token(' '.join(row['text'] for row in rows))
-    assert member('GET', f'/api/media/{main}').content == data
-    assert_private(engine, owner, member, a, pic['token'])
+    assert viewer('GET', f'/api/media/{main}').content == data
+    assert_private(engine, owner, viewer, a, pic['token'])
     with engine.begin() as conn:
         assert media_service.referenced_session_ids(conn, main) == ['ses_main']
         conn.execute(media_objects.update().where(media_objects.c.token == main).values(revoked_at='2026-01-01'))
     await persist_agent_message_async(context, 'result', 'Again: ' + link)
-    rows = member('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    rows = viewer('GET', '/api/sessions/ses_main/messages').get_json()['messages']
     again = linked_token(next(row['text'] for row in rows if row['text'].startswith('Again:')))
-    assert member('GET', f'/api/media/{main}').status_code == 404
-    assert member('GET', f'/api/media/{again}').content == data
+    assert viewer('GET', f'/api/media/{main}').status_code == 404
+    assert viewer('GET', f'/api/media/{again}').content == data
 
     send(owner, b, 'Show the same diagram here')
     tid = await begin(engine, wakes[-1])
@@ -142,9 +142,9 @@ async def test_showing_a_topic_upload_grants_only_the_destination_chat(talk, man
     assert end(engine, tid)
     second = linked_token(history(engine, b)[-1][1])
     assert len({pic['token'], main, again, second}) == 4
-    assert_private(engine, owner, member, b, second)
+    assert_private(engine, owner, viewer, b, second)
     assert owner('GET', f'/api/media/{second}').content == data
-    assert member('GET', pic['url']).status_code == 404
+    assert viewer('GET', pic['url']).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -157,7 +157,7 @@ async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, manage
     from tests.test_partner_topic_talk import _as_agent
 
     engine, owner, wakes = talk
-    member = management_http('member')
+    viewer = management_http('viewer')
     bot = partner[1].ensure_main_bot()
     sid = create(owner, 'main')
     send(owner, sid, 'What is on it?')
@@ -183,13 +183,13 @@ async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, manage
         assert snapshot['session_id'] == bot.session_id
         assert not conn.scalar(select(media_objects.c.token).where(media_objects.c.source == 'agent_reply'))
     token = snapshot['token']
-    assert member('GET', f'/api/media/{token}').content == data  # If already known, as for any Bot read.
-    assert member('GET', pic['url']).status_code == 404
+    assert viewer('GET', f'/api/media/{token}').content == data  # If already known, as for any Bot read.
+    assert viewer('GET', pic['url']).status_code == 404
     forbidden = ('UnshownDiagram', str(path), snapshot['local_path'], pic['token'], token)
     for url in ('/api/sessions', '/api/topic-list', '/api/inbox', '/api/search/messages?q=UnshownDiagram',
                 '/api/sessions/ses_main/messages', '/api/sessions/ses_main/activity', '/api/harness/runs'):
-        response = member('GET', url)
-        assert response.status_code == 200, url
+        response = viewer('GET', url)
+        assert response.status_code == (403 if url == '/api/harness/runs' else 200), url
         assert not any(value in response.text for value in forbidden), url
     assert not any(token in str(event) for event in published)
 
@@ -256,11 +256,11 @@ async def test_a_word_hosts_its_files_once_and_carries_no_controls(talk, managem
     with engine.connect() as conn:
         assert set(conn.scalars(select(media_objects.c.token))) == set(match.groups())
     for token in match.groups():
-        assert_private(engine, owner, management_http('member'), sid, token)
+        assert_private(engine, owner, management_http('viewer'), sid, token)
     with engine.begin() as conn:
         main = rewrite_agent_media(conn, scope_id=None, session_id='ses_main', text=f'[notes]({doc.as_uri()})')
         assert main.startswith('[notes](/api/media/') and match.group(2) not in main
-    assert management_http('member')('GET', main.split('](')[1][:-1]).status_code == 200
+    assert management_http('viewer')('GET', main.split('](')[1][:-1]).status_code == 200
 
 
 @pytest.mark.parametrize('name', ['image.png', 'IMG_1234.png', 'Screenshot 2026-01-01.png'])

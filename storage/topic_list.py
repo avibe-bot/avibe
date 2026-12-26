@@ -35,10 +35,10 @@ def require_enabled(conn: Connection) -> None:
 
 
 def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
-    """An empty topic with a partner. The owner's first words name it."""
+    """An empty topic with a partner. The first words said in it name it."""
     from core.bots import bot_session_id, is_valid_handle
 
-    if not access.partner_topic_owner(context):
+    if not access.manages(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
     require_enabled(conn)
@@ -81,7 +81,7 @@ def put_away(conn: Connection, topics: list[str]) -> list[dict]:
 
 
 def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
-    """The same, told only to a Turn of the owner, and only while topics are on: nobody else can bring one back."""
+    """The same, only while topics are on, and to a Turn of somebody who can bring one back."""
     return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
 
 
@@ -164,8 +164,6 @@ def _sentence_query():
 
 
 def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
-    from storage.revision_display import may_answer
-
     answers = {}
     for row in rows:
         if row["answer_id"] is None:
@@ -183,7 +181,7 @@ def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[st
         value.update(message_id=row["answer_id"], at=row["answer_at"])
         sentences[row["id"]] = value
         revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
-        if may_answer(context, row["id"]) and type(revision) is int and revision > 0:
+        if access.manages(context) and type(revision) is int and revision > 0:
             value["revision"] = revision
     return sentences
 
@@ -205,7 +203,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
     sentences = _sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
-        editable = access.partner_topic_owner(context) if is_partner_topic(row["id"]) else context.has_role("member")
+        editable = context.has_role("member")
         payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
@@ -250,7 +248,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.partner_topic_owner(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.manages(context))
     unread_projects = {}
     totals = defaultdict(int)
     for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
@@ -283,7 +281,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
     # Project read access to a live topic does not grant access to its archive.
-    topics = access.partner_topic_owner(context) and access.can_read_partner_topic(conn, context)
+    topics = access.can_read_partner_topic(conn, context)
     visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
     filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
                sessions._not_bot_session(conn)]
@@ -375,7 +373,7 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     require_enabled(conn)
     if not placement(conn, context, sid):
         raise ListError(404, "not_found")
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.partner_topic_owner(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.manages(context))
     return {"row": _rows(conn, [sid], counts, context)[sid]}
 
 
@@ -418,8 +416,6 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
     pid = payload["project_id"]
     if pid is not None and (not isinstance(pid, str) or not pid.strip()):
         raise ListError(400, "invalid_payload")
-    if is_partner_topic(sid) and not access.partner_topic_owner(context):
-        raise ListError(404, "not_found")
     old = placement(conn, context, sid)
     if not old:
         status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == sid))

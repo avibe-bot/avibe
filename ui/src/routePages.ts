@@ -77,9 +77,6 @@ export const LazyVaultHandoffReturn = preloadableLazy(() =>
 export const LazyAccessBlocked = preloadableLazy(() =>
   import('./components/AccessBlocked').then((m) => m.AccessBlocked),
 );
-export const LazyMemberHome = preloadableLazy(() =>
-  import('./components/home/MemberHome').then((m) => m.MemberHome),
-);
 export const LazyHomeGuide = preloadableLazy(() =>
   import('./components/home/HomeGuide').then((m) => m.HomeGuide),
 );

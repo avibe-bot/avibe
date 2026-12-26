@@ -5078,8 +5078,6 @@
       "asks": {
         "addBot": "Add a Bot",
         "addBotAsk": "Add a Bot that owns security",
-        "remember": "Remember this",
-        "rememberAsk": "Remember: no meetings Monday mornings",
         "projectStatus": "Project status",
         "projectStatusAsk": "How are the projects going?",
         "startInProject": "Start in a project",

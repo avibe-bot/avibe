@@ -431,7 +431,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
-  const { instanceKind, capabilities } = useInstanceAuthorization();
+  const { instanceKind } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const fallbackVisitRevisions = useMemo(() => createVisitRevisionTracker(), []);
   const revisionTracker = visitRevisions ?? fallbackVisitRevisions;
@@ -795,10 +795,6 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
-    // Work that took a message from the owner's own topic: running it again says that message again.
-    const retryFailure = message.metadata?.retry_owner_only === true && !capabilities.is_instance_owner
-      ? undefined
-      : onFailureRetry;
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
     const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
     // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
@@ -861,7 +857,7 @@ const MessageRowInner = memo(function MessageRowInner({
               message={message}
               readOnly={readOnly}
               disabled={retryDisabled}
-              onRetry={continuationPending ? undefined : retryFailure}
+              onRetry={continuationPending ? undefined : onFailureRetry}
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
                 while that continuation is pending the notice offers to cancel it instead. */}
@@ -872,12 +868,12 @@ const MessageRowInner = memo(function MessageRowInner({
                 onSettled={onQuotaContinuationSettled}
               />
             )}
-            {retryFailure && !continuationPending && !offersContinueOnVibey(message) && (
+            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}
                 readOnly={readOnly}
                 disabled={retryDisabled}
-                onRetry={retryFailure}
+                onRetry={onFailureRetry}
               />
             )}
             {onResetConversation && (

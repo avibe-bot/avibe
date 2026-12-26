@@ -107,8 +107,7 @@ async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second
     with engine.connect() as conn:
         from vibe.authorization import AuthorizationContext, instance_owner_context
 
-        delegated = AuthorizationContext(instance_role='owner', instance_access_source='organization_group',
-                                         is_remote=True, subject='admin')
+        viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v1')
         groups = list_turn_groups(conn, session_id=sid)['groups']
         assert len(groups) == len(expected)
         for group, (anchor, position, status, ids) in zip(groups, expected, strict=True):
@@ -117,7 +116,7 @@ async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second
             detail = get_turn_group(conn, session_id=sid, group_id=group['id'],
                                     authorization_context=instance_owner_context())
             assert [row['id'] for row in detail['rows']] == ids
-            for reader in (None, delegated):
+            for reader in (None, viewer):
                 assert not get_turn_group(conn, session_id=sid, group_id=group['id'], authorization_context=reader)['rows']
 
 

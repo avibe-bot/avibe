@@ -41,6 +41,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage import vault_crypto, vault_webauthn
 from storage import (
+    messages_service,
     rooms,
     vault_bitcoin,
     vault_hd,
@@ -2167,14 +2168,19 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
     return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or rooms.queue_of(conn, session_id)
 
 
-def _began_elsewhere(conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None) -> bool:
-    """The Turn that asked began in another room, so no message in this one is there to hang the card on.
+def _began_elsewhere(
+    conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None, user_context: Any
+) -> bool:
+    """The Turn that asked began in another room, or with a report this reader's chat leaves out: so no message there is to
+    hang the card on.
 
     Of every request, with a topic named or not: so it says where the page has to look, and nothing of topics.
     """
     begun, turn_id = (value if isinstance(value := requester.get(key), str) else "" for key in ("message_id", "turn_id"))
-    if begun and (stands := conn.scalar(select(messages.c.session_id).where(messages.c.id == begun))):
-        return stands != room
+    if begun and (first := conn.execute(select(messages.c.session_id, messages.c.type).where(messages.c.id == begun)).first()):
+        return first.session_id != room or messages_service.left_out(
+            conn, room, first.type, resolve_resource_access_context(user_context)
+        )
     topics = rooms.topics_of_turn(conn, turn_id) if turn_id and not begun else []
     return room not in (topics or [session_id])
 
@@ -2185,6 +2191,7 @@ def _request_row_payload(
     conn: Connection | None = None,
     audience: str | None = REQUEST_AUDIENCE_UI,
     room: str | None = None,
+    user_context: Any = None,
 ) -> dict[str, Any]:
     requester = _loads(row.get("requester"))
     delivery = _loads(row.get("delivery"))
@@ -2237,7 +2244,9 @@ def _request_row_payload(
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
         room = room or _request_session_id(row)
         payload["session"] = _request_session_summary(conn, room)
-        if isinstance(requester, dict) and _began_elsewhere(conn, payload["requester"], room, _request_session_id(row)):
+        if isinstance(requester, dict) and _began_elsewhere(
+            conn, payload["requester"], room, _request_session_id(row), user_context
+        ):
             payload["from_elsewhere"] = True
     if new_bitcoin:
         try:
@@ -10761,7 +10770,7 @@ def get_request(
         requester, _ = _request_json_payloads(row_dict)
         topic = requester.get("topic") if isinstance(requester, dict) else None
         room = _request_room(conn, _request_session_id(row_dict), topic, user_context)
-    return _request_row_payload(row_dict, conn=conn, audience=audience, room=room)
+    return _request_row_payload(row_dict, conn=conn, audience=audience, room=room, user_context=user_context)
 
 
 def set_request_operation_context(
@@ -11215,7 +11224,7 @@ def _request_list(conn, query, context, session, limit, destination=None):
         if row['_bitcoin_summary']:
             requests.append(_new_bitcoin_request_summary(row))
         else:
-            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"])
+            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"], user_context=context)
             if '_raised_by_session_id' in row:
                 payload['raised_by_session_id'] = row['_raised_by_session_id']
             requests.append(payload)
@@ -11245,7 +11254,7 @@ def resolve_pending_provision_request_by_name(
     for row in row_dicts:
         _require_request_secret_access(conn, row, user_context=user_context)
     if len(row_dicts) == 1:
-        return _request_row_payload(row_dicts[0], conn=conn, audience=REQUEST_AUDIENCE_UI), False
+        return _request_row_payload(row_dicts[0], conn=conn, audience=REQUEST_AUDIENCE_UI, user_context=user_context), False
     return None, len(rows) > 1
 
 
@@ -11278,7 +11287,7 @@ def get_pending_provision_request(
         return None
     row_dict = dict(row)
     _require_request_secret_access(conn, row_dict, user_context=user_context)
-    return _request_row_payload(row_dict, conn=conn, audience=REQUEST_AUDIENCE_UI)
+    return _request_row_payload(row_dict, conn=conn, audience=REQUEST_AUDIENCE_UI, user_context=user_context)
 
 
 def _expire_grant_rows(

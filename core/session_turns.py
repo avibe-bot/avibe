@@ -393,8 +393,13 @@ def _answered_message_id(payload: Mapping[str, Any]) -> str:
 
 
 def _answers_elsewhere(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
-    """A Turn from before topics came on answers with its end, in the main chat. A topic's words wait for the next."""
-    return delivery["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(conn, str(turn["id"]))
+    """Words that wait for the next Turn, whatever they ask for.
+
+    A Turn from before topics came on answers with its end, in the main chat: a topic's words do not join it. And its
+    commands run with the rights of the person it began for: nobody else's words join it either.
+    """
+    return (delivery["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(conn, str(turn["id"]))
+            or not delivery_store.for_same_person(conn, delivery, turn))
 
 
 def _scheduled_provenance(row: dict[str, Any]) -> Optional[dict[str, Any]]:

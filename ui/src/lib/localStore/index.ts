@@ -26,7 +26,7 @@
 import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
 import { isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
-import { isTranscriptMessage } from '../chatMessageTypes';
+import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
   getLocalSnapshotPrincipal,
@@ -100,6 +100,8 @@ type StoredSession = {
    *  chrome, so one that answered first does not void a bootstrap's. */
   chrome?: LocalStoreChatChrome;
   chromeObservedAt?: number;
+  /** When the newest answer that says ``chrome.details_hidden`` went out: every page of history says it, not the bootstrap alone. */
+  detailsObservedAt?: number;
 };
 type StoredMessage = {
   id: string;
@@ -597,6 +599,8 @@ export type LocalStorePageAnswer = {
   next_before_id?: string | null;
   next_after_id?: string | null;
   anchor_id?: string | null;
+  /** ``messages`` leaves out what this chat does not draw. */
+  details_hidden?: boolean;
 };
 
 /** What ``answer`` proves, or null when it proves nothing it may be applied
@@ -643,7 +647,25 @@ export async function recordLocalStorePage(
     const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
     // Forgotten, in this tab or another, after this answer was read.
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
     if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
+    // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
+    // drawn, and what the older one covered was counted the other way.
+    const heldHidden = held?.chrome && Boolean(held.chrome.details_hidden);
+    const heldAt = held?.detailsObservedAt ?? held?.chromeObservedAt ?? Number.NEGATIVE_INFINITY;
+    const late = heldHidden !== undefined && heldAt > observedAt;
+    const turned = heldHidden !== undefined && answer.details_hidden !== undefined && heldHidden !== answer.details_hidden;
+    if (answer.details_hidden !== undefined) {
+      const kept = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (kept?.chrome) {
+        sessions.put({
+          ...kept, chrome: { ...kept.chrome, details_hidden: late ? heldHidden : answer.details_hidden },
+          detailsObservedAt: late ? heldAt : observedAt,
+        } satisfies StoredSession);
+      }
+    }
+    if (turned && late) return;
     if (!reach) return;
     const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
     const uniqueStored = new Map<string, WorkbenchMessage>();
@@ -696,7 +718,8 @@ export async function recordLocalStorePage(
     const streamToken = currentStreamToken();
     const tailClaim = streamLive && ticket.streamToken === streamToken;
     // A forget emptied the ranges, so what is here was written since.
-    let ranges = mergePageCoverage(current?.ranges ?? [], reach, { streamToken, now, tailClaim });
+    // Where details show again, no stretch read without them is held in full.
+    let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
     rangesStore.put({
       sessionId,
@@ -734,6 +757,7 @@ async function putSession(
       lastActiveAt: laterTime(existing?.lastActiveAt ?? '', session.last_active_at || session.updated_at),
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
+      ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
     }
     : { ...existing!, chrome: undefined, chromeObservedAt: undefined };
   sessions.put({
@@ -1433,6 +1457,14 @@ export function readLocalStoreWindow(
   });
 }
 
+const drawnIn = (chrome: LocalStoreChatChrome | undefined) => (row: WorkbenchMessage): boolean => (
+  !(chrome?.details_hidden && isDetailMessage(row))
+);
+
+async function drawnInSession(tx: IDBTransaction, sessionId: string) {
+  return drawnIn((await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>))?.chrome);
+}
+
 async function windowIn(
   tx: IDBTransaction,
   sessionId: string,
@@ -1441,6 +1473,7 @@ async function windowIn(
 ): Promise<Omit<LocalStoreWindow, 'session'> & { session: StoredSession | undefined; ranges: StoredRanges['ranges'] }> {
   const session = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
   const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
+  const drawn = drawnIn(session?.chrome);
   const rows: StoredMessage[] = [];
   const upper = before ? IDBKeyRange.bound([sessionId], [sessionId, before.at, before.id], false, true) : sessionKeyRange(sessionId, null, null);
   await new Promise<void>((resolve, reject) => {
@@ -1452,7 +1485,7 @@ async function windowIn(
         resolve();
         return;
       }
-      rows.push(current.value as StoredMessage);
+      if (drawn((current.value as StoredMessage).row)) rows.push(current.value as StoredMessage);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1479,6 +1512,8 @@ export type LocalStoreChatChrome = {
   default_agent_name: string | null;
   can_chat: boolean;
   chat_message_font_size: number | null;
+  /** This chat does not draw what woke the partner, so it is painted and counted without it. */
+  details_hidden?: boolean;
 };
 
 /** A conversation as its chat paints it: its row, its bootstrap's chrome, its
@@ -1579,7 +1614,7 @@ function patchHotWithRows(
   }
   const nextMessages = [...entry.messages];
   let hadOlder = entry.messages.length > 0 && entry.next_before_id !== null;
-  for (const row of rows) {
+  for (const row of rows.filter(drawnIn(entry.chrome))) {
     const newKey = orderKeyOf(row);
     const existingIndex = nextMessages.findIndex((item) => item.id === row.id);
     if (existingIndex !== -1) {
@@ -1799,12 +1834,13 @@ function rangeAt(ranges: readonly CoverageRange[], key: OrderKey): CoverageRange
 function rowsBetween(
   tx: IDBTransaction,
   sessionId: string,
-  { low, high, highExclusive = false, newestFirst, limit }: {
+  { low, high, highExclusive = false, newestFirst, limit, drawn }: {
     low: OrderKey | null;
     high: OrderKey | null;
     highExclusive?: boolean;
     newestFirst: boolean;
     limit: number;
+    drawn: (row: WorkbenchMessage) => boolean;
   },
 ): Promise<{ rows: WorkbenchMessage[]; more: boolean }> {
   // An empty stretch (the row is the first one the stretch holds) has no keys,
@@ -1826,7 +1862,8 @@ function rowsBetween(
         resolve({ rows: newestFirst ? rows.reverse() : rows, more });
         return;
       }
-      rows.push((current.value as StoredMessage).row);
+      const { row } = current.value as StoredMessage;
+      if (drawn(row)) rows.push(row);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1837,12 +1874,13 @@ function rowsBetween(
  *  chat can show at once when the reader scrolls past ``row``, before the
  *  server's page for the same stretch answers. */
 export function readLocalStoreOlder(sessionId: string, row: WorkbenchMessage, limit = 50): Promise<LocalStoreHistory | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const range = rangeAt(ranges, orderKeyOf(row));
     if (!range) return { messages: [], moreStored: false, startReached: false };
     const { rows, more } = await rowsBetween(tx, sessionId, {
-      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit,
+      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit, drawn,
     });
     return { messages: rows, moreStored: more, startReached: !more && range.from === null };
   });
@@ -1857,17 +1895,18 @@ export function readLocalStoreAround(
   anchorId: string,
   limit = 50,
 ): Promise<(LocalStoreHistory & { reachesTail: boolean }) | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const anchor = await settle(tx.objectStore(MESSAGES).get(anchorId) as IDBRequest<StoredMessage | undefined>);
     if (!anchor || anchor.sessionId !== sessionId) return null;
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const key = orderKeyOf(anchor.row);
     const range = rangeAt(ranges, key);
     if (!range) return null;
-    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit });
+    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit, drawn });
     const toTail = tailHolds(range, currentStreamToken());
     // From the anchor itself (``low`` is inclusive), so one more than ``limit``.
-    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1 });
+    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1, drawn });
     return {
       messages: [...older.rows, ...newer.rows],
       moreStored: older.more,

@@ -1,4 +1,8 @@
-# Home draft and first-send contract
+# First-send contract of a new chat
+
+The home that chose a project and an Agent is gone (2026-12): everybody's home is the main partner's chat. The
+contract below holds on the page of a new topic (`/topics/new`), which the fixture mounts, and in the new-session
+sheet. On that page a send that has begun is finished while Settings is open; the sheet suspends it.
 
 Lane B of the approved desktop alignment: external committed contract
 `9ff92b7f02ad950723d0ccf73218052ad2f7c7d3`,
@@ -6,7 +10,7 @@ Lane B of the approved desktop alignment: external committed contract
 orchestrator's September 19 07:16 amendment granting the optional
 `NewProjectDialog.initialPath` boundary.
 
-The home retains local Files, text, Agent/project selection and voice state.
+The page retains local Files, text, Agent/project selection and voice state.
 Only explicit Send creates the eventual session, uploads into that scope and
 submits the first message. Navigation carries no replayable first-message state.
 A definite rejection keeps the draft and successful upload progress for explicit
@@ -37,7 +41,7 @@ npx tsc -p e2e/home-media/tsconfig.json --noEmit
 npx playwright test --config playwright.home-media.config.ts
 ```
 
-The fixture mounts the real Workbench, Composer, AgentRoutePicker,
+The fixture mounts the real NewTopicPage, Composer, AgentRoutePicker,
 FolderBrowser, NewProjectDialog, API/project providers and retained Settings
 route boundary under StrictMode. It intercepts all fetches in memory; external
 network traffic is refused. Audio capture uses Chromium's fake microphone with

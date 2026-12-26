@@ -248,7 +248,7 @@ async def test_private_delivery_queued_at_upgrade_never_publishes(talk, manageme
 
 
 @pytest.mark.asyncio
-async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, partner, management_http, tmp_path, published):
+async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, partner, management_http, tmp_path, published):
     from core.backend_failure_retry import admission_denial
     from storage import turn_speech
 
@@ -279,21 +279,21 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
     assert history(engine, sid) == [('user', 'PrivateQuestion')]
     assert status(owner, sid) == status(owner, other) == 'idle'
     url = f'/api/sessions/{bot.session_id}/messages'
-    member = management_http('member')
-    rows = member('GET', url).get_json()['messages']
+    reader = management_http('viewer')
+    rows = reader('GET', url).get_json()['messages']
     [notice] = [row for row in rows if row['type'] == 'notify']
     assert notice['metadata']['retry_owner_only'] is True
     assert 'PrivateQuestion' not in repr(rows) and 'private diagnostic' not in repr(rows)
     press = {'retry_for': notice['id']}
-    assert member('POST', url, payload=press).status_code == 409
+    assert reader('POST', url, payload=press).status_code == 403
     assert len(wakes) == 1
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     assert owner('POST', url, payload=press).status_code == 409
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
-    assert owner('POST', url, payload=press).status_code in (200, 202)
-    assert member('POST', url, payload=press).status_code == 409
+    assert management_http('member')('POST', url, payload=press).status_code in (200, 202)
+    assert reader('POST', url, payload=press).status_code == 403
     retry = wakes[-1]
     with engine.begin() as conn:
         assert store.failure_retry_binding(retry)['retry_owner_only'] is True
@@ -392,7 +392,8 @@ def test_only_owner_keeps_a_topic_draft_and_replay_does_not_clear_the_next(talk,
     replay = send(owner, sid)
     assert not replay['draft_advanced'] and replay['draft']['text'] == 'next'
     other = management_http('owner', access_source='organization_group')
-    assert other('GET', url).status_code == other('PUT', url, payload={'text': 'no'}).status_code == 404
+    assert not other('GET', url).get_json()['text'] and other('PUT', url, payload={'text': 'no'}).status_code == 200
+    assert management_http('owner')('GET', url).get_json()['text'] == 'next'
 
 
 

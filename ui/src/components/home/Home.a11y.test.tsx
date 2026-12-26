@@ -123,7 +123,7 @@ function accessibleName(element: HTMLElement): string {
 }
 
 function RealHomeAsks() {
-  const asks = useHomeAsks({ member: true, project: 'Workspace' });
+  const asks = useHomeAsks('Workspace');
   return <HomeAsks asks={asks} quiet={false} onAsk={() => undefined} />;
 }
 

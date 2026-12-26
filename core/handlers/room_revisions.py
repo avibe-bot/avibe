@@ -21,7 +21,7 @@ from storage.context_boundary import latest
 from storage.rooms import person_of
 from storage.topic_list import put_away, put_away_for
 from storage.workbench_sessions_service import require_session_turn_authority
-from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_room_owner
+from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_instance_role
 
 
 #: The example body of an offer older versions put above an input. A partner may still find it in its memory.
@@ -62,7 +62,7 @@ def _replacement(text, quick_replies):
 
 def _scope(conn, sid):
     authority = default_authorization_context()
-    require_room_owner(authority)
+    require_instance_role(authority, 'member')
     author = revisions.revision_author(conn, sid)
     if author:
         require_session_turn_authority(conn, sid, authorization_context=authority)

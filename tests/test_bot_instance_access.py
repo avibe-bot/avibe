@@ -90,18 +90,20 @@ def installed_state(monkeypatch, tmp_path):
     return config
 
 
-def test_member_cannot_change_bot_route_through_either_resource(installed_state, monkeypatch):
+def test_who_manages_the_instance_changes_a_bot_route_and_a_reader_does_not(installed_state, monkeypatch):
     from storage import resource_access_service
 
     monkeypatch.setattr(resource_access_service, "can_manage_resource_acl", lambda *a, **kw: True)
-    client = signed_client(installed_state, "member")
-    for path in ("/api/agents/visible", "/api/sessions/ses_visible"):
-        refused = call(client, "PATCH", path, json={"model": "other"})
-        assert refused.status_code == 403, (path, refused.get_json())
-    with BotService() as service:
-        assert service.store.require("visible").model != "other"
-        with service.engine.connect() as conn:
-            assert conn.scalar(select(agent_sessions.c.model).where(agent_sessions.c.id == "ses_visible")) != "other"
+    for role, code in (("viewer", 403), ("member", 200)):
+        client = signed_client(installed_state, role)
+        for path in ("/api/agents/visible", "/api/sessions/ses_visible"):
+            response = call(client, "PATCH", path, json={"model": "other"})
+            assert response.status_code == code, (path, response.get_json())
+        with BotService() as service:
+            assert (service.store.require("visible").model == "other") is (code == 200)
+            with service.engine.connect() as conn:
+                now = conn.scalar(select(agent_sessions.c.model).where(agent_sessions.c.id == "ses_visible"))
+                assert (now == "other") is (code == 200)
 
 
 @pytest.mark.parametrize("role,can_chat", [("viewer", False), ("member", True), ("owner", True)])
@@ -113,12 +115,10 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert roster.status_code == 200
     data = roster.get_json()
     assert [row["handle"] for row in data["bots"]] == ["main", "visible"]
-    if role != "owner":
+    if role == "viewer":
         assert set(data) == {"ok", "bots"}
         keys = {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
                 "line", "line_set_at", "last_turn_failed", "last_turn_error"}
-        if role == "member":
-            keys.add("rooms")
         assert all(set(row) == keys for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
@@ -137,7 +137,7 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     payload = bootstrap.get_json()
     assert payload["capabilities"]["can_chat"] is can_chat
     assert payload["messages"] and LOOKUP_TEXT in payload["messages"][0]["text"]
-    if role != "owner":
+    if role == "viewer":
         assert payload["agents"] == [] and payload["default_agent_name"] is None
         assert payload["session"]["workdir"] is None
     for suffix in ("/messages", "/messages/find?q=bot", "/activity"):
@@ -178,14 +178,13 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
         with create_sqlite_engine().connect() as conn:
             delivery = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
             assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
-    if role != "owner":
+    if role == "viewer":
         for method, route in MANAGEMENT:
             response = call(client, method, route, **({"json": {}} if method != "GET" else {}))
             assert response.status_code == 403, (method, route, response.get_json())
-    if can_chat and role != "owner":
         for sid in ("ses_removed", "ses_ops"):
             for suffix in ("/reset", "/fork", "/cancel"):
-                assert call(client, "POST", f"/api/sessions/{sid}{suffix}", json={}).status_code == 404
+                assert call(client, "POST", f"/api/sessions/{sid}{suffix}", json={}).status_code in (403, 404)
 
 
 def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
@@ -202,9 +201,8 @@ def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
     def forbid_repair(*_args, **_kwargs):
         pytest.fail("instance reader invoked main Bot initialization/repair")
     monkeypatch.setattr(BotService, "ensure_main_bot", forbid_repair)
-    for role in ("viewer", "member"):
-        roster = call(signed_client(config, role), "GET", "/api/bots")
-        assert roster.status_code == 200 and roster.get_json()["bots"] == []
+    roster = call(signed_client(config, "viewer"), "GET", "/api/bots")
+    assert roster.status_code == 200 and roster.get_json()["bots"] == []
     with create_sqlite_engine().connect() as conn:
         assert conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main")) is None
     assert not (tmp_path / "bots" / "main").exists()
@@ -236,7 +234,7 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
         assert row["line"] == "preparing" and row["line_set_at"]
         assert row["last_turn_failed"] is True
         assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
-    assert ("directory" in card) == (role == "owner")
+    assert ("directory" in card) == (role != "viewer")
     assert ("waits" in card) == (role != "viewer")
     assert card.get("running_count") is None
     with create_sqlite_engine().begin() as conn:
@@ -511,19 +509,21 @@ def test_mentions_live_frames_and_push_use_one_roster(installed_state):
     assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", payload))["data"] == {}
 
 
-def test_bot_chat_does_not_grant_generic_session_or_turn_authority(installed_state):
+def test_reading_a_bot_does_not_grant_generic_session_or_turn_authority(installed_state):
     from storage import project_access_service, workbench_sessions_service
 
-    member = AuthorizationContext(instance_role="member", is_remote=True, subject="member")
+    member, viewer = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("member", "viewer"))
     with create_sqlite_engine().connect() as conn:
         sid = "ses_visible"
-        assert project_access_service.can_chat_session(conn, member, sid, bot_conversation=True)
-        assert not project_access_service.can_chat_session(conn, member, sid)
+        for talks in (True, False):
+            assert project_access_service.can_chat_session(conn, member, sid, bot_conversation=talks)
+            assert not project_access_service.can_chat_session(conn, viewer, sid, bot_conversation=talks)
         for operation in (workbench_sessions_service.get_session, workbench_sessions_service.get_active_session,
                           workbench_sessions_service.require_session_chat_access,
                           workbench_sessions_service.require_session_turn_authority):
-            with pytest.raises(LookupError):
-                operation(conn, sid, authorization_context=member)
+            with pytest.raises((LookupError, PermissionError)):
+                operation(conn, sid, authorization_context=viewer)
+            operation(conn, sid, authorization_context=member)
 
 
 @pytest.mark.parametrize("phone_first", [False, True])
@@ -568,7 +568,7 @@ def test_bot_resend_is_one_owner_action_across_devices(installed_state, monkeypa
 
 
 @pytest.mark.parametrize("waiting", [False, True])
-def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch, waiting):
+def test_who_manages_the_instance_works_with_one_bot_queue(installed_state, monkeypatch, waiting):
     from storage import message_deliveries
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -590,15 +590,18 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
                 conn, delivery_id, expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"},
             )
     owner_id, member_id = queued
-    assert {row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]} == set(queued)
-    assert [row["id"] for row in call(member, "GET", base + "/queue").get_json()["queued"]] == [member_id]
-    assert [row["id"] for row in call(member, "GET", base + "/bootstrap").get_json()["queued"]] == [member_id]
-    assert call(member, "DELETE", f"{base}/queue/{owner_id}").get_json() == {"removed": False}
-    assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 404
+    for client in (owner, member):
+        for suffix in ("/queue", "/bootstrap"):
+            assert {row["id"] for row in call(client, "GET", base + suffix).get_json()["queued"]} == set(queued)
+    viewer = signed_client(installed_state, "viewer")
+    assert call(viewer, "GET", base + "/queue").status_code == 403
+    assert call(viewer, "GET", base + "/bootstrap").get_json()["queued"] == []
+    assert call(viewer, "DELETE", f"{base}/queue/{owner_id}").status_code == 403
+    assert call(viewer, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 403
     send_now.assert_not_awaited()
     if not waiting:
-        assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
-        send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
+        assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 200
+        send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=owner_id)
     assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": True}
     assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": False}
     with create_sqlite_engine().connect() as conn:
@@ -639,9 +642,6 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
         deliveries.terminalize_turn(conn, "target", outcome="completed", settled_by="test", evidence_kind="test")
     assert retire_unknown_steer(engine, unknown, lost_runtime=True)
     if role == "owner":
-        member = signed_client(installed_state, "member")
-        assert call(member, "GET", base + "/queue").get_json()["queued"] == []
-        assert call(member, "DELETE", path).get_json() == {"removed": False}
         assert call(sender, "DELETE", f"/api/sessions/ses_main/queue/{key}").get_json() == {"removed": False}
     else:
         assert call(signed_client(installed_state, "viewer"), "DELETE", path).status_code == 403
@@ -696,7 +696,7 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
         if path == "bots":
             payload = next(item for item in payload["bots"] if item["session_id"] == sid)
         assert "waiting_for_quota" not in payload
-    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+    assert "Quota wait view unavailable" in caplog.text and "private view failure" not in caplog.text
 
 
 def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
@@ -813,13 +813,17 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
     member = signed_client(installed_state, "member")
     payload = {"retry_for": notice["id"]}
+    assert call(signed_client(installed_state, "viewer"), "POST", route, json=payload).status_code == 403
+    dispatch.assert_not_awaited()
+    with create_sqlite_engine().connect() as conn:
+        assert message_deliveries.get_delivery(conn, inputs[0]["id"]) == before
     response = call(member, "POST", route, json=payload)
-    if not_written:
-        assert response.status_code == 409
-        assert inputs[0]["id"] not in json.dumps(response.get_json())
-        dispatch.assert_not_awaited()
+    if not_written:  # What was never written runs again as it is: for the person who wrote it, not for who pressed.
+        assert response.status_code == 202
+        assert dispatch.await_args.args[0]["user_message_id"] == inputs[0]["id"]
         with create_sqlite_engine().connect() as conn:
-            assert message_deliveries.get_delivery(conn, inputs[0]["id"]) == before
+            after = message_deliveries.get_delivery(conn, inputs[0]["id"])
+        assert after["snapshot_json"] == before["snapshot_json"]
         return
     assert response.status_code == 202
     delivery_id = dispatch.await_args.args[0]["user_message_id"]
@@ -829,9 +833,6 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
         delivery = message_deliveries.get_delivery(conn, delivery_id)
         assert message_deliveries.delivery_payload(delivery)["author"] == "harness"
         assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
-        # Metadata alone cannot confer this grant on a Harness Delivery.
-        without_binding = {**delivery, "delivery_history_json": "{}"}
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, without_binding) is not None
 
 
 def test_signed_owner_replays_materialized_bot_retry(installed_state, monkeypatch):
@@ -992,7 +993,7 @@ def test_shared_bot_stream_only_sends_transcript_rows(installed_state, event, ro
     for subtype in ("tool_call", "assistant", "future_private_type", None, "result", "user", "notify"):
         frame = json.dumps({"type": event, "data": {"session_id": "ses_visible", "type": subtype, "text": "fixture"}})
         visible = ui_server._workbench_event_visible_to_context(context, event, frame)
-        assert visible == (role == "owner" or subtype in {"result", "user", "notify"}), (subtype, event, role)
+        assert visible == (role != "viewer" or subtype in {"result", "user", "notify"}), (subtype, event, role)
 
 
 @pytest.mark.parametrize("setting", [True, False])

@@ -5078,8 +5078,6 @@
       "asks": {
         "addBot": "加一个伙伴",
         "addBotAsk": "帮我加一个负责安全的伙伴",
-        "remember": "记住一件事",
-        "rememberAsk": "记住：周一上午不排会",
         "projectStatus": "项目进展如何",
         "projectStatusAsk": "各个项目进展怎么样？",
         "startInProject": "在项目里开工",

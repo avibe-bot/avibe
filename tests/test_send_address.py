@@ -22,8 +22,9 @@ def test_unknown_address_lists_only_authorized_visible_handles(tmp_path, sqlite_
                                      (handle, handle, handle, handle != 'hidden', handle))
                 create_agent_session_row(conn, session_id='ses_'+handle, session_anchor=handle, agent_id=handle, scope_id=None,
                                          metadata={'kind':'bot'}, agent_backend='vibey', workdir=str(tmp_path))
-            member = AuthorizationContext(instance_role='member', is_remote=True)
-            assert unknown_address(conn, authorization_context=member) == dict(ok=False, code='unknown_address', bots=[])
+            for role, bots in (('viewer', []), ('member', ['alice', 'zed'])):
+                who = AuthorizationContext(instance_role=role, is_remote=True)
+                assert unknown_address(conn, authorization_context=who) == dict(ok=False, code='unknown_address', bots=bots)
             assert unknown_address(conn, authorization_context=None)['bots'] == ['alice', 'zed']
             remote = AuthorizationContext(is_remote=True)
             assert unknown_address(conn, authorization_context=remote)['bots'] == []

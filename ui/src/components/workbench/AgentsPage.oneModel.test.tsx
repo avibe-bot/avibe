@@ -560,14 +560,14 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', { speed: null }));
   });
 
-  it('non-owner member with can_manage_agents sees locked partner model/effort/speed and sends no PATCH', async () => {
+  it('who may not manage Agents sees a partner model/effort/speed locked and sends no PATCH', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'high', speed: 'fast' as SessionSpeed });
     const agentsRef = { current: [cso] };
     const api = makeApi(agentsRef);
     renderAgents(api, {
       bots: makeBotsState([makeBot('cso')], false),
-      role: 'member',
-      capabilities: capabilitiesFor('member'),
+      role: 'viewer',
+      capabilities: capabilitiesFor('viewer'),
       initialEntry: '/agents?agent=cso',
     });
 

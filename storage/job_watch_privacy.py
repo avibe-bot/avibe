@@ -14,7 +14,7 @@ def without_command(metadata):
 
 
 def _owner(context):
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
     from vibe.authorization import default_authorization_context
     from vibe.ui_request_context import has_request_context
 
@@ -22,7 +22,7 @@ def _owner(context):
         if has_request_context():  # Never substitute local CLI authority for a missing HTTP caller.
             return False
         context = default_authorization_context()
-    return partner_topic_owner(context)
+    return manages(context)
 
 
 def project(row, context=None):

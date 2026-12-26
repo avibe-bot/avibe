@@ -109,7 +109,7 @@ export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null
   ) {
     return false;
   }
-  if (session.scope_id !== null && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
+  if (session.scope_id && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
   return true;
 };
 

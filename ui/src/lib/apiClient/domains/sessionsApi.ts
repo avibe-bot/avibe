@@ -310,6 +310,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       },
     ): Promise<{
       messages: WorkbenchMessage[];
+      details_hidden?: boolean;
+      last_detail_at?: string | null;
       next_after_id: string | null;
       next_before_id?: string | null;
       anchor_id?: string | null;

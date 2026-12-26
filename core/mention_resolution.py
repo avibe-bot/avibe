@@ -532,7 +532,7 @@ def resolve_mentions_in_conn(
                     if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
                         continue
                 elif bot_handle is not None and is_bot_session(conn, sid):
-                    if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
+                    if not can_manage or bot_handle not in bots_by_handle:
                         continue
                 elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])

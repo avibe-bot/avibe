@@ -12,7 +12,7 @@ import pytest
 
 from storage import message_deliveries as store, messages_service, topic_list_setting, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
-from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import accept, create, end, local_owner, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
@@ -67,12 +67,13 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
     found = owner('GET', '/api/search/messages?q=Zebrafink').get_json()['sessions']
     assert [(group['session_id'], len(group['matches'])) for group in found] == [(here, 2)]
     if here != PERSON:
-        # Who may talk to the partner in its main chat learns nothing of a topic outside a Project.
-        member = management_http('member')
+        # Who only reads the instance learns nothing of a topic outside a Project. Who manages it finds it.
+        assert 'Zebrafink' in management_http('member')('GET', f'/api/sessions/{here}/messages').text
+        reader = management_http('viewer')
         for path in ('/messages', '/bootstrap', '/activity', '/messages/find?q=Zebrafink', '/queue'):
-            assert 'Zebrafink' not in member('GET', f'/api/sessions/{PERSON}{path}').text
-        assert 'Zebrafink' not in member('GET', '/api/search/messages?q=Zebrafink').text
-        assert member('GET', f'/api/sessions/{here}/messages').status_code == 404
+            assert 'Zebrafink' not in reader('GET', f'/api/sessions/{PERSON}{path}').text
+        assert 'Zebrafink' not in reader('GET', '/api/search/messages?q=Zebrafink').text
+        assert reader('GET', f'/api/sessions/{here}/messages').status_code == 404
         assert not [data for _, data in published if data.get('session_id') == PERSON and 'Zebrafink' in str(data)]
 
 
@@ -149,7 +150,7 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
     elsewhere = create(owner, 'main')
     assert owner('DELETE', route.replace(here, elsewhere)).get_json() == {'removed': False}
     if here != PERSON:
-        assert management_http('member')('DELETE', route).status_code == 404
+        assert management_http('viewer')('DELETE', route).status_code in (403, 404)
         assert owner('DELETE', route.replace(here, PERSON)).get_json() == {'removed': False}
     owner = management_http('owner')
     assert owner('DELETE', route).get_json() == {'removed': True}
@@ -382,6 +383,56 @@ def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door
     with engine.connect() as conn:
         after = store.get_delivery(conn, row['id'])
     assert after['turn_id'] not in (None, tid)
+
+
+@pytest.mark.parametrize('door', ['send_now', 'deliver'])
+@pytest.mark.parametrize('first,then', [('owner', 'member'), ('member', 'owner'), ('member', 'member'), ('local', 'owner')])
+def test_words_join_a_turn_only_of_the_person_it_runs_for(talk, here, management_http, first, then, door):  # noqa: F811
+    """A Turn's commands run with the rights of the person it began for. Another manager's words get a Turn of their own."""
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    says = {'owner': owner, 'member': management_http('member'), 'local': local_owner()}
+    send(says[first], here, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+    asked = send(says[then], here, 'And this', 'b')
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: (tid, 'native')
+    manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        if door == 'send_now':
+            assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                      values={'state': 'queued'})
+    call = (manager.send_now(PERSON, expected_delivery_id=row['id']) if door == 'send_now'
+            else manager.deliver(manager._request_from_delivery(row), context=_context()))
+    try:
+        asyncio.run(call)
+    except AssertionError as steered:
+        assert 'steered' in str(steered)
+    joined = {first, then} != {'owner', 'member'}
+    assert manager._steer.await_count == int(joined)
+    if not joined:
+        assert waiting(owner, here) == [asked['id']]
+
+
+@pytest.mark.parametrize('metadata,joins', [({}, True), ({'resource_user_context': 'gone'}, False), ({'resource_user_context': None}, False),
+                                            ({'scheduled_provenance': {'platform_specific': {'message_metadata': {'resource_user_context': []}}}}, False)])
+def test_who_cannot_be_read_is_nobody_and_joins_no_turn(talk, metadata, joins):  # noqa: F811
+    engine, _, wakes = talk
+    owner = local_owner()
+    send(owner, PERSON, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        words = {'id': 'msg_x', 'message_id': None, 'snapshot_json': json.dumps({'metadata_json': json.dumps(metadata)})}
+        assert store.for_same_person(conn, words, turn) is joins
+        assert not store.for_same_person(conn, {**words, 'snapshot_json': None}, turn)
+        assert not store.for_same_person(conn, words, {**turn, 'initial_delivery_id': 'msg_gone'})
 
 
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
