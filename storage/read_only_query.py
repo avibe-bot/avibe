@@ -113,9 +113,9 @@ _TOPIC_ID = re.compile(r"'(top[a-z0-9]{10})'")
 #: ``topic`` compared with something, not only read.
 _TOPIC_TESTED = re.compile(
     r"""\btopic["`\]]?\s*(?:[=<>!]|\b(?:is|in|like|glob|not|between|regexp)\b)|=\s*(?:\w+\s*\.\s*)?["`\[]?topic\b""", re.IGNORECASE)
-#: The id a ``session_id`` is compared with, on either side, and whose ``session_id`` it is.
+#: The ids written out that a ``session_id`` is compared with, on either side, and whose ``session_id`` it is.
 _ASKED_SESSIONS = re.compile(
-    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')"""
+    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\(\s*'[^']*'(?:\s*,\s*'[^']*')*\s*\)|'[^']*')"""
     r"""|('[^']*')\s*==?\s*(?:(\w+)\s*\.\s*)?["`\[]?session_id\b""", re.IGNORECASE)
 
 

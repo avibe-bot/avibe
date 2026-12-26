@@ -517,7 +517,9 @@ def _validate_words_copy_operations(operations: list[ops.MigrateOperation]) -> N
         and all(_column_safe(column, independent=True) for column in columns.values())
     ):
         raise UnprovenMigration("the copy must accept the id and the words of every message")
-    if {getattr(item, "table_name", None) for item in operations} - {None} != {"message_search_words", "message_search_words_state"}:
+    tables = [item for item in operations if not isinstance(item, ops.ExecuteSQLOp)]
+    if not all(isinstance(item, ops.CreateTableOp) for item in tables) or sorted(item.table_name for item in tables) != [
+            "message_search_words", "message_search_words_state"]:
         raise UnprovenMigration("the copy comes with its own state table and nothing else")
 
 

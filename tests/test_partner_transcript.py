@@ -184,6 +184,7 @@ async def test_no_statement_meets_a_word_twice(ask, spoken):
         (get + f"WHERE t.session_id='{here}' AND t.topic='{here}' AND (t.kind='user' OR t.kind='result')", topic),
         (get + f"WHERE t.session_id='{here}' OR t.topic='main'", topic | main),
         (get + f"WHERE t.session_id IN ('{PERSON}', '{here}')", set(whole)),
+        (get + f"WHERE t.session_id IN (SELECT session_id FROM transcript WHERE topic='{here}') AND t.topic='main'", main),
         (get + f"WHERE t.at >= (SELECT min(at) FROM transcript WHERE session_id='{here}')", None),
         (get + f"WHERE t.topic='{here}' AND t.message_id IN (SELECT id FROM messages WHERE session_id='{here}')", topic),
         (get + f"WHERE t.topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')", topic),

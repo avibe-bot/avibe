@@ -251,7 +251,7 @@ def test_the_update_brings_empty_tables_and_the_way_back_throws_them_away(tmp_pa
     ("AFTER INSERT ON messages", "BEFORE INSERT ON messages"),
     ("AFTER UPDATE OF id, content_text ON messages", "AFTER UPDATE ON messages"),
     ("DELETE FROM message_search_words WHERE message_id = new.id;", ""),
-    ("VALUES (new.id, new.content_text)", "VALUES (new.id, new.content_json)"),
+    ("SELECT new.id, new.content_text WHERE", "SELECT new.id, new.content_json WHERE"),
     ('sa.Column("message_id", sa.Text(), nullable=False, unique=True)', 'sa.Column("message_id", sa.Integer(), nullable=False, unique=True)'),
     ('sa.Column("text", sa.Text(), nullable=False)', 'sa.Column("text", sa.Text(), nullable=False, unique=True)'),
     ('sa.Column("message_id", sa.Text(), nullable=False, unique=True)', 'sa.Column("message_id", sa.Text(), nullable=False, unique=True, primary_key=True)'),
