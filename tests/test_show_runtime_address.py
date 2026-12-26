@@ -52,6 +52,24 @@ def test_show_runtime_address_filter(runtime, surface):
                  'api/item?tag=%5Bblue%5D&tag=green'):
         assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 200, path
         assert seen.pop() == ('GET', '/sessions/ses123/app/' + path, None)
+    for sent, forwarded in (
+        ('a.png?v=3-zh', 'a.png'), ('data.json?_=1766770000000', 'data.json'),
+        ('app.js?v=1.2.3', 'app.js'), ('style.css?v=1.2.3', 'style.css'),
+        ('a.png?import&x', 'a.png?import'), ('style.css?direct&v=1.2.3', 'style.css?direct'),
+        ('app.js?import&v=a&v=b&t=1780732068677', 'app.js?import&t=1780732068677'),
+        ('app.js?worker_file&type=demo&url', 'app.js?url'),
+        ('index.html?html-proxy&index=1.js&tab=2', 'index.html?html-proxy&index=1.js'),
+    ):
+        (page / sent.partition('?')[0]).touch()
+        headers = {'accept': 'text/javascript', 'sec-fetch-dest': 'script'}
+        assert client.get(base + sent, headers=headers, **kwargs).status_code == 200
+        assert seen.pop() == ('GET', '/sessions/ses123/app/' + forwarded, None)
+        assert client.get(base + 'absent/' + sent, headers=headers, **kwargs).status_code == 404
+    (page / 'docs').mkdir()
+    (page / 'docs/index.html').touch()
+    for path in ('docs', 'docs/'):
+        assert client.get(base + path + '?tab=2', headers={'accept': 'text/html'}, **kwargs).status_code == 200
+        assert seen.pop() == ('GET', '/sessions/ses123/app/' + path, None)
     for path in ('?tab=2', 'reports/daily?tab=2'):
         assert client.get(base + path, headers={'accept': 'text/html'}, **kwargs).status_code == 200
         assert seen.pop() == ('GET', '/sessions/ses123/app/', None)
@@ -59,13 +77,13 @@ def test_show_runtime_address_filter(runtime, surface):
     assert seen.pop() == ('GET', '/sessions/ses123/render-markdown', '/reports?tab=2')
     for path in ('@id/item[1]', '@id/item%60', '@id/item%255b', '@id/item%252525255D',
                  '@id/' + 'a' * 513, 'item%60?import', 'item[1].js', 'item%5Cpath.js',
-                 'app.js?v=%255b', 'app.js?t=1', 'app.js?import&import', 'app.js?extra',
-                 'app.js?worker_file&type=demo', 'app.js?raw=1', 'app.js?inline&inline',
+                 'other.js?v=%255b', 'other.js?t=1', 'other.js?import&import', 'other.js?extra',
+                 'other.js?worker_file&type=demo', 'other.js?raw=1', 'other.js?inline&inline',
                  '.notes?raw', '.notes?url', 'api%25252Fitem?tab=2', 'item%2500.js', 'item%255cfile.js',
                  'src//item[1].js', 'item%25255B.js'):
         assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 404, path
     assert client.get(base + '@id/item%60', headers={'accept': 'text/html'}, **kwargs).status_code == 404
-    assert client.request('HEAD', base + 'app.js?demo', **kwargs).status_code == 404
+    assert client.request('HEAD', base + 'other.js?demo', **kwargs).status_code == 404
     assert client.get(base + 'docs%2525252525255b', headers={'accept': 'text/markdown'}, **kwargs).status_code == 404
     assert not seen
 

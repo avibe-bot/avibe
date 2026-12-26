@@ -143,8 +143,9 @@ def test_hmr_rejects_upstream_failure_before_browser_upgrade(page, public, statu
 def test_hmr_preserves_protocol_and_closes_both_pumps(page, public, protocol):
     async def run():
         ping = '{"type":"ping"}'
+        (paths.get_show_page_dir('ses123') / '组件 [1].tsx').touch()
         invalidate = ('{"type":"custom","event":"vite:invalidate",'
-                      '"data":{"path":"/src/App.tsx","firstInvalidatedBy":"/src/App.tsx"}}')
+                      '"data":{"path":"/%E7%BB%84%E4%BB%B6%20[1].tsx","firstInvalidatedBy":"/src/App.tsx"}}')
         seen = []
         upstream_closed = asyncio.Event()
         async def serve(request):

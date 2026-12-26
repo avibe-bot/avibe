@@ -1164,7 +1164,7 @@ class ShowRuntimeManager:
         start_if_needed: bool = True,
         max_response_bytes: int | None = None,
     ) -> httpx.Response:
-        checked = runtime_address(path, workspace_root=self.workspace_root, render_target=render_target)
+        checked = await runtime_address(path, workspace_root=self.workspace_root, render_target=render_target)
         if checked is None:
             return httpx.Response(404)
         path = checked
@@ -1242,7 +1242,7 @@ class ShowRuntimeManager:
         body: bytes | None = None,
     ) -> httpx.Response:
         """Request a capability-independent Runtime resource without an app context."""
-        if runtime_address(path) is None:
+        if await runtime_address(path) is None:
             return httpx.Response(404)
         base_url = self._base_url
         process = self._process
@@ -1424,7 +1424,7 @@ class ShowRuntimeManager:
         envelope: ShowRuntimeProtocolEnvelope,
     ) -> ShowRuntimeWebSocketTarget:
         """Address the existing runtime; an old tab must never start one."""
-        if runtime_address(path, socket=True) is None:
+        if await runtime_address(path, socket=True) is None:
             raise ValueError("Invalid Show Runtime socket address")
         base_url = self._base_url
         if base_url is None:

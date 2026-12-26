@@ -5913,12 +5913,13 @@ async def _proxy_show_runtime_websocket(
             async def client_to_upstream():
                 from core.show_runtime_address import hmr_message
 
+                editor_root = paths.get_show_page_dir(session_id) if context is ShowRuntimeContext.PRIVATE else None
                 try:
                     while True:
                         message = await websocket.receive()
                         if message["type"] == "websocket.disconnect":
                             return
-                        text = hmr_message(message.get("text"), editor=context is ShowRuntimeContext.PRIVATE)
+                        text = await hmr_message(message.get("text"), editor_root=editor_root)
                         if text and protocol == "vite-hmr":
                             await fence.check()
                             await upstream.send_str(text)

@@ -14,18 +14,20 @@ _PARAMETER = re.compile(
 )
 
 
-def _asset_query(query: str) -> bool:
-    keys = set()
+def _asset_query(query: str) -> str:
+    # Preserve ordering, but discard ambiguous keys and incomplete transforms.
+    fields = {}
     for part in query.split("&"):
         key = part.partition("=")[0]
-        if key in keys or not _PARAMETER.fullmatch(part):
-            return False
-        keys.add(key)
-    return (
-        ("type" in keys) == ("worker_file" in keys)
-        and ("index" in keys) == ("html-proxy" in keys)
-        and (not keys.intersection({"inline-css", "style-attr"}) or "html-proxy" in keys)
-    )
+        fields[key] = part if key not in fields and _PARAMETER.fullmatch(part) else None
+    for primary, value in (("worker_file", "type"), ("html-proxy", "index")):
+        if not (fields.get(primary) and fields.get(value)):
+            fields.pop(primary, None)
+            fields.pop(value, None)
+    if "html-proxy" not in fields:
+        fields.pop("inline-css", None)
+        fields.pop("style-attr", None)
+    return "&".join(part for part in fields.values() if part)
 
 
 def decoded_path(value: str) -> str | None:
@@ -40,24 +42,28 @@ def decoded_path(value: str) -> str | None:
     return None
 
 
-def _page_file(root: Path, asset: str) -> bool:
+async def _page_file(root: Path, asset: str, *, index: bool = False) -> bool:
+    from core.folder_health import read_folder
+
+    def exists():
+        workspace = root.resolve(strict=True)
+        return any(candidate.resolve().is_relative_to(workspace) and candidate.is_file()
+                   for base in (workspace / asset, workspace / "public" / asset)
+                   for candidate in ((base, base / "index.html") if index else (base,)))
+
     try:
         if asset.startswith("@fs/"):
-            # Installed dependencies can also live below a directory with spaces.
-            filename = asset[4:]
-            return (Path(filename) if Path(filename).is_absolute() else Path("/") / filename).is_file()
-        workspace = root.resolve(strict=True)
-        for candidate in (workspace / asset, workspace / "public" / asset):
-            if candidate.resolve().is_relative_to(workspace) and candidate.is_file():
-                return True
+            filename = Path(asset[4:])
+            filename = filename if filename.is_absolute() else Path("/") / filename
+            return await read_folder(filename.parent, filename.is_file)
+        return await read_folder(root, exists)
     except (OSError, RuntimeError):
-        pass
-    return False
+        return False
 
 
-def runtime_address(path: str, *, workspace_root: Path | None = None, render_target: str | None = None,
+async def runtime_address(path: str, *, workspace_root: Path | None = None, render_target: str | None = None,
                     socket: bool = False) -> str | None:
-    """Check the final wire spelling. Only browser document searches are removed."""
+    """Check the final wire spelling, retaining only runtime parameters on page files."""
     raw, _, query = path.partition("?")
     if socket:
         if re.fullmatch(rf"/(?:show|p)/{_ID}/__vite_hmr", unquote(raw)) and (
@@ -66,6 +72,8 @@ def runtime_address(path: str, *, workspace_root: Path | None = None, render_tar
             return path
         return None
     if workspace_root is None:
+        if path == "/health":
+            return path
         if re.fullmatch(r"/_show-runtime/vendor/[a-zA-Z0-9_-]+/(?:[\w-][\w.-]*/)*[\w-][\w.-]*", raw) and (
             not query or re.fullmatch(r"v=[0-9a-fA-F]{1,64}", query)
         ):
@@ -92,20 +100,21 @@ def runtime_address(path: str, *, workspace_root: Path | None = None, render_tar
         return raw
     if asset == "@id/" or ("__x00__" in asset and asset != "@id/__x00__virtual:avibe-show-hmr-transition-client"):
         return None
-    if not _MODULE.fullmatch(asset):
-        if asset.startswith("@id/") or "__vite-" in asset or not _page_file(workspace_root / session, asset):
+    root = workspace_root / session
+    filtered = _asset_query(query) if query else ""
+    if filtered != query or not _MODULE.fullmatch(asset):
+        if asset.startswith("@id/") or "__vite-" in asset or (filtered != query and asset.startswith("@fs/")):
             return None
-    document = asset.lower().endswith((".html", ".htm")) or (
-        query and asset.endswith("/") and _page_file(workspace_root / session, asset + "index.html")
-    )
-    if document and not asset.startswith(("@id/", "@fs/")) and not re.search(
-        r"(?:^|&)(?:html-proxy|import|raw|url)(?:=|&|$)", query
+        if not await _page_file(root, asset, index=True):
+            return None
+    if asset.lower().endswith((".html", ".htm")) and not asset.startswith(("@id/", "@fs/")) and not re.search(
+        r"(?:^|&)(?:html-proxy|import|raw|url)(?:=|&|$)", filtered
     ):
         return raw
-    return path if not query or _asset_query(query) else None
+    return f"{raw}?{filtered}" if filtered else raw
 
 
-def hmr_message(text: str | None, *, editor: bool) -> str | None:
+async def hmr_message(text: str | None, *, editor_root: Path | None) -> str | None:
     if not text or len(text) > 4096 or len(text.encode()) > 4096:
         return None
     try:
@@ -114,7 +123,7 @@ def hmr_message(text: str | None, *, editor: bool) -> str | None:
         return None
     if message == {"type": "ping"}:
         return '{"type":"ping"}'
-    if not editor or not isinstance(message, dict):
+    if editor_root is None or not isinstance(message, dict):
         return None
     data = message.get("data")
     if not isinstance(data, dict) or message != {"type": "custom", "event": "vite:invalidate", "data": data}:
@@ -123,6 +132,12 @@ def hmr_message(text: str | None, *, editor: bool) -> str | None:
         return None
     for key in ("path", "firstInvalidatedBy"):
         value = data.get(key)
-        if not isinstance(value, str) or not value.startswith("/") or not _MODULE.fullmatch(value):
+        if not isinstance(value, str) or not value.startswith("/") or "//" in value:
+            return None
+        asset, _, query = value[1:].partition("?")
+        name = decoded_path(asset)
+        if not name or _asset_query(query) != query:
+            return None
+        if not _MODULE.fullmatch(name) and (name.startswith(("@id/", "@fs/")) or not await _page_file(editor_root, name)):
             return None
     return json.dumps(message, separators=(",", ":"))
