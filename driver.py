@@ -149,6 +149,13 @@ def service(port, model_port):
 
 def api(fd):
     import uvicorn
+    from vibe import api as ui_api
+    # Provide only discovery as in the workspace endpoint test. The sentinel
+    # executable cannot produce a skills response: dispatch must stop before it.
+    resolve = ui_api.resolve_cli_path
+    ui_api.resolve_cli_path = lambda name, *args, **kwargs: (
+        '/usr/bin/false' if name == 'askill' else resolve(name, *args, **kwargs)
+    )
     from vibe.ui_server import app
     # Serve the real routes, middleware and controller IPC without optional UI workers.
     server = uvicorn.Server(uvicorn.Config(app, loop='asyncio', lifespan='off', proxy_headers=False,
