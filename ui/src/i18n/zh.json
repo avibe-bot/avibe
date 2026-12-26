@@ -3797,6 +3797,7 @@
           "exa": "语义网页搜索，查询相关的高亮片段已包含在搜索价格中。",
           "keenable": "为 AI Agent 设计的网页搜索，返回与搜索词相关的片段。",
           "youcom": "网页搜索，返回与搜索词相关的片段。",
+          "searchapi": "Google 网页搜索结果，附带结果片段。",
           "exa-mcp": "无需密钥的 Exa 搜索，免费但按 IP 限流；无需设置。",
           "keenable-public": "无需密钥的 Keenable 搜索，免费但按 IP 限流；无需设置。",
           "youcom-mcp": "无需密钥的 You.com 搜索，免费但有频率限制；无需设置。"

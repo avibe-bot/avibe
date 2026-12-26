@@ -87,6 +87,30 @@
                   "path": {"type": "string", "minLength": 1},
                   "estimate": {"type": "boolean"}
                 }
+              },
+              "completion": {
+                "type": "object",
+                "description": "How a 200 body reports its own outcome. Any error other than no_results is a failure.",
+                "required": ["metadata", "status", "success", "error", "no_results"],
+                "additionalProperties": false,
+                "properties": {
+                  "metadata": {"type": "string", "minLength": 1},
+                  "status": {"type": "string", "minLength": 1},
+                  "success": {"type": "string", "minLength": 1},
+                  "error": {"type": "string", "minLength": 1},
+                  "no_results": {"type": "string", "minLength": 1}
+                }
+              },
+              "redirect_site": {
+                "type": "object",
+                "description": "Links on this host and path are redirects; the row field named by site is added to their title.",
+                "required": ["host", "path", "site"],
+                "additionalProperties": false,
+                "properties": {
+                  "host": {"type": "string", "minLength": 1},
+                  "path": {"type": "string", "minLength": 1},
+                  "site": {"type": "string", "minLength": 1}
+                }
               }
             }
           },

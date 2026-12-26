@@ -2748,7 +2748,9 @@ class CLIProxyEngineAdapter:
                     method,
                     configured_endpoint,
                     headers=headers,
-                    json=dict(payload) if payload is not None else None,
+                    # A GET search carries its mapped request in the query string, never in a body.
+                    **({"params": dict(payload)} if method == "GET" and payload is not None
+                       else {"json": dict(payload) if payload is not None else None}),
                     allow_redirects=False,
                 ) as response:
                     response_status = response.status

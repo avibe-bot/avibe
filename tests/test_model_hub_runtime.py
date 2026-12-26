@@ -3062,6 +3062,7 @@ def test_shipped_api_key_vendor_catalog_matches_its_schema() -> None:
     ("keenable-public", "search", "snippet"),
     ("youcom", "search", "snippets"),
     ("youcom-mcp", "search", "snippets"),
+    ("searchapi", "search", "snippet"),
 ])
 def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendor, protocol, snippet) -> None:
     """The bundled wire mapping is the owner of what S2 may request: no paid page text.
@@ -3071,11 +3072,13 @@ def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendo
     """
     service = search_service(vendor, protocol)
     assert set(service["request"]) == (
-        {"method", "query", "results"} | ({"highlights"} if vendor == "exa" else set())
-        | ({"defaults"} if vendor in {"exa", "tavily", "keenable", "keenable-public"} else set())
+        {"method", "query"} | ({"highlights"} if vendor == "exa" else set())
+        # SearchApi pages by ten and takes no count; the mapper trims.
+        | ({"results"} if vendor != "searchapi" else set())
+        | ({"defaults"} if vendor in {"exa", "tavily", "keenable", "keenable-public", "searchapi"} else set())
     )
     assert set(service["result"]) == {"results", "url", "title", "snippet", "page_age"} | (
-        {"reported_cost"} if vendor == "exa" else set()
+        {"reported_cost"} if vendor == "exa" else {"completion", "redirect_site"} if vendor == "searchapi" else set()
     )
     assert service["result"]["snippet"] == snippet
     assert service["price"]["extra"] == []
@@ -3111,6 +3114,40 @@ def test_search_reported_cost_metadata_matches_schema_and_runtime(mapping, valid
             _validate_search_catalog(row["search"], protocol="search")
 
 
+@pytest.mark.parametrize("name", ["completion", "redirect_site"])
+@pytest.mark.parametrize(("change", "valid"), [
+    ({}, True),
+    ({"drop": True}, False),
+    ({"unknown": "x"}, False),
+    ({"value": ""}, False),
+    ({"value": 1}, False),
+    ({"value": None}, False),
+    (None, False),
+    ("google.com", False),
+])
+def test_search_result_rules_match_schema_and_runtime(name, change, valid) -> None:
+    catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
+    row = next(row for row in catalog if row["id"] == "searchapi")
+    rule = row["search"]["result"][name]
+    if isinstance(change, dict):
+        first = next(iter(rule))
+        if change.get("drop"):
+            del rule[first]
+        elif "value" in change:
+            rule[first] = change["value"]
+        else:
+            rule.update(change)
+    else:
+        row["search"]["result"][name] = change
+    schema = json.loads(Path("vibe/data/api_key_vendors.schema.json").read_text(encoding="utf-8"))
+    assert Draft7Validator(schema).is_valid([row]) is valid
+    if valid:
+        assert _validate_search_catalog(row["search"], protocol="search")["result"][name] == rule
+    else:
+        with pytest.raises(ValueError, match=f"{name} rule"):
+            _validate_search_catalog(row["search"], protocol="search")
+
+
 @pytest.mark.parametrize("has_null", [False, True])
 def test_vendor_catalog_keeps_absent_or_null_search_metadata_valid(has_null) -> None:
     catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
@@ -3138,6 +3175,7 @@ def test_search_query_limits_use_only_documented_vendor_bounds() -> None:
         "keenable-public": None,
         "youcom": None,
         "youcom-mcp": 400,
+        "searchapi": None,
     }
 
 

@@ -56,6 +56,7 @@ capability:
     - tests/test_model_hub_hosted_executor.py
     - tests/test_model_hub_keenable.py
     - tests/test_model_hub_youcom.py
+    - tests/test_model_hub_searchapi.py
     - tests/test_model_hub_parallel.py
     - tests/test_model_hub_keyless_catalog.py
     - tests/test_model_hub_search_chain.py
@@ -3305,6 +3306,9 @@ scenarios:
       - tests/test_model_hub_youcom.py::test_youcom_free_is_opt_in_and_dispatches_through_the_shared_mcp_client
       - tests/test_model_hub_youcom.py::test_youcom_keyed_adapter_posts_json_with_x_api_key
       - tests/test_model_hub_youcom.py::test_youcom_free_persisted_collision_blocks_dispatch
+      - tests/test_model_hub_searchapi.py::test_searchapi_is_absent_until_added_then_answers_through_the_chain
+      - tests/test_model_hub_searchapi.py::test_searchapi_adapter_sends_one_get_with_a_bearer_key
+      - tests/test_model_hub_searchapi.py::test_searchapi_in_body_outcomes
       - tests/test_model_hub_parallel.py::test_parallel_opt_in_dispatch_headers_and_teardown
       - tests/test_model_hub_parallel.py::test_parallel_persisted_collision_blocks_registered_dispatch
       - tests/test_model_hub_parallel.py::test_parallel_ignores_environment_https_proxy
