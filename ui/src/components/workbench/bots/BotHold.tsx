@@ -207,7 +207,7 @@ function ActiveBotHold({
         tapRef.current = onTap;
         setTarget(next);
       }
-      if (event.button === 0) selectNothingWhileHeld(event.pointerType);
+      if (event.button === 0) selectNothingWhileHeld(event);
       gesture.onPointerDown(event);
     },
     onPointerMove: gesture.onPointerMove,

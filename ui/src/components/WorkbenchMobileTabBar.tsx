@@ -183,7 +183,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
           hold: {
             ...hold.bind,
             onPointerDown: (event) => {
-              selectNothingWhileHeld(event.pointerType);
+              selectNothingWhileHeld(event);
               hold.bind.onPointerDown(event);
             },
             ref: hold.attachSurface,

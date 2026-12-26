@@ -19,7 +19,7 @@ import { cn } from '../../lib/utils';
 export type ProjectDragHandle = ComponentPropsWithRef<'button'>;
 
 /** One function for every handle: the rows compare theirs to skip a render. */
-const holdPress = (event: PointerEvent<HTMLElement>) => selectNothingWhileHeld(event.pointerType);
+const holdPress = (event: PointerEvent<HTMLElement>) => selectNothingWhileHeld(event);
 
 const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
 

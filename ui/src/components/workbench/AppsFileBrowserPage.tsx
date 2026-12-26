@@ -1141,7 +1141,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   const startLongPress = useCallback((event: React.PointerEvent, item: RowItem) => {
     if (event.pointerType !== 'touch' && !window.matchMedia('(pointer: coarse)').matches) return;
     cancelLongPress();
-    selectNothingWhileHeld(event.pointerType);
+    selectNothingWhileHeld(event);
     const timer = window.setTimeout(() => {
       suppressTouchClickRef.current = item.full;
       setTouchSelectionMode(true);

@@ -249,6 +249,15 @@ test('while a finger holds a project, nothing can be selected; afterwards everyt
   });
   const before = await selected();
   expect(before).toContain('Projects');
+  // Something one types into, beside the list: iOS gives no focus to a field whose text cannot be selected.
+  await page.evaluate(() => {
+    const beside = document.body.appendChild(document.createElement('div'));
+    beside.id = 'beside';
+    beside.innerHTML = '<input><textarea></textarea><div contenteditable="true"><p>typed</p></div><p class="select-text">quoted</p>';
+  });
+  const beside = () => page.locator('#beside :is(input, textarea, p)').evaluateAll((elements) => (
+    elements.map((element) => getComputedStyle(element).getPropertyValue('-webkit-user-select'))
+  ));
 
   // Chromium takes a real touch and shows the name that then lies under the finger. WebKit takes
   // none here, so it hears the press alone and answers for what can be selected.
@@ -260,10 +269,11 @@ test('while a finger holds a project, nothing can be selected; afterwards everyt
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
     const preview = page.locator('[data-project-drag-preview]');
     await expect(preview).toHaveText('Avibe');
-    await expect(preview.locator('span')).toHaveCSS('user-select', 'none');
   } else {
     await press('pointerdown');
   }
+  expect(await beside()).toEqual(['text', 'text', 'text', 'none']);
+  await page.evaluate(() => document.getElementById('beside')!.remove());
   expect(await selected()).toBe('');
   if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   else await press('pointerup');

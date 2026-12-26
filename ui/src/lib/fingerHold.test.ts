@@ -1,49 +1,83 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { FINGER_HELD_ATTRIBUTE, selectNothingWhileHeld } from './fingerHold';
 
 const held = () => document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE);
-const fire = (type: string, target: EventTarget = document.body) => target.dispatchEvent(new Event(type, { bubbles: true }));
+const fire = (type: string, target: EventTarget = document.body, facts: object = {}) => (
+  target.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), facts))
+);
+let row: HTMLButtonElement;
+const press = (pointerType = 'touch') => selectNothingWhileHeld({ pointerType, pointerId: 7, target: row });
 
-afterEach(() => fire('pointerdown'));
+beforeEach(() => {
+  row = document.body.appendChild(document.createElement('button'));
+});
+afterEach(() => {
+  fire('pointerdown');
+  row.remove();
+});
 
 describe('selectNothingWhileHeld', () => {
   it.each(['touchend', 'touchcancel', 'pointerup'])('holds from the press until %s, also when the page stops that event', (type) => {
     const stop = (event: Event) => event.stopPropagation();
     document.body.addEventListener(type, stop);
-    selectNothingWhileHeld('touch');
+    press();
     expect(held()).toBe(true);
-    fire(type);
+    fire(type, document.body, { pointerId: 7 });
     expect(held()).toBe(false);
     document.body.removeEventListener(type, stop);
   });
 
   it('goes on when a scroll takes the pointer: the finger is still down', () => {
-    selectNothingWhileHeld('touch');
-    fire('pointercancel');
+    press();
+    fire('pointercancel', document.body, { pointerId: 7 });
     expect(held()).toBe(true);
     fire('touchend');
     expect(held()).toBe(false);
   });
 
-  it('ends with the next press when the lift was never heard', () => {
-    selectNothingWhileHeld('touch');
-    fire('pointerdown');
+  it('hears the lift on a row that has left the page', () => {
+    press();
+    row.remove();
+    fire('touchend', row);
     expect(held()).toBe(false);
   });
 
-  it('a second hold is ended by its own lift', () => {
-    selectNothingWhileHeld('touch');
-    selectNothingWhileHeld('touch');
+  it('goes on while a second finger comes and goes', () => {
+    press();
+    fire('pointerdown', document.body, { pointerId: 8, isPrimary: false });
+    fire('pointerup', document.body, { pointerId: 8 });
+    fire('touchend', document.body, { touches: [{}] });
     expect(held()).toBe(true);
-    fire('touchend');
+    fire('touchend', document.body, { touches: [] });
     expect(held()).toBe(false);
+  });
+
+  it('goes on when an opened sheet takes the focus, and ends when the App is left', () => {
+    row.focus();
+    press();
+    row.blur();
+    expect(held()).toBe(true);
+    window.dispatchEvent(new Event('blur'));
+    expect(held()).toBe(false);
+    press();
+    fire('visibilitychange', document);
+    expect(held()).toBe(false);
+  });
+
+  it('ends with the next press when the lift was never heard, and that press holds again', () => {
+    press();
+    expect(held()).toBe(true);
+    fire('pointerdown', document.body, { isPrimary: true });
+    expect(held()).toBe(false);
+    press();
+    expect(held()).toBe(true);
   });
 
   it('leaves a mouse and a pen alone', () => {
-    selectNothingWhileHeld('mouse');
-    selectNothingWhileHeld('pen');
+    press('mouse');
+    press('pen');
     expect(held()).toBe(false);
   });
 });

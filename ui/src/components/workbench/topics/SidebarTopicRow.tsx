@@ -183,7 +183,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     if (!isTouch) return;
     cancelLongPress();
     startRef.current = { x: event.clientX, y: event.clientY };
-    selectNothingWhileHeld(event.pointerType);
+    selectNothingWhileHeld(event);
 
     const onAnyScroll = () => cancelLongPress();
     window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });
