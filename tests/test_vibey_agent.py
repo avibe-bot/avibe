@@ -4790,7 +4790,7 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
     "case",
     [
         "exits", "window_passed", "watch_unavailable", "stop", "cancelled", "cancelled_at_shutdown", "stopped_left_open",
-        "stop_pending", "cancel_pending",
+        'person_waiting', 'stop_pending', 'cancel_pending',
     ],
 )
 async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_would(
@@ -4826,6 +4826,10 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
     run = requests.enqueue_agent_run(message="run the three steps", session_id=SESSION, agent_name="vibey")
     assert requests.claim(run.id) is not None
     try:
+        if case == 'person_waiting':
+            steer, attempt = harness.open_steer('quick question', cut_turn, harness.controller.started[0])
+            harness.accept_steer(steer, attempt, cut_turn)
+            accepted_at = time.monotonic()
         if case == "watch_unavailable":
 
             async def no_watch(meta, **_kwargs):
@@ -4951,6 +4955,11 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             assert harness.controller.im_client.sent[-1] == "步骤三完成"
             stored = requests.get_run(run.id)
             assert (stored["status"], stored["result_text"]) == ("succeeded", "步骤三完成")
+        elif case == 'person_waiting':
+            assert watch_id and f'now as Watch {watch_id}' in body
+            assert 4.9 <= time.monotonic() - accepted_at < 9
+            assert str(harness.provider.requests[0].messages).count('quick question') == 1
+            assert suite.jobs.status(job_id).state == 'running'
         elif case == "window_passed":
             assert watch_id and f"now Watch {watch_id}" in body
             assert suite.jobs.status(job_id).state == "running"
@@ -4958,8 +4967,8 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             # Stopped before the rerun's model call: none was made.
             assert "Stopped by the user" in body and watch_id is None
             assert suite.jobs.status(job_id).state != "running" and harness.provider.requests == []
-        # The rerun consumed nothing: the Turn's one input, and no hidden row.
-        assert len(harness.rows("user")) == 1 and harness.rows("agent_initiated") == []
+        # The rerun adds no input of its own, not even a hidden row.
+        assert len(harness.rows('user')) == (2 if case == 'person_waiting' else 1) and not harness.rows('agent_initiated')
     finally:
         if suite.jobs.status(job_id).state == "running":
             await suite.jobs.kill(job_id)
@@ -6940,6 +6949,109 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     rows = await harness.context_rows()
     assert [entry.kind for entry in rows] == ["input", "response", "response"]
     assert rows[1].message.stop_reason == "error"
+
+
+@pytest.mark.parametrize('sender, kind', [('show_annotation', 'annotation'), ('show_intent', 'harness')])
+async def test_a_show_page_steer_counts_as_a_waiting_person(engine, session, tmp_path, published, sender, kind):
+    """A person's Web comment or button travels as Harness, both live and after materialization."""
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+
+    h = _Harness(engine, tmp_path, 'avibe', [])
+    turn = _turn(h.request('run it').context)
+    with engine.begin() as conn:
+        row = admit_input(conn, InputEnvelope(
+            session_id=SESSION, scope_id=_SCOPES['avibe'], sender=InputSender('harness', 'event', sender), kind=kind,
+            provenance=InputProvenance(source='show_annotation', origin='harness', native_message_id='show:event'),
+            dispatch_text='please check', text='please check',
+        ), delivery_id='dlv_show').delivery
+        assert row['priority'] == 'p1'
+        assert message_deliveries.open_steer_attempt(
+            conn, row['id'], expected_version=row['version'], turn_id=turn, attempt_id='att_show',
+            expected_native_turn_id='native',
+        )
+    assert h.agent._attempt_leader('att_show', turn) == ('dlv_show', False, True)
+    h.accept_steer(row['id'], 'att_show', turn)
+    assert h.agent._waiting_person_at(turn) is not None
+
+
+async def _admit_during_command(harness, request, *, author='user', metadata=None):
+    turn_id = _turn(request.context)
+    native = harness.controller.started[0]
+    body = 'quick question'
+    delivery, attempt = harness.open_steer(body, turn_id, native, author=author, metadata=metadata)
+    result = await harness.agent.steer_active_turn(
+        SteerRequest(SESSION, turn_id, native, body, attempt_id=attempt),
+        ActiveSteerTarget('runtime', turn_id, request.context, request, harness.agent),
+    )
+    admitted = time.monotonic()
+    assert result.outcome is SteerOutcome.ACCEPTED
+    harness.accept_steer(delivery, attempt, turn_id)
+    return admitted, delivery
+
+
+@pytest.mark.parametrize('case', ['pair', 'short', 'letter', 'stop'])
+async def test_steering_during_foreground_commands(engine, session, tmp_path, published, case):
+    """A person shortens every live wait, never the job's own timeout or a letter's window."""
+    from core.watches import ManagedWatchStore
+    from tests.test_watch_job_target import _follow_ups, _service, _start_service
+
+    suite = local_tool_suite(str(tmp_path / 'jobs'))
+    duration = {'short': 3, 'letter': 6}.get(case, 60)
+    calls = [ToolCallBlock(id='slow', name='bash', arguments={'command': f'echo started; sleep {duration}; echo ended'})]
+    if case == 'pair':
+        calls.append(ToolCallBlock(id='timed', name='bash', arguments={'command': 'sleep 60', 'timeout': 8}))
+    sent = []
+
+    async def answer(request, cancel):
+        sent.append(time.monotonic())
+        yield Done(assistant('done'))
+
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('', calls=tuple(calls)))], answer], suite=suite)
+    request = h.request('run it')
+    running = asyncio.create_task(h.agent.handle_message(request))
+    jobs = []
+    service = None
+    try:
+        await _until(lambda: h.rows('assistant'), 'missing command response')
+        row = h.rows('assistant')[0]
+        for call in calls:
+            instance = CallInstance(SESSION, row['id'], row['context_seq'], call.id)
+            await _until(lambda: suite.find_job(instance), 'missing command')
+            jobs.append(suite.find_job(instance))
+        await _until(lambda: b'started' in suite.jobs.output(jobs[0])[0], 'job did not start')
+        start, delivery = await _admit_during_command(h, request, author='harness' if case == 'letter' else 'user')
+        if case == 'stop':
+            assert await h.agent.handle_stop(request)
+        await _until(running.done, 'an admitted person was left behind a long command', timeout=9)
+        await running
+        if case == 'stop':
+            assert not sent and not _job_watch(jobs[0]) and suite.jobs.stop_reason(jobs[0]) == 'aborted'
+            return
+        assert sum(row.row_id == delivery for row in await h.context_rows()) == 1
+        assert str(h.provider.requests[1].messages).count('quick question') == 1
+        if case != 'pair':
+            assert not _job_watch(jobs[0]) and 'ended' in str(h.provider.requests[1].messages)
+            return
+        assert 4.95 <= sent[0] - start <= 6.0
+        watches = [_job_watch(job) for job in jobs]
+        assert all(watches) and len({w.id for w in watches}) == 2
+        assert all(suite.jobs.status(job).state == 'running' for job in jobs)
+        assert str(h.provider.requests[1].messages).count('starting it again would run it twice') == 2
+        service = _service(ManagedWatchStore())
+        await _start_service(service)
+        await _until(lambda: _follow_ups(watches[1].id), 'the job timeout did not reach its Watch')
+        [notice] = _follow_ups(watches[1].id)
+        assert 'timed out' in notice.prompt.lower() and notice.session_id == SESSION
+        assert suite.jobs.status(jobs[0]).state == 'running' and not _follow_ups(watches[0].id)
+    finally:
+        if service is not None:
+            await service.stop()
+        if not running.done():
+            await h.agent.handle_stop(request)
+            await asyncio.gather(running, return_exceptions=True)
+        for job in jobs:
+            if suite.jobs.status(job).state == 'running':
+                await suite.jobs.kill(job)
 
 
 async def test_a_turn_runs_bash_through_the_real_job_host(engine, session, tmp_path, published) -> None:

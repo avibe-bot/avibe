@@ -683,10 +683,10 @@ def _owner_topic(row: Mapping[str, Any]) -> bool:
     )
 
 
-def person_input(conn: Connection, row: dict[str, Any]) -> bool:
+def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str, Any] | None = None) -> bool:
     # Some older run-owned submissions have user-shaped snapshots. Canceling
     # that run must not turn its input into work for the person.
-    snapshot = _json_object(row.get("snapshot_json"))
+    snapshot = snapshot or _json_object(row.get("snapshot_json"))
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 

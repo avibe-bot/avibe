@@ -138,6 +138,10 @@ class JobOutput:
         self._omitted = 0
 
     @property
+    def has_output(self) -> bool:
+        return self._offset != 0
+
+    @property
     def path(self) -> str:
         return self._jobs.output_path(self._job_id)
 
