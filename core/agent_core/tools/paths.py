@@ -299,7 +299,8 @@ def folder_error(error: FolderTimeout, template: str, path: str = '') -> ToolRes
     return error_result(text)
 
 
-async def folder_steps(root: str, steps: Generator[Future | None, None, T]) -> T:
+async def folder_steps(root: str, steps: Generator[Future | None, None, T], *,
+                       abandon: Callable[[T], None] | None = None) -> T:
     """Keep a single descriptor but give up the folder after each chunk.
 
     A yield with a Future waits for another file owner without occupying the folder.
@@ -314,11 +315,17 @@ async def folder_steps(root: str, steps: Generator[Future | None, None, T]) -> T
         except StopIteration as result:
             return True, result.value
 
+    def discard(result):
+        done, value = result
+        steps.close()
+        if done and abandon is not None:
+            abandon(value)  # Cancellation raced with transfer of the final resource.
+
     resumed = False
     while True:
         claim = Future()
         try:
-            done, value = await read_folder(root, advance, abandon=lambda _: steps.close())
+            done, value = await read_folder(root, advance, abandon=discard)
         except BaseException:
             if claim.cancel() and resumed:
                 threading.Thread(target=steps.close, daemon=True, name='folder-close').start()
