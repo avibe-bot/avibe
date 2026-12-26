@@ -17,6 +17,7 @@ import clsx from 'clsx';
 
 import { Input } from '../ui/input';
 import {
+  FilesApiError,
   fileBrowserErrorMessage,
   replaceInFiles,
   searchFiles,
@@ -202,6 +203,7 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       onFilesChanged?.(res.changed.map((c) => c.path));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
+      if (e instanceof FilesApiError && e.code === 'outcome_unknown') setUndo(null);
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.replaceFailed')));
     } finally {
       setBusy(false);
@@ -222,6 +224,7 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       if (res.skipped?.length) setNotice(t('apps.editor.search.undoSkipped', { n: res.skipped.length }));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
+      if (e instanceof FilesApiError && e.code === 'outcome_unknown') setUndo(null);
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.undoFailed')));
     } finally {
       setBusy(false);

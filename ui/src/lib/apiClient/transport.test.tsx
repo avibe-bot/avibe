@@ -318,6 +318,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getMacOSLoginSessionStatus',
   'getMainSession',
   'getMcpServer',
+  'getMessageVersions',
   'getModelBots',
   'getNotificationPreferences',
   'getOAuthWebStatus',
@@ -586,5 +587,42 @@ describe('ApiContext facade parity and identity stability', () => {
     apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, error: 'forbidden' }, 403));
     await expect(settingsApi.getPlatformConnectedAccounts()).resolves.toEqual({});
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('localizes HTTP 423 silent-folder browse errors through fileBrowserErrorMessage with on_macos hint', async () => {
+    const tFn = ((key: string, opts?: { defaultValue?: string }) => {
+      const table: Record<string, string> = {
+        'apps.fileBrowser.errors.folder_silent': '现在读不到这个文件夹。',
+        'apps.fileBrowser.errors.outcome_unknown': '不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。',
+        'apps.fileBrowser.errors.on_macos_hint': '请到 Mac 屏幕上看看，是不是有系统提问没回答。',
+      };
+      return table[key] ?? opts?.defaultValue ?? key;
+    }) as TFunction;
+    const transport = createApiTransport({ showToast, tRef: { current: tFn } });
+    const systemApi = createSystemApi({ transport, readAuthSession: vi.fn() });
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse(
+        { ok: false, error: { code: 'folder_silent', message: "Avibe can't read this folder right now.", on_macos: true } },
+        423,
+      ),
+    );
+    await expect(systemApi.browseDirectory('/Users/demo/Documents')).rejects.toMatchObject({
+      status: 423,
+      code: 'folder_silent',
+      message: '现在读不到这个文件夹。请到 Mac 屏幕上看看，是不是有系统提问没回答。',
+    });
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse(
+        { ok: false, error: { code: 'outcome_unknown', message: "It isn't certain whether this went through." } },
+        423,
+      ),
+    );
+    await expect(systemApi.browseMkdir('/Users/demo/Documents/sub')).rejects.toMatchObject({
+      status: 423,
+      code: 'outcome_unknown',
+      message: '不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。',
+    });
   });
 });

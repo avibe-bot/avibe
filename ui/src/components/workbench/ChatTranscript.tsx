@@ -3,7 +3,7 @@ import { useAppLaunch } from '../../apps/useAppLaunch';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { ChevronDown, GitFork, Info, MessageSquare } from 'lucide-react';
+import { ChevronDown, GitFork, Info, MessageSquare, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
@@ -56,6 +56,7 @@ import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
 import { useSeenSign } from './useSeenSign';
+import { useQuoteJump } from './useQuoteJump';
 
 // Bounded retained transcript window: cap how many message rows stay mounted so a
 // long streaming session (or a deep upward scroll) doesn't keep thousands of full
@@ -252,6 +253,8 @@ interface TranscriptProps {
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
   // it, every row new to the transcript counts as live.
   isLiveMessage?: (id: string) => boolean;
+  /** Go to a message of this chat, loading around it when it is far (a tap on a quote). */
+  onGoToMessage?: (messageId: string) => void;
   /** True when `(id, revision)` was raised by a live `message.updated` event (never a read). */
   isLiveRevision?: (id: string, revision: number) => boolean;
   /** Snapshot of pending live `(messageId -> revision)` raises for pre-commit motion capture. */
@@ -356,6 +359,7 @@ export const Transcript = memo(function Transcript({
   pendingIds = NO_PENDING_ROWS,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
+  onGoToMessage,
   isLiveRevision,
   getPendingLiveRevisions,
   skeleton = false,
@@ -715,6 +719,8 @@ export const Transcript = memo(function Transcript({
   const liveActive = !!activity?.enabled && activity.liveRows.length > 0;
   const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
+  const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
+  const { forget: forgetWayBack } = quoteJump;
   // The eyes on the last message that went out to the model, and their way into the face that answers it.
   const seenSign = useSeenSign({
     sessionId: session.id, messages, toTheEnd: !needsLatestReload, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
@@ -951,6 +957,23 @@ export const Transcript = memo(function Transcript({
     }
     return -1;
   }, [messages]);
+  // Which messages show what they point at: a chosen quote always, an answer when something the reader sees stands
+  // between the two. Above the first loaded row nobody knows what stands. It shows its quote, and keeps it for this
+  // visit when the page above lands: a line too many moves nothing under the reader's eyes, a line that goes would.
+  const [quotesAtSeam, setQuotesAtSeam] = useSessionIdSet(session.id);
+  const { quotesShown, seam } = useMemo(() => {
+    const shown = new Set<string>();
+    let unknown: string | null = null;
+    let above: string | null = null;
+    for (const message of messages) {
+      if (isUnshownInput(message) || (!showHarnessMessages && chatRowKind(message).kind === 'harness')) continue;
+      if (message.quote && (!message.quote.answers || message.quote.message_id !== above || quotesAtSeam.has(message.id))) shown.add(message.id);
+      if (above === null && hasOlder && message.quote?.answers) unknown = message.id;
+      above = message.id;
+    }
+    return { quotesShown: shown, seam: unknown };
+  }, [messages, hasOlder, showHarnessMessages, quotesAtSeam]);
+  if (seam && !quotesAtSeam.has(seam)) setQuotesAtSeam([seam], true);
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -1022,6 +1045,8 @@ export const Transcript = memo(function Transcript({
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
           pending={pendingIds.has(message.id)}
+          quoteShown={quotesShown.has(message.id)}
+          onOpenQuote={quoteJump.open}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
           enterClassName={rowHandover}
           onDepart={motion.depart}
@@ -1285,10 +1310,11 @@ export const Transcript = memo(function Transcript({
   // also from a scrolled-up position, the way a sent message lands in any chat.
   useEffect(() => {
     if (!sentRowFollow) return undefined;
+    forgetWayBack();
     stopGlideToLatest();
     const id = requestAnimationFrame(() => scrollToBottom('sent'));
     return () => cancelAnimationFrame(id);
-  }, [sentRowFollow, scrollToBottom, stopGlideToLatest]);
+  }, [sentRowFollow, forgetWayBack, scrollToBottom, stopGlideToLatest]);
 
   // Jump-to-latest handler behind the down-arrow button. A search result that
   // was not already loaded installs a centered historical window; its loaded
@@ -1365,6 +1391,7 @@ export const Transcript = memo(function Transcript({
   }, [isAtRest, scrollToBottom, setFollowingTail, stopGlideToLatest, whenSettled]);
 
   const jumpToLatest = useCallback(() => {
+    forgetWayBack();
     onJumpToLatest?.();
     if (!needsLatestReload) {
       glideToLatest();
@@ -1373,7 +1400,7 @@ export const Transcript = memo(function Transcript({
     void reloadLatestRef.current().then((installed) => {
       if (installed) requestAnimationFrame(() => glideToLatest());
     });
-  }, [needsLatestReload, glideToLatest, onJumpToLatest]);
+  }, [forgetWayBack, needsLatestReload, glideToLatest, onJumpToLatest]);
   useEffect(() => stopGlideToLatest, [stopGlideToLatest]);
 
   // The one path that starts an older-page load, so upward input and the
@@ -1783,8 +1810,9 @@ export const Transcript = memo(function Transcript({
   const handleUnreadChipClick = useCallback(() => {
     unreadChipDismissedRef.current = true;
     setUnreadChipVisible(false);
+    forgetWayBack();
     onJumpToUnread?.();
-  }, [onJumpToUnread]);
+  }, [forgetWayBack, onJumpToUnread]);
 
   // Scroll the frozen unread divider to the top of the transcript viewport (~16px
   // breathing room) when the user taps the top-right unread jump chip.
@@ -2380,6 +2408,19 @@ export const Transcript = memo(function Transcript({
           loading={unreadJumpLoading}
           onClick={handleUnreadChipClick}
         />
+      )}
+      {quoteJump.back && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="icon"
+          onClick={quoteJump.back}
+          aria-label={t('chat.quote.back')}
+          // Left of the way to the latest, whether that one stands there or not.
+          className="motion-pop-in absolute bottom-3 left-1/2 size-9 -translate-x-[calc(50%+2.75rem)] rounded-full bg-popover shadow-elevation-2 hover:bg-popover active:bg-popover"
+        >
+          <Undo2 className="size-4" />
+        </Button>
       )}
       {/* Jump-to-latest: appears after scrolling up a clear distance, returns to
           the bottom on click. Centered just above the compose bar. */}

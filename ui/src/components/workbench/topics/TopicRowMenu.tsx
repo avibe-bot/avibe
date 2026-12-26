@@ -355,9 +355,16 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           }}
         >
           <DialogContent
-            className="max-w-sm gap-1 max-md:px-3 max-md:pt-3"
+            className="max-w-sm gap-1 outline-none max-md:px-3 max-md:pt-3"
             aria-describedby={undefined}
             closeLabel={t('common.close')}
+            // Only the keyboard lands on the first action. After a press the sheet itself takes the focus:
+            // on a page nobody has touched yet, the browser would ring the first action as if it were chosen.
+            onOpenAutoFocus={(event) => {
+              if (document.activeElement?.matches(':focus-visible')) return;
+              event.preventDefault();
+              (event.currentTarget as HTMLElement).focus();
+            }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
               restoreFocusToRow();

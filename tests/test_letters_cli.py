@@ -1035,7 +1035,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-            "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody\n"
+            "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)\n"
             "  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
             "  --no-reply        no answer and no read receipt wanted\n"

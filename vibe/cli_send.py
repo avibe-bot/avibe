@@ -14,7 +14,7 @@ import uuid
 _HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
-  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody
+  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: your latest one in a topic, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
   --no-reply        no answer and no read receipt wanted

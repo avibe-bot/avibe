@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogOverlay, DialogPortal, DialogTitle } from '@/components/ui/dialog';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
+import { useImageRetry } from '@/lib/useImageRetry';
 import { cn } from '@/lib/utils';
 import { readMotionMs, releaseVelocity, trackGesture, useMotionPreference, type GestureSample } from '@/lib/motion';
 
@@ -28,6 +29,7 @@ export const ImageViewerLightbox: React.FC<{
   const { t } = useTranslation();
   const src = view?.src ?? null;
   const routeSurfaceActive = useRouteSurfaceActive();
+  const { attempt: imageAttempt, onError: onImageError, onLoad: onImageLoad } = useImageRetry(src);
   // Controls the zoom/pan transform (wired to the desktop +/- buttons). The
   // wrapper is keyed on ``src`` so paging to another image remounts it back to 1x.
   const transformRef = React.useRef<ReactZoomPanPinchRef>(null);
@@ -419,9 +421,12 @@ export const ImageViewerLightbox: React.FC<{
                     the stage; zooming scales the image into the full area. */}
                 <TransformComponent wrapperStyle={{ width: '90vw', height: '90vh', cursor: 'grab' }}>
                   <img
+                    key={imageAttempt}
                     ref={imgRef}
                     src={src}
                     alt=""
+                    onLoad={onImageLoad}
+                    onError={onImageError}
                     className="max-h-[90vh] max-w-[90vw] rounded-lg object-contain shadow-elevation-3"
                   />
                 </TransformComponent>

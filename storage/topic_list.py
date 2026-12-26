@@ -11,7 +11,7 @@ from sqlalchemy import bindparam, case, func, literal_column, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import messages_service, project_access_service as access, projects_service, topic_list_setting, topic_summary
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
@@ -163,11 +163,7 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _says(line: str) -> bool:
-    return any(ch.isalnum() for ch in line)
-
-
-def _first_lines(row) -> list[str]:
+def _first_lines(row) -> list[tuple[str, str]]:
     """The words of the last answer up to the first line that says something beside a name."""
     from core.mention_resolution import omit_mention_markers
 
@@ -175,11 +171,22 @@ def _first_lines(row) -> list[str]:
         return []
     body = messages_service._parse_json_dict(row["content_json"])
     text = row["content_text"] or body.get("text")
-    lines = []
+    lines: list[tuple[str, str]] = []
     if isinstance(text, str):
-        for line in messages_service.normalize_transcript_text(text, {**body, "references": []}).splitlines():
-            lines.append(line)
-            if _says(omit_mention_markers(line)):
+        raw = messages_service._strip_find_result_footer(text, body)
+        raw = messages_service._FIND_SECRET_REQ_RE.sub("", raw)
+        for line in raw.splitlines():
+            if messages_service._FIND_MD_FENCE_RE.match(line) or messages_service._FIND_MD_REF_DEF_RE.match(line):
+                continue
+            picture = topic_summary.match_picture_line(line)
+            if picture is not None:
+                lines.append(("image", topic_summary.strip_markdown_line(picture)))
+                break
+            cleaned = topic_summary.strip_markdown_line(line)
+            if not cleaned:
+                continue
+            lines.append(("text", cleaned))
+            if topic_summary.has_word_char(omit_mention_markers(cleaned)):
                 break
     return lines
 
@@ -191,15 +198,26 @@ def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[st
         extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
 
     lines = {row["id"]: _first_lines(row) for row in rows}
-    found = [extract_mention_candidates(line, include_bare_sessions=True) for of_row in lines.values() for line in of_row]
+    found = [extract_mention_candidates(text, include_bare_sessions=True) for of_row in lines.values() for _, text in of_row]
     sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
     known = resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names, authorization_context=context)
     sentences = {}
     for row in rows:
-        line = next(filter(_says, (omit_mention_markers(render_mentions_as_text(one, known)) for one in lines[row["id"]])), None)
-        if line is None:
+        summary = None
+        for kind, raw in lines[row["id"]]:
+            resolved = omit_mention_markers(render_mentions_as_text(raw, known))
+            if kind == "image":
+                summary = topic_summary.summarize_image(resolved)
+                break
+            if topic_summary.has_word_char(resolved):
+                summary = topic_summary.summarize_plain_line(resolved)
+                break
+        if summary is None:
             continue
-        sentences[row["id"]] = value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
+        value = {"text": summary.text, "message_id": row["answer_id"], "at": row["answer_at"]}
+        if summary.kind == "image":
+            value["kind"] = "image"
+        sentences[row["id"]] = value
         revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
         if access.manages(context) and type(revision) is int and revision > 0:
             value["revision"] = revision

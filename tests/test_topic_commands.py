@@ -84,7 +84,7 @@ async def test_a_partner_opens_a_topic_with_its_first_words(talk, vibe, speaking
     events = [(name, data.get('event')) for name, data in published if data.get('session_id') == topic]
     assert events[0] == ('session.activity', 'created') and ('message.new', None) in events
     first = listed(owner)[0]
-    assert (first['id'], first['unread'], first['sentence']['text']) == (topic, 1, '先画一只猫？🎨')
+    assert (first['id'], first['unread'], first['sentence']['text']) == (topic, 1, '先画一只猫？')
     # Its own latest word there, so it can still change it.
     assert await vibe('send', '--edit', f'{topic}/{number}', words='先画一只狗？\n') == (
         f'Changed {topic}/{number}. The number stays; nobody was notified.')

@@ -4,6 +4,12 @@
     "noSessions": "暂无话题",
     "sessions": "{{count}} 个话题"
   },
+  "topics": {
+    "summary": {
+      "image": "图片",
+      "imageNamed": "图片：{{name}}"
+    }
+  },
   "newSession": {
     "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开对话查看，避免重复发送。",
     "inspectSession": "查看对话",

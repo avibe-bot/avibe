@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -26,6 +26,23 @@ TOPIC_INPUT = "topic:"
 TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
     WHERE t.status = 'active' AND t.visibility = 'topic' AND json_extract(t.metadata_json, '$.partner_agent_id') = ?
     AND EXISTS (SELECT 1 FROM show_pages p WHERE p.session_id = t.id) ORDER BY t.id"""
+
+_HANDLE = "json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.bot.handle')"
+#: For a read over the rooms of many partners, removed ones too. One room is resolved by ``place`` and ``person_of``.
+MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT 'ses_' || {_HANDLE} FROM agents a WHERE {_HANDLE} IS NOT NULL"
+_PARTNER_OF = "json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')"
+#: The few partners first, so that who is none pays nothing for all the topics there are.
+TOPICS_SQL = f"""SELECT t.id AS topic, CAST('ses_' || {_HANDLE} AS TEXT) AS person FROM agents a CROSS JOIN agent_sessions t
+    ON t.visibility = 'topic' AND {_PARTNER_OF} = a.id WHERE {_HANDLE} IS NOT NULL
+    UNION ALL SELECT t.id, t.id FROM agent_sessions t WHERE t.visibility = 'topic'
+    AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = {_PARTNER_OF} AND {_HANDLE} IS NOT NULL)"""
+#: The partner's own copy ``h`` of the user's words ``m`` in a topic. Older ones are found by the key ``topic_of`` reads.
+REMEMBERED_SQL = f"""h.id IN ('{TOPIC_INPUT}' || m.id, (SELECT d.message_id FROM message_deliveries d WHERE d.dedupe_key =
+    'avibe:avibe:scope:' || length('avibe::channel::' || m.session_id) || ':avibe::channel::' || m.session_id || ':' || m.native_message_id))"""
+#: The same from the other side: ``m`` is such a copy. A partner's own notes and a wake shown nowhere have the mark too.
+IS_COPY_SQL = f"""(m.id GLOB '{TOPIC_INPUT}*' AND (EXISTS (SELECT 1 FROM messages s WHERE s.id = substr(m.id, {len(TOPIC_INPUT) + 1}))
+    OR EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id
+        AND d.dedupe_key GLOB 'avibe:avibe:scope:*:avibe::channel::{PARTNER_TOPIC_GLOB}:*')))"""
 
 
 @dataclass(frozen=True)

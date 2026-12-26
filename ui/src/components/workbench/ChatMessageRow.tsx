@@ -48,8 +48,9 @@ import { VaultRequestCard } from '../ui/vault-request-card';
 import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
+import { MessageQuote } from './MessageQuote';
 import { QuickReplies } from './QuickReplies';
-import { BubbleRevisionFooter, ChangedMark, HeadStamp } from './RewrittenParts';
+import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -251,6 +252,10 @@ export type MessageRowProps = {
   // A message the reader sent that the server has not answered yet: the bubble
   // is drawn as sending until the server's row takes its place.
   pending?: boolean;
+  /** What it points at stands at the top of its bubble. */
+  quoteShown?: boolean;
+  /** Go from this message to the one it quotes. */
+  onOpenQuote?: (messageId: string, quotedId: string) => void;
   /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
   seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
@@ -408,6 +413,8 @@ const MessageRowInner = memo(function MessageRowInner({
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
+  quoteShown = false,
+  onOpenQuote,
   seen,
   enterClassName,
   visitRevisions,
@@ -605,6 +612,10 @@ const MessageRowInner = memo(function MessageRowInner({
   // original line breaks stay visible (a harness prompt often mixes authored
   // Markdown with line-oriented waiter output); agent/system replies are
   // authored Markdown and must not get stray hard breaks.
+  const quoted = quoteShown ? message.quote : undefined;
+  const quoteNode = quoted ? (
+    <MessageQuote quote={quoted} onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id) : undefined} />
+  ) : null;
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
@@ -901,6 +912,7 @@ const MessageRowInner = memo(function MessageRowInner({
           className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
           {seen && <SeenSign live={seen === 'live'} />}
@@ -1082,6 +1094,7 @@ const MessageRowInner = memo(function MessageRowInner({
           className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
           {isAgentRevisionEligible && (
@@ -1101,7 +1114,15 @@ const MessageRowInner = memo(function MessageRowInner({
       {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
       <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
         {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
-          <ChangedMark kind="rewritten" news={showSinceLine} title={changedAt} className="pl-1" />
+          <RewrittenMark
+            sessionId={message.session_id ?? ''}
+            messageId={message.id}
+            revision={message.revision}
+            news={showSinceLine}
+            title={changedAt}
+            fontSize={messageFontStyle.fontSize}
+            belowButtons={Boolean(quickRepliesNode || vaultRequestsNode)}
+          />
         )}
         {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
         {time}

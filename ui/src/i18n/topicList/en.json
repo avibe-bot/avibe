@@ -4,6 +4,12 @@
     "noSessions": "No topics",
     "sessions": "{{count}} topics"
   },
+  "topics": {
+    "summary": {
+      "image": "Image",
+      "imageNamed": "Image: {{name}}"
+    }
+  },
   "newSession": {
     "title": "New topic",
     "createFailed": "Couldn't start the topic. Please try again."

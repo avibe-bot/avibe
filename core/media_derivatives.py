@@ -27,7 +27,6 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-import queue
 import shutil
 import stat
 import subprocess
@@ -39,6 +38,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from config import paths
 from config.atomic_io import replace_snapshot
+from core.daemon_pool import DaemonPool
 from core.live_database_files import require_non_database_file
 from core.mobile_storage_boundary import is_mobile_private_path
 
@@ -120,81 +120,6 @@ class _WarmupEntry:
     started_at: float
 
 
-class _DaemonWarmupPool:
-    """Bounded pool of daemon worker threads returning standard ``Future`` objects.
-
-    Unlike ``ThreadPoolExecutor``, daemon workers are never joined by CPython's
-    ``threading._shutdown()`` hook before ``atexit``, so service stop/restart
-    never blocks draining queued background transcodes.
-    """
-
-    def __init__(self, max_workers: int, *, thread_name_prefix: str) -> None:
-        self._max_workers = max(1, int(max_workers))
-        self._thread_name_prefix = thread_name_prefix
-        self._lock = threading.Lock()
-        self._queue: queue.SimpleQueue[
-            tuple[Future[DerivativeResult | None], Callable[[], DerivativeResult | None]] | None
-        ] = queue.SimpleQueue()
-        self._threads: list[threading.Thread] = []
-        self._shutdown = False
-
-    def submit(self, fn: Callable[[], DerivativeResult | None]) -> Future[DerivativeResult | None]:
-        future: Future[DerivativeResult | None] = Future()
-        with self._lock:
-            if self._shutdown:
-                raise RuntimeError("cannot schedule new futures after shutdown")
-            self._queue.put((future, fn))
-            if len(self._threads) < self._max_workers:
-                idx = len(self._threads)
-                worker = threading.Thread(
-                    target=self._run_worker,
-                    name=f"{self._thread_name_prefix}_{idx}",
-                    daemon=True,
-                )
-                self._threads.append(worker)
-                worker.start()
-        return future
-
-    def _run_worker(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            future, fn = item
-            if not future.set_running_or_notify_cancel():
-                continue
-            try:
-                result = fn()
-            except BaseException as exc:
-                future.set_exception(exc)
-            else:
-                future.set_result(result)
-
-    def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
-        cancelled: list[Future[DerivativeResult | None]] = []
-        with self._lock:
-            self._shutdown = True
-            if cancel_futures:
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is not None:
-                        cancelled.append(item[0])
-            threads = list(self._threads)
-            for _ in threads:
-                self._queue.put(None)
-        # Cancel outside all locks so Future done callbacks cannot re-enter locks.
-        for fut in cancelled:
-            fut.cancel()
-        if wait:
-            current = threading.current_thread()
-            for worker in threads:
-                if worker is not current:
-                    worker.join()
-
-
 _KEY_LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, _KeyLockEntry] = {}
 _EVICTION_LOCK = threading.Lock()
@@ -203,7 +128,7 @@ _FFMPEG_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_FFMPEG_JOBS)
 _NEGATIVE_CACHE_LOCK = threading.Lock()
 _NEGATIVE_CACHE: OrderedDict[str, None] = OrderedDict()
 _WARMUP_LOCK = threading.Lock()
-_WARMUP_EXECUTOR: _DaemonWarmupPool | None = None
+_WARMUP_EXECUTOR: DaemonPool[DerivativeResult | None] | None = None
 _WARMUP_INFLIGHT: dict[tuple[str, str, bool], _WarmupEntry] = {}
 
 
@@ -232,19 +157,21 @@ def _ensure_cache_dir(cache_dir: Path | None = None) -> Path:
 
 
 @contextmanager
-def _cache_key_lock(cache_key: str):
-    """Serialize generation for one cache key without leaking lock entries."""
+def _cache_key_lock(cache_key: str, *, timeout: float = -1):
+    """Serialize generation; a timed-out waiter drops only its own reference."""
     with _KEY_LOCKS_GUARD:
         entry = _KEY_LOCKS.get(cache_key)
         if entry is None:
             entry = _KeyLockEntry(lock=threading.Lock())
             _KEY_LOCKS[cache_key] = entry
         entry.users += 1
-    entry.lock.acquire()
+    acquired = False
     try:
-        yield
+        acquired = entry.lock.acquire(timeout=timeout)
+        yield acquired
     finally:
-        entry.lock.release()
+        if acquired:
+            entry.lock.release()
         with _KEY_LOCKS_GUARD:
             entry.users -= 1
             if entry.users == 0:
@@ -283,10 +210,10 @@ def _video_preview_cache_key(canonical: str, st: os.stat_result) -> str:
     ).hexdigest()
 
 
-def _get_warmup_executor_locked() -> _DaemonWarmupPool:
+def _get_warmup_executor_locked() -> DaemonPool[DerivativeResult | None]:
     global _WARMUP_EXECUTOR
     if _WARMUP_EXECUTOR is None:
-        _WARMUP_EXECUTOR = _DaemonWarmupPool(
+        _WARMUP_EXECUTOR = DaemonPool(
             max_workers=MAX_WARMUP_WORKERS,
             thread_name_prefix="media-derivative-warmup",
         )
@@ -524,6 +451,8 @@ def get_or_create_image_thumbnail(
     max_width: int = DEFAULT_THUMB_WIDTH,
     require_canonical: bool = False,
     cache_dir: Path | None = None,
+    on_image_open: Callable[[], None] | None = None,
+    lock_timeout: float = -1,
 ) -> DerivativeResult | None:
     """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
 
@@ -550,8 +479,10 @@ def get_or_create_image_thumbnail(
     if cached is not None:
         return cached
 
-    with _cache_key_lock(cache_key):
-        if _is_negatively_cached(cache_key):
+    with _cache_key_lock(cache_key, timeout=lock_timeout) as acquired:
+        # A slow background encode is not a silent source. Let the route
+        # revalidate and stream the original while the warmup keeps its key.
+        if not acquired or _is_negatively_cached(cache_key):
             return None
         cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
         if cached is not None:
@@ -562,6 +493,8 @@ def get_or_create_image_thumbnail(
         tmp_path: Path | None = None
         try:
             with Image.open(resolved) as img:
+                if on_image_open is not None:
+                    on_image_open()
                 width, height = img.size
                 if width <= 0 or height <= 0 or width * height > _effective_max_image_pixels():
                     _record_negative_cache(cache_key)

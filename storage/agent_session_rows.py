@@ -37,6 +37,10 @@ SESSION_VISIBILITIES = frozenset({"foreground", "background", "system", "topic"}
 TOPIC_NOT_RUNNABLE = "topic_not_runnable"
 
 
+#: ``is_partner_topic`` as an SQL pattern.
+PARTNER_TOPIC_GLOB = "top" + f"[{SESSION_ID_ALPHABET}]" * 10
+
+
 def is_partner_topic(session_id: Any) -> bool:
     """Reserved namespace, including at doors without an open database."""
     sid = str(session_id or "").strip()

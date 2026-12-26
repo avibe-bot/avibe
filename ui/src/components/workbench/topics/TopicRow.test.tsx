@@ -8,12 +8,14 @@ import { WorkbenchProjectsActionsContext, type WorkbenchProjectsActions } from '
 import type { TopicRowData } from '@/lib/topicList/types';
 import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { LONG_PRESS_CLICK_GRACE_MS } from './longPressGuard';
-import { TOPIC_LONG_PRESS_MS, TopicRow } from './TopicRow';
+import { TOPIC_LONG_PRESS_MS, TopicRow, TopicRowsSkeleton } from './TopicRow';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
       if (key === 'topics.unreadCount') return `${opts?.count} unread`;
+      if (key === 'topics.summary.image') return 'Image';
+      if (key === 'topics.summary.imageNamed') return `Image: ${opts?.name}`;
       if (key === 'common.relative.justNow') return 'just now';
       if (key === 'common.relative.minutesAgo') return `${opts?.count}m ago`;
       if (key === 'common.relative.hoursAgo') return `${opts?.count}h ago`;
@@ -82,9 +84,9 @@ describe('TopicRow (phone)', () => {
     vi.useRealTimers();
   });
 
-  it('shows 24px face, running dot on face (no second dot), title, sentence, and relative time from sorted_at', () => {
+  it('shows 24px face, running dot on face, title on line 1, and summary + tabular time on line 2', () => {
     renderRow({
-      topic: makeTopic({ agent_status: 'running' }),
+      topic: makeTopic({ agent_status: 'running', pinned: true, context_edited: true }),
       unread: 0,
     });
 
@@ -93,13 +95,25 @@ describe('TopicRow (phone)', () => {
     expect(link.className).toContain('min-h-[3.375rem]');
     expect(link.className).toContain('select-none');
     expect(link.querySelectorAll('[data-topic-running]').length).toBe(1);
-    expect(screen.getByText('Design notes for spring release')).toBeTruthy();
-    expect(screen.getByText('Drafted the three milestone options for review.')).toBeTruthy();
-    // sorted_at is 2 minutes ago (not last_active_at from Dec 1).
+
+    const textColumn = link.children[1] as HTMLElement;
+    const [line1, line2] = Array.from(textColumn.children) as HTMLElement[];
+    expect(line1.textContent).toContain('Design notes for spring release');
+    expect(line1.querySelector('[data-session-context-edited]')).toBeTruthy();
+    expect(line1.textContent).not.toContain('2m ago');
+
+    // Line 2: items-baseline gap-4 with summary on the left and tabular-nums time on the right.
+    expect(line2.className).toContain('items-baseline');
+    expect(line2.className).toContain('gap-4');
+    const summaryEl = screen.getByText('Drafted the three milestone options for review.');
     const timeEl = screen.getByText('2m ago');
-    expect(timeEl).toBeTruthy();
-    // Everything inside the link is pointer-events-none so Presence replacing the timestamp
-    // with an unread badge never orphans a touch target in real browsers.
+    expect(line2.contains(summaryEl)).toBe(true);
+    expect(line2.contains(timeEl)).toBe(true);
+    expect(summaryEl.className).toContain('text-muted');
+    expect(timeEl.className).toContain('tabular-nums');
+    expect(timeEl.className).toContain('text-muted');
+
+    // Everything inside the link is pointer-events-none so touches always target the link itself.
     expect(timeEl.closest('.pointer-events-none')).toBeTruthy();
     expect(link.firstElementChild?.className).toContain('pointer-events-none');
     expect(link.getAttribute('aria-label')).toContain('Design notes for spring release');
@@ -108,18 +122,61 @@ describe('TopicRow (phone)', () => {
     expect(link.getAttribute('aria-label')).toContain('2m ago');
   });
 
-  it('keeps the same row height when sentence is null and shows unread badge instead of time', () => {
-    renderRow({
-      topic: makeTopic({ sentence: null }),
+  it('keeps the time on line 2 beside an unread count, keeps muted summary ink, and keeps height when sentence is null', () => {
+    const view = renderRow({
+      topic: makeTopic({ sentence: { text: 'CI is green.', message_id: 'm2', at: '2026-12-23T09:58:00Z' } }),
       unread: 4,
     });
 
     const link = screen.getByRole('link');
-    expect(link.className).toContain('min-h-[3.375rem]');
-    expect(link.querySelector('[data-unread-count]')?.textContent).toBe('4');
-    expect(screen.queryByText('2m ago')).toBeNull();
-    expect(link.getAttribute('aria-label')).toContain('4 unread');
-    expect(link.getAttribute('aria-label')).toContain('2m ago');
+    const [line1, line2] = Array.from((link.children[1] as HTMLElement).children) as HTMLElement[];
+    expect(line1.querySelector('[data-unread-count]')?.textContent).toBe('4');
+    expect(line1.textContent).not.toContain('2m ago');
+    expect(line2.textContent).toContain('2m ago');
+    expect(screen.getByText('CI is green.').className).toContain('text-muted');
+    view.unmount();
+
+    renderRow({
+      topic: makeTopic({ sentence: null }),
+      unread: 128,
+    });
+
+    const emptyLink = screen.getByRole('link');
+    expect(emptyLink.className).toContain('min-h-[3.375rem]');
+    expect(emptyLink.querySelector('[data-unread-count]')?.textContent).toBe('99+');
+    const [, emptyLine2] = Array.from((emptyLink.children[1] as HTMLElement).children) as HTMLElement[];
+    expect(emptyLine2.children[0].textContent).toBe('');
+    expect(emptyLine2.children[1].textContent).toBe('2m ago');
+    expect(emptyLink.getAttribute('aria-label')).toContain('128 unread');
+    expect(emptyLink.getAttribute('aria-label')).toContain('2m ago');
+  });
+
+  it('renders localized image summaries for named and unnamed pictures and works when kind is absent', () => {
+    const view = renderRow({
+      topic: makeTopic({
+        sentence: { kind: 'image', text: 'Onboarding, step two', message_id: 'm_img', at: '2026-12-23T09:58:00Z' },
+      }),
+      unread: 0,
+    });
+    expect(screen.getByText('Image: Onboarding, step two')).toBeTruthy();
+    view.unmount();
+
+    const unnamed = renderRow({
+      topic: makeTopic({
+        sentence: { kind: 'image', text: '', message_id: 'm_img2', at: '2026-12-23T09:58:00Z' },
+      }),
+      unread: 0,
+    });
+    expect(screen.getByText('Image')).toBeTruthy();
+    unnamed.unmount();
+
+    renderRow({
+      topic: makeTopic({
+        sentence: { text: 'Legacy server answer', message_id: 'm_old', at: '2026-12-23T09:58:00Z' },
+      }),
+      unread: 0,
+    });
+    expect(screen.getByText('Legacy server answer')).toBeTruthy();
   });
 
   it('opens onMenu on long press without navigating to the chat', () => {
@@ -143,28 +200,54 @@ describe('TopicRow (phone)', () => {
     expect(screen.queryByTestId('chat-page')).toBeNull();
   });
 
-  it('lets nothing be selected from a finger\'s press until it is lifted, the opened sheet included', () => {
+  it('starts selectNothingWhileHeld across the whole width of the row, including a touch at the far right', () => {
     renderRow({ topic: makeTopic(), unread: 0, onMenu: vi.fn() });
     const link = screen.getByRole('link');
+    const row = link.parentElement as HTMLElement;
+    const trigger = screen.getByRole('button', { name: 'workbench.sessionActions' });
     const root = document.documentElement;
-    fireEvent.pointerDown(link, { button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+
+    // The hidden action button takes no layout space and no pointer events, so the link spans the whole row.
+    expect(row.className).toContain('relative');
+    expect(link.className).toContain('flex-1');
+    expect(trigger.className).toContain('sr-only');
+    expect(trigger.className).toContain('pointer-events-none');
+
+    // Touch near the far right edge (e.g. x=382 of a 390px phone row) starts finger-hold selection guard.
+    fireEvent.pointerDown(link, { button: 0, pointerType: 'touch', pointerId: 7, clientX: 382, clientY: 28 });
     expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
     act(() => { vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS + 1_000); });
     expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
-    fireEvent.pointerUp(document.body, { pointerType: 'touch' });
+    fireEvent.pointerUp(document.body, { pointerType: 'touch', pointerId: 7 });
     expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
   });
 
-  it('opens the same menu by the ⋯ at the end of the row, and has none where there is nothing to do', () => {
+  it('keeps the action button sr-only until keyboard focus for VoiceOver/keyboard, and omits it when read-only', () => {
     const onMenu = vi.fn();
     const topic = makeTopic();
     const view = renderRow({ topic, unread: 0, onMenu });
     const trigger = screen.getByRole('button', { name: 'workbench.sessionActions' });
+    expect(trigger.className).toContain('sr-only');
+    expect(trigger.className).toContain('pointer-events-none');
+    expect(trigger.className).toContain('focus-visible:not-sr-only');
+    expect(trigger.className).toContain('focus-visible:pointer-events-auto');
+    expect(trigger.className).toContain('focus-visible:absolute');
     fireEvent.click(trigger);
     expect(onMenu).toHaveBeenCalledWith(topic, trigger, 'sheet');
     view.unmount();
     renderRow({ topic: makeTopic({ capabilities: { can_chat: false, can_move: false, can_edit: false } }), unread: 0, onMenu });
     expect(screen.queryByRole('button', { name: 'workbench.sessionActions' })).toBeNull();
+  });
+
+  it('draws TopicRowsSkeleton with title alone on line 1 and summary + time on line 2', () => {
+    const { container } = render(<TopicRowsSkeleton rows={2} />);
+    const rowEls = Array.from(container.querySelectorAll('.min-h-\\[3\\.375rem\\]'));
+    expect(rowEls).toHaveLength(2);
+    const col = rowEls[0].children[1] as HTMLElement;
+    const [line1, line2] = Array.from(col.children) as HTMLElement[];
+    expect(line1.children).toHaveLength(1);
+    expect(line2.className).toContain('items-baseline');
+    expect(line2.children).toHaveLength(2);
   });
 
   it('cancels long press on pointer move or scroll, and lets normal tap open the chat', () => {

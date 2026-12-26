@@ -297,7 +297,10 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect(rewritten.hasAttribute('data-message-rewritten')).toBe(true);
     expect(edited.hasAttribute('data-message-edited')).toBe(true);
     expect([rewritten.textContent, edited.textContent]).toEqual(['改过', '已编辑']);
-    expect(edited.className).toBe(rewritten.className);
+    // In ink it is a way in to the earlier versions; in the time's grey it is a statement.
+    expect([rewritten.tagName, edited.tagName]).toEqual(['BUTTON', 'SPAN']);
+    expect(rewritten.className).toContain('text-foreground/80');
+    expect(edited.className).toContain('text-muted');
     expect(time.className).toContain('font-mono');
     // Marks are not words of the conversation: a selection across bubbles leaves them out.
     for (const mark of [rewritten, edited]) expect(mark.className).toContain('select-none');
@@ -314,7 +317,7 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     const mark = container.querySelector('[data-message-edited]')!;
     expect(mark.textContent).toBe('已编辑');
     expect(mark.querySelector('svg')).not.toBeNull();
-    expect(mark.className).toContain('text-foreground/80');
+    expect([mark.tagName, mark.className.includes('text-muted')]).toEqual(['SPAN', true]);
     expect(mark.parentElement!.lastElementChild).toBe(mark);
   });
 

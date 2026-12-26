@@ -608,9 +608,12 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   that when the mission, what the user said, or the next step is uncertain, the user's own messages come first, in
   order, and that a memo entry's `#number` is its `context_seq`. Then one runnable example, a fixed query with no CTE
   and no decoding: `vibe data query --sql "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages
-  WHERE session_id='<id>' AND type='user' AND context_seq <= <N> ORDER BY context_seq LIMIT 50"`, emitted only when
+  WHERE session_id='<id>' AND type='user' AND context_seq <= <N> ORDER BY context_seq LIMIT 50" --limit 50`, emitted only when
   the id is a plain token (letters, digits, `_`, `-`), so the line always runs as written. For a fork, one more line
-  names the Session it was forked from and at which `context_seq`.
+  names the Session it was forked from and at which `context_seq`. A Bot is sent to the `transcript` view instead
+  (`record_place`): what it says in a topic is not among its own `messages`, and only the view has every topic, both
+  sides, under its `session_id`. Its example reads the latest first and ends with the first kept message. The notice
+  after a conversation reset names the same place.
 - `ContextHost.render_state(StateRequest)`: the `state` texts (§7): the environment's core fields.
 - `ContextHost.user_messages(row_ids)`: for the input rows among them that a person typed, the text they typed, by
   row id (Vibey: `messages.type = 'user'`, its `content_text`); every other input is absent. Only these are memo

@@ -222,10 +222,10 @@ const Dir: React.FC<{ path: string; name: string; depth: number }> = ({ path, na
               type="button"
               onClick={load}
               style={{ paddingLeft: 8 + (depth + 1) * 14 }}
-              className="flex w-full items-center gap-1 truncate py-1 pr-2 text-left text-[11.5px] text-destructive-ink transition hover:bg-destructive/[0.06]"
+              className="flex w-full items-start gap-1 py-1 pr-2 text-left text-[11.5px] leading-snug text-destructive-ink transition hover:bg-destructive/[0.06]"
               title={`${error} — ${t('common.retry')}`}
             >
-              <span className="truncate">{error}</span>
+              <span className="min-w-0 break-words">{error}</span>
             </button>
           )}
           {entries?.map((e) =>
