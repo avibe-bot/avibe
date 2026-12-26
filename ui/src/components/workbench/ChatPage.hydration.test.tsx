@@ -1207,7 +1207,8 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.events).not.toBeNull());
+    // Only once it has loaded does a topic know whose queue is meant.
+    await waitFor(() => expect(screen.queryByText('common.loading')).toBeNull());
     act(() => {
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
@@ -1296,7 +1297,8 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.events).not.toBeNull());
+    // Only once it has loaded does a topic know whose queue is meant.
+    await waitFor(() => expect(screen.queryByText('common.loading')).toBeNull());
     act(() => {
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
