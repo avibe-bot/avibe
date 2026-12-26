@@ -199,4 +199,40 @@ describe('ChatImage', () => {
     expect(retried).not.toBe(first);
     expect(retried.getAttribute('src')).toBe(url);
   });
+
+  it('holds measured height on a no-dimensions broken image across retries and drops it on load or src change', () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(<ChatImage src="/api/media/nodims_1" alt="chart" />);
+    const wrapper = container.querySelector('span') as HTMLSpanElement;
+    const img = container.querySelector('img') as HTMLImageElement;
+    vi.spyOn(img, 'getBoundingClientRect').mockReturnValue({
+      width: 48, height: 30, top: 0, left: 0, right: 48, bottom: 30, x: 0, y: 0, toJSON: () => ({}),
+    });
+
+    fireEvent.error(img); // thumb fails -> switches to original, does not hold yet
+    expect(wrapper.style.minHeight).toBe('');
+
+    fireEvent.error(img); // original fails -> holds failed height
+    expect(wrapper.style.minHeight).toBe('30px');
+
+    act(() => { vi.advanceTimersByTime(5_000); });
+    expect(wrapper.style.minHeight).toBe('30px');
+
+    // Changing src clears the held height immediately.
+    rerender(<ChatImage src="/api/media/nodims_2" alt="chart" />);
+    expect(wrapper.style.minHeight).toBe('');
+
+    // Loading clears the held height as well.
+    const secondImg = container.querySelector('img') as HTMLImageElement;
+    vi.spyOn(secondImg, 'getBoundingClientRect').mockReturnValue({
+      width: 48, height: 28, top: 0, left: 0, right: 48, bottom: 28, x: 0, y: 0, toJSON: () => ({}),
+    });
+    fireEvent.error(secondImg);
+    fireEvent.error(secondImg);
+    expect(wrapper.style.minHeight).toBe('28px');
+
+    act(() => { vi.advanceTimersByTime(5_000); });
+    fireEvent.load(container.querySelector('img') as HTMLImageElement);
+    expect(wrapper.style.minHeight).toBe('');
+  });
 });

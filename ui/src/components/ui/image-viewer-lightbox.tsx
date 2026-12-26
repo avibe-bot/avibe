@@ -5,10 +5,10 @@ import { ChevronLeft, ChevronRight, Download, X, ZoomIn, ZoomOut } from 'lucide-
 import { TransformWrapper, TransformComponent, type ReactZoomPanPinchRef } from 'react-zoom-pan-pinch';
 
 import { Button } from '@/components/ui/button';
-import { useImageRetry } from '@/components/ui/chat-image';
 import { Dialog, DialogOverlay, DialogPortal, DialogTitle } from '@/components/ui/dialog';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
+import { useImageRetry } from '@/lib/useImageRetry';
 import { cn } from '@/lib/utils';
 import { readMotionMs, releaseVelocity, trackGesture, useMotionPreference, type GestureSample } from '@/lib/motion';
 

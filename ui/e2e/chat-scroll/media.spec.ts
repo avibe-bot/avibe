@@ -256,3 +256,72 @@ test('when both thumb and original return 404 no-store first, ChatImage recovers
   expect(recovered).toHaveLength(1);
   expect(recovered[0].url).toBe(allForTarget[0].url);
 });
+
+test('a broken image without stored dimensions and with alt text holds its row height steady across a failing retry', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => undefined, readText: async () => '' },
+    });
+    document.execCommand = () => false;
+    (window as unknown as { __realRows?: Array<Record<string, string | null>> }).__realRows = [{
+      id: 'msg_nodims_1',
+      scope_id: 'web:scroll-lab',
+      platform: 'web',
+      author: 'agent',
+      type: 'result',
+      source: 'agent',
+      author_id: null,
+      author_name: 'vibey',
+      native_message_id: null,
+      content_text: 'Before\n\n![chart](/api/media/lab-img-1)\n\nAfter',
+      content_json: null,
+      metadata_json: null,
+      created_at: '2026-12-26T12:00:00Z',
+      updated_at: '2026-12-26T12:00:00Z',
+      delivered_at: '2026-12-26T12:00:00Z',
+      read_at: '2026-12-26T12:00:00Z',
+    }];
+  });
+
+  let requests = 0;
+  let releaseRetry = () => {};
+  let retryInFlightResolve = () => {};
+  const retryInFlight = new Promise<void>((resolve) => { retryInFlightResolve = resolve; });
+
+  await page.route('**/api/**', (route) => route.fulfill({ status: 503, json: { error: 'No backend in this fixture' } }));
+  await page.route('**/lab-media/**', async (route) => {
+    requests += 1;
+    // Pause the 3rd request (the retry's thumb fetch) so we can measure row height mid-retry.
+    if (requests === 3) {
+      retryInFlightResolve();
+      await new Promise<void>((resolve) => { releaseRetry = resolve; });
+    }
+    await route.fulfill({
+      status: 404,
+      headers: { 'Cache-Control': 'private, no-store' },
+      contentType: 'application/json',
+      body: '{"error":"not_found"}',
+    });
+  });
+
+  await page.goto('/e2e/chat-scroll/fixture.html?delay=0&failThumb=1');
+  const message = transcript(page).locator('[data-message-id="msg_nodims_1"]');
+  await expect(message).toBeVisible();
+  await expect.poll(() => requests).toBe(2);
+
+  const imageParagraph = message.locator('p').filter({ has: page.locator('img') });
+  const heightBefore = (await imageParagraph.boundingBox())!.height;
+
+  // Trigger a focus retry and measure paragraph height WHILE the retry request is in flight.
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await retryInFlight;
+  const heightMidRetry = (await imageParagraph.boundingBox())!.height;
+  expect(heightMidRetry).toBe(heightBefore);
+
+  // Release the retry (still 404 -> falls back to original 404) and confirm height stays unchanged.
+  releaseRetry();
+  await expect.poll(() => requests).toBe(4);
+  const heightAfter = (await imageParagraph.boundingBox())!.height;
+  expect(heightAfter).toBe(heightBefore);
+});
