@@ -2,6 +2,7 @@
 import asyncio
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -102,6 +103,11 @@ async def test_a_page_that_was_not_touched_costs_no_git(pages, monkeypatch):
     old.unlink()
     await turn(PERSON)
     assert history(here)[-1][0] == ''
+    # The clock was set back after the last save: what is new carries an older time than that save.
+    ahead = time.time_ns() + 3600 * 10**9
+    os.utime(paths.get_show_git_dir(here) / show_git.KEPT_PAGE_SAVED, ns=(ahead, ahead))
+    await turn(PERSON, lambda: write(here, 'after the clock'))
+    assert history(here)[-1][0] == 'after the clock'
 
 
 @pytest.mark.asyncio

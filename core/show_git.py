@@ -1154,6 +1154,8 @@ def _changed_since_saved(session_id: str) -> bool:
         since = (paths.get_show_git_dir(session_id) / KEPT_PAGE_SAVED).stat().st_mtime_ns
     except OSError:
         return _workspace_has_content(workspace)
+    if since > time.time_ns():
+        return True  # The clock was set back. Until it has caught up, nothing would look new.
     folders = [workspace]
     try:
         while folders:
