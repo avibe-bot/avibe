@@ -1,7 +1,7 @@
 # Emoji drawings
 
 247 drawings of Google's animated [Noto Emoji](https://googlefonts.github.io/noto-emoji-animation/), licensed under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The page credits them where one picks an emoji.
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The page credits them below Settings → Dependencies.
 
 `<code points>.json` is the moving drawing (Lottie), `<code points>.webp` the frame it stands on. Changed from the originals:
 
