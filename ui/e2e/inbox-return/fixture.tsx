@@ -21,6 +21,8 @@ const makeRow = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Conversation ${id}`, scope_id: null,
   project_id: 'fixture', project_name: 'Regression', last_activity_at: '2026-09-06T00:00:00Z',
   last_message_author: 'agent',
+  summary: { text: `Completed review ${id}` },
+  preview_message_id: `msg_${id}`,
   preview_text: `Completed review ${id}.\nThe conversation is ready to read.`,
   preview_at: null, unread_count: 1, unread: true,
 });
@@ -70,7 +72,7 @@ export function Fixture() {
         setSessions((prev) => {
           const row = prev.find((item) => item.session_id === `session-${id}`) ?? makeRow(id);
           // The row carries its new count, as the server's ``inbox.session.updated`` does.
-          return [{ ...row, preview_text: `A new reply in ${id}.`, unread_count: row.unread_count + 1 }, ...prev.filter((item) => item !== row)];
+          return [{ ...row, summary: { text: `A new reply in ${id}` }, preview_text: `A new reply in ${id}.`, unread_count: row.unread_count + 1 }, ...prev.filter((item) => item !== row)];
         });
         setUnread((prev) => ({ ...prev, [`session-${id}`]: (prev[`session-${id}`] ?? 0) + 1 }));
       },
@@ -83,7 +85,7 @@ export function Fixture() {
     nextCursor: sessions.length < 90 ? 'next' : null,
     feedStatus: 'loaded',
     loading: false, loadingMore: false, refresh: async () => {},
-    loadMore: async () => { setSessions(history); }, markRead, activateFeed,
+    loadMore: async () => { setSessions(history); }, markRead, markAllRead: () => { setUnread({}); }, commitMarkAllRead: () => {}, activateFeed,
   }}>
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground md:block md:h-auto md:overflow-visible">
       {!chat && <header className="h-16 shrink-0 border-b border-border px-4 py-5 md:hidden">Inbox</header>}

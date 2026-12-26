@@ -153,7 +153,8 @@ vi.mock('../context/StatusContext', () => ({
     return { status, control: statusControl };
   },
 }));
-vi.mock('../context/WorkbenchInboxContext', () => ({
+vi.mock('../context/WorkbenchInboxContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../context/WorkbenchInboxContext')>()),
   useWorkbenchInbox: () => {
     useSyncExternalStore(
       (listener) => {

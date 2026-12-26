@@ -51,6 +51,11 @@ export interface InboxState {
     untilMessageId?: string,
     seenRevisions?: readonly ShownRevisionEntry[],
   ) => Promise<boolean>;
+  /** Optimistically marks every unread conversation read, holds the writes for
+   *  6 s with an Undo toast, and commits when the toast leaves or on navigation. */
+  markAllRead: () => void;
+  /** Commits any held "Mark all read" writes immediately and dismisses the toast. */
+  commitMarkAllRead: () => void;
   /** Refcounted activation for the FEED (see ``useConsumerActivation``). The
    *  unread map is unconditional — it badges the favicon and the app icon on
    *  every route — but ``inboxSessions`` is only rendered by the sidebar and the
@@ -75,6 +80,8 @@ export interface WorkbenchInboxActions {
     untilMessageId?: string,
     seenRevisions?: readonly ShownRevisionEntry[],
   ) => Promise<boolean>;
+  markAllRead: () => void;
+  commitMarkAllRead: () => void;
   activateFeed: () => () => void;
 }
 
@@ -101,6 +108,8 @@ const INITIAL_INBOX_STATE: InboxState = {
   refresh: async () => undefined,
   loadMore: async () => undefined,
   markRead: async () => false,
+  markAllRead: () => undefined,
+  commitMarkAllRead: () => undefined,
   activateFeed: () => () => undefined,
 };
 
@@ -130,7 +139,7 @@ export function createWorkbenchInboxTrackedStore(
 
 export const WorkbenchInboxStoreContext = createContext<WorkbenchInboxTrackedStore | null>(null);
 
-const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'activateFeed']);
+const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'markAllRead', 'commitMarkAllRead', 'activateFeed']);
 
 interface TrackedInboxRenderPass {
   proxy: InboxState;

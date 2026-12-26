@@ -1,20 +1,18 @@
 /* @vitest-environment jsdom */
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Popover } from '../ui/popover';
 import type { InboxSession } from '../../context/ApiContext';
 import { readInboxFilter } from '../../lib/inboxFilterMemory';
 import { InboxHoverPopover } from './WorkbenchSidebar';
-import { DeferredInboxPreview } from './InboxHoverPopover';
 import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { BotRosterContext } from '../../context/BotRosterContext';
 import { NotificationPreferencesContext } from '../../context/NotificationPreferencesContext';
 import type { Bot } from '../../lib/bots';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) => <p>{content}</p> }));
 
 // Each row renders its activity time relative to `Date.now()`, and the title is
 // read out of the same button text, so the clock is pinned to the instant the
@@ -70,11 +68,6 @@ function mount(
     .filter((text) => text.includes('Session '))
     .map((text) => text.match(/Session \d+/)?.[0] ?? '');
 }
-
-// The first-screen prefetch (routePages.ts) loads the preview before a hover opens the peek.
-beforeAll(async () => {
-  await DeferredInboxPreview.preload();
-});
 
 beforeEach(() => {
   vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
@@ -201,20 +194,22 @@ describe('with Bots', () => {
     expect(peekRow('topic-1').textContent).toContain('Session 1');
     expect(peekRow('session-2').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
     expect(peekRow('session-2').children).toHaveLength(2);
-    // An older server names nobody: no face rather than a wrong one.
-    expect(peekRow('session-3').children).toHaveLength(1);
+    expect(peekRow('session-3').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(peekRow('session-3').children).toHaveLength(2);
   });
 
-  it('greys a muted kind on each of its rows, and pictures the mode on the bell', () => {
+  it('greys a muted kind count pill on each of its rows, and pictures the mode on the bell', () => {
     // The live Bot list decides the kind, as on the server; an id pattern does not.
     mountWithBots(
       [botRow('ses_cso', 1), { ...row(7, 2), session_id: 'ses_ordinary' }],
       { ses_cso: 1, ses_ordinary: 3 },
       { enabled: true, bots: true, sessions: false },
     );
-    expect(peekRow('ses_cso').className).toContain('bg-mint');
-    expect(peekRow('ses_ordinary').className).not.toContain('bg-mint');
-    expect(peekRow('ses_ordinary').className).toContain('bg-foreground');
+    const csoPill = peekRow('ses_cso').querySelector('[data-unread-count]')!;
+    const sesPill = peekRow('ses_ordinary').querySelector('[data-unread-count]')!;
+    expect(csoPill.className).toContain('bg-mint');
+    expect(sesPill.className).not.toContain('bg-mint');
+    expect(sesPill.className).toContain('bg-foreground');
     expect(screen.getByRole('button', { name: 'workbench.notifications.open' }).textContent).toContain('workbench.notifications.mode.bots');
   });
 

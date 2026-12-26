@@ -5,7 +5,7 @@ import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +20,7 @@ import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
+import { WorkbenchInboxActionsContext } from '../context/WorkbenchInboxContext';
 import { useStatus } from '../context/StatusContext';
 import { PendingVaultRequestsProvider } from '../context/PendingVaultRequestsProvider';
 import { PendingDeviceRequestsProvider } from '../context/PendingDeviceRequestsProvider';
@@ -530,8 +531,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     capabilities.is_instance_owner,
   );
   const api = useApi();
+  const inboxActions = useContext(WorkbenchInboxActionsContext);
   const location = useLocation();
   const navigate = useNavigate();
+  const lastPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    if (lastPathnameRef.current === location.pathname) return;
+    lastPathnameRef.current = location.pathname;
+    inboxActions?.commitMarkAllRead();
+  }, [inboxActions, location.pathname]);
   const settingsOverlayOrigin = useSettingsOverlayOrigin(location);
   // Settings owns the foreground surface, even while a retained Workbench
   // origin stays mounted behind it. Keep this distinction at the shell boundary

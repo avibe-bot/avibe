@@ -12,7 +12,7 @@ import type { WorkbenchProjectsTree } from '../../context/WorkbenchProjectsConte
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { sessionOf, topicServer } from '../../lib/__fixtures__/topicServer';
 import { listedSession } from './chatListSeed';
-import { InboxCard } from './InboxCard';
+import { InboxRow } from './InboxRow';
 import { SearchResultGroup } from './search/SearchResultGroup';
 
 // A topic may stand in no project. The places that name a chat's project then say
@@ -30,15 +30,15 @@ const draw = (topicList: boolean, element: ReactElement) => render(
   </InstanceAuthorizationContext.Provider>,
 ).container;
 
-const card = (project: string | null) => {
+const rowEl = (project: string | null) => {
   const session: InboxSession = {
     session_id: 's', scope_id: null, project_id: project, project_name: project, title: 'Plan the trip',
     last_activity_at: '2026-11-06T07:50:00Z', last_message_author: 'agent',
-    preview_text: '', preview_at: null, unread_count: 0, unread: false,
+    summary: null, preview_text: '', preview_at: null, unread_count: 0, unread: false,
   };
   return (
-    <InboxCard
-      session={session} unread={0} quiet={false} bot={undefined} botLabel="" canChat minute={0}
+    <InboxRow
+      session={session} unread={0} quiet={false} bot={undefined} botLabel="" canMark finePointer minute={0}
       t={((key: string) => key) as unknown as TFunction} onOpen={() => undefined} onMarkRead={() => undefined}
     />
   );
@@ -49,19 +49,23 @@ const hit = (project: string | null) => {
   };
   return <SearchResultGroup session={session} />;
 };
-/** What stands before the chat's title in a card or a hit's header. */
+/** What stands before the chat's title in a hit's header. */
 const before = (container: HTMLElement) => container.textContent!.split('Plan the trip')[0];
 
-it.each([
-  ['an Inbox card', card, 'avibe·'],
-  ['a search hit', hit, '— · '],
-])('%s names no project for a topic in none', (_what, element, today) => {
-  expect(before(draw(false, element(null)))).toBe(today);
-  const bare = draw(true, element(null));
+it('an Inbox row names no project when a conversation is in none, and shows Project after title otherwise', () => {
+  const none = draw(true, rowEl(null));
+  expect(none.querySelector('[data-inbox-place]')).toBeNull();
+  expect(none.textContent).not.toContain('avibe');
+  const named = draw(true, rowEl('Garden'));
+  expect(named.querySelector('[data-inbox-place]')?.textContent).toBe(' · Garden');
+});
+
+it('a search hit names no project for a topic in none', () => {
+  expect(before(draw(false, hit(null)))).toBe('— · ');
+  const bare = draw(true, hit(null));
   expect(before(bare)).toBe('');
   expect(bare.querySelector('.lucide-folder')).toBeNull();
-  // One in a project is drawn as ever.
-  expect(before(draw(true, element('Garden')))).toBe(before(draw(false, element('Garden'))));
+  expect(before(draw(true, hit('Garden')))).toBe(before(draw(false, hit('Garden'))));
 });
 
 it('a chat opened at the root starts from its row in the list, as one in a project does', () => {

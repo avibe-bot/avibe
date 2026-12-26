@@ -1009,6 +1009,7 @@ const SidebarInboxControl: React.FC<{
     feedStatus: inboxFeedStatus,
     refresh: refreshInbox,
     markRead,
+    markAllRead,
     unreadBySession,
   } = useWorkbenchInbox({
     feed: surfaceActive,
@@ -1048,13 +1049,8 @@ const SidebarInboxControl: React.FC<{
     navigate(`/chat/${encodeURIComponent(session.session_id)}`);
   };
 
-  const onMarkAllRead = async () => {
-    // Mark every session that still has unread agent replies. The unread map is
-    // pagination-independent, so this clears sessions beyond the first page too.
-    const ids = Object.entries(unreadBySession)
-      .filter(([, n]) => (n || 0) > 0)
-      .map(([id]) => id);
-    await Promise.all(ids.map((id) => markRead(id)));
+  const onMarkAllRead = () => {
+    markAllRead();
   };
 
   // The number counts only categories whose notifications are on; unread that
@@ -1138,6 +1134,7 @@ const SidebarInboxControl: React.FC<{
           feedStatus={inboxFeedStatus}
           onRetry={() => void refreshInbox()}
           onItemClick={onItemClick}
+          onMarkRead={(id) => void markRead(id)}
           onMarkAllRead={onMarkAllRead}
           onMouseEnter={openPopover}
           onMouseLeave={queueClose}

@@ -25,7 +25,8 @@ import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
 import { SkeletonHandoverRows } from '../listSkeletons';
 import { TopicCount } from './TopicCount';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';

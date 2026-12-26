@@ -18,6 +18,8 @@ const feed = vi.hoisted(() => ({
   refresh: vi.fn(),
   loadMore: vi.fn(),
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({

@@ -47,7 +47,8 @@ test('loaded Inbox can first show its loading cards offline without another scri
       hasText: en.common.loading,
     });
     await expect(cards).toBeVisible();
-    await expect(cards.locator('.skeleton-shimmer')).toHaveCount(3);
+    await expect(cards.locator('.skeleton-shimmer')).toHaveCount(1);
+    await expect(cards.locator('.min-h-\\[3\\.375rem\\]')).toHaveCount(8);
     await capture(cards, 'inbox-offline-loading');
     expect(scripts).toEqual(loadedScripts);
     expect(errors).toEqual([]);

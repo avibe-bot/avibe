@@ -65,7 +65,8 @@ vi.mock('../../context/ApiContext', () => ({
   useApi: () => mocks.served ?? mocks.api,
 }));
 
-vi.mock('../../context/ToastContext', () => ({
+vi.mock('../../context/ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../context/ToastContext')>()),
   useToast: () => ({ showToast: vi.fn() }),
 }));
 

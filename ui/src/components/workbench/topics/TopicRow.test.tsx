@@ -8,7 +8,8 @@ import { WorkbenchProjectsActionsContext, type WorkbenchProjectsActions } from '
 import type { TopicRowData } from '@/lib/topicList/types';
 import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { LONG_PRESS_CLICK_GRACE_MS } from './longPressGuard';
-import { TOPIC_LONG_PRESS_MS, TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TOPIC_LONG_PRESS_MS, TopicRow } from './TopicRow';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
