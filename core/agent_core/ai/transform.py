@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
-from core.agent_core.hosted_continuations import effective_deferred_history, hosted_completions, result_fragment
+from core.agent_core.hosted_continuations import effective_deferred_history, hosted_completions, pending_hosted, result_fragment
 from core.agent_core.ai.hosted import portable_hosted
 from core.agent_core.ai.provider import ModelEndpoint, OpaquePayload
 from core.agent_core.ai.wire_json import utf8
@@ -44,7 +44,7 @@ class TransformResult:
 
     messages: tuple[Message, ...]
     tool_call_id_map: Mapping[str, str]
-    #: Store row ids whose legacy pending tails were actually omitted in this compilation.
+    #: Store rows whose omission this request must bind on its response.
     hosted_render_omitted: tuple[str, ...] = ()
 
     @property
@@ -155,12 +155,24 @@ def transform_messages(
             message, in_flight=in_flight or position in continuing_pairs,
             endpoint=endpoint, target=target, protocol=target_protocol
         )
+        # A portable continuation cannot finish a deferred search. Its placeholder after a client
+        # call can be refused as prefill; before the call it would turn into a synthetic pair later.
+        # Bind the entire open group on the actual successor, not on a failed send or a Source flag.
+        mixed = (
+            not verbatim and target_protocol == "anthropic" and endpoint is not None
+            and (message.hosted_render_epoch == HOSTED_RENDER_EPOCH or message.transcript_row_id is None)
+            and bool(pending_hosted(message)) and bool(message.tool_calls)
+        )
+        omit_group = mixed and (
+            (in_flight and isinstance(messages[-1], ToolResultMessage))
+            or _omitted_on_successor(message, messages, position)
+        )
         hosted = {} if verbatim else portable_hosted(
             message,
             in_flight=in_flight,
             interrupted=SYNTHETIC_TOOL_RESULT,
             parallel_group=position in parallel_groups,
-            omit_pending=_omit_refused_pending(
+            omit_pending=omit_group or _omit_refused_pending(
                 message, position, messages, endpoint, target_protocol, parallel_group=position in parallel_groups
             ),
             speaks_by_send=speaks_by_send,
@@ -249,7 +261,7 @@ def transform_messages(
             suppressed_tool_result_ids.update(turn_tool_ids)
             continue
         if (
-            message.hosted_render_epoch is None and message.transcript_row_id is not None
+            (message.hosted_render_epoch is None or (in_flight and omit_group)) and message.transcript_row_id is not None
             and any(portable.kind == "omit" for portable in hosted.values())
         ):
             omitted_rows.append(message.transcript_row_id)
@@ -360,6 +372,20 @@ def in_flight_position(messages: list[Message] | tuple[Message, ...]) -> int | N
 
 def _has_signed_thinking(message: AssistantMessage) -> bool:
     return any(isinstance(block, ThinkingBlock) and block.signature is not None for block in message.content)
+
+
+def _omitted_on_successor(message: AssistantMessage, messages: tuple[Message, ...], position: int) -> bool:
+    """Only a committed answer to this group can bind its portable rendering, even after a hop change."""
+    for i in range(position + 1, len(messages)):
+        successor = messages[i]
+        if isinstance(successor, ToolResultMessage):
+            continue
+        return (
+            isinstance(successor, AssistantMessage) and successor.stop_reason not in {"error", "aborted"}
+            and successor.hosted_render_epoch == HOSTED_RENDER_EPOCH and successor.hosted_render_rule == HOSTED_RENDER_RULE
+            and message.transcript_row_id in successor.hosted_render_omitted
+        )
+    return False
 
 
 def _omit_refused_pending(
