@@ -38,6 +38,7 @@ RP = "sandbox.avibe.bot"
 PAST = "2000-01-01T00:00:00.000Z"
 FUTURE = "2099-01-01T00:00:00.000Z"
 EMPTY = {
+    "has_recovery_code": False, "recovery_sheet_id": None,
     "configured": False, "protected_count": 0, "can_reset": False,
     "reset_blocked_reason": None, "is_owner": True, "legacy": False,
     "can_change": False, "change_blocked_reason": "no_protected_items", "staged_change_state": None,

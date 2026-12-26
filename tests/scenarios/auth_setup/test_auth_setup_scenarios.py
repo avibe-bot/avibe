@@ -7253,6 +7253,26 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
 
 
+def test_vault_recovery_preserves_paper_authority_after_reload(monkeypatch):
+    """AUTH-SETUP-961: replacement changes credential authority but not paper authority."""
+    from tests.test_vault_recovery import Recovery, enable
+    from tests.vault_passkey_change_helpers import envelope
+
+    enable(monkeypatch)
+    flow = Recovery()
+    flow.step("setup/commit", flow.setup())
+    flow.replace(b"empty")
+    reloaded = app.test_client().get("/api/vault/vmk").get_json()
+    assert reloaded["recovery_sheet_id"] == flow.sheet_id
+    flow.client.post("/api/vault/secrets", headers=flow.headers, json={
+        "name": "ACCOUNT", "protection": "protected", "sealed": envelope(flow.base),
+    }).raise_for_status()
+    flow.change_passkey(b"after-empty")
+    flow.replace(b"populated")
+    final = app.test_client().get("/api/vault/settings").get_json()["passkey"]
+    assert final["protected_count"] == 1 and final["recovery_sheet_id"] == reloaded["recovery_sheet_id"]
+
+
 def test_vault_passkey_change_replaces_live_policy_authority():
     """AUTH-SETUP-960: a fresh policy challenge accepts only the new credential after live rotation."""
     import base64

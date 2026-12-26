@@ -3314,7 +3314,7 @@ def derive_vault_signing_addresses(public_key: str) -> dict:
 
 
 def get_vault_vmk() -> dict:
-    from storage import vault_service
+    from storage import vault_recovery, vault_service
 
     engine = _vault_engine()
     try:
@@ -3322,7 +3322,7 @@ def get_vault_vmk() -> dict:
             wrap_meta = vault_service.latest_protected_vmk_wrap_meta(conn)
     except vault_service.SigningPolicyError as exc:
         raise _vault_policy_api_error(exc) from exc
-    return {"ok": True, "exists": wrap_meta is not None, "wrap_meta": wrap_meta}
+    return {"ok": True, "exists": wrap_meta is not None, "wrap_meta": wrap_meta, **vault_recovery.status(wrap_meta)}
 
 
 _VAULT_DAEMON_AGENT_BINDING_KEY = "vault.daemon_agent_binding_key.v1"
@@ -5085,6 +5085,25 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
 
 def change_vault_passkey(
     action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict:
+    return _vault_root_step("change", action, payload, origin=origin, vault_host=vault_host,
+                            owner_session_binding=owner_session_binding, user_context=user_context)
+
+
+def vault_recovery_step(
+    flow: str, action: str, payload: Any, *, origin: str, vault_host: str, owner_session_binding: str,
+    user_context: Any = None,
+) -> dict:
+    if flow not in ("setup", "recovery", "recover"):
+        raise VaultApiError("invalid_request", code="invalid_request", message_key="vault.policy.invalid_request")
+    return _vault_root_step(flow, action, payload, origin=origin, vault_host=vault_host,
+                            owner_session_binding=owner_session_binding, user_context=user_context)
+
+
+def _vault_root_step(
+    flow: str, action: str, payload: Any, *, origin: str, vault_host: str, owner_session_binding: str | None,
+    user_context: Any,
 ) -> dict:
     from storage import vault_service
 
@@ -5092,10 +5111,13 @@ def change_vault_passkey(
         vault_service.require_instance_owner_access(user_context=user_context)
         context = _vault_webauthn_context(origin)
         with _vault_engine().begin() as conn:
-            result = vault_service.change_vault_passkey(
-                conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
-                load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
-            )
+            kwargs = dict(origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
+                          load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
+                          owner_session_binding=owner_session_binding)
+            if flow == "change":
+                result = vault_service.change_vault_passkey(conn, action, payload, **kwargs)
+            else:
+                result = vault_service.vault_recovery_step(conn, flow, action, payload, **kwargs)
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
     except vault_service.VaultPasskeyChangeError as exc:

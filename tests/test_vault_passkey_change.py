@@ -109,7 +109,7 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
             assert list(wrap) == list(json.loads(envelope(flow.replacement)["wrap_meta"]))
     assert grants and rows(vault_grants) == grants and api.get_vault_settings()["settings"] == settings
     for row in rows(vault_requests):
-        if row["id"] in ("ACCOUNT", "KEY", "batch"):
+        if row["id"] in ("ACCOUNT", "KEY", "WALLET", "batch"):
             assert row["status"] == "expired" and row["callback_status"] == "pending"
             assert json.loads(row["delivery"])["decision_reason"] == "request-expired-passkey-rotated"
         else:
@@ -117,7 +117,7 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
     event, = [r for r in rows(vault_audit) if r["event"] == "vault-passkey-rotated"]
     assert event["secret_name"] is None and json.loads(event["delivery"]) == {
         "protected_row_count": 4, "updated_field_count": 5, "had_root_meta": not legacy,
-        "from_legacy": legacy, "expired_request_count": 3,
+        "from_legacy": legacy, "expired_request_count": 4,
     }
     flow.post("commit", commit, 409)
 
@@ -210,6 +210,9 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
     flow = PasskeyChange()
     before = rows(vault_secrets), meta(SETUP), meta(HANDLE)
     stale = flow.stage(flow.authorize(flow.begin()))
+    status = flow.status()
+    assert status["can_change"] and status["change_blocked_reason"] is None
+    assert status["staged_change_state"] == "staged"
     restarted = flow.begin(count=3)
     assert stale["rotation_id"] != restarted["rotation_id"] and flow.status()["staged_change_state"] == "pending"
     assert not flow.post("cancel", {"rotation_id": stale["rotation_id"]})["cancelled"]
@@ -220,12 +223,40 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
                           "WHEN NEW.event='vault-passkey-rotated' BEGIN SELECT RAISE(ABORT,'cutover fail'); END"))
     snapshot = rows(challenges), rows(vault_auth_factors), meta(SLOT)
     with pytest.raises(IntegrityError, match="cutover fail"):
-        api.change_vault_passkey("commit", commit, origin=ORIGIN, vault_host="localhost")
+        api.change_vault_passkey("commit", commit, origin=ORIGIN, vault_host="localhost", owner_session_binding="local:owner")
     assert (rows(vault_secrets), meta(SETUP), meta(HANDLE)) == before
     assert (rows(challenges), rows(vault_auth_factors), meta(SLOT)) == snapshot
     with api._vault_engine().begin() as conn:
         conn.execute(text("DROP TRIGGER fail_rotation"))
     flow.post("commit", commit)
+
+
+def test_retry_and_cancel_cannot_displace_another_owner_session():
+    flow = PasskeyChange()
+    auth = flow.begin()
+    for action, reason in (("begin", "passkey_change_in_flight"), ("cancel", "state_changed")):
+        with pytest.raises(api.VaultApiError) as exc:
+            api.change_vault_passkey(action, {}, origin=ORIGIN, vault_host="localhost", owner_session_binding="other")
+        assert exc.value.status == 409 and exc.value.code == reason
+    flow.authorize(auth)
+
+
+@pytest.mark.parametrize("action", ["cancel", "begin"])
+def test_unbound_pre_upgrade_change_can_only_be_discarded(action):
+    flow = PasskeyChange()
+    auth = flow.begin()
+    legacy = meta(SLOT)
+    for field in ("flow", "owner_session_binding", "snapshot", "protected_count", "old_recovery"):
+        legacy.pop(field)
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == SLOT).values(value_json=json.dumps(legacy)))
+    assert flow.status()["can_change"]
+    assert flow.post("authorize", auth, 409)["code"] == "state_changed"
+    if action == "cancel":
+        assert flow.post("cancel", {})["cancelled"] and meta(SLOT) is None
+    else:
+        assert flow.begin()["rotation_id"] != auth["rotation_id"]
+    assert not any(row["id"] == auth["challenge_id"] for row in rows(challenges))
 
 
 def test_expired_staged_candidate_is_purged_on_settings_read_without_any_cutover():

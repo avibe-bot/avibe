@@ -48,7 +48,7 @@ def envelope(base, kind="static"):
 
 
 class PasskeyChange:
-    def __init__(self, *, legacy=False):
+    def __init__(self, *, legacy=False, existing=None):
         self.client = ui_server.app.test_client()
         self.headers = csrf_headers(self.client, base_url="http://localhost:8181")
         self.old = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"original")
@@ -57,6 +57,10 @@ class PasskeyChange:
         self.key = None if legacy else api.get_vault_sandbox_root_metadata()["root_metadata"]["daemon"]["verificationKeys"][0]
         options = self.post("/api/vault/authz/factors/webauthn/options", {})
         self.old_user = options["webauthn"]["user"]
+        if existing:
+            self.old, self.base = existing
+            assert self.old_user["id"] == self.base["vault_user_handle"]
+            return
         self.base = self.old.wrap_meta()
         if not legacy:
             self.base.update(root_meta=box(b"e"), vault_user_handle=self.old_user["id"])
@@ -139,6 +143,8 @@ class PasskeyChange:
         assert user["name"].startswith("avibe-vault-") and user["name"] != self.old_user["name"]
         assert "excludeCredentials" not in options["webauthn"]
         self.replacement = {**self.new.wrap_meta(2), "vault_user_handle": self.handle}
+        if "recovery" in self.base:
+            self.replacement["recovery"] = self.base["recovery"]
         if not self.legacy:
             self.replacement["root_meta"] = box(b"f")
         raw = json.dumps(self.replacement)
