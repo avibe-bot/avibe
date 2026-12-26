@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import threading
 import sys
 import tempfile
 import unittest
@@ -86,6 +88,51 @@ class _FailingImageUploadIMClient(_StubIMClient):
 
 
 class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_link_does_not_pin_the_loop_or_another_upload(self):
+        """A file:// path can park even at stat, before an adapter gets the file."""
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        import os
+
+        dispatcher = ConsolidatedMessageDispatcher(_StubController())
+        client = _StubIMClient()
+        context = MessageContext(user_id='U', channel_id='C1')
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        entered, release = asyncio.Event(), threading.Event()
+        loop_thread = threading.current_thread()
+        calls = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            slow, fast = (Path(tmpdir) / part / 'report.txt' for part in ('slow', 'fast'))
+            for file in (slow, fast):
+                file.parent.mkdir()
+                file.write_text('hello')
+            real = os.stat
+
+            def parked(path, *args, **kwargs):
+                if str(path) == str(slow):
+                    calls.append(threading.current_thread())
+                    loop.call_soon_threadsafe(entered.set)
+                    if calls[-1] is not loop_thread:
+                        release.wait(8)
+                return real(path, *args, **kwargs)
+
+            def send(file):
+                return dispatcher._upload_file_links(client, context, process_reply(f'[report]({file.as_uri()})').files)
+
+            with patch.object(os, 'stat', parked):
+                pending = [asyncio.create_task(send(slow)) for _ in range(20)]
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertNotIn(loop_thread, calls)
+                    await asyncio.wait_for(asyncio.gather(send(fast), asyncio.to_thread(lambda: None)), 2)
+                    await asyncio.wait_for(asyncio.gather(*pending), 5)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(client.file_uploads, [('C1', str(fast.resolve()), 'report.txt')])
+                finally:
+                    release.set()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
     async def test_angle_wrapped_file_link_is_extracted_and_uploaded(self):
         dispatcher = ConsolidatedMessageDispatcher(_StubController())
         im_client = _StubIMClient()

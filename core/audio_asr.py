@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urljoin
 
 from config.v2_config import AudioAsrConfig, V2Config
-from core.live_database_files import require_non_database_file
+from core.attachment_io import attachment_stream, open_attachment
+from core.folder_health import FolderTimeout, read_folder
 from modules.im.base import FileAttachment
 
 if TYPE_CHECKING:
@@ -111,14 +112,9 @@ def detect_audio_mime_from_sample(data: bytes) -> tuple[str, str] | None:
     return None
 
 
-def _open_audio(path: Path):
-    require_non_database_file(path)
-    return path.open('rb')
-
-
 def detect_audio_mime_from_file(path: Path) -> tuple[str, str] | None:
     try:
-        with _open_audio(path) as file_obj:
+        with open_attachment(path) as file_obj:
             return detect_audio_mime_from_sample(file_obj.read(AUDIO_SIGNATURE_SAMPLE_BYTES))
     except OSError:
         return None
@@ -248,7 +244,14 @@ class AudioAsrService:
         if not runtime:
             logger.info("Skipping audio ASR: Avibe Cloud pairing credentials are unavailable")
             return []
-        eligible = await asyncio.to_thread(self.eligible_attachments, attachments)
+        eligible = []
+        for item in attachments:
+            if item.local_path:
+                try:
+                    eligible.extend(await read_folder(Path(item.local_path).parent,
+                                                      lambda a=item: self.eligible_attachments([a])))
+                except FolderTimeout:
+                    continue
         if not eligible:
             return []
 
@@ -337,24 +340,26 @@ class AudioAsrService:
         handle = None
         if attachment is not None:
             path = Path(attachment.local_path or "")
-            if not path.is_file():
-                raise AudioAsrProtocolError("composer audio file is unavailable")
+            try:
+                detected_audio = await read_folder(path.parent, lambda: detect_audio_mime_from_file(path))
+            except OSError as exc:
+                raise AudioAsrProtocolError("composer audio file is unavailable") from exc
             mimetype = attachment.mimetype or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-            detected_audio = await asyncio.to_thread(detect_audio_mime_from_file, path)
             if detected_audio and not mimetype.lower().startswith(("audio/", "video/")):
                 mimetype = detected_audio[0]
             filename = attachment.name or path.name
             if detected_audio and not Path(filename).suffix:
                 filename = f"{filename}{detected_audio[1]}"
-            try:
-                handle = await asyncio.to_thread(_open_audio, path)
-            except OSError as exc:
-                raise AudioAsrProtocolError("composer audio file is unavailable") from exc
-            form.add_field("file", handle, filename=filename, content_type=mimetype)
 
         timeout = aiohttp.ClientTimeout(total=max(0.1, timeout_seconds))
         started_at = time.monotonic()
         try:
+            if path is not None:
+                try:
+                    handle = await attachment_stream(path)
+                except OSError as exc:
+                    raise AudioAsrProtocolError("composer audio file is unavailable") from exc
+                form.add_field("file", handle, filename=filename, content_type=mimetype)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(
                     self._dictation_endpoint_url(runtime),
@@ -434,12 +439,11 @@ class AudioAsrService:
             raise AudioAsrTimeoutError("audio ASR deadline exhausted")
 
         path = Path(attachment.local_path or "")
-        if not path.is_file():
-            logger.warning("Skipping audio ASR for %s: local file is unavailable", attachment.name)
+        try:
+            detected_audio = await read_folder(path.parent, lambda: detect_audio_mime_from_file(path))
+        except FolderTimeout:
             return None
-
         asr_config = self._get_audio_asr_config()
-        detected_audio = await asyncio.to_thread(detect_audio_mime_from_file, path)
         mimetype = attachment.mimetype or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         mimetype_lower = mimetype.lower()
         if detected_audio and (
@@ -459,11 +463,14 @@ class AudioAsrService:
         form.add_field("response_format", "json")
 
         try:
-            audio = await asyncio.to_thread(_open_audio, path)
+            audio = await attachment_stream(path)
         except OSError:
             logger.warning("Skipping audio ASR for %s: local file is unavailable", attachment.name)
             return None
         with audio as handle:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AudioAsrTimeoutError("audio ASR deadline exhausted")
             form.add_field(
                 "file",
                 handle,

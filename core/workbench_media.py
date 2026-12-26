@@ -22,6 +22,7 @@ import io
 import logging
 import mimetypes
 import os
+import asyncio
 import re
 import threading
 import uuid
@@ -35,6 +36,7 @@ from sqlalchemy.exc import DBAPIError
 
 from config import paths
 from config.atomic_io import replace_snapshot
+from core.folder_health import read_folder, read_folder_sync
 from core.media_derivatives import schedule_media_derivative_warmup
 from core.media_types import resolve_media_row_type
 from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
@@ -395,19 +397,46 @@ def materialize_show_screenshot(
     )
 
 
-def prepare_reply_media(text):
-    """Resolve and probe local files off the writer, never minting a token."""
+def _reply_files(text, hosted):
     from core.reply_enhancer import process_reply
 
-    result = {}
-    if 'file://' in text.casefold():
+    files = {}
+    if text and 'file://' in text.casefold():
         for link in process_reply(text, keep_file_links=True).files:
-            try:
-                info = media_service.prepare_reply_file(link.path, 'image' if link.is_image else 'file')
-                result[link.path] = info
-                _schedule_warmup_best_effort(info[0], mimetypes.guess_type(info[0])[0])
-            except Exception:
-                logger.debug('Unhostable media link', exc_info=True)
+            files[link.path] = 'image' if link.is_image else 'file'
+    for image in (hosted or {}).get('images') or ():
+        path = image.get('path') if isinstance(image, dict) else None
+        if isinstance(path, str) and os.path.isabs(path):
+            files[path] = 'image'
+    return files
+
+
+def _probe(path, kind):
+    info = media_service.prepare_reply_file(path, kind)
+    _schedule_warmup_best_effort(info[0], mimetypes.guess_type(info[0])[0])
+    return info
+
+
+def prepare_reply_media(text, hosted=None):
+    """Synchronous speech and mirror workers. No transaction or token in the folder slot."""
+    result = {}
+    for path, kind in _reply_files(text, hosted).items():
+        try:
+            result[path] = read_folder_sync(Path(path).parent, lambda p=path, k=kind: _probe(p, k))
+        except Exception:
+            logger.debug('Unhostable media link', exc_info=True)
+    return result
+
+
+async def prepare_reply_media_async(text, hosted=None):
+    """Never occupy a shared writer or executor while a folder is silent."""
+    result = {}
+    files = await asyncio.to_thread(_reply_files, text, hosted)
+    for path, kind in files.items():
+        try:
+            result[path] = await read_folder(Path(path).parent, lambda p=path, k=kind: _probe(p, k))
+        except Exception:
+            logger.debug('Unhostable media link', exc_info=True)
     return result
 
 

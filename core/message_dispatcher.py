@@ -4845,7 +4845,15 @@ class ConsolidatedMessageDispatcher:
         """Upload local files referenced by ``file://`` links."""
         import os
         from pathlib import Path
+        from core.folder_health import FolderTimeout, read_folder
         from core.live_database_files import DatabaseReadDenied, require_non_database_file
+
+        def check(path):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            resolved = Path(path).resolve(strict=True)
+            require_non_database_file(resolved)
+            return resolved
 
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
@@ -4854,13 +4862,8 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context)
 
         for fl in files:
-            if not os.path.isfile(fl.path):
-                logger.warning("File not found, skipping upload: %s", fl.path)
-                continue
-
             try:
-                resolved = Path(fl.path).resolve(strict=True)
-                await asyncio.to_thread(require_non_database_file, resolved)
+                resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
@@ -4889,8 +4892,8 @@ class ConsolidatedMessageDispatcher:
                         )
                         if notify_wechat_failure and not upload_result:
                             raise RuntimeError("image upload returned no message id")
-                    except DatabaseReadDenied:
-                        continue  # Never retry a protected attachment as another type.
+                    except (DatabaseReadDenied, FolderTimeout):
+                        continue  # Never retry a protected or unavailable attachment as another type.
                     except NotImplementedError:
                         raise
                     except Exception as image_err:
@@ -4917,7 +4920,7 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
-            except DatabaseReadDenied:
+            except (DatabaseReadDenied, FolderTimeout):
                 continue  # Registration/notification is not an alternative to admission.
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
@@ -4938,6 +4941,7 @@ class ConsolidatedMessageDispatcher:
         *,
         file_path: str,
         file_name: str,
+        prepared=None,
     ) -> Optional[str]:
         """Register a local file under the existing media proxy and return a public URL."""
         from core.live_database_files import DatabaseReadDenied
@@ -4954,6 +4958,10 @@ class ConsolidatedMessageDispatcher:
             base = base_public_url(getattr(self.controller, "config", None))
             if not base:
                 return None
+            if prepared is None:
+                from core.folder_health import read_folder_sync
+                from storage.media_service import prepare_reply_file
+                prepared = read_folder_sync(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
 
             with sqlite_engine_scope() as engine:
                 with engine.begin() as conn:
@@ -4976,8 +4984,9 @@ class ConsolidatedMessageDispatcher:
                         scope_id=scope_id,
                         session_id=session_id,
                         kind="file",
-                        local_path=file_path,
+                        local_path=prepared[0],
                         file_name=file_name,
+                        prepared=prepared,
                     )
         except DatabaseReadDenied:
             raise
@@ -4996,14 +5005,19 @@ class ConsolidatedMessageDispatcher:
         file_name: str,
     ) -> None:
         """Tell WeChat users when native file upload failed instead of leaving only a filename."""
+        from core.folder_health import read_folder
         from core.live_database_files import DatabaseReadDenied
+        from storage.media_service import prepare_reply_file
 
         try:
+            prepared = await read_folder(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
             public_url = await asyncio.to_thread(
-                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name,
+                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name, prepared=prepared,
             )
         except DatabaseReadDenied:
             return
+        except (OSError, ValueError):
+            public_url = None
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:

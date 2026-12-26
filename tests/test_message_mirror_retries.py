@@ -284,6 +284,48 @@ async def test_publication_failure_never_invalidates_or_retries_committed_receip
         assert len(conn.execute(select(messages)).all()) == 1
 
 
+@pytest.mark.asyncio
+async def test_parked_reply_link_frees_the_writer_and_the_shared_worker(state, monkeypatch, tmp_path_factory):
+    """The caller's receipt still lands once. A late optional probe never mints a token."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    tmp_path = tmp_path_factory.mktemp('external')
+    slow = tmp_path / 'quiet' / 'slow.txt'
+    fast = tmp_path / 'fast.txt'
+    slow.parent.mkdir()
+    slow.write_text('slow')
+    fast.write_text('fast')
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    entered, release, finished = asyncio.Event(), threading.Event(), asyncio.Event()
+    real = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == slow:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(8)
+            loop.call_soon_threadsafe(finished.set)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', resolve)
+    text = f'Answer: [one]({slow.as_uri()}) and [two]({fast.as_uri()})'
+    task = asyncio.create_task(mirror.persist_agent_message_async(context(), 'result', text))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        other = await asyncio.wait_for(mirror.persist_agent_message_async(context('slack'), 'result', 'independent'), 2)
+        assert other['text'] == 'independent'
+        answer = await asyncio.wait_for(task, 5)
+        assert slow.as_uri() in answer['text'] and '/api/media/' in answer['text']
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(finished.wait(), 2)
+    with state.connect() as conn:
+        assert conn.execute(select(media_objects.c.local_path)).scalars().all() == [str(fast.resolve())]
+        assert len(conn.execute(select(messages)).all()) == 2
+
+
 def test_retry_rebuilds_media_and_citations_from_original_body(state, monkeypatch, tmp_path):
     image = tmp_path / "answer.png"
     image.write_bytes(b"test image")

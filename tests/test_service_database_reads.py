@@ -59,6 +59,33 @@ async def test_upload_refused_before_sdk_or_network(protected, tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path):
+    """Slack reads filenames in its SDK, Discord hands a stream to its network loop."""
+    path = tmp_path / 'report.dat'
+    content = b'x' * (1024 * 1024) + b'end'
+    path.write_bytes(content)
+    ctx = MessageContext('user', 'channel')
+    upload = AsyncMock(return_value={'file': {'id': 'sent'}})
+    bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=upload))
+    assert await slack.SlackBot.upload_file_from_path(bot, ctx, str(path)) == 'sent'
+    assert upload.await_args.kwargs['file'] == content
+    assert upload.await_args.kwargs['filename'] == path.name
+
+    streams = []
+
+    async def send(*, file):
+        streams.append(file.fp)
+        assert file.filename == path.name and file.fp.name != str(path)
+        assert file.fp.read() == content
+        return SimpleNamespace(id='sent')
+
+    bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro,
+                          _resolve_target=AsyncMock(return_value=SimpleNamespace(send=send)))
+    assert await discord.DiscordBot.upload_file_from_path(bot, ctx, str(path)) == 'sent'
+    assert streams[0].closed
+
+
+@pytest.mark.asyncio
 async def test_neighbouring_file_reaches_upload_handoffs(tmp_path, monkeypatch):
     path = tmp_path / 'photo.png'
     path.write_bytes(b'ordinary upload')
@@ -246,8 +273,8 @@ async def test_wechat_cdn_preserves_late_read_denial(is_image, tmp_path, monkeyp
     bot = WeChatBot(WeChatConfig(bot_token='test'))
     selected = tmp_path / 'ordinary.png'
     selected.touch()  # The dispatcher admits it. Refusal occurs later at the CDN byte reader.
-    refused = Mock(side_effect=DatabaseReadDenied())
-    monkeypatch.setattr(wechat_cdn, 'read_non_database_bytes', refused)
+    refused = AsyncMock(side_effect=DatabaseReadDenied())
+    monkeypatch.setattr(wechat_cdn, 'attachment_bytes', refused)
     monkeypatch.setattr(wechat_cdn, 'get_upload_url', unexpected)
     monkeypatch.setattr(dispatcher, '_register_public_file_download_url', unexpected)
     monkeypatch.setattr(bot, 'send_message', unexpected)
