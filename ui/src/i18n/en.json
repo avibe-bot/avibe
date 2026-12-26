@@ -7326,6 +7326,12 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "seen": "Seen",
+    "quote": {
+      "withdrawn": "Taken back",
+      "picture": "Picture",
+      "file": "File",
+      "back": "Back to where you were"
+    },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",

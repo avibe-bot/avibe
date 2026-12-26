@@ -293,9 +293,25 @@ export type WorkbenchEventHandlers = {
   onError?: (err: Event) => void;
 };
 
+/** The message another one points at, as this reader may see it now. */
+export type MessageQuote = {
+  message_id: string;
+  number: number | null;
+  author: 'user' | 'agent' | string;
+  author_name: string | null;
+  at: string;
+  state: 'ok' | 'withdrawn';
+  text?: string;
+  kind?: 'image' | 'file';
+  name?: string | null;
+  /** The partner named the message it answers; nobody chose to show it. Worth showing when something stands between. */
+  answers?: boolean;
+};
+
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {
   id: string;
+  quote?: MessageQuote;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */

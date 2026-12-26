@@ -4861,6 +4861,11 @@ export const ChatPage: React.FC = () => {
     chatFind.clearSavedReadingPosition();
     cancelPendingUnreadJump();
   }, [chatFind.clearSavedReadingPosition, cancelPendingUnreadJump]);
+  const goToMessage = useCallback((messageId: string) => {
+    const next = new URLSearchParams(window.location.search);
+    next.set('msg', messageId);
+    setSearchParams(next, { replace: true });
+  }, [setSearchParams]);
   const handleJumpHandled = useCallback(() => setJumpTarget(null), []);
   const handleUnreadJumpHandled = useCallback(() => setUnreadJumpTarget(null), []);
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
@@ -5324,6 +5329,7 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          onGoToMessage={goToMessage}
           isLiveRevision={isLiveRevision}
           getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
