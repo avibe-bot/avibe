@@ -283,7 +283,7 @@ const phone = (
   render: workbenchTab,
 });
 
-const phoneRowMenuTrigger = `[data-flip-id="${aChat}"] button[aria-label="{t:workbench.sessionActions}"]`;
+const phoneRowMenuTrigger: FrameStep = { rightClick: `[data-topic="${aChat}"]` };
 const clickMove = '[data-topic-action="move"]';
 const clickChainbot = '[data-topic-place="proj_chainbot"]';
 
@@ -435,7 +435,7 @@ const designFrames = frames([
     fixtures: workbenchFixtures(anyLanguage, shellOf({ firstDay: true, unread: busy, older: busyOlder })),
     render: phoneShell('/topics/:place', <TopicsPlacePage />),
   },
-  phone('phone-row-menu', '手机 · 一个话题的 ⋯ 或长按：移到…、重命名、置顶、归档，下面是复刻和隐藏', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger]),
+  phone('phone-row-menu', '手机 · 长按一个话题：移到…、重命名、置顶、归档，下面是复刻和隐藏', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger]),
   phone('phone-move', '手机 · 移到…：先是「不放进项目」，然后是项目', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger, clickMove]),
   phone('phone-move-ask', '手机 · 移进别人也能看的项目之前问一次', 844, { firstDay: true, open: AVIBE, sharedProjects: ['proj_chainbot'] }, [phoneRowMenuTrigger, clickMove, clickChainbot]),
   {

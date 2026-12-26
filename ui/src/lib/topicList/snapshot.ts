@@ -42,7 +42,11 @@ const isTime = (value: unknown): boolean => typeof value === 'string' && !Number
 
 const isSentence = (value: unknown): boolean =>
   value === null
-  || (isRecord(value) && typeof value.text === 'string' && typeof value.message_id === 'string' && isTime(value.at));
+  || (isRecord(value)
+    && typeof value.text === 'string'
+    && (value.kind === undefined || typeof value.kind === 'string')
+    && typeof value.message_id === 'string'
+    && isTime(value.at));
 
 const isRow = (value: unknown): boolean =>
   isRecord(value)
