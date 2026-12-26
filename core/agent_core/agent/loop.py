@@ -97,6 +97,7 @@ from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CHECKPOINT_LENGTH_COOLDOWN_S,
     CHECKPOINT_MAX_TOKENS,
+    CHECKPOINT_TRIM_NOTICE,
     CLEAR_SOFT_RATIO,
     DEFAULT_MAX_OUTPUT_TOKENS,
     INEFFECTIVE_RATIO,
@@ -196,6 +197,7 @@ from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
+_TRIM_NOTICE = UserMessage((text(CHECKPOINT_TRIM_NOTICE),))
 #: The result of a call a hook's ``end`` or ``skip_tools`` settled without running it (C-3 section 3).
 _SKIPPED = "[skipped by policy]"
 #: Safe model-visible result for a provider tool call whose arguments failed strict JSON validation.
@@ -2629,12 +2631,22 @@ class Agent:
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
         # Select history against the ordinary reserve, not the bonus space an empty view would offer.
         room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
-        start = len(view.units)
-        while start > skip:
-            room -= unit_tokens(view.units[start - 1], extra=fixed.extra)
+        # A previous checkpoint already opens the request as user. Otherwise prefer a real input
+        # before the verbatim tail; inside one long Turn, budget the notice before the first call.
+        reserve = message_tokens(_TRIM_NOTICE, extra=fixed.extra)
+        first_input = fallback = cut
+        for i in range(len(view.units) - 1, skip - 1, -1):
+            unit = view.units[i]
+            room -= unit_tokens(unit, extra=fixed.extra)
             if room < 0:
                 break
-            start -= 1
+            if i >= cut:
+                continue
+            if view.checkpoint is not None or unit.lead.kind == "input":
+                first_input = i
+            elif room >= reserve:
+                fallback = i
+        start = first_input if first_input < cut else fallback
         return replace(turn, skip_units=start) if start < cut else None
 
     def _checkpoint_turn(
@@ -3146,6 +3158,8 @@ class Agent:
             view = replace(view, units=view.units[turn.skip_units:], pinned=0)
             anchor = None
         base = view.prefix(len(view.units) if turn.units is None else turn.units)
+        if turn.skip_units and base and not isinstance(base[0], UserMessage):
+            base = (_TRIM_NOTICE, *base)
         transcript = (*base, turn.prompt, *so_far)
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)
