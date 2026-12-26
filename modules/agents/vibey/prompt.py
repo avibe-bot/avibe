@@ -173,7 +173,7 @@ def current_environment(cwd: str, watches: Sequence[str], *, shell: str) -> dict
     exact display of one can prove it unchanged (``environment_delta``).
     """
     return {
-        "cwd": str(Path(cwd).resolve()) if cwd else "",
+        "cwd": str(Path(cwd).absolute()) if cwd else "",
         "os": operating_system(),
         # The shell the commands run in (``Shell.describe``), not the user's login shell.
         "shell": shell,

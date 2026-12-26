@@ -143,6 +143,9 @@ class Prefix:
     hosted: Mapping[str, Any] = field(default_factory=dict)
     # Observation of the catalog actually offered, not the deferred candidate.
     catalog: Mapping[str, Any] | None = None
+    # Optional provenance and span of the rendered project context. Older
+    # snapshots still load, but cannot vouch for a particular working folder.
+    folder: dict | None = None
 
     @property
     def revision(self) -> str:
@@ -205,8 +208,7 @@ def _file_tier(path: str, *, global_file: bool) -> int:
         return 1
     from config import paths
 
-    bots = os.path.realpath(paths.get_bots_dir())
-    return 3 if os.path.dirname(os.path.dirname(os.path.realpath(path))) == bots else 2
+    return 3 if os.path.dirname(os.path.dirname(os.path.abspath(path))) == os.path.abspath(paths.get_bots_dir()) else 2
 
 
 def component_tier(before: Component | None, after: Component | None) -> int:
@@ -235,7 +237,10 @@ def decide(
     if previous is None:
         return Decision(State(Snapshot(candidate, now, route, checkpoint_seq), observed_checkpoint_seq=checkpoint_seq), "session_start")
     if previous.snapshot.route == route and previous.snapshot.prefix.revision == candidate.revision:
-        return Decision(replace(previous, pending=(), observed_checkpoint_seq=checkpoint_seq), None)
+        snapshot = previous.snapshot
+        if candidate.folder != snapshot.prefix.folder:
+            snapshot = replace(snapshot, prefix=replace(snapshot.prefix, folder=candidate.folder))
+        return Decision(replace(previous, snapshot=snapshot, pending=(), observed_checkpoint_seq=checkpoint_seq), None)
     old = {item.id: item for item in previous.snapshot.prefix.components}
     fresh = {item.id: item for item in candidate.components}
     prior = {item.component: item for item in previous.pending}
@@ -301,10 +306,20 @@ def candidate_prefix(
     tools: Sequence[Tool], endpoint: ModelEndpoint, blocks: Sequence[RenderedPromptBlock],
     files: Sequence[instructions.InstructionFile], *, builtin_agent: bool, rg: bool,
     catalog: Mapping[str, Any] | None = None, speaks_by_send: bool = False,
+    folder_key: list[str] | None = None, reuse: Prefix | None = None,
 ) -> Prefix:
     """Compose the system and diagnostic components from the same sources."""
     rendered: dict[str, str] = {}
-    context = instructions.project_context(files, components=rendered)
+    if reuse is not None:
+        start, end = reuse.folder["span"]
+        context = reuse.system[start:end]
+        file_components = [item for item in reuse.components if item.path]
+        rg = any(item.id == "tool-environment" and item.content == "True" for item in reuse.components)
+        catalog = reuse.catalog
+    else:
+        context = instructions.project_context(files, components=rendered)
+        file_components = [Component("file:" + file.path, rendered.get(file.path, ""), file.path,
+                                     file.is_global, file.source_revision) for file in files]
     names = [tool.spec.name for tool in tools]
     leading_blocks, trailing_blocks = split_avibe_blocks(blocks)
     system = system_prompt(
@@ -336,10 +351,26 @@ def candidate_prefix(
         Component("local-tools", json.dumps([asdict(tool) for tool in specs if tool.name not in hosted_names])),
         Component("hosted-tools", json.dumps([hosted, [asdict(tool) for tool in specs if tool.name in hosted_names]])),
         *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in leading_blocks),
-        *(Component("file:" + file.path, rendered.get(file.path, ""), file.path, file.is_global, file.source_revision) for file in files),
+        *file_components,
         *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in trailing_blocks),
     ]
-    return Prefix(system, tuple(components), specs, hosted, catalog)
+    start = system.index(context)
+    folder = {"key": folder_key, "span": [start, start + len(context)]} if folder_key else None
+    return Prefix(system, tuple(components), specs, hosted, catalog, folder)
+
+
+def with_folder(prefix: Prefix, cwd: str, key: list[str]) -> Prefix | None:
+    """A snapshot from before ``folder`` was kept: the paths of its own files say whose folder it read."""
+    if prefix.folder:
+        return prefix if prefix.folder["key"] == key else None
+    opening, closing = "<project_context>\n", "\n</project_context>"
+    own = [os.path.dirname(item.path) for item in prefix.components if item.path and not item.global_file]
+    if not own or not all(Path(cwd).is_relative_to(directory) for directory in own):
+        return None
+    if prefix.system.count(opening) != 1 or prefix.system.count(closing) != 1:
+        return None
+    span = [prefix.system.index(opening), prefix.system.index(closing) + len(closing)]
+    return replace(prefix, folder={"key": key, "span": span}) if span[0] < span[1] else None
 
 
 def hosted_declarations(endpoint: ModelEndpoint) -> dict[str, Any]:
@@ -455,7 +486,15 @@ class SnapshotStore:
             catalog = data.get("catalog")
             if catalog is not None and not isinstance(catalog, dict):
                 raise ValueError("invalid prompt catalog observation")
-            prefix = Prefix(_text(data["system"]), tuple(components), tuple(tools), hosted, catalog)
+            system = _text(data["system"])
+            folder = data.get("folder")
+            if folder is not None:
+                if not isinstance(folder["key"], list) or not all(isinstance(part, str) for part in folder["key"]):
+                    raise ValueError("invalid project context key")
+                start, end = folder["span"]
+                if not 0 <= start < end <= len(system) or not system[start:end].startswith("<project_context>"):
+                    raise ValueError("invalid project context span")
+            prefix = Prefix(system, tuple(components), tuple(tools), hosted, catalog, folder)
             if raw["revision"] != prefix.revision or waiting["snapshot_revision"] != prefix.revision:
                 raise ValueError("inconsistent prompt state")
             if not isinstance(raw["route"], list):
@@ -483,8 +522,11 @@ class SnapshotStore:
         try:
             directory = self.directory(session_id)
             if snapshot:
+                data = asdict(state.snapshot)
+                if state.snapshot.prefix.folder is None:
+                    data["prefix"].pop("folder")
                 self._write(directory / "snapshot.json", {
-                    "version": VERSION, **asdict(state.snapshot), "revision": state.snapshot.prefix.revision,
+                    "version": VERSION, **data, "revision": state.snapshot.prefix.revision,
                 })
             self._write(directory / "pending.json", {
                 "version": VERSION, "snapshot_revision": state.snapshot.prefix.revision,

@@ -239,3 +239,14 @@ def test_external_bot_shaped_project_remains_the_selected_workspace(engine, tmp_
     before = snapshot(engine, sid)
     assert resolve(engine, sid) == str(project) and project.is_dir()
     assert snapshot(engine, sid) == before
+
+
+def test_stale_snapshot_does_not_hide_an_applicable_scope(tmp_path):
+    import json
+    from core.services.agent_run_target import session_project_base_from_row
+    from storage.agent_session_rows import SESSION_PROJECT_BASE_METADATA_KEY
+
+    row = {"metadata_json": json.dumps({SESSION_PROJECT_BASE_METADATA_KEY: str(tmp_path / "old")}),
+           "_scope_workdir": str(tmp_path / "new")}
+    assert session_project_base_from_row(row, str(tmp_path / "new" / "sub")) == str(tmp_path / "new")
+    assert session_project_base_from_row(row, str(tmp_path / "alias")) == str(tmp_path / "old")

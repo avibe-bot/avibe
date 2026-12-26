@@ -685,7 +685,14 @@ def _resolved_candidate_directory(
     return _absolute_path(target), source_identity, _directory_identity(target_stat)
 
 
-def _scan_root(
+def _scan_root(root: Path, **kwargs) -> list[ManagedSkill]:
+    from core.folder_health import shared_root
+
+    with shared_root(root):
+        return _scan_entries(root, **kwargs)
+
+
+def _scan_entries(
     root: Path,
     *,
     priority: tuple[int, int, int],
@@ -910,7 +917,18 @@ def resolve_skills(
     builtin_catalog_root: str | Path | None = None,
 ) -> list[ManagedSkill]:
     """Resolve the live Skill catalog using Avibe's v1 precedence rules."""
+    candidates = discover_skills(
+        cwd, project_base=project_base, home=home, avibe_home=avibe_home, codex_home=codex_home,
+        claude_home=claude_home, xdg_config_home=xdg_config_home, builtin_catalog_root=builtin_catalog_root,
+    )
+    return select_skills(candidates, mailbox_session=mailbox_session, avibe_home=avibe_home)
 
+
+def discover_skills(
+    cwd: str | Path | None, *, project_base=None, home=None, avibe_home=None, codex_home=None,
+    claude_home=None, xdg_config_home=None, builtin_catalog_root=None,
+) -> list[ManagedSkill]:
+    """Only filesystem discovery. Do not hold a folder slot while querying the switch store."""
     resolved_home = (
         Path(home).expanduser().resolve()
         if home is not None
@@ -1030,6 +1048,12 @@ def resolve_skills(
             )
         )
 
+    return candidates
+
+
+def select_skills(candidates: list[ManagedSkill], *, mailbox_session: str | None, avibe_home=None) -> list[ManagedSkill]:
+    if avibe_home is not None:
+        resolved_avibe_home = Path(avibe_home).expanduser().resolve()
     # A switch controls presence for every source, before precedence. A
     # switched-off candidate must not shadow another Skill of the same name.
     keys = {key for skill in candidates if (key := skill.requires_switch) and _SWITCH_KEY_RE.fullmatch(key)}
