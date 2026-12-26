@@ -414,8 +414,8 @@ for (const viewportCase of [
         await expect(latestRow).toContainText(
           tText(lang, '复验约在周二上午十点', 'The re-check is booked for Tuesday at ten'),
         );
-        await expect(latestRow.locator('[data-head-stamp]')).toContainText(
-          tText(lang, '改写', 'Rewritten'),
+        await expect(latestRow.locator('[data-message-rewritten]')).toContainText(
+          tText(lang, '改过', 'Rewritten'),
         );
         // Watched land: no since-line shown.
         await expect(latestRow.locator('[data-since-line]')).toHaveCount(0);
@@ -888,12 +888,12 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         await page.setViewportSize(NARROW);
         await open(page, `/chat/${BOT_SESSION_ID}`, { lang, theme });
 
-        await expect(page.locator('[data-message-id="m2"] [data-head-stamp]')).toHaveCount(0);
-        await expect(page.locator('[data-message-id="m3"] [data-head-stamp]')).toHaveText(
-          tText(lang, '10-31 17:40 改写', 'Rewritten 10-31 17:40'),
+        await expect(page.locator('[data-message-id="m2"] [data-message-rewritten]')).toHaveCount(0);
+        await expect(page.locator('[data-message-id="m3"] [data-message-rewritten]')).toHaveText(
+          tText(lang, '改过', 'Rewritten'),
         );
-        await expect(page.locator('[data-message-id="m5"] [data-head-stamp]')).toHaveText(
-          tText(lang, '15:42 改写', 'Rewritten 15:42'),
+        await expect(page.locator('[data-message-id="m5"] [data-message-rewritten]')).toHaveText(
+          tText(lang, '改过', 'Rewritten'),
         );
         await expect(
           page.locator('[data-message-id="m5"] button').first(),
@@ -943,9 +943,8 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         await page.setViewportSize(NARROW);
         await open(page, `/chat/${BOT_SESSION_ID}`, { lang, theme });
 
-        await expect(page.locator('[data-message-id="m2"] [data-head-stamp]')).toHaveText(
-          tText(lang, '15:42 改写', 'Rewritten 15:42'),
-        );
+        await expect(page.locator('[data-message-id="m2"] [data-head-stamp]')).toHaveCount(0);
+        await expect(page.locator('[data-message-id="m2"] [data-message-rewritten]')).toHaveClass(/text-mint-ink/);
         await expect(page.locator('[data-message-id="m2"] [data-since-line]')).toHaveText(
           tText(lang, '你上次看过之后改写过', 'Rewritten since you last looked'),
         );
@@ -1011,7 +1010,7 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         }
       });
 
-      test(`edited + rewritten stamp together (truncates name first) ${lang} ${theme}`, async ({
+      test(`edited and rewritten: both words in the line under the bubble ${lang} ${theme}`, async ({
         page,
       }) => {
         const longName = tText(
@@ -1067,34 +1066,23 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         await page.setViewportSize(NARROW);
         await open(page, `/chat/${BOT_SESSION_ID}`, { lang, theme });
 
-        const m3Head = page.locator('[data-message-id="m3"] [data-transcript-head]');
-        const stamp = m3Head.locator('[data-head-stamp]');
-        const editedTag = m3Head.locator('[data-message-edited]');
-        await expect(stamp).toHaveText(tText(lang, '10-31 17:40 改写', 'Rewritten 10-31 17:40'));
-        await expect(editedTag).toHaveText(tText(lang, '已编辑', 'Edited'));
+        const line = page.locator('[data-message-id="m3"] [data-message-time]');
+        await expect(line.locator('[data-message-rewritten]')).toHaveText(tText(lang, '改过', 'Rewritten'));
+        await expect(line.locator('[data-message-edited]')).toHaveText(tText(lang, '已编辑', 'Edited'));
+        await expect(page.locator('[data-message-id="m3"] [data-transcript-head] [data-message-edited]')).toHaveCount(0);
 
-        // Verify stamp and edited tag are never clipped or wrapped on 390px phone while the name truncates.
-        const layout = await m3Head.evaluate((head) => {
-          const stampEl = head.querySelector<HTMLElement>('[data-head-stamp]')!;
-          const editEl = head.querySelector<HTMLElement>('[data-message-edited]')!;
-          const headRect = head.getBoundingClientRect();
-          const stampRect = stampEl.getBoundingClientRect();
-          const editRect = editEl.getBoundingClientRect();
+        // Nothing clipped or wrapped at 390 px, and the line is no taller than one with the time alone.
+        const plain = (await page.locator('[data-message-id="m1"] .font-mono').boundingBox())!.height;
+        const layout = await line.evaluate((element) => {
+          const [first, second, time] = Array.from(element.children, (child) => child.getBoundingClientRect());
           return {
-            stampClipped: stampEl.scrollWidth > stampEl.clientWidth + 1,
-            editClipped: editEl.scrollWidth > editEl.clientWidth + 1,
-            stampFitsHead: stampRect.right <= headRect.right + 1,
-            editFitsHead: editRect.right <= headRect.right + 1,
-            stampBeforeEdit: stampRect.right <= editRect.left + 1,
+            clipped: Array.from(element.children).some((child) => child.scrollWidth > child.clientWidth + 1),
+            inOrder: first.right <= second.left && second.right <= time.left,
+            fits: time.right <= window.innerWidth,
+            height: element.getBoundingClientRect().height,
           };
         });
-        expect(layout).toEqual({
-          stampClipped: false,
-          editClipped: false,
-          stampFitsHead: true,
-          editFitsHead: true,
-          stampBeforeEdit: true,
-        });
+        expect(layout).toEqual({ clipped: false, inOrder: true, fits: true, height: plain });
 
         if (SHOTS_DIR) {
           mkdirSync(SHOTS_DIR, { recursive: true });

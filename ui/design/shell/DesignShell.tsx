@@ -327,6 +327,7 @@ export function DesignShell({
       readerPrincipal: fixtures.readerPrincipal,
       topicList: Boolean(fixtures.topicList),
       letters: fixtures.letters === true,
+      reviseLatest: fixtures.reviseLatest === true,
     }),
     [fixtures],
   );
