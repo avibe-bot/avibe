@@ -6,6 +6,7 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
@@ -16,6 +17,10 @@ const api = {
   listProjects: vi.fn(),
   listSkills: vi.fn(),
   checkSkills: vi.fn(),
+  previewSkillSource: vi.fn(),
+  addSkill: vi.fn(),
+  removeSkill: vi.fn(),
+  updateSkill: vi.fn(),
   listMcpServers: vi.fn(),
   discoverMcp: vi.fn(),
   connectWorkbenchEvents: vi.fn(),
@@ -258,5 +263,102 @@ describe('skillsLinkFromParams', () => {
       skill: 'repo-conventions',
     });
     expect(link('scope=other').scope).toBe('global');
+  });
+});
+
+describe('SkillsPage silent folder handling', () => {
+  it('clears another project’s skills, hides the empty notice while loading and on 423, and skips checkSkills when switching to a silent project', async () => {
+    const silentMsg = en.apps.fileBrowser.errors.folder_silent;
+    let rejectBeta: (err: Error) => void = () => undefined;
+    api.listSkills.mockImplementation((params: { scope: string; projectId?: string }) => {
+      if (params.projectId === 'proj_b') {
+        return new Promise((_, reject) => { rejectBeta = reject; });
+      }
+      return Promise.resolve({ ok: true, skills: [skill('alpha-only', 'project')] });
+    });
+
+    renderPage('/skills?scope=project&project=proj_a');
+    await screen.findByText('alpha-only');
+    await waitFor(() => expect(api.checkSkills).toHaveBeenCalled());
+    api.checkSkills.mockClear();
+
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'beta' }));
+    await waitFor(() => expect(api.listSkills).toHaveBeenLastCalledWith({ scope: 'all', projectId: 'proj_b' }));
+
+    // While proj_b is still pending, neither alpha's rows nor a false empty notice appear, and checkSkills stays idle.
+    expect(screen.queryByText('alpha-only')).toBeNull();
+    expect(screen.queryByText(en.skills.empty)).toBeNull();
+    expect(api.checkSkills).not.toHaveBeenCalled();
+
+    await act(async () => { rejectBeta(new ApiError(silentMsg, 423, 'folder_silent')); });
+    expect(await screen.findByText(silentMsg)).toBeTruthy();
+    expect(screen.queryByText('alpha-only')).toBeNull();
+    expect(screen.queryByText(en.skills.empty)).toBeNull();
+    expect(api.checkSkills).not.toHaveBeenCalled();
+  });
+
+  it('unticks installed skills and refreshes the list when a subset install hits 423 folder_silent_unchanged partway through', async () => {
+    const unchangedMsg = en.apps.fileBrowser.errors.folder_silent_unchanged;
+    api.previewSkillSource.mockResolvedValue({
+      ok: true,
+      skills: [{ name: 's1' }, { name: 's2' }, { name: 's3' }],
+    });
+    api.addSkill.mockImplementation(async (params: { skill?: string }) => {
+      if (params.skill === 's1') return { ok: true };
+      throw new ApiError(unchangedMsg, 423, 'folder_silent_unchanged');
+    });
+
+    renderPage('/skills?scope=project&project=proj_a');
+    await screen.findByText('repo-conventions');
+    const listsBefore = api.listSkills.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: en.skills.addSkill }));
+    fireEvent.change(screen.getByPlaceholderText(en.skills.addDialog.urlPlaceholder), { target: { value: 'owner/repo' } });
+    fireEvent.click(screen.getByRole('button', { name: en.skills.addDialog.fetch }));
+    const s3 = await screen.findByRole('checkbox', { name: 's3' });
+    fireEvent.click(s3); // install subset: s1 + s2
+
+    fireEvent.click(screen.getByRole('button', { name: en.skills.addDialog.install.replace('{{count}}', '2') }));
+    expect(await screen.findByText(en.apps.fileBrowser.errors.folder_silent)).toBeTruthy();
+    expect(screen.queryByText(unchangedMsg)).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 's1' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('checkbox', { name: 's2' }).getAttribute('aria-checked')).toBe('true');
+    await waitFor(() => expect(api.listSkills.mock.calls.length).toBeGreaterThan(listsBefore));
+  });
+
+  it('keeps the current project’s skills on a silent refresh and avoids a duplicate ApiError toast on remove/update', async () => {
+    const silentMsg = en.apps.fileBrowser.errors.folder_silent;
+    const unknownMsg = en.apps.fileBrowser.errors.outcome_unknown;
+    api.checkSkills.mockResolvedValue({
+      ok: true,
+      skills: [{ name: 'repo-conventions', scope: 'project', status: 'update_available' }],
+    });
+    api.removeSkill.mockRejectedValue(new ApiError(unknownMsg, 423, 'outcome_unknown'));
+    api.updateSkill.mockRejectedValue(new ApiError(unknownMsg, 423, 'outcome_unknown'));
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    try {
+      renderPage('/skills?scope=project&project=proj_a&skill=repo-conventions');
+      await screen.findAllByText('repo-conventions');
+      const updateBtn = await screen.findByRole('button', { name: en.skills.detail.update });
+
+      fireEvent.click(updateBtn);
+      await waitFor(() => expect(api.updateSkill).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole('button', { name: en.skills.detail.remove }));
+      await waitFor(() => expect(api.removeSkill).toHaveBeenCalledTimes(1));
+
+      // Row and detail panel stay intact, and ApiError (already toasted by transport) does not re-toast.
+      expect(screen.getAllByText('repo-conventions')).toHaveLength(2);
+      expect(screen.getByText(en.skills.detail.subtitleProject.replace('{{project}}', 'alpha'))).toBeTruthy();
+      expect(screen.queryByText(unknownMsg)).toBeNull();
+
+      api.listSkills.mockRejectedValueOnce(new ApiError(silentMsg, 423, 'folder_silent'));
+      fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
+      expect(await screen.findByText(silentMsg)).toBeTruthy();
+      expect(screen.getAllByText('repo-conventions')).toHaveLength(2);
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });
