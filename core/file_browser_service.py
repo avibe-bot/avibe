@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from core.file_browser_work import BrowserTimeout, batch_items, step
+from core.file_browser_work import BrowserTimeout, batch_items, browser_lock, finishing, step
 from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
@@ -912,6 +912,7 @@ def _run_mutation(op: str, path: Path, func, **audit_extra: Any):
     return func()
 
 
+@finishing()
 def _fsync_dir(path: Path) -> None:
     # Persist the directory entry change (e.g. an os.replace rename) so the new
     # name survives a crash, not just the file's contents. Best-effort: some
@@ -973,7 +974,7 @@ def write_file(
             raise ConflictError("conflict", "File changed on disk")
 
     def _write() -> dict[str, Any]:
-        with _write_lock_for(target):
+        with browser_lock(_write_lock_for(target)):
             # Re-check at write time to defeat a file→symlink swap between the
             # checks above and the replace below.
             if target.is_symlink():
@@ -998,8 +999,9 @@ def write_file(
                 try:
                     with os.fdopen(excl_fd, "wb") as handle:
                         handle.write(data)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+                        with finishing():
+                            handle.flush()
+                            os.fsync(handle.fileno())
                 except OSError as exc:
                     # Remove the partial file we created so a retry isn't blocked by a stale
                     # `exists` — but ONLY if the path still resolves to OUR inode, so we never delete
@@ -1024,8 +1026,9 @@ def write_file(
                 with os.fdopen(fd, "wb") as handle:
                     fd = -1
                     handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                    with finishing():
+                        handle.flush()
+                        os.fsync(handle.fileno())
                     if expected_mtime is not None:
                         try:
                             disk_mtime = _mtime_seconds(target.stat())
@@ -1034,7 +1037,8 @@ def write_file(
                         if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
                             raise ConflictError("conflict", "File changed on disk")
                         _advance_mtime_token(Path(temp_name), expected_mtime)
-                        os.fsync(handle.fileno())
+                        with finishing():
+                            os.fsync(handle.fileno())
                 _require_non_database_entry(target)
                 step(publish=True)
                 os.replace(temp_name, target)
@@ -1271,7 +1275,7 @@ def upload_file(
         _validate_upload_target_at(dir_fd, directory, target_name, overwrite=overwrite)
 
         def _upload() -> dict[str, Any]:
-            with _write_lock_for(target):
+            with browser_lock(_write_lock_for(target)):
                 current_mode = _validate_upload_target_at(dir_fd, directory, target_name, overwrite=overwrite)
                 fd = -1
                 temp_name = ""
@@ -1294,13 +1298,15 @@ def upload_file(
                                 raise FileBrowserError("too_large", "File is too large", 413)
                             handle.write(chunk)
                             size += len(chunk)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+                        with finishing():
+                            handle.flush()
+                            os.fsync(handle.fileno())
                     _publish_upload_temp_at(dir_fd, directory, temp_name, target_name, overwrite=overwrite)
                     temp_name = ""
                     if dir_fd is not None:
                         try:
-                            os.fsync(dir_fd)
+                            with finishing():
+                                os.fsync(dir_fd)
                         except OSError:
                             pass
                     else:
@@ -1480,7 +1486,7 @@ def copy_path(raw_src: str, raw_dst: str, *, overwrite: bool = False) -> dict[st
     boundary = MobileStorageBoundary()
 
     def _copy() -> dict[str, Any]:
-        with _write_lock_for(target):
+        with browser_lock(_write_lock_for(target)):
             _validate_copy_target(target, source_is_dir=source_is_dir, overwrite=overwrite)
             stage = _stage_checked_copy(
                 source, target, source_stat, boundary, size_cap=_copy_total_size_cap_bytes(),
@@ -1870,8 +1876,9 @@ def _copy_file_from_fd(
                 if budget is not None and size_cap is not None:
                     budget[0] = _add_copy_size(budget[0], len(chunk), size_cap)
                 handle.write(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
+            with finishing():
+                handle.flush()
+                os.fsync(handle.fileno())
             mode = stat.S_IMODE(source_stat.st_mode)
             if hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), mode)
@@ -2099,6 +2106,7 @@ def _make_copy_directory_writable(path: Path, expected: os.stat_result) -> None:
     path.chmod(mode)
 
 
+@finishing()
 def _delete_undo_remove_path(path: Path) -> bool:
     try:
         _remove_path_if_exists(path)
@@ -2314,7 +2322,7 @@ def _schedule_delete_undo_expiry_locked(root: Path, entries: list[DeleteUndoEntr
 
 
 def _run_delete_undo_expiry_timer(root: Path) -> None:
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         try:
             root_stat = root.lstat()
             if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
@@ -2477,7 +2485,7 @@ def _ensure_delete_undo_initialized() -> None:
     global _DELETE_UNDO_INITIALIZED
     if _DELETE_UNDO_INITIALIZED:
         return
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         if _DELETE_UNDO_INITIALIZED:
             return
         try:
@@ -2491,7 +2499,7 @@ def _ensure_delete_undo_initialized() -> None:
 
 def _purge_delete_undo_store_best_effort() -> None:
     _ensure_delete_undo_initialized()
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         try:
             root = _ensure_delete_undo_root()
             _purge_delete_undo_store_locked(root)
@@ -2504,7 +2512,8 @@ def _delete_permanently(target: Path, target_stat: os.stat_result, *, recursive:
         if stat.S_ISDIR(target_stat.st_mode):
             if recursive:
                 step(publish=True)
-                shutil.rmtree(target)
+                with finishing():
+                    shutil.rmtree(target)
             else:
                 step(publish=True)
                 target.rmdir()
@@ -2534,7 +2543,7 @@ def _stage_delete_for_undo(target: Path, target_stat: os.stat_result, *, recursi
     now = time.time()
     token = uuid.uuid4().hex
 
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         stage_dir: Path | None = None
         renamed_to_stage = False
         try:
@@ -2655,7 +2664,7 @@ def delete_path(raw_path: str, *, recursive: bool = False) -> dict[str, Any]:
 def undo_delete_path(token: str) -> dict[str, Any]:
     token = _validate_delete_undo_token(token)
     _ensure_delete_undo_initialized()
-    with _DELETE_UNDO_LOCK:
+    with browser_lock(_DELETE_UNDO_LOCK):
         now = time.time()
         try:
             root = _ensure_delete_undo_root()

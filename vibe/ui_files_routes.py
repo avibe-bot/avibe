@@ -49,7 +49,7 @@ async def files_list(starlette_request: FastAPIRequest):
                 await file_work(
                     file_browser_service.list_directory,
                     request.args.get("path") or "",
-                    directory=True,
+                    directory=True, quick=True,
                     show_hidden=request.args.get("show_hidden") == "1",
                 )
             )
@@ -86,7 +86,8 @@ _CLOSE = DaemonPool(2, thread_name_prefix="file-close")
 async def _close_stream(stream):
     # Never queue cleanup behind a silent reader of this same directory.
     job = asyncio.wrap_future(_CLOSE.submit(stream.close))
-    await asyncio.wait([job], timeout=3)
+    job.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+    await asyncio.wait([job], timeout=0.05)
 
 
 async def _chunk(stream, length):
@@ -407,7 +408,8 @@ async def files_delete_undo(starlette_request: FastAPIRequest):
 
         payload = request.json or {}
         try:
-            return jsonify(await file_work(file_browser_service.undo_delete_path, payload.get("token") or "", write=True))
+            return jsonify(await file_work(file_browser_service.undo_delete_path, payload.get("token") or "", write=True,
+                                           undo=True))
         except Exception as exc:
             return _file_browser_error_response(exc)
 
@@ -496,7 +498,8 @@ async def files_search_undo(starlette_request: FastAPIRequest):
 
         payload = request.json or {}
         try:
-            return jsonify(await file_work(file_browser_service.undo_replace, payload.get("token") or "", write=True))
+            return jsonify(await file_work(file_browser_service.undo_replace, payload.get("token") or "", write=True,
+                                           undo=True))
         except Exception as exc:
             return _file_browser_error_response(exc)
 

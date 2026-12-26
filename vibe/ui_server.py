@@ -12435,7 +12435,7 @@ async def browse_directory():
     payload = request.json or {}
     try:
         return jsonify(await file_work(
-            api.browse_directory, payload.get("path") or "~", directory=True,
+            api.browse_directory, payload.get("path") or "~", directory=True, quick=True,
             show_hidden=bool(payload.get("show_hidden", False)),
         ))
     except BrowserTimeout as exc:
@@ -12445,13 +12445,9 @@ async def browse_directory():
 @app.route("/api/browse/favorites", methods=["GET"])
 async def browse_favorites():
     """OS-appropriate quick-access directories for the directory picker."""
-    from core.file_browser_work import BrowserTimeout, file_work
-    from vibe import api, ui_files_routes
+    from vibe import api
 
-    try:
-        return jsonify(await file_work(api.browse_favorites, root=Path.home()))
-    except BrowserTimeout as exc:
-        return ui_files_routes._file_browser_error_response(exc)
+    return jsonify(await api.browse_favorites())
 
 
 # =============================================================================

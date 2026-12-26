@@ -43,13 +43,14 @@ class FolderTimeout(TimeoutError):
         super().__init__(root)
         self.seconds = seconds
         self.started = started
+        self.pending_write = False
 
 
 _T = TypeVar("_T")
 _Listener = Callable[[str, FolderSilence | None], None]
 _listener: _Listener | None = None
 _silent: dict[str, FolderSilence] = {}
-_reading: dict[str, _Access] = {}
+_reading: dict[str | None, _Access] = {}
 # A Turn can itself work in a global Skill directory. Leaf reads must
 # never wait on an outer Turn slot: two such Turns could wait on each other.
 _shared: dict[str, _Access] = {}
@@ -174,9 +175,11 @@ class _Access:
 
     def __init__(self, root, timeout, *, shared=False):
         self.slots = _shared if shared else _reading
-        self.key = os.path.abspath(root)
+        # None serializes opaque undo tokens without implicating the process cwd.
+        self.key = os.path.abspath(root) if root is not None else None
+        self.writing = False
         self.keys = (self.key,)
-        self.timeout = timeout
+        self.timeout = self.step_timeout = timeout
         self.slot = Future()
         self.result = Future()
         self.nested = None
@@ -190,18 +193,26 @@ class _Access:
         with _lock:
             if self.waiting_since is not None:
                 return max(0.05, self.began + self.timeout - self.waiting_since)
-            return max(0, self.began + self.timeout - time.monotonic())
+            # A long flush can finish and restore a shorter chunk deadline
+            # while the async waiter is asleep. Recheck on the short clock.
+            return min(self.step_timeout, max(0, self.began + self.timeout - time.monotonic()))
 
     def acquire(self, *, quick=False):
         with _lock:
             # Reserve both sides of a move/copy together. Never hold one
             # while waiting on the other (including the reverse move).
-            previous = next((self.slots[k] for k in self.keys if k in self.slots), None)
+            blockers = [self.slots[k] for k in self.keys if k in self.slots]
+            # A held destination is just as relevant as a held source. If
+            # either is silent, don't wait on an unrelated healthy queue.
+            for blocker in sorted(blockers, key=lambda access: not access.writing):
+                if blocker is not self and (blocker.slot.done() or not blocker.remaining()):
+                    raise blocker.refusal()
+            previous = blockers[0] if blockers else None
             # Only the active operation has a deadline. A queue of many
             # healthy readers is not evidence of an unresponsive disk.
             if previous is None:
                 for key in self.keys:
-                    if _hung and _silent_area(key):
+                    if key is not None and _hung and _silent_area(key):
                         raise FolderTimeout(key, started=False, seconds=int(self.timeout))
                 self.began = time.monotonic()
                 for key in self.keys:
@@ -209,14 +220,15 @@ class _Access:
             elif previous is self:
                 # A cooperative worker handed this queued read its turn.
                 return None
-            elif previous.slot.done() or not previous.remaining():
-                raise previous.refusal()
             elif quick and previous.cooperative:
                 previous.readers[self] = Future()
             return previous
 
     def refusal(self):
-        return FolderTimeout(self.silent_key, started=False, seconds=int(time.monotonic() - self.began))
+        error = FolderTimeout(self.silent_key, started=False, seconds=int(time.monotonic() - self.began))
+        # Only this live reservation is evidence; release forgets it.
+        error.pending_write = self.writing or bool(self.parent and self.parent.writing)
+        return error
 
     def _wake(self):
         if not self.slot.done():
@@ -257,10 +269,11 @@ class _Access:
             with _lock:
                 hung = self in _hung
                 self.release()
-                if isinstance(error, InterruptedError):
-                    report_folder(self.silent_key, "eintr")
-                elif not isinstance(error, FolderTimeout) or hung:
-                    report_folder(self.silent_key, None)
+                if self.silent_key is not None:
+                    if isinstance(error, InterruptedError):
+                        report_folder(self.silent_key, "eintr")
+                    elif not isinstance(error, FolderTimeout) or hung:
+                        report_folder(self.silent_key, None)
             # Publish only after release. A recipient may immediately start
             # another access, including in the late-result cleanup callback.
             if error is None:
@@ -286,8 +299,9 @@ class _Access:
             if not self.slot.done() and not self.result.done():
                 if self.nested and not Path(self.nested.key).is_relative_to(self.key):
                     self.silent_key = self.nested.key
-                _hung[self] = self.silent_key
-                report_folder(self.silent_key, "hang")
+                if self.silent_key is not None:
+                    _hung[self] = self.silent_key
+                    report_folder(self.silent_key, "hang")
                 self._wake()
 
     def detach(self, abandon, *, timeout):
@@ -323,8 +337,10 @@ def folder_step(*, publish=False) -> None:
         if owner.slot.done() or not owner.remaining():
             raise owner.refusal()
         if publish:
+            owner.writing = True
             return
         owner.began = time.monotonic()
+        owner.timeout = owner.step_timeout
         if owner.parent or not owner.readers:
             return
         reader = next(iter(owner.readers))
@@ -351,7 +367,7 @@ async def _wait(future, timeout):
     return bool(done)
 
 
-async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
+async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, timeout: float = 3.0,
                       abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None,
                       quick: bool = False, cooperative: bool = False, destination: Path | None = None) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
@@ -376,7 +392,9 @@ async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout:
             raise
         with _lock:
             previous.readers.pop(access, None)
-    job = access.start(operation, pool)
+    # Never freeze a lending writer behind unrelated disks that occupy a
+    # pool. A borrower is already bounded by the lender's admission.
+    job = access.start(operation, None if access.parent else pool)
     try:
         while not await _wait(access.result, access.remaining()):
             if access.remaining():

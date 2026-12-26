@@ -2476,6 +2476,94 @@ def test_first_stream_read_times_out_before_headers_and_closes_when_released(tmp
     assert streams[0].closed
 
 
+def test_flush_can_outlast_one_step_without_losing_the_save(tmp_path, monkeypatch):
+    """A healthy writeback queue is not evidence that the next rename will stall."""
+    from core import file_browser_work as work
+
+    target = tmp_path / 'saved.txt'
+    target.write_text('old')
+    client = app.test_client()
+    headers = csrf_headers(client)
+    sync = os.fsync
+
+    def slow(fd):
+        if os.fstat(fd).st_size == 5:
+            time.sleep(.35)
+        return sync(fd)
+
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    monkeypatch.setattr(os, 'fsync', slow)
+    response = client.put('/api/files/write', json={'path': str(target), 'content': 'saved'}, headers=headers)
+    assert response.status_code == 200 and target.read_text() == 'saved'
+
+
+def test_delete_waiting_for_undo_lock_keeps_its_folder_readable(tmp_path, monkeypatch):
+    """A global undo lock is not the folder's silence clock."""
+    import asyncio
+    from core import file_browser_work as work
+
+    target = tmp_path / 'saved.txt'
+    target.write_text('old')
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+
+    async def run():
+        with fs._DELETE_UNDO_LOCK:
+            task = asyncio.create_task(work.file_work(fs.delete_path, str(target), write=True))
+            await asyncio.sleep(.4)
+            listing = await asyncio.wait_for(work.file_work(fs.list_directory, str(tmp_path), directory=True,
+                                                             quick=True), 2)
+            assert any(item['name'] == target.name for item in listing['entries'])
+        assert (await task)['undo_token']
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('writing', [True, False])
+def test_refused_writes_remember_only_the_still_running_writer(tmp_path, monkeypatch, writing):
+    """A second save must not reassure someone whose first save may still land."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    first = tmp_path / 'first.txt'
+    first.write_text('old')
+    other = tmp_path / 'other.txt'
+    release = threading.Event()
+    calls = []
+    original = os.replace if writing else fs.metadata
+
+    def blocked(*args, **kwargs):
+        calls.append(args)
+        release.wait(5)
+        return original(*args, **kwargs)
+
+    if writing:
+        monkeypatch.setattr(os, 'replace', blocked)
+    else:
+        monkeypatch.setattr(fs, 'metadata', blocked)
+
+    def save(path, content):
+        return client.put('/api/files/write', json={'path': str(path), 'content': content}, headers=headers)
+
+    try:
+        response = save(first, 'first') if writing else client.get(f'/api/files/meta?path={first}')
+        assert response.status_code == 423
+        assert response.get_json()['error']['code'] == ('outcome_unknown' if writing else 'folder_silent')
+        for path in (first, other):
+            refused = save(path, 'second')
+            assert refused.status_code == 423
+            assert refused.get_json()['error']['code'] == ('outcome_unknown' if writing else 'folder_silent_unchanged')
+        assert client.get(f'/api/files/list?path={tmp_path}').get_json()['error']['code'] == 'folder_silent'
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert len(calls) == 1 and not other.exists()
+    assert first.read_text() == ('first' if writing else 'old')
+    assert save(first, 'third').status_code == 200
+    assert first.read_text() == 'third'
+
+
 def test_disconnect_keeps_the_upload_form_alive_until_the_worker_returns(tmp_path, monkeypatch):
     """Cancellation cannot close a request-owned spool under a started publication."""
     import asyncio

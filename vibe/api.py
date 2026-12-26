@@ -808,7 +808,7 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
-def browse_favorites() -> dict:
+async def browse_favorites() -> dict:
     """Return OS-appropriate quick-access directories for the directory picker.
 
     Each entry is ``{"key": <stable id>, "path": <abs>}``; only directories that
@@ -819,7 +819,7 @@ def browse_favorites() -> dict:
     Linux file managers seed their sidebar per platform.
     """
     import platform
-    from core.file_browser_work import step
+    from core.file_browser_work import BrowserTimeout, file_work
 
     home = Path(os.path.expanduser("~"))
     system = platform.system().lower()  # 'darwin' | 'linux' | 'windows'
@@ -855,18 +855,21 @@ def browse_favorites() -> dict:
             ("media", Path("/media")),
         ]
 
+    async def available(candidate):
+        try:
+            return await file_work(candidate.is_dir, root=candidate, quick=True)
+        except (BrowserTimeout, OSError):
+            return False
+
+    # A sleeping volume is not evidence about home or any other shortcut.
+    present = await asyncio.gather(*(available(path) for _, path in candidates))
     seen: set[str] = set()
     favorites: list[dict] = []
-    for key, candidate in candidates:
-        step()
-        try:
-            abs_path = str(candidate)
-            if abs_path in seen or not candidate.is_dir():
-                continue
-        except OSError:
-            continue
-        seen.add(abs_path)
-        favorites.append({"key": key, "path": abs_path})
+    for (key, candidate), exists in zip(candidates, present):
+        abs_path = str(candidate)
+        if exists and abs_path not in seen:
+            seen.add(abs_path)
+            favorites.append({"key": key, "path": abs_path})
 
     return {"ok": True, "system": system, "favorites": favorites}
 
