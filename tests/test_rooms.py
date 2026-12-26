@@ -762,6 +762,13 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
     answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
     assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}
+    if here != PERSON:  # An ended topic offers it too: what is forgotten is the partner's.
+        wakes.clear()
+        send(owner, here, 'Last', key='third')
+        assert end(engine, await begin(engine, wakes[0], 'turn_last'), text='ok')
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        assert owner('POST', f'/api/sessions/{here}/reset', payload={}).status_code == 200
+        assert (await reset())['changed'] and len(lines(here)) == 3
 
 
 @pytest.mark.asyncio

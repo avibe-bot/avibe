@@ -16157,7 +16157,7 @@ async def sessions_reset(session_id: str):
         return jsonify({"ok": False, "code": "not_found"}), 404
     except PermissionError as err:
         return _coded_error_response("agent_access_forbidden", str(err), 403)
-    if session.get("status") == "archived":
+    if session.get("status") == "archived" and not is_partner_topic(session_id):  # It is the partner that forgets.
         return _session_archived_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
     if (person := await _person_of(session_id)) is None:
         return _nobody_there()
