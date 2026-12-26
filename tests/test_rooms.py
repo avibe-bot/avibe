@@ -16,7 +16,7 @@ from tests.test_partner_topic_talk import accept, create, end, main_delivery, se
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
-from vibe import internal_client
+from vibe import cli, internal_client
 
 PERSON = 'ses_main'
 
@@ -77,7 +77,7 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
 
 
 @pytest.mark.asyncio
-async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # noqa: F811
+async def test_one_turn_takes_words_from_two_topics(talk, management_http, capsys):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from core.session_turns import _collect_delivery_segment
 
@@ -90,23 +90,28 @@ async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # n
     assert _collect_delivery_segment(payloads) == payloads[:1]  # One Message stands in one room.
 
     tid = await begin(engine, wakes[0])
+    assert cli.cmd_session_models(cli.build_parser().parse_args(['session', 'models', '--session-id', b])) == 0
+    assert json.loads(capsys.readouterr().out)['current']['turn_running'] is True  # A change of its model reaches this Turn.
     first, _ = await step(engine, tid, 'look')
     await hear(engine, tid, wakes[1])
     second, _ = await step(engine, tid, 'say', address=b, words='For B')
     assert end(engine, tid, text='Closing remark')
     assert shown(owner, a) == [('user', 'About A')]
     assert shown(owner, b) == [('user', 'About B'), ('result', 'For B')]
+    # What the partner did stands in its main chat, whoever's words began it, and in no topic.
+    group, = page(owner, PERSON, 'activity')['groups']
+    assert group['status'] == 'done' and group['started_at'] <= group['ended_at']
+    rows = owner('GET', f"/api/sessions/{PERSON}/activity?group_id={group['id']}").get_json()['rows']
+    assert [row['id'] for row in rows] == [first, second]
     for sid in (a, b):
-        # The steps of the Turn stand in every room whose words it took.
-        ids = [row['id'] for group in page(owner, sid, 'activity')['groups']
-               for row in owner('GET', f"/api/sessions/{sid}/activity?group_id={group['id']}").get_json()['rows']]
-        assert ids == [first, second]
-    assert page(owner, PERSON, 'activity')['groups'] == []
-    assert management_http('member')('GET', f'/api/sessions/{PERSON}/activity').get_json()['groups'] == []
+        assert page(owner, sid, 'activity')['groups'] == []
+    other = management_http('viewer')
+    assert page(other, PERSON, 'activity')['groups'] == []
+    assert other('GET', f"/api/sessions/{PERSON}/activity?group_id={group['id']}").status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_other_readers_of_a_project_see_the_words_not_the_steps(talk, management_http, tmp_path):  # noqa: F811
+async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, management_http, tmp_path):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from storage import projects_service
     from vibe.authorization import AuthorizationContext
@@ -121,14 +126,19 @@ async def test_other_readers_of_a_project_see_the_words_not_the_steps(talk, mana
     await step(engine, tid, 'secret-command')
     await step(engine, tid, 'say', address=sid, words='For the Project')
     assert end(engine, tid)
-    assert [group['steps'] for group in page(owner, sid, 'activity')['groups']] == [2]
+    assert [group['steps'] for group in page(owner, PERSON, 'activity')['groups']] == [2]
     reader = management_http('viewer')
     assert [row['text'] for row in page(reader, sid)['messages']] == ['A question', 'For the Project']
-    assert page(reader, sid, 'activity')['groups'] == [] and 'secret-command' not in reader('GET', f'/api/sessions/{sid}/activity').text
-    live = json.dumps({'type': 'message.new', 'data': {'id': 'topic:msg_x', 'session_id': sid, 'type': 'tool_call',
-                                                       'text': 'secret-command', 'metadata': {'turn_id': tid}}})
-    assert _workbench_payload_for_delivery(AuthorizationContext(instance_role='viewer'), 'message.new', live) is None
-    assert _workbench_payload_for_delivery(AuthorizationContext(instance_role='owner'), 'message.new', live)
+    for who, room in ((reader, sid), (reader, PERSON), (owner, sid)):
+        assert page(who, room, 'activity')['groups'] == []
+
+    def told(role, kind):
+        row = {'id': 'topic:msg_x', 'session_id': PERSON, 'type': kind, 'text': 'secret-command', 'metadata': {'turn_id': tid}}
+        return _workbench_payload_for_delivery(
+            AuthorizationContext(instance_role=role), 'message.new', json.dumps({'type': 'message.new', 'data': row}))
+
+    assert told('owner', 'tool_call') and told('viewer', 'tool_call') is None
+    assert told('owner', 'user') is None  # What it heard was said in the topic, and stands there.
 
 
 def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F811
@@ -556,6 +566,34 @@ def test_a_turn_from_before_topics_came_on_does_not_take_a_topics_words(talk):  
     assert end(engine, tid)
     send(owner, create(owner, 'main'), 'Later', 'three')
     assert wakes[-1]['priority'] == 'p1'
+
+
+@pytest.mark.asyncio
+async def test_steps_that_topics_began_follow_the_last_words_of_the_main_chat(talk, monkeypatch):  # noqa: F811
+    """However many they are: they can fill the window the page is given, without one word that was said there."""
+    from storage import agent_activity_service
+
+    engine, owner, wakes = talk
+    said = send(owner, PERSON, 'Said here', 'one')
+    tid = await begin(engine, wakes[0], 'turn_main')
+    assert end(engine, tid)
+    for n in range(2):
+        send(owner, create(owner, 'main'), 'Said there', f'topic {n}')
+        tid = await begin(engine, wakes[-1], f'turn_{n}')
+        for _ in range(3):
+            await step(engine, tid, 'look')
+        assert end(engine, tid)
+
+    def places():
+        return [(group['anchor_message_id'], group['anchor_position'], group['steps']) for group in page(owner, PERSON, 'activity')['groups']]
+
+    assert places() == [(said['id'], 'after', 3)] * 2
+    monkeypatch.setattr(agent_activity_service, 'MESSAGE_SCAN_LIMIT', 5)
+    assert places() == [(said['id'], 'after', 1), (said['id'], 'after', 3)]
+    # Of a Turn cut by the window, what was said next is what is known.
+    later = send(owner, PERSON, 'Said later', 'two')
+    await begin(engine, wakes[-1], 'turn_later')
+    assert places() == [(later['id'], 'before', 3)]
 
 
 def test_model_and_state_are_the_partners_in_every_room(talk, monkeypatch):  # noqa: F811
