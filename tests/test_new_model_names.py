@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from config import paths as config_paths
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
@@ -798,13 +799,17 @@ def test_a_new_family_has_its_vendors_price_and_fast_mode(tmp_path, monkeypatch,
     """The same two witnesses as for its menu: a vendor's own subscription lists it, and its own entry prices it."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
     vendor, field = VENDORS[backend], {"claude": {"speed": "fast"}, "codex": {"service_tier": "priority"}}[backend]
-    own = _source("src_vendor0001", ("zephyr-1", "resold-1"), kind="subscription", vendor=vendor)
+    # Names of others the vendor's own service may list and even price: a short name of ours, and two placed families.
+    others = ("haiku", "gemini-9", "router/grok-9")
+    own = _source("src_vendor0001", ("zephyr-1", "resold-1", *others), kind="subscription", vendor=vendor)
+    own.models.append(ModelHubModelConfig(id="typed-1", provenance="manual"))
     key = _source("src_apikey0001", ("zephyr-1", "gust-1"), vendor=vendor)
 
     def entry(price):
         return {"cost": {"input": price, "output": price}, "experimental": {"modes": {"fast": {"provider": {"body": field}}}}}
 
-    catalog = {vendor: {"models": {"zephyr-1": entry(3), "gust-1": entry(5)}},
+    catalog = {vendor: {"models": {"zephyr-1": entry(3), "gust-1": entry(5),
+                                   **{name: entry(7) for name in (*others, "typed-1")}}},
                "a-reseller": {"models": {name: entry(9) for name in ("zephyr-1", "gust-1", "resold-1")}}}
     cache = models_dev_catalog._cache_path()
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -821,11 +826,18 @@ def test_a_new_family_has_its_vendors_price_and_fast_mode(tmp_path, monkeypatch,
     config.save()
     # The table is kept between reads, and a new listing renews it.
     assert load_price_table(tmp_path) is load_price_table(tmp_path)
-    assert {name: price(name) for name in ("zephyr-1", "zephyr-1-high", "gust-1", "resold-1")} == {
-        "zephyr-1": 3, "zephyr-1-high": 3, "gust-1": None, "resold-1": None}
+    unknown = ("gust-1", "resold-1", "typed-1", *others)
+    assert {name: price(name) for name in ("zephyr-1", "zephyr-1-high", *unknown)} == {
+        "zephyr-1": 3, "zephyr-1-high": 3, **dict.fromkeys(unknown)}
 
     fast = FastModeCatalog.from_models_dev(catalog, load_model_vendor_map())
     assert {(source.kind, name): fast.body_for(source, name, source.protocol)
-            for source in (own, key) for name in ("zephyr-1", "resold-1")} == {
-        ("subscription", "zephyr-1"): field, ("subscription", "resold-1"): None,
-        ("api_key", "zephyr-1"): None, ("api_key", "resold-1"): None}
+            for source in (own, key) for name in ("zephyr-1", *unknown)
+            if name != "haiku" and fast.body_for(source, name, source.protocol)
+            } == {("subscription", "zephyr-1"): field}
+
+    # A price asked of a config that cannot be read is what the table alone knows, and nothing is written for it.
+    path = config_paths.get_config_path()
+    path.write_text("{")
+    before = sorted(path.parent.iterdir())
+    assert price("zephyr-1") is None and sorted(path.parent.iterdir()) == before

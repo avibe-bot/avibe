@@ -67,7 +67,7 @@ class FastModeCatalog:
             for item in (vendor_map.get("families") if isinstance(vendor_map.get("families"), list) else ())
             if isinstance(item, Mapping)
             and isinstance(item.get("prefix"), str)
-            and item.get("vendor_id") in _VENDOR_FIELDS
+            and isinstance(item.get("vendor_id"), str)
         )
         bodies: dict[str, dict[str, Mapping[str, str]]] = {}
         for vendor, field_name in _VENDOR_FIELDS.items():
@@ -93,12 +93,14 @@ class FastModeCatalog:
     def body_for(self, source: Any, model_id: str, request_protocol: Optional[str]) -> Optional[Mapping[str, str]]:
         """The body fields that ask for this exact attempt's fast tier, or None where none applies.
 
-        The model's first-party vendor decides the field: for a family the vendor map
-        does not know, the one whose own subscription serves the model and whose own
-        entry has it. The Source must speak that vendor's protocol, unchanged from the request's. Where the Source
-        points (official endpoint or relay) does not matter here: the response
-        says whether the tier was served.
+        The model's first-party vendor decides the field, and the Source must speak
+        that vendor's protocol, unchanged from the request's. A name the vendor map
+        cannot place is its vendor's where this Source is that vendor's own
+        subscription and lists it. Where the Source points (official endpoint or
+        relay) does not matter here: the response says whether the tier was served.
         """
+
+        from .relay_families import listed_by_subscriptions
 
         if not model_id or getattr(source, "supply_channel", None) != "hub":
             return None
@@ -107,8 +109,11 @@ class FastModeCatalog:
         protocol = getattr(source, "protocol", None)
         if request_protocol != protocol:
             return None
-        for candidate in dict.fromkeys((model_id, catalog_model_id(model_id))):
-            vendor = self.first_party(candidate) or (source.vendor if source.kind == "subscription" else None)
+        candidates = tuple(dict.fromkeys((model_id, catalog_model_id(model_id))))
+        placed = any(self.first_party(candidate) for candidate in candidates)
+        lister = None if placed else next(iter(listed_by_subscriptions((source,)).get(model_id, ())), None)
+        for candidate in candidates:
+            vendor = self.first_party(candidate) or lister
             if protocol not in _VENDOR_PROTOCOLS.get(vendor, ()):
                 continue
             body = (self.bodies.get(vendor) or {}).get(candidate)

@@ -293,21 +293,24 @@ def _first_party(model_id: str, vendor_map: Mapping[str, Any]) -> Optional[str]:
 
 
 def _listed_unplaced(vendor_map: Mapping[str, Any]) -> dict[str, frozenset[str]]:
-    """The names on this person's subscriptions that the vendor map cannot place, and whose subscriptions list each."""
+    """The names on this person's subscriptions that nothing here can place, and whose subscriptions list each.
+
+    Read only: a valuation leaves no trace of a config it cannot read.
+    """
 
     from config.v2_config import V2Config
 
     from .relay_families import listed_by_subscriptions
 
     try:
-        listed_by = listed_by_subscriptions(V2Config.load(persist_migrations=False).model_hub.sources)
+        listed_by = listed_by_subscriptions(V2Config.load(recover=False).model_hub.sources)
     except Exception as exc:  # noqa: BLE001 - an optional valuation never fails a read
         logger.info("Model Hub pricing has no subscription listings: %s", type(exc).__name__)
         return {}
     listed: dict[str, frozenset[str]] = {}
     for model_id, vendors in listed_by.items():
         key = normalize_model_id(model_id)
-        if _first_party(key, vendor_map) is None:
+        if _first_party(key, vendor_map) is None and key not in MODEL_ALIASES:
             listed[key] = listed.get(key, frozenset()) | vendors
     return listed
 
