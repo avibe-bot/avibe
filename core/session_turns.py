@@ -117,11 +117,37 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
-    from config import V2Config
     from modules.im import MessageContext
+    from vibe.authorization import AuthorizationContext
+    from vibe.remote_access import AuthorizationResolution
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+
+
+def _covers_web_bot_input(current: AuthorizationContext, captured: AuthorizationContext) -> bool:
+    """The Agent receives the captured principal, including its Project and resource ACL selectors."""
+    org_rank = {None: 0, "member": 1, "admin": 2, "owner": 3}
+    return bool(
+        current.is_remote and captured.is_remote
+        and current.subject == captured.subject and current.instance_id == captured.instance_id
+        and current.email and current.email.lower() == captured.email
+        and (not captured.instance_kind or current.instance_kind == captured.instance_kind)
+        and captured.instance_role and current.has_role(captured.instance_role)
+        and (captured.instance_access_source != "owner" or current.instance_access_source == "owner")
+        and (not captured.organization_id or current.organization_id == captured.organization_id)
+        and (not captured.organization_member_id or current.organization_member_id == captured.organization_member_id)
+        and org_rank[current.organization_role] >= org_rank[captured.organization_role]
+        and captured.group_ids <= current.group_ids
+    )
+
+
+@dataclass(frozen=True)
+class _WebBotGrant:
+    identity: dict[str, Any]
+    binding: dict[str, Any] | None
+    resolution: AuthorizationResolution
+    decided_at: int
 
 
 @dataclass
@@ -3323,9 +3349,8 @@ class SessionTurnManager:
                 )
             return None
 
-        # Shared Bot starts (including recovery and queue promotion) recheck
-        # browser authority at the native-dispatch fence, not under this
-        # synchronous admission writer. The watermark lookup can block.
+        # Shared Bot starts (including recovery and queue promotion) resolve
+        # browser authority off-loop at dispatch, never under this writer.
         denied_remote = [
             (delivery, reason)
             for delivery in deliveries
@@ -3433,26 +3458,50 @@ class SessionTurnManager:
             settle_agent_runs_for_turn_in_connection(conn, report_ids, ok=False, error=reason)
 
     @staticmethod
-    def _read_web_bot_revision(delivery: dict[str, Any]) -> tuple[V2Config | None, str]:
-        """Read the shared Bot watermark on a worker, before taking any SQLite writer slot."""
+    def _resolve_web_bot_delivery(delivery: dict[str, Any]) -> _WebBotGrant | None:
+        """Resolve on a worker before opening the dispatch transaction, never from a saved role alone."""
         from core.services.settings import load_config
-        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+        from storage import remote_access_authorization_service as auth, resource_access_service
         from vibe import remote_access
 
         try:
             config = load_config()
-            authority = delivery_store.delivery_payload(delivery)["metadata"][RESOURCE_USER_CONTEXT_METADATA_KEY]
-            return config, remote_access.session_authorization_revision_state(config, authority)
+            cloud = config.remote_access.vibe_cloud
+            identity = delivery_store.web_bot_conversation_identity(delivery)
+            context = resource_access_service.resource_user_context_from_metadata(
+                delivery_store.delivery_payload(delivery)["metadata"]
+            )
+            if not (
+                identity and context and context.can_chat and context.subject and context.email
+                and cloud.enabled and cloud.instance_id and cloud.instance_id == context.instance_id
+                and identity.get("sub") == context.subject and identity.get("browser_session_id")
+                and identity.get("_device_binding") == remote_access.device_binding(config)
+            ):
+                return None
+            # The composer kept the verified browser identity separately from the
+            # instance and email. Legacy cookies already have a scoped grant at admission.
+            principal = {**identity, "instance_id": context.instance_id, "email": context.email}
+            with get_cached_sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
+                revoked, binding, record = auth.live_authority_rows(conn, principal, int(time.time()))
+            if revoked or not record or (record["email"] or "").strip().lower() != context.email:
+                return None
+            principal["authorization_ref"] = record["id"]
+            decided_at = int(time.time())
+            if decided_at >= remote_access._session_identity_deadline(config, principal):
+                return None
+            resolution = remote_access.resolve_current_authorization(config, principal)
+            if resolution.current:
+                return _WebBotGrant(identity, binding, resolution, decided_at)
         except Exception:
-            logger.warning("Shared Bot revision could not be read", exc_info=True)
-            return None, "unavailable"
+            logger.warning("Shared Bot delivery authority could not be resolved", exc_info=True)
+        return None
 
     @staticmethod
     def _remote_delivery_execution_denial(
         conn: Connection,
         delivery: dict[str, Any],
         *,
-        web_bot_revision: tuple[V2Config | None, str] | None = None,
+        web_bot_grant: _WebBotGrant | None = None,
     ) -> str | None:
         """Recheck deferred remote chat authority immediately before execution."""
 
@@ -3473,61 +3522,50 @@ class SessionTurnManager:
         identity = delivery_store.web_bot_conversation_identity(delivery)
         bot_conversation = identity is not None
         if bot_conversation:
-            from storage import remote_access_authorization_service
+            from core.services.settings import load_config
+            from storage import remote_access_authorization_service as auth
             from storage.agent_session_rows import visible_bot_session_agent_id
             from vibe import remote_access
-            from vibe.authorization import normalize_instance_role
+            from vibe.authorization import context_from_session_payload
 
+            if not web_bot_grant or identity != web_bot_grant.identity:
+                return "remote_chat_access_forbidden"
             if visible_bot_session_agent_id(conn, delivery["session_id"]) is None:
                 return "remote_chat_access_forbidden"
             try:
-                config, revision = (
-                    web_bot_revision if web_bot_revision is not None
-                    else SessionTurnManager._read_web_bot_revision(delivery)
-                )
-                if config is None:
-                    return "remote_chat_access_forbidden"
+                # A sign-out, re-pairing or revocation may have committed while the
+                # resolver was away. Read its witnesses again inside the dispatch fence.
+                config = load_config()
                 cloud = config.remote_access.vibe_cloud
+                answer = web_bot_grant.resolution
+                resolved = context_from_session_payload(answer.payload)
                 now = int(time.time())
-                reference = identity.get("authorization_ref")
-                instance_id = cloud.instance_id
+                revoked, binding, record = auth.live_authority_rows(conn, answer.payload, now)
+                if not record or record["authorization_state"] != "current" or record["id"] != answer.payload["authorization_ref"]:
+                    return "remote_chat_access_forbidden"
+                # Scoped refresh updates the same row in place. Its role can be
+                # unchanged even if an ACL principal disappeared after resolution.
+                current = context_from_session_payload({
+                    **record["claims"], "sub": record["subject"], "email": record["email"],
+                })
                 if not (
-                    cloud.enabled and instance_id and context.subject
-                    and identity.get("sub") == context.subject
-                    and identity.get("browser_session_id")
-                    and identity.get("_device_binding") == remote_access.device_binding(config)
+                    cloud.enabled and cloud.instance_id == context.instance_id
+                    and identity["_device_binding"] == remote_access.device_binding(config)
+                    and binding == web_bot_grant.binding and not revoked
                     and remote_access.session_identity_is_current(identity, now=now)
+                    and _covers_web_bot_input(resolved, context) and _covers_web_bot_input(current, context)
+                    and web_bot_grant.decided_at <= now < answer.live_deadline(
+                        config, identity, record, now=web_bot_grant.decided_at,
+                    )
                 ):
                     return "remote_chat_access_forbidden"
-                if reference:
-                    record = remote_access_authorization_service.load_reference_record(
-                        reference=reference, instance_id=instance_id, subject=context.subject,
-                        now=now, connection=conn,
-                    )
-                else:
-                    # Legacy signed browser cookies can resolve through the scoped row.
-                    record = remote_access_authorization_service.load_scoped_in_transaction(
-                        conn, instance_id=instance_id, subject=context.subject,
-                        scope_kind="instance", scope_ref=instance_id,
-                    )
-                claims = (record or {}).get("claims") or {}
-                revision_key = "vibe_instance_authorization_revision"
-                current = (
-                    bool(record) and record["authorization_state"] == "current"
-                    and normalize_instance_role(claims.get("vibe_instance_role")) == context.instance_role
-                    and claims.get(revision_key) == context.authorization_revision
-                    and (revision == "current" or (
-                        revision == "not_configured"
-                        and cloud.instance_kind != "organization"
-                        and context.instance_kind != "organization"
-                        and context.authorization_revision is None
-                    ))
-                )
             except Exception:
                 logger.warning("Shared Bot delivery authority could not be rechecked", exc_info=True)
-                current = False
-            if not current:
                 return "remote_chat_access_forbidden"
+            # A new grant can veto this conversation, never enlarge the admission
+            # carried to the Agent. Keep the original checks and input metadata below.
+            if not project_access_service.can_chat_session(conn, current, delivery["session_id"], bot_conversation=True):
+                return "remote_project_access_forbidden"
         if not project_access_service.can_chat_session(
             conn, context, str(delivery["session_id"]), bot_conversation=bot_conversation,
         ):
@@ -4280,7 +4318,7 @@ class SessionTurnManager:
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
         self._publish_queue_update(str(deliveries[0]["session_id"]))
-        denied_ids: set[str] = set()
+        denied_ids: set[str] | None = set()
         try:
             from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
@@ -4318,14 +4356,32 @@ class SessionTurnManager:
                 or self._is_remote_person_input(row)
             ]
             if remote_inputs:
-                def denied_remote_steers() -> set[str]:
-                    with self._sqlite_engine().connect() as conn:
+                def check_steer() -> set[str] | None:
+                    grants = {
+                        row["id"]: self._resolve_web_bot_delivery(row) for row in remote_inputs
+                        if delivery_store.web_bot_conversation_identity(row) is not None
+                    }
+                    with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
+                        if grants:
+                            # Recovery or a withdrawal can retire the attempt while the
+                            # issuer is answering. Never write an obsolete attempt.
+                            pending = delivery_store.attempt_deliveries(conn, attempt_id)
+                            if {row["id"]: row["version"] for row in pending} != {
+                                row["id"]: row["version"] for row in deliveries
+                            }:
+                                return None
+                            target = delivery_store.get_turn(conn, logical_turn_id)
+                            # A stopped Turn cannot take this addition. Keep it in
+                            # FIFO for the next start, with a fresh access check.
+                            if (not target or target["state"] != "active"
+                                    or target["control_state"] in {"pending", "interrupting", "waiting_terminal"}):
+                                return None
                         return {
                             str(row["id"]) for row in remote_inputs
-                            if self._remote_delivery_execution_denial(conn, row) is not None
+                            if self._remote_delivery_execution_denial(conn, row, web_bot_grant=grants.get(row["id"]))
                         }
 
-                denied_ids = await self._run_off_loop(denied_remote_steers)
+                denied_ids = await self._run_off_loop(check_steer)
         except asyncio.CancelledError:
             await self._finish_steer(
                 delivery_id,
@@ -4342,6 +4398,11 @@ class SessionTurnManager:
                 error_type=type(exc).__name__,
             )
         else:
+            if denied_ids is None or (remote_inputs and request.target_session_id in self._resetting_conversations):
+                return await self._finish_steer(
+                    delivery_id, steer_result(SteerOutcome.NOT_ACTIVE),
+                    context=context, expected_attempt_id=attempt_id,
+                )
             # In a mixed batch a refusal retires only the denied inputs.
             if denied_ids:
                 return await self._finish_steer(
@@ -7261,11 +7322,11 @@ class SessionTurnManager:
 
         @track_read_op("delivery_tx")
         def validate_start():
-            # Shared-bot starts wait on a file-backed watermark and take the
-            # write lock off-loop before checking authority. Ordinary starts
+            # Shared Bot starts may need the issuer. Resolve before taking the
+            # write lock, then validate the claim and grant together. Ordinary starts
             # only read a consistent WAL snapshot, so they never need to take
             # SQLite's write lock or stall the controller loop on writers.
-            revisions = {str(row["id"]): self._read_web_bot_revision(row) for row in shared_bot_inputs}
+            grants = {row["id"]: self._resolve_web_bot_delivery(row) for row in shared_bot_inputs}
             conn_ctx = (
                 self._sqlite_engine().begin()
                 if shared_bot_inputs
@@ -7283,6 +7344,7 @@ class SessionTurnManager:
                     latest is None
                     or latest["state"] != "starting"
                     or latest.get("start_attempt_id") != attempt_id
+                    or (shared_bot_inputs and latest.get("start_receipt_outcome") != turn.get("start_receipt_outcome"))
                     or not fresh_deliveries
                     or latest.get("initial_delivery_id") != fresh_deliveries[0].get("id")
                     or any(row["state"] != "claimed" for row in fresh_deliveries)
@@ -7304,7 +7366,7 @@ class SessionTurnManager:
                     str(row["id"]): reason
                     for row in fresh_deliveries
                     if (reason := self._remote_delivery_execution_denial(
-                        conn, row, web_bot_revision=revisions.get(str(row["id"]), (None, "unavailable")),
+                        conn, row, web_bot_grant=grants.get(row["id"]),
                     )) is not None
                 }
                 run_ids = {
@@ -7365,6 +7427,18 @@ class SessionTurnManager:
             )
             if terminal.get("changed"):
                 await self._resume_post_terminal(str(turn["session_id"]))
+            return False
+        if shared_bot_inputs and turn["control_state"] == "pending":
+            # A Stop or replacement was waiting for a native start. We know
+            # this attempt has not written anything, so settle it without one.
+            terminal = await self._terminalize_durable_turn_async(
+                turn_id, "not_written", settled_by=SETTLED_BY_STOPPED,
+                evidence_kind="user_stop_before_native_write", expected_start_attempt_id=attempt_id,
+                retire_unwritten_delivery_ids={row["id"] for row in deliveries},
+                retire_unwritten_attempt_outcome="canceled",
+            )
+            if terminal.get("changed") and terminal.get("successor_turn_id"):
+                await self._start_persisted_turn(terminal["successor_turn_id"])
             return False
         if remote_authorization_denials:
             logger.warning(

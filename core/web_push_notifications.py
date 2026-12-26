@@ -23,7 +23,7 @@ from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, WORKSPACE_NO
 from storage.models import agent_sessions, message_deliveries, messages, runtime_records
 from storage.rooms import TOPIC_INPUT
 from vibe.message_types import spec_for, types_with
-from vibe.authorization import AuthorizationContext, context_from_session_payload
+from vibe.authorization import AuthorizationContext, context_from_session_payload, is_personal_owner_grant
 
 logger = logging.getLogger(__name__)
 
@@ -198,9 +198,7 @@ def _notification_policy_for_record(
 
 
 def _requires_revision_check(policy: str, context: AuthorizationContext) -> bool:
-    # Only the Personal instance owner keeps durable delivery across revision
-    # changes and outages. An owner role granted through another source can end.
-    return not (policy == "personal" and context.is_instance_owner and context.instance_access_source == "owner")
+    return not is_personal_owner_grant(policy, context.instance_role, context.instance_access_source)
 
 
 def _paired_instance_id(config: Any) -> str | None:
