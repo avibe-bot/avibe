@@ -16,7 +16,7 @@
     },
     "shortcuts": {
       "builtIn": {
-        "archiveConversation": "归档话题"
+        "archiveConversation": "结束话题，或归档会话"
       }
     },
     "offlineHistory": {
@@ -82,7 +82,6 @@
     "sessionReference": "引用该对话",
     "sessionFork": "复刻话题",
     "sessionForkUnavailable": "这个话题还没有可复刻的对话记录。",
-    "sessionArchive": "归档话题",
     "archiveSession": {
       "permanent": {
         "title": "永久归档此话题？",
@@ -365,7 +364,9 @@
     "showMessageTypesSublineTopic": "Telegram 话题里能看到的过程"
   },
   "archived": {
-    "empty": "没有已归档的话题。"
+    "title": "已结束",
+    "entry": "已结束 · {{count}}",
+    "empty": "没有已结束的话题。"
   },
   "waits": {
     "subtitle": "伙伴和话题约好的事：到点叫醒，或等一件事发生。"

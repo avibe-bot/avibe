@@ -572,7 +572,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         arguments["speech_call"] = speech_call
     room_target = address.name if _is_own_room_target(address.name, speech_call) else None
     if args.reopen:
-        if not room_target:
+        from storage.agent_session_rows import is_partner_topic
+
+        if not room_target or not is_partner_topic(room_target):
             return _error("Not sent: --reopen is for a topic of yours that was ended.")
         arguments["reopen"] = True
     attempts = 2 if room_target else 1

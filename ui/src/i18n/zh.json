@@ -5235,7 +5235,7 @@
     },
     "search": {
       "roleYou": "你",
-      "includeArchived": "包含已归档",
+      "includeArchived": "包含已归档的会话",
       "roleAutomated": "自动触发",
       "roleAgent": "助手",
       "title": "搜索",
@@ -10626,7 +10626,9 @@
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
+    "ended": "话题已结束",
     "menu": {
+      "end": "结束话题",
       "move": "移到…",
       "moveTitle": "移到…",
       "noProject": "不放进项目",

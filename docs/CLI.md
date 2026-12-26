@@ -1250,6 +1250,9 @@ MSG_END
 - A Bot also speaks to its user with this command, in its main chat (`product`)
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
   message.
+- A topic that was ended takes nothing at first: the command says who ended it and
+  when, and sends nothing. If the user still needs the words, send them again with
+  `--reopen`: the topic comes back to the user with them, unread.
 - `--edit ADDRESS/NUMBER` replaces the Bot's latest message to the user in place
   with the text from standard input. The number stays and nobody is notified. It
   works until the user writes below that message; messages with a file, a picture

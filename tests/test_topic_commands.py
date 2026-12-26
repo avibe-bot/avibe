@@ -378,8 +378,9 @@ async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, 
 
 
 @pytest.mark.asyncio
-async def test_words_that_are_still_needed_bring_an_ended_topic_back(talk, vibe, speaking, published):  # noqa: F811
+async def test_words_that_are_still_needed_bring_an_ended_topic_back(talk, vibe, speaking, published, monkeypatch):  # noqa: F811
     """MESSAGE-DELIVERY-345: With them it stands in the list again, unread, and its Show Page was never away."""
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
     engine, owner, _ = talk
     assert owner('POST', f'/api/show-pages/{speaking}/ensure', payload={}).status_code == 200
     assert owner('POST', f'/api/sessions/{speaking}/mark-read').status_code == 200

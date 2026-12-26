@@ -14,7 +14,7 @@
     },
     "shortcuts": {
       "builtIn": {
-        "archiveConversation": "Archive topic"
+        "archiveConversation": "End topic, or archive session"
       }
     },
     "storageSlim": {
@@ -75,7 +75,6 @@
     "sessionReference": "Reference this conversation",
     "sessionFork": "Fork topic",
     "sessionForkUnavailable": "This topic has no agent history to fork yet.",
-    "sessionArchive": "Archive topic",
     "archiveSession": {
       "permanent": {
         "title": "Archive this topic permanently?",
@@ -335,7 +334,9 @@
     "showMessageTypesSublineTopic": "Progress shown in this Telegram topic"
   },
   "archived": {
-    "empty": "No archived topics."
+    "title": "Ended",
+    "entry": "Ended · {{count}}",
+    "empty": "No ended topics."
   },
   "waits": {
     "subtitle": "What partners and topics scheduled for themselves: wake on time, or wait for something to happen."

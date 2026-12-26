@@ -4597,8 +4597,9 @@ export const ChatPage: React.FC = () => {
   }, [navigateRef]);
   const handleSessionArchived = useCallback(() => {
     if (sessionIdRef.current) cancelPendingDraftSave(sessionIdRef.current);
-    navigateRef.current('/inbox');
-  }, [cancelPendingDraftSave, navigateRef]);
+    if (partnerTopic) goBack(); // To the list it was opened from, where 撤销 brings it back.
+    else navigateRef.current('/inbox');
+  }, [cancelPendingDraftSave, goBack, navigateRef, partnerTopic]);
   const handleSessionPatched = useCallback((changes: Partial<WorkbenchSession>, patchedSessionId: string) => {
     if (patchedSessionId !== sessionIdRef.current) return;
     sessionRowRefreshGateRef.current.invalidate();
@@ -5418,6 +5419,7 @@ export const ChatPage: React.FC = () => {
         <AttachmentDownloadAnchor>
         {readOnlyReason === 'archived' && archiveRestoreUiEnabled ? (
           <ArchivedChatBar
+            topic={partnerTopic}
             canRestore={archivedRestore.canRestore}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}

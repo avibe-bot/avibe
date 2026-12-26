@@ -218,10 +218,12 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [archiveDialogOpen, onClose, restoreFocusToRow, step]);
 
-  // Product's order: 移到…, rename, pin, archive; under a hairline fork and hide, which
-  // the row's menu had before the one list. The rest stays under ⋯ inside the chat.
+  // Product's order: end a partner's topic, 移到…, rename, pin, archive; under a hairline fork and hide,
+  // which the row's menu had before the one list. The rest stays under ⋯ inside the chat.
   const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
-    const entries: SessionActionDescriptor[] = [];
+    const byId = new Map(sessionActions.map((action) => [action.id, action]));
+    const end = byId.get('end');
+    const entries: SessionActionDescriptor[] = end ? [end] : [];
     if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
       entries.push({
         id: 'move',
@@ -231,7 +233,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onSelect: () => undefined,
       });
     }
-    const byId = new Map(sessionActions.map((action) => [action.id, action]));
     const rename = byId.get('rename');
     const pin = byId.get('pin');
     const archive = byId.get('archive');
@@ -255,7 +256,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onClose();
         return;
       }
-      if (entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
+      if (entry.id === 'end' || entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
         entry.onSelect();
         closeMenu();
         return;
@@ -536,7 +537,9 @@ const TopicActionRows: React.FC<{
                 ? 'cursor-not-allowed text-muted'
                 : entry.danger
                   ? 'text-pink-ink hover:bg-pink/[0.08] active:bg-pink/[0.12]'
-                  : 'text-foreground hover:bg-wash active:bg-wash-press',
+                  : entry.mint
+                    ? 'text-mint-ink hover:bg-mint-soft active:bg-mint-soft'
+                    : 'text-foreground hover:bg-wash active:bg-wash-press',
             )}
           >
             {entry.pending ? (
@@ -549,7 +552,7 @@ const TopicActionRows: React.FC<{
                 className={clsx(
                   isSheet ? 'size-4.5' : 'size-3.5',
                   'shrink-0',
-                  entry.danger && !entry.disabled ? '' : 'text-muted',
+                  (entry.danger || entry.mint) && !entry.disabled ? '' : 'text-muted',
                 )}
                 aria-hidden="true"
               />

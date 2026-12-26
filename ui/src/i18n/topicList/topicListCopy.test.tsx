@@ -443,6 +443,10 @@ const OUT_OF_SCOPE_PREFIXES: Record<string, string> = {
 };
 
 const ALLOWED_SESSION_WORDING: Record<string, string> = {
+  // Archiving is for Sessions. A topic with a partner is ended instead (owner, 2026-12-26), and the two are not one word.
+  'workbench.sessionArchive': 'an ordinary Session',
+  'workbench.search.includeArchived': 'archived Sessions; ended topics are always found',
+  'settings.shortcuts.builtIn.archiveConversation': 'one chord for both',
   // macOS / Windows OS login & desktop GUI sessions (not Avibe chats)
   'errors.stale_login_session': 'macOS login session',
   'errors.outside_gui_session': 'macOS desktop GUI session',
