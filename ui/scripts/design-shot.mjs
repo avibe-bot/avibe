@@ -164,6 +164,91 @@ async function shoot(frame, t) {
   }
 }
 
+// SCRATCH (the seen lab), never merged.
+const seenLines = [];
+async function seenWalk() {
+  const dir = join(out, '_walk');
+  await mkdir(dir, { recursive: true });
+  const walkTheme = theme ?? 'light';
+  for (const variant of ['emoji', 'tick', 'face', 'bubble', 'eyes']) {
+    const page = await context.newPage();
+    const notes = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error') notes.push(`console: ${message.text()}`);
+    });
+    page.on('pageerror', (error) => notes.push(`page: ${String(error)}`));
+    const step = async (name, act) => {
+      try {
+        await act();
+      } catch (error) {
+        notes.push(`${name}: ${String(error).split('\n')[0]}`);
+      }
+    };
+    const snap = (name) => page.screenshot({ path: join(dir, `${variant}-${name}.png`) });
+    const marks = () => page.evaluate(() => [...document.querySelectorAll('[data-seen-mark]')].map((el) => {
+      const box = el.getBoundingClientRect();
+      return `${el.dataset.seenMark}@${Math.round(box.left)},${Math.round(box.top)}`;
+    }));
+    const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
+    const seen = {};
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/try')}&theme=${walkTheme}&lang=zh&v=${variant}`);
+    await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
+    await step('open', async () => { await snap('00-open'); });
+    await step('short', async () => {
+      await chip('短');
+      await page.waitForTimeout(700); await snap('01-sent'); seen.sent = await marks();
+      await page.waitForTimeout(1250); await snap('02-seen'); seen.seen = await marks();
+      await page.waitForTimeout(2700); await snap('03-answered'); seen.answered = await marks();
+    });
+    await step('typed', async () => {
+      await page.fill('[data-composer-root] textarea', '标题再短一点', { timeout: 3000 });
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(250);
+      if ((await page.inputValue('[data-composer-root] textarea')) !== '') await page.click('role=button[name="发送"]', { timeout: 3000 });
+      await page.waitForTimeout(120); await snap('04-typed-pending');
+      await page.waitForTimeout(600); await snap('05-typed-sent');
+      await page.waitForTimeout(1500); await snap('06-typed-seen'); seen.typed = await marks();
+      await page.waitForTimeout(2800); await snap('07-typed-no-answer'); seen.noAnswer = await marks();
+    });
+    await step('three', async () => {
+      await chip('三条');
+      await page.waitForTimeout(1250); await snap('08-three-sent');
+      await page.waitForTimeout(1900); await snap('09-three-seen'); seen.three = await marks();
+      await page.waitForTimeout(2700); await snap('10-three-answered');
+    });
+    await step('kinds', async () => {
+      for (const label of ['语音', '图片', '长']) {
+        await chip(label);
+        await page.waitForTimeout(350);
+      }
+      await page.waitForTimeout(600); await snap('11-kinds-sent');
+      await page.waitForTimeout(1800); await snap('12-kinds-seen'); seen.kinds = await marks();
+      await page.waitForTimeout(2800); await snap('13-kinds-end');
+    });
+    await step('busy', async () => {
+      await chip('正忙');
+      await chip('短');
+      await page.waitForTimeout(900);
+      await chip('短');
+      await page.waitForTimeout(1500); await snap('14-busy-waiting'); seen.busyWaiting = await marks();
+      await page.waitForTimeout(7200); await snap('15-busy-seen'); seen.busySeen = await marks();
+      await page.waitForTimeout(2800); await snap('16-busy-end');
+    });
+    await step('scroll', async () => {
+      await page.evaluate(() => {
+        const row = document.querySelector('[data-message-id]');
+        let el = row?.parentElement;
+        while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement;
+        if (el) el.scrollTop = el.scrollHeight / 2;
+      });
+      await page.waitForTimeout(500); await snap('17-scrolled-back'); seen.scrolled = await marks();
+    });
+    await writeFile(join(dir, `${variant}.json`), JSON.stringify({ notes, seen }, null, 1));
+    await page.close();
+  }
+}
+
 let failed = false;
 const shots = [];
 let all = [];
@@ -190,9 +275,12 @@ try {
       if (shot) shots.push(shot);
       // A frame that fails is named and the run goes on, so one run reports every failing frame.
       console.log(JSON.stringify(line));
+      seenLines.push(line);
     }
   };
   await Promise.all(Array.from({ length: Math.min(jobs, tasks.length) }, worker));
+  // SCRATCH (the seen lab): the page to hold, walked as a hand would, a picture after each step.
+  if (lang === 'zh' && prefixes.some((each) => each.startsWith('chat/seen'))) await seenWalk();
   if (completedCount !== selectedCount) throw new Error(`completed ${completedCount} of ${selectedCount} selected shots`);
 } catch (error) {
   failed = true;
@@ -231,4 +319,13 @@ console.error(`DESIGN_SHOT_SUMMARY ${JSON.stringify({
   frames: all.length, selected: selectedCount, completed: completedCount,
   ms: Date.now() - started, failed,
 })}`);
+// SCRATCH (the seen lab): what each frame logged, and the page to hold as a small static app, come down
+// with the pictures; the run stays green so that they do.
+if (lang === 'zh' && prefixes.some((each) => each.startsWith('chat/seen'))) {
+  await writeFile(join(out, '_lines.json'), JSON.stringify(seenLines, null, 1));
+  const { spawnSync } = await import('node:child_process');
+  const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-seen.scratch.mjs'), join(out, '_seen')], { cwd: uiRoot, stdio: 'inherit' });
+  console.error(`SEEN_BUILD ${built.status}`);
+  process.exit(0);
+}
 process.exit(failed ? 1 : 0);
