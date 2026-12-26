@@ -105,6 +105,7 @@ def resolve_agent_run_target(
     base_session_id: Optional[str] = None,
     source: str = "human",
     create_session: bool = True,
+    defer_workdir: bool = False,
 ) -> AgentRunTarget:
     """Resolve cwd/session/scope metadata for one agent turn.
 
@@ -164,7 +165,7 @@ def resolve_agent_run_target(
                             platform=platform,
                             settings_key=settings_key,
                             session_key=session_key,
-                            source="agent_session",
+                            source="agent_session", defer=defer_workdir,
                         ),
                         source=source,
                     ),
@@ -207,7 +208,7 @@ def resolve_agent_run_target(
                         platform=platform,
                         settings_key=settings_key,
                         session_key=session_key,
-                        source="existing_session",
+                        source="existing_session", defer=defer_workdir,
                     ),
                     source=source,
                 ),
@@ -771,6 +772,7 @@ def _authoritative_session_workdir(
     settings_key: str,
     session_key: str,
     source: str,
+    defer: bool,
 ) -> str:
     """Return the existing Session's stored workdir, without fallback."""
 
@@ -787,7 +789,10 @@ def _authoritative_session_workdir(
     # A lookup (including Stop and recovery) must not even stat a person's
     # folder. The backend prepares this exact directory at launch.
     from config.home_record import rebase_into_home
-    if rebase_into_home(stored) is not None:
+    usable = rebase_into_home(stored) is None if defer else _ensure_workdir(
+        stored, platform=platform, settings_key=settings_key, session_key=session_key, source=source,
+    )
+    if not usable:
         raise RuntimeError(f"agent session {session_id} workdir is not usable: {stored}")
     return stored
 
@@ -875,9 +880,9 @@ def _normalize_workdir(value: Any) -> Optional[str]:
 
 
 def _project_base_for_workdir(workdir: str, candidate: Any) -> Optional[str]:
-    # The live Skill/MCP reader resolves and rechecks physical containment.
-    base = _normalize_workdir(candidate)
-    return base if base and Path(workdir).is_relative_to(base) else None
+    # The stored base may be physical while cwd is a symlink. Preserve the
+    # candidate here; the bounded Skill/MCP reader checks physical containment.
+    return _normalize_workdir(candidate)
 
 
 def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optional[str]:

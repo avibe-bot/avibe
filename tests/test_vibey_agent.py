@@ -1064,8 +1064,12 @@ async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
         done, _ = await asyncio.wait([independent_task], timeout=2)
         assert done, f"another partner was held behind {len(parked)} blocked opens"
         await independent_task
-        _, pending = await asyncio.wait(tasks, timeout=4)
-        assert not pending and len(parked) == 1
+        affected = tasks[:len(others)]
+        answered, _ = await asyncio.wait(affected, timeout=4, return_when=asyncio.FIRST_COMPLETED)
+        assert answered and len(parked) == 1
+        # Only one answer has a latency bound. Let all twenty settle their
+        # SQLite rows before checking their first-use facts, still parked.
+        await asyncio.wait_for(asyncio.gather(*affected), 8)
         for h in others:
             assert h.rows("result")[0]["content_text"] == "answer"
             assert f"[The folder {silent} does not answer. Its AGENTS.md and Skills could not be read.]" in h.provider.requests[0].system
@@ -1077,8 +1081,16 @@ async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def test_prompt_inputs_are_private_in_logs():
+    from modules.agents.vibey.agent import _FolderInputs, _PreparedPrompt
+
+    assert "private" not in repr(_FolderInputs([], None, (), {"PATH": "private"}, False, None))
+    assert "private" not in repr(_PreparedPrompt(None, "private"))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
 async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
-    engine, session, tmp_path, published, monkeypatch,
+    engine, session, tmp_path, published, monkeypatch, legacy,
 ) -> None:
     from modules.agents.vibey import instructions
     from core.folder_health import folder_silence
@@ -1089,6 +1101,12 @@ async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
     await h.agent.handle_message(h.request("one"))
     original = h.provider.requests[0].system
     assert "a distinctive local instruction" in original
+    if legacy:
+        import json
+        snapshot = next(tmp_path.rglob("snapshot.json"))
+        data = json.loads(snapshot.read_text())
+        assert data["prefix"].pop("folder")
+        snapshot.write_text(json.dumps(data))
     release = threading.Event()
     read = instructions._read_file
     observed = []

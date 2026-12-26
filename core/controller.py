@@ -1956,6 +1956,7 @@ class Controller:
             base_session_id=base_session_id,
             source=source,
             create_session=create_session,
+            defer_workdir=True,
         )
 
     def _get_settings_key(self, context: MessageContext) -> str:

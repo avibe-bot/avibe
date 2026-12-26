@@ -133,6 +133,11 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         env = await asyncio.to_thread(self._launch_env, request, caller)
         from .child_owner import for_controller
 
+        from config.workdirs import ensure_workdir
+        from core.folder_health import read_folder
+
+        if request.working_path:
+            await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
         client = AcpClient(self._argv, cwd=request.working_path, env=env,
                            prepare_launch=partial(for_controller(self.controller).prepare, self.name))
         s = _Session(

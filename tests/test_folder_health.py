@@ -5,6 +5,7 @@ import contextvars
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -50,6 +51,33 @@ async def test_only_one_abandoned_read_across_threads_and_loops(tmp_path):
         on_folder_change(None)
 
 
+async def test_healthy_queue_and_cancelled_reader_do_not_mark_a_folder_silent(tmp_path):
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def work():
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.4)
+
+    holder = asyncio.create_task(read_folder(tmp_path, work))
+    await started.wait()
+    waiter = asyncio.create_task(read_folder(tmp_path, lambda: "waiting"))
+    await asyncio.sleep(0.05)
+    holder.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await holder
+    assert await asyncio.gather(waiter, read_folder(tmp_path, lambda: "new")) == ["waiting", "new"]
+
+    def short(i):
+        time.sleep(0.003)
+        return i
+
+    # Together these exceed the limit even on an idle machine. No single
+    # operation comes close to its own limit.
+    results = await asyncio.gather(*(read_folder(tmp_path, lambda i=i: short(i), timeout=0.5) for i in range(200)))
+    assert results == list(range(200)) and folder_silence(tmp_path) is None
+
+
 def test_interpreter_exits_with_folder_still_blocked(tmp_path):
     code = """
 import asyncio, sys, threading
@@ -63,3 +91,73 @@ else:
     raise AssertionError('did not time out')
 """
     subprocess.run([sys.executable, "-c", code, str(tmp_path)], timeout=5, check=True)
+
+
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError, InterruptedError])
+async def test_a_late_refusal_is_an_answer(tmp_path, error):
+    release = threading.Event()
+
+    def refuse():
+        release.wait(5)
+        raise error()
+
+    try:
+        with pytest.raises(FolderTimeout):
+            await read_folder(tmp_path, refuse, timeout=0.05)
+        with pytest.raises(FolderTimeout) as blocked:
+            await read_folder(tmp_path / "child", lambda: None)
+        assert not blocked.value.started
+    finally:
+        release.set()
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        state = folder_silence(tmp_path)
+        if not state or state.reason != "hang":
+            break
+    assert (state.reason if state else None) == ("eintr" if error is InterruptedError else None)
+
+
+async def test_silent_area_does_not_close_the_project_or_other_disks(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    mount = home / "project" / "mnt"
+    release = threading.Event()
+    calls = []
+
+    def park():
+        calls.append(1)
+        release.wait(10)
+
+    try:
+        for i in range(200):
+            with pytest.raises(FolderTimeout) as failure:
+                await read_folder(mount / str(i) / "sub", park, timeout=0.05)
+            assert failure.value.started == (i < 4)
+        assert len(calls) == 4
+        for i in range(5):
+            with pytest.raises(FolderTimeout) as failure:
+                await read_folder(home / str(i), park, timeout=0.05)
+            assert failure.value.started
+        for path in (home / "project" / "src", home / "other", home / ".avibe" / "bots", tmp_path / "disk"):
+            assert await read_folder(path, lambda: "read") == "read"
+    finally:
+        release.set()
+    for _ in range(100):
+        if all(folder_silence(mount / str(i) / "sub") is None for i in range(4)):
+            break
+        await asyncio.sleep(0.01)
+    assert await read_folder(mount / "7" / "sub", lambda: "read") == "read"
+
+
+async def test_concurrent_silent_directories_do_not_exhaust_a_global_limit(tmp_path):
+    release = threading.Event()
+    try:
+        errors = await asyncio.gather(*(
+            read_folder(tmp_path / "disk" / str(i), lambda: release.wait(10), timeout=0.2) for i in range(64)
+        ), return_exceptions=True)
+        assert all(isinstance(exc, FolderTimeout) for exc in errors)
+        assert await read_folder(tmp_path / "elsewhere", lambda: "read") == "read"
+    finally:
+        release.set()

@@ -30,7 +30,7 @@ from modules.agents.claude_process_reaper import (
     stop_claude_process,
 )
 from config.workdirs import ensure_workdir
-from core.folder_health import read_folder
+from core.folder_health import FolderTimeout, read_folder
 from config.v2_config import (
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -1655,8 +1655,14 @@ class SessionHandler(BaseHandler):
         claude_config = launch_inputs.config
         launch_config = SimpleNamespace(claude=claude_config)
 
-        # Never launch a Session in a different directory on failure.
-        await read_folder(working_path, lambda: ensure_workdir(working_path))
+        try:
+            await read_folder(working_path, lambda: ensure_workdir(working_path))
+        except FolderTimeout:
+            raise
+        except Exception as exc:
+            # Preserve Claude's existing fallback on creation errors only.
+            logger.error("Failed to create working directory %s: %s", working_path, exc)
+            working_path = os.getcwd()
 
         # Claude Code does not auto-discover every selected agent file. The
         # turn-boundary resolver supplies one prompt, allowlist, and model to

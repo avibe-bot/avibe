@@ -388,6 +388,7 @@ def build_system_prompt_blocks(
     enabled_agents: Optional[Iterable[Any]] = None,
     skills_cwd: str | Path | None = None,
     folder_blocks: Iterable[RenderedPromptBlock] | None = None,
+    skill_candidates: list[Any] | None = None,
     skills_project_base: str | Path | None = None,
     skill_catalog_sink: list[dict[str, Any]] | None = None,
     bot: BotPromptInfo | None = None,
@@ -406,7 +407,11 @@ def build_system_prompt_blocks(
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
     skills = None
-    if folder_blocks is None and skills_cwd is not None:
+    if skill_candidates is not None:
+        from core.managed_skills import select_skills
+
+        skills = select_skills(skill_candidates, mailbox_session=bot.session_id if bot else "")
+    elif folder_blocks is None and skills_cwd is not None:
         from core.managed_skills import resolve_skills
 
         skills = resolve_skills(
