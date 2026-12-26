@@ -99,7 +99,13 @@ def management_http(tmp_path, monkeypatch):
 
 # This inventory describes retained effects independently of the policy rules.
 # A newly registered Owner-only management route must be consciously classified.
+_VAULT_RECOVERY_ROUTES = {
+    f"/api/vault/{flow}/{action}"
+    for flow in ("setup", "recovery", "passkey/recover")
+    for action in ("begin", "stage", "commit", "cancel")
+} | {"/api/vault/passkey/recover/authorize"}
 _RETAINED_OWNER_ROUTES = {
+    *(("POST", route) for route in _VAULT_RECOVERY_ROUTES),
     ("POST", "/api/dependencies/model-hub-engine/check"),
     ("POST", "/api/dependencies/model-hub-engine/update"),
     ("POST", "/api/dependencies/model-hub-engine/auto-update"),
@@ -534,7 +540,11 @@ def test_complete_registered_api_management_inventory():
     # + 10 direct Owner friendship methods.
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
-    assert len(endpoints) == 526
+    # + 13 Owner-only Vault staged setup, recovery code, and recovery-mode Passkey replacement routes.
+    assert len(endpoints) == 539
+    for route in _VAULT_RECOVERY_ROUTES:
+        assert ("POST", route) in endpoints
+        assert http_authorization_policy("POST", route).minimum_role == "owner"
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints

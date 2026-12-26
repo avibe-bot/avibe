@@ -230,6 +230,42 @@ def test_public_vectors_and_strict_copy():
         vault_recovery.validate_recovery({"recovery": copy})
 
 
+def test_recovery_public_key_requires_canonical_prime_order_point():
+    # Independent negative vectors: noble/curves ED25519_TORSION_SUBGROUP,
+    # plus the mixed-order point from the avault mail_v1 fixture.
+    p = 2**255 - 19
+    torsion = [1, p - 1, 0, 1 << 255]
+    for encoded in ("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+                    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"):
+        y = int.from_bytes(bytes.fromhex(encoded), "little")
+        torsion.extend((y, y | (1 << 255)))
+    _, copy = paper()
+    invalid = [n.to_bytes(32, "little") for n in (*torsion, p + 1, (1 << 255) | 1, 2)]
+    invalid.append(base64.urlsafe_b64decode("nIBDzeChWB3N7tEt7KwdIOom_08V9VLsuKmu8NyOtFU="))
+    for key in invalid:
+        with pytest.raises(ValueError):
+            vault_recovery.validate_recovery({"root_meta": box(b"a"), "recovery": {**copy, "auth_public_key": b64(key)}})
+
+
+def test_recovery_signature_rejects_invalid_points_and_noncanonical_scalars():
+    vector = json.loads((Path(__file__).parent / "fixtures/vault-recovery-v1-public.json").read_text())
+    record = vector["signatures"]["recover_authorize"]
+    ctx = record["payload"]
+    base = {"root_meta": box(b"a"), "recovery": vector["recovery"]}
+    signature = base64.b64decode(record["signature"])
+    identity = (1).to_bytes(32, "little")
+    invalid_key = {**base, "recovery": {**base["recovery"], "auth_public_key": b64(identity)}}
+    with pytest.raises(ValueError):
+        vault_recovery.verify_signature(invalid_key, {**ctx, "auth_public_key": b64(identity)}, b64(identity + bytes(32)))
+    for invalid_r in (2, 2**255 - 18, (1 << 255) | 1):
+        with pytest.raises(ValueError, match="Ed25519 point"):
+            vault_recovery.verify_signature(base, ctx, b64(invalid_r.to_bytes(32, "little") + signature[32:]))
+    order = 2**252 + 27742317777372353535851937790883648493
+    for invalid_s in (order, order + 1):
+        with pytest.raises(ValueError, match="Ed25519 scalar"):
+            vault_recovery.verify_signature(base, ctx, b64(signature[:32] + invalid_s.to_bytes(32, "little")))
+
+
 def test_owner_only_and_disabled_without_promotion(monkeypatch, tmp_path):
     assert not vault_sandbox_release.supports_recovery()
     flow = Recovery()
@@ -331,8 +367,16 @@ def test_competing_owner_sessions_have_one_winner(monkeypatch):
 def test_slots_session_binding_expiry_and_wrong_operation(monkeypatch):
     enable(monkeypatch)
     flow = Recovery()
+    def assert_exclusive():
+        status = api.get_vault_settings()["passkey"]
+        assert status["staged_change_state"] is None
+        assert not status["can_change"] and status["change_blocked_reason"] == "passkey_change_in_flight"
+        assert flow.step("passkey/change/begin", {}, 409)["code"] == "passkey_change_in_flight"
+        assert flow.step("passkey/change/cancel", {}, 409)["code"] == "state_changed"
+
     body = flow.setup()
-    for path in ("setup/begin", "passkey/change/begin", RECOVER + "/begin", "passkey/reset"):
+    assert_exclusive()
+    for path in ("setup/begin", RECOVER + "/begin", "passkey/reset"):
         flow.step(path, {}, 409)
     flow.step("recovery/begin", {"action_kind": "enroll"}, 409)
     flow.step("recovery/cancel", {"tx_id": body["tx_id"]}, 409)
@@ -342,12 +386,14 @@ def test_slots_session_binding_expiry_and_wrong_operation(monkeypatch):
         flow.step("setup/cancel", {"tx_id": body["tx_id"]}, 409)
     flow.step("setup/commit", body)
     auth = flow.authorize()
+    assert_exclusive()
     state = meta(SLOT)
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.update().where(state_meta.c.key == SLOT).values(value_json=json.dumps({**state, "expires_at": PAST})))
     flow.step(RECOVER + "/authorize", auth, 409)
     assert meta(SLOT) is None and all(c["consumed_at"] for c in rows(vault_operation_challenges))
     start = flow.step("recovery/begin", {"action_kind": "rotate"})
+    assert_exclusive()
     flow.step("recovery/cancel", {"tx_id": start["tx_id"]})
     assert meta(SLOT) is None
 

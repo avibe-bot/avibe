@@ -4282,6 +4282,8 @@ def get_vault_passkey_status(
         change_reason = None
         if not is_owner:
             change_reason = "not_owner"
+        elif staged and staged.get("flow") not in (None, "change"):
+            change_reason = "passkey_change_in_flight"
         else:
             try:
                 _rotation_root(conn, "sandbox.avibe.bot", protected_count)
@@ -4316,9 +4318,9 @@ def get_vault_passkey_status(
         "protected_count": protected_count,
         "can_reset": configured and reason is None,
         "reset_blocked_reason": reason,
-        "can_change": change_reason is None and not staged,
-        "change_blocked_reason": change_reason or ("passkey_change_in_flight" if staged else None),
-        "staged_change_state": staged["state"] if staged else None,
+        "can_change": change_reason is None,
+        "change_blocked_reason": change_reason,
+        "staged_change_state": staged["state"] if staged and staged.get("flow") == "change" else None,
         "is_owner": is_owner,
         "legacy": legacy,
     }
@@ -7812,7 +7814,8 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, *
             "protected_row_count": count, "updated_field_count": updated, "had_root_meta": state["had_root_meta"],
             "from_legacy": state["from_legacy"], "expired_request_count": expired,
         })
-    return {"changed": True, "wrap_meta": state["new_wrap_meta"], "passkey": get_vault_passkey_status(conn)}
+    return {"changed": True, "wrap_meta": state["new_wrap_meta"],
+            "passkey": get_vault_passkey_status(conn, owner_session_ok=True)}
 
 
 def _finish_root_change(conn: Connection) -> int:
@@ -7836,23 +7839,32 @@ def change_vault_passkey(
     binding = owner_session_binding
     with conn.begin_nested():
         state = _read_rotation(conn)
-        if state and (state.get("flow") != "change" or state.get("owner_session_binding") != binding
-                      or state["origin"] != origin or state["rp_id"] != rp_id or state["vault_host"] != vault_host):
-            raise VaultPasskeyChangeError("state_changed")
-        if action == "cancel":
+        # Released unbound change slots may be discarded, never continued.
+        # A retry replaces only this session's interrupted change, atomically.
+        legacy = state is not None and "flow" not in state and "owner_session_binding" not in state
+        owned = state is not None and state.get("flow") == "change" and state.get("owner_session_binding") == binding
+        if action == "begin":
+            if state and not (legacy or owned):
+                raise VaultPasskeyChangeError("passkey_change_in_flight")
+            if state:
+                _clear_rotation(conn)
+        elif action == "cancel":
+            if state and not legacy and (not owned or state["origin"] != origin or state["rp_id"] != rp_id
+                                         or state["vault_host"] != vault_host):
+                raise VaultPasskeyChangeError("state_changed")
             if _conversion_in_flight(conn, _standard_upgrade_now_iso()):
                 raise VaultPasskeyChangeError("conversion_in_flight")
             matched = state is not None and payload.get("rotation_id", state["rotation_id"]) == state["rotation_id"]
             if matched or not state:
                 _clear_rotation(conn)
-            return {"ok": True, "cancelled": matched, "passkey": get_vault_passkey_status(conn)}
+            return {"ok": True, "cancelled": matched, "passkey": get_vault_passkey_status(conn, owner_session_ok=True)}
+        elif not owned:
+            raise VaultPasskeyChangeError("state_changed")
         count = _protected_item_count(conn)
         root = _rotation_root(conn, rp_id, count)
         base = json.loads(root.canonical_base_json)
         snapshot = _root_snapshot(conn)
         if action == "begin":
-            if state:
-                raise VaultPasskeyChangeError("passkey_change_in_flight")
             state = {
                 **snapshot, "flow": "change", "owner_session_binding": binding, "old_recovery": base.get("recovery"),
                 "state": "pending", "rotation_id": secrets.token_urlsafe(32), "rp_id": rp_id, "origin": origin,
@@ -7997,7 +8009,8 @@ def _commit_recovery(conn: Connection, state: dict, old: dict | None, payload: d
     _save_rotation_meta(conn, vault_setup.META_KEY, {**_read_vault_setup(conn), "wrap_meta": state["new_wrap_meta"]})
     _finish_root_change(conn)
     audit(conn, "vault-recovery-enrolled" if purpose == recovery.ENROLL else "vault-recovery-rotated")
-    return {"changed": True, "wrap_meta": state["new_wrap_meta"], "passkey": get_vault_passkey_status(conn)}
+    return {"changed": True, "wrap_meta": state["new_wrap_meta"],
+            "passkey": get_vault_passkey_status(conn, owner_session_ok=True)}
 
 
 def vault_recovery_step(

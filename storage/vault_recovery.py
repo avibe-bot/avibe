@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import re
+from functools import lru_cache
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -97,6 +98,60 @@ def validate_root_box(box: Any) -> None:
         raise ValueError("invalid root box encoding")
 
 
+# Strict public-input checks only. As in scripts/desktop_sums_verify.py, use
+# RFC 8032 §5.1.3 decoding and extended coordinates (X,Y,Z,T) for subgroup
+# membership. Never use this variable-time arithmetic for secret operands.
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, -1, _P) % _P
+_SQRT_MINUS_ONE = pow(2, (_P - 1) // 4, _P)
+_Point = tuple[int, int, int, int]
+
+
+def _point(encoded: bytes) -> _Point:
+    n = int.from_bytes(encoded, "little")
+    y, sign = n % 2**255, n >> 255
+    if y >= _P:
+        raise ValueError("noncanonical Ed25519 point")
+    yy = y * y % _P
+    xx = (yy - 1) * pow(_D * yy + 1, -1, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if x * x % _P != xx:
+        x = x * _SQRT_MINUS_ONE % _P
+    if x * x % _P != xx or (x == 0 and sign):
+        raise ValueError("invalid Ed25519 point")
+    if x % 2 != sign:
+        x = _P - x
+    return x, y, 1, x * y % _P
+
+
+def _add(left: _Point, right: _Point) -> _Point:
+    x, y, z, t = left
+    u, v, w, s = right
+    a, b = (y - x) * (v - u), (y + x) * (v + u)
+    c, d = 2 * _D * t * s, 2 * z * w
+    e, f, g, h = (b - a) % _P, (d - c) % _P, (d + c) % _P, (b + a) % _P
+    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+
+
+def _multiple_is_identity(point: _Point, scalar: int) -> bool:
+    result = (0, 1, 1, 0)
+    while scalar:
+        if scalar & 1:
+            result = _add(result, point)
+        point = _add(point, point)
+        scalar >>= 1
+    x, y, z, _ = result
+    return x == 0 and y == z and z != 0
+
+
+@lru_cache(maxsize=32)  # The same public key occurs on every row and extra field.
+def _validate_public_key(encoded: bytes) -> None:
+    point = _point(encoded)
+    if _multiple_is_identity(point, 8) or not _multiple_is_identity(point, _L):
+        raise ValueError("invalid Ed25519 public key subgroup")
+
+
 def validate_recovery(base: dict) -> dict:
     if not isinstance(base, dict):
         raise ValueError("invalid recovery root")
@@ -108,8 +163,9 @@ def validate_recovery(base: dict) -> dict:
         raise ValueError("invalid recovery copy")
     for field in ("copy_id", "scope_id"):
         _decode(copy[field], 16, url=True)
-    for field, length in (("salt", 32), ("nonce", 12), ("wrapped", 48), ("auth_public_key", 32)):
+    for field, length in (("salt", 32), ("nonce", 12), ("wrapped", 48)):
         _decode(copy[field], length)
+    _validate_public_key(_decode(copy["auth_public_key"], 32))
     if len(vault_policy.canonical_json(copy).encode("ascii")) != 330:
         raise ValueError("invalid recovery size")
     return copy
@@ -200,8 +256,12 @@ def verify_signature(base: dict, unsigned: dict, signature: str) -> None:
     copy = validate_recovery(base)
     if not isinstance(unsigned, dict) or any(unsigned.get(k) != copy[k] for k in ("auth_public_key", "copy_id")):
         raise ValueError("wrong recovery copy")
+    sig = _decode(signature, 64)
+    _point(sig[:32])
+    if int.from_bytes(sig[32:], "little") >= _L:
+        raise ValueError("noncanonical Ed25519 scalar")
     key = Ed25519PublicKey.from_public_bytes(_decode(copy["auth_public_key"], 32))
     try:
-        key.verify(_decode(signature, 64), proof_message(unsigned))
+        key.verify(sig, proof_message(unsigned))
     except InvalidSignature as exc:
         raise ValueError("invalid recovery proof") from exc

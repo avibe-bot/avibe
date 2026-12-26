@@ -209,8 +209,9 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
     flow = PasskeyChange()
     before = rows(vault_secrets), meta(SETUP), meta(HANDLE)
     stale = flow.stage(flow.authorize(flow.begin()))
-    assert flow.post("begin", {}, 409)["code"] == "passkey_change_in_flight"
-    assert flow.post("cancel", {"rotation_id": stale["rotation_id"]})["cancelled"]
+    status = flow.status()
+    assert status["can_change"] and status["change_blocked_reason"] is None
+    assert status["staged_change_state"] == "staged"
     restarted = flow.begin(count=3)
     assert stale["rotation_id"] != restarted["rotation_id"] and flow.status()["staged_change_state"] == "pending"
     assert not flow.post("cancel", {"rotation_id": stale["rotation_id"]})["cancelled"]
@@ -227,6 +228,34 @@ def test_interrupted_stage_restarts_and_late_database_failure_is_whole_old():
     with api._vault_engine().begin() as conn:
         conn.execute(text("DROP TRIGGER fail_rotation"))
     flow.post("commit", commit)
+
+
+def test_retry_and_cancel_cannot_displace_another_owner_session():
+    flow = PasskeyChange()
+    auth = flow.begin()
+    for action, reason in (("begin", "passkey_change_in_flight"), ("cancel", "state_changed")):
+        with pytest.raises(api.VaultApiError) as exc:
+            api.change_vault_passkey(action, {}, origin=ORIGIN, vault_host="localhost", owner_session_binding="other")
+        assert exc.value.status == 409 and exc.value.code == reason
+    flow.authorize(auth)
+
+
+@pytest.mark.parametrize("action", ["cancel", "begin"])
+def test_unbound_pre_upgrade_change_can_only_be_discarded(action):
+    flow = PasskeyChange()
+    auth = flow.begin()
+    legacy = meta(SLOT)
+    for field in ("flow", "owner_session_binding", "snapshot", "protected_count", "old_recovery"):
+        legacy.pop(field)
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == SLOT).values(value_json=json.dumps(legacy)))
+    assert flow.status()["can_change"]
+    assert flow.post("authorize", auth, 409)["code"] == "state_changed"
+    if action == "cancel":
+        assert flow.post("cancel", {})["cancelled"] and meta(SLOT) is None
+    else:
+        assert flow.begin()["rotation_id"] != auth["rotation_id"]
+    assert not any(row["id"] == auth["challenge_id"] for row in rows(challenges))
 
 
 def test_expired_staged_candidate_is_purged_on_settings_read_without_any_cutover():
