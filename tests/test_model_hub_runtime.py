@@ -3719,6 +3719,33 @@ def test_model_inventory_duplicate_item_id_keeps_the_final_member() -> None:
     )
 
 
+@pytest.mark.parametrize(("member", "result_index"), (("data", 2), ("models", 5)))
+@pytest.mark.parametrize("stated, kept", [
+    ({"context_length": 1_000_000}, 1_000_000),
+    ({"context_window": 131_072}, 131_072),
+    ({"max_context_length": 262_144}, 262_144),
+    ({"max_model_len": 32_768}, 32_768),
+    ({"max_input_tokens": 200_000, "max_tokens": 64_000}, 200_000),
+    ({"context_length": 1_000_000, "max_model_len": 32_768}, 32_768),
+    *[({"context_length": value}, None) for value in ("32k", True, 0, -1, 1.5, None, [32_768])],
+])
+def test_model_inventory_keeps_the_context_length_a_listing_states(member, result_index, stated, kept) -> None:
+    payload = json.dumps({member: [{"id": "stated", **stated}, {"id": "silent"}]}).encode()
+    projected = client_module._project_model_inventory(io.BytesIO(payload))
+    assert projected is not None
+    assert [(model.id, model.context_window) for model in projected[result_index]] == [("stated", kept), ("silent", None)]
+
+
+def test_model_inventory_takes_the_smallest_of_several_lengths_and_the_last_word_of_each_field() -> None:
+    projected = client_module._project_model_inventory(io.BytesIO(
+        b'{"data":[{"id":"a","context_length":32000,"max_model_len":1000,"max_model_len":1000000},'
+        b'{"id":"b","context_length":32000,"max_model_len":1000,"max_model_len":false},'
+        b'{"id":"c","context_length":1000000},{"id":"c","context_length":32000}]}'
+    ))
+    assert projected is not None
+    assert [(model.id, model.context_window) for model in projected[2]] == [("a", 32000), ("b", 32000), ("c", 32000)]
+
+
 @pytest.mark.parametrize(
     ("member", "result_index"),
     (("data", 2), ("models", 5)),

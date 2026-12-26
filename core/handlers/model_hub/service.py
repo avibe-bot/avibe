@@ -265,7 +265,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
-from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
+from .member_declarations import annotate_source, display_candidates, member_metadata, record_context, record_listing, route_metadata
 from .relay_families import offered_models, relay_families
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
@@ -2741,6 +2741,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         await self._commit_synced(previous, updated)
         if discovered is not None:
             await run_owned_in_thread(record_listing, source, discovered)
+            await run_owned_in_thread(record_context, source, discovered)
         self._record_reasoning_tier_overrides(source, overrides)
         return removed_hops, interrupted
 
@@ -4134,7 +4135,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     Literal["anthropic", "openai_responses", "openai_chat", "google"],
                     observation.protocol,
                 )
+            listing: Sequence[DiscoveredModel] | None = None
             if observation is not None and observation.discovery is ObservationDiscovery.SUCCEEDED:
+                listing = observation.models
                 self._apply_discovered_models(
                     source,
                     manual_models,
@@ -4174,7 +4177,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     except ModelHubError:
                         pass
                     else:
-                        source = candidate
+                        source, listing = candidate, discovered
 
             # AC-29 requires the canonical Source validator to run before any
             # permanent credential is provisioned. The placeholder is never saved.
@@ -4239,6 +4242,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 async with self._mutation_lock:
                     await self._commit_new_source_locked(source)
                     persisted = True
+                    if listing is not None:
+                        await run_owned_in_thread(record_context, source, listing)
                 return self._source_creation_result(source.to_payload())
             except asyncio.CancelledError:
                 persisted = self._persisted_credential(
@@ -5157,6 +5162,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise
             if source.credential_ref:
                 self.revocations.remove(source.id, source.credential_ref)
+            await run_owned_in_thread(record_context, source, ())
             return {"removed_hops": removed_hops, "interrupted": would_interrupt}
 
     async def refresh_source(

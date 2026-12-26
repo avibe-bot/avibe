@@ -20,17 +20,29 @@ from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
     ModelHubBackendModelConfig,
+    ModelHubConfig,
     ModelHubModelConfig,
+    ModelHubRouteConfig,
+    ModelHubRouteHopConfig,
     V2Config,
     model_hub_fixed_menu_ids,
 )
 from core.backend_restart import NativeCredentialLease, finish_native_operation
 from core.handlers.direct_model_menu import set_removed
 from core.handlers.message_handler import MessageHandler
-from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
+from core.handlers.model_hub.adapter import (
+    DiscoveredModel,
+    ObservationDiscovery,
+    ObservationOutcome,
+    RawCallOutcome,
+    RawOutcomeKind,
+    SourceObservation,
+)
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
+from core.handlers.model_hub.member_declarations import listed_context
 from core.handlers.model_hub.service import ModelHubError
 from core.native_inventory_refresh import NativeInventoryRefresh, ask_source_cli
+from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.opencode.utils import normalize_claude_reasoning_effort
 from tests.cli_control_support import lent
@@ -642,6 +654,96 @@ def test_a_model_only_a_key_lists_is_chosen_and_sent_under_its_own_name(tmp_path
 
     asyncio.run(service.resolve(backend=backend, model_id=name, request={"messages": []}))
     assert adapter.invocations == [(source.id, name)]
+
+
+def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    first, second = (_source(sid, ("already-there",), vendor="openai") for sid in ("src_key000001", "src_key000002"))
+    config = _config([first, second])
+    config.enabled = True
+    config.agents["vibey"] = agent = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
+    agent.sources.order = [first.id, second.id]
+    agent.models = [ModelHubBackendModelConfig(id=name, origin="provider", context_window=length) for name, length in (
+        ("zephyr-1", None), ("routed-1", None), ("silent-1", None), ("tiny-1", None), ("sized-1", 50_000))]
+    agent.routes["routed-1"] = ModelHubRouteConfig((ModelHubRouteHopConfig(second.id, "zephyr-1"),))
+    adapter = FakeAdapter()
+    service, store, _ = _service(tmp_path, config, adapter)
+
+    def lists(source, **lengths):
+        async def stated(*_args, **_kwargs):
+            return [DiscoveredModel(id=name, context_window=lengths.get(name.replace("-", "_")))
+                    for name in ("zephyr-1", "routed-1", "silent-1", "tiny-1", "sized-1")]
+
+        monkeypatch.setattr(adapter, "discover_models", stated)
+        asyncio.run(service.refresh_source(source.id))
+
+    def budget(name, of=None):
+        async def describe():
+            gateway = ModelHubTurnGateway(of or service)
+            try:
+                router = ModelHubRuntimeRouter(service=of or service, turn_gateway=gateway)
+                return await router.describe_vibey_request(name)
+            finally:
+                await gateway.close()
+
+        return asyncio.run(describe()).context_window
+
+    lists(first, zephyr_1=1_000_000, routed_1=1_000_000, sized_1=90_000, tiny_1=4_096)
+    lists(second, zephyr_1=32_000)
+    # The source and the model that serve the Turn decide, whatever else goes by the same name. A length in which
+    # Vibey could not say a word is no length.
+    assert {name: budget(name) for name in ("zephyr-1", "routed-1", "silent-1", "tiny-1", "sized-1")} == {
+        "zephyr-1": 1_000_000, "routed-1": 32_000, "silent-1": None, "tiny-1": None, "sized-1": 50_000}
+    # Nothing of it is in the config, which an earlier release reads too; a restart finds it again.
+    assert "1000000" not in json.dumps(store.load().to_payload())
+    assert budget("zephyr-1", _service(tmp_path, store.load(), FakeAdapter())[0]) == 1_000_000
+    # A new listing replaces the old one, also where nothing else changed; one that is refused does not.
+    lists(first, zephyr_1=200_000)
+    assert budget("zephyr-1") == 200_000
+
+    async def twice_the_same(*_args, **_kwargs):
+        return [DiscoveredModel(id="zephyr-1", context_window=9_000), DiscoveredModel(id=" zephyr-1 ", context_window=8_000)]
+
+    async def again(*_args, **_kwargs):
+        return [DiscoveredModel(id=model.id, context_window=300_000) for model in store.load().sources[0].models]
+
+    for listing in (again, twice_the_same):
+        monkeypatch.setattr(adapter, "discover_models", listing)
+        asyncio.run(service._refresh_source_in_background(first.id))
+        assert budget("zephyr-1") == 300_000
+    with patch("core.handlers.model_hub.member_declarations.write_state_document") as written:
+        monkeypatch.setattr(adapter, "discover_models", again)
+        asyncio.run(service._refresh_source_in_background(first.id))
+    assert not written.called and budget("zephyr-1") == 300_000
+    # Where the new lengths cannot be kept, the old ones go; another key has yet to list anything.
+    with patch("core.handlers.model_hub.member_declarations.write_state_document", side_effect=OSError):
+        lists(first, zephyr_1=100_000)
+    assert budget("zephyr-1") is None
+    lists(first, zephyr_1=100_000)
+    store.load().sources[0].credential_ref = "cred_another"
+    assert budget("zephyr-1") is None
+
+
+def test_a_newly_connected_source_states_its_lengths_at_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    adapter = FakeAdapter()
+    adapter.observation = SourceObservation(
+        outcome=ObservationOutcome.OBSERVED, reachable=True, authenticated=True, protocol="openai_chat",
+        discovery=ObservationDiscovery.SUCCEEDED, models=(DiscoveredModel(id="zephyr-1", context_window=32_000),))
+    service, store, _ = _service(tmp_path, ModelHubConfig(), adapter)
+    asyncio.run(service.create_source({
+        "kind": "api_key", "vendor": "custom", "base_url": "https://relay.example/v1", "key": "sk-test-lengths",
+        "protocol": "openai_chat"}))
+    [source] = store.load().sources
+    assert listed_context(source, "zephyr-1") == 32_000
+    assert [path.stem for path in (tmp_path / "avibe").rglob("listed-context/*")] == [source.id]
+    adapter.revoke_error = True  # A removal that fails is taken back, with all that is known of the source.
+    with pytest.raises(ModelHubError):
+        asyncio.run(service.delete_source(source.id, force=True))
+    assert listed_context(store.load().sources[0], "zephyr-1") == 32_000
+    adapter.revoke_error = False
+    asyncio.run(service.delete_source(source.id, force=True))
+    assert not list((tmp_path / "avibe").rglob("listed-context/*"))
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
