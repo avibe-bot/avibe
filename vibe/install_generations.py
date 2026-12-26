@@ -322,6 +322,17 @@ def _is_cloudflared_name(value: str) -> bool:
     return ntpath.basename(value.strip("\"'")).casefold() in {"cloudflared", "cloudflared.exe"}
 
 
+def _executable_absent(path: str) -> bool:
+    """Confirm absence via lstat; propagate permission or I/O errors so pruning defers."""
+    if not os.path.isabs(path):
+        return False
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _inspect_process(process: psutil.Process, *, registered: bool, connector: bool) -> tuple[str, str, list[str], list]:
     """Require complete evidence for our helpers, retain all visible paths otherwise."""
     from vibe import runtime
@@ -368,7 +379,7 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
     # tree an earlier version already deleted has no executable path left on macOS;
     # its working directory and arguments still count.
     sink = "vibe.log_sink" in modules
-    gone = sink and exe == "" and os.path.isabs(argv[0]) and not os.path.lexists(argv[0])
+    gone = sink and exe == "" and _executable_absent(argv[0])
     if connector or tunnel or runtime_entry or sink:
         if not cwd or not (exe or gone) or not argv or files is None or not process.is_running():
             raise PermissionError("incomplete Avibe process evidence")

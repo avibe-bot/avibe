@@ -2140,6 +2140,19 @@ def test_live_runtime_trees_goes_on_beside_a_log_sink_whose_own_tree_is_already_
         candidates = [str(gone), str(live), str(idle)]
         assert retention.live_runtime_trees(candidates) == [str(gone), str(live)]
 
+        # Unreadable path lookup (PermissionError / I/O error) must defer, never infer deletion.
+        real_lstat = os.lstat
+
+        def deny_gone(path, *args, **kwargs):
+            if str(path) == str(gone / "python3"):
+                raise PermissionError("cannot stat executable")
+            return real_lstat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(retention.os, "lstat", deny_gone)
+            with pytest.raises(PermissionError, match="cannot stat executable"):
+                retention.live_runtime_trees(candidates)
+
         # Its file is still there and only the path cannot be read: unknown, so nothing is decided.
         gone.mkdir()
         (gone / "python3").touch()
