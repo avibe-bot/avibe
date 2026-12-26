@@ -115,4 +115,43 @@ describe('silent-folder error mapping and parsing', () => {
       onMacos: false,
     });
   });
+
+  it('preserves top-level partial replace/undo fields on HTTP 423 outcome_unknown and leaves them undefined when absent', async () => {
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          ok: false,
+          error: { code: 'outcome_unknown', message: "It isn't certain whether this went through.", on_macos: true },
+          changed: [{ path: '/Users/demo/Docs/a.txt', rel: 'a.txt', replacements: 4 }],
+          skipped: [],
+          files_changed: 1,
+          total_replacements: 4,
+          undo_token: 'tok_partial_1',
+        },
+        423,
+      ),
+    );
+    await expect(listDir('/Users/demo/Docs')).rejects.toMatchObject({
+      name: 'FilesApiError',
+      code: 'outcome_unknown',
+      onMacos: true,
+      partial: {
+        changed: [{ path: '/Users/demo/Docs/a.txt', rel: 'a.txt', replacements: 4 }],
+        skipped: [],
+        files_changed: 1,
+        total_replacements: 4,
+        undo_token: 'tok_partial_1',
+      },
+    });
+
+    // Older server without partial fields: partial is undefined.
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse({ ok: false, error: { code: 'outcome_unknown', message: 'unknown' } }, 423),
+    );
+    await expect(writeFile('/Users/demo/Docs/a.txt', 'x')).rejects.toMatchObject({
+      name: 'FilesApiError',
+      code: 'outcome_unknown',
+      partial: undefined,
+    });
+  });
 });

@@ -130,7 +130,10 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
 
   // Debounced search whenever the query, options, or scope change (or a replace/undo asks for a
   // refresh). An AbortController cancels the in-flight request so fast typing doesn't race.
+  const prevSearchKeyRef = useRef('');
   useEffect(() => {
+    const isRefresh = prevSearchKeyRef.current === searchKey;
+    prevSearchKeyRef.current = searchKey;
     if (!root || !query) {
       setData(null);
       setError(null);
@@ -145,11 +148,12 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
         .then((res) => {
           setData(res);
           setResultKey(searchKey);
-          setError(null);
+          if (!isRefresh) setError(null);
         })
         .catch((e: unknown) => {
           if ((e as { name?: string }).name === 'AbortError') return;
-          setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.failed')));
+          const msg = fileBrowserErrorMessage(e, t, t('apps.editor.search.failed'));
+          setError((cur) => (isRefresh && cur ? cur : msg));
           setData(null);
         })
         .finally(() => setLoading(false));
@@ -174,6 +178,27 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       return next;
     });
   }, []);
+
+  const applyPartialOutcome = useCallback(
+    (e: unknown) => {
+      if (!(e instanceof FilesApiError) || e.code !== 'outcome_unknown') return;
+      const partial = e.partial;
+      const files = partial?.files_changed ?? partial?.changed?.length ?? 0;
+      if (partial?.undo_token && files > 0) {
+        setUndo({
+          token: partial.undo_token,
+          files,
+          total: partial.total_replacements ?? 0,
+          skipped: partial.skipped?.length ?? 0,
+        });
+      } else {
+        setUndo(null);
+      }
+      const changedPaths = [...(partial?.changed?.map((c) => c.path) ?? []), ...(partial?.restored ?? [])];
+      if (changedPaths.length > 0) onFilesChanged?.(changedPaths);
+    },
+    [onFilesChanged],
+  );
 
   const doReplace = useCallback(async () => {
     // Only act when the shown results match the current query (resultsCurrent), aren't loading, and
@@ -203,12 +228,12 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       onFilesChanged?.(res.changed.map((c) => c.path));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
-      if (e instanceof FilesApiError && e.code === 'outcome_unknown') setUndo(null);
+      applyPartialOutcome(e);
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.replaceFailed')));
     } finally {
       setBusy(false);
     }
-  }, [root, query, replacement, regex, caseSensitive, wholeWord, include, exclude, busy, loading, data, resultsCurrent, onFilesChanged, t]);
+  }, [root, query, replacement, regex, caseSensitive, wholeWord, include, exclude, busy, loading, data, resultsCurrent, onFilesChanged, applyPartialOutcome, t]);
 
   const doUndo = useCallback(async () => {
     if (!undo || busy) return;
@@ -224,12 +249,12 @@ export const EditorSearchView: React.FC<Props> = ({ root, focusNonce, onOpenFold
       if (res.skipped?.length) setNotice(t('apps.editor.search.undoSkipped', { n: res.skipped.length }));
       setRefresh((n) => n + 1);
     } catch (e: unknown) {
-      if (e instanceof FilesApiError && e.code === 'outcome_unknown') setUndo(null);
+      applyPartialOutcome(e);
       setError(fileBrowserErrorMessage(e, t, t('apps.editor.search.undoFailed')));
     } finally {
       setBusy(false);
     }
-  }, [undo, busy, onFilesChanged, t]);
+  }, [undo, busy, onFilesChanged, applyPartialOutcome, t]);
 
   // Preview replacement closure shared by every match row (rebuilt only when the query/replacement
   // or matching options change).
