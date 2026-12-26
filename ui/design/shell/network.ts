@@ -31,6 +31,9 @@ let inflight = 0;
  *  keep a small server of its own; and `emit` delivers an event on the open event streams now. */
 export type DesignResponder = (request: { url: URL; method: string; body: unknown }) => unknown | Promise<unknown>;
 const streams = new Set<EventTarget>();
+/** Emitted while the page had no stream open (it closes and reopens its stream when its window gets the
+ *  focus): delivered to the next one, so that nothing a prototype's server says is lost. */
+const undelivered: { event: string; body: string }[] = [];
 
 export const designNetwork = {
   setResponses(next: Record<string, unknown>) {
@@ -44,6 +47,10 @@ export const designNetwork = {
   },
   emit(event: string, data: unknown) {
     const body = JSON.stringify({ type: event, data });
+    if (streams.size === 0) {
+      undelivered.push({ event, body });
+      return;
+    }
     for (const source of streams) source.dispatchEvent(new MessageEvent(event, { data: body }));
   },
   unfixtured(): string[] {
@@ -181,6 +188,11 @@ export function installDesignNetwork() {
       // frame is open); everything else stays silent.
       if (urlOf(this.url).pathname !== '/api/events') return;
       streams.add(this);
+      // Once the page has put its listeners on: what was said while it had no stream.
+      setTimeout(() => {
+        if (!streams.has(this)) return;
+        for (const each of undelivered.splice(0)) this.dispatchEvent(new MessageEvent(each.event, { data: each.body }));
+      }, 60);
       for (const { after, event, data, raw } of stream) {
         const body = JSON.stringify(raw ? data : { type: event, data });
         setTimeout(() => this.dispatchEvent(new MessageEvent(event, { data: body })), after);
