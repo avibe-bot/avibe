@@ -174,7 +174,7 @@ test('phone topic rows keep 54px full-width layout, guard far-right hold, and re
       clientY: rect.top + rect.height / 2,
     }));
     const heldAfterDown = document.documentElement.hasAttribute('data-finger-held');
-    window.dispatchEvent(new PointerEvent('pointerup', {
+    link.dispatchEvent(new PointerEvent('pointerup', {
       bubbles: true,
       pointerType: 'touch',
       pointerId: 11,

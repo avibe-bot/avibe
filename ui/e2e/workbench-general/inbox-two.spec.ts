@@ -46,7 +46,7 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
       last_activity_at: ago(1),
       last_message_author: 'agent',
       summary: { text: 'Three options ready for tomorrow morning.' },
-      preview_message_id: 'msg_ses_pm',
+      preview_message_id: `msg_ses_pm_${unreadBySession.ses_pm ?? 0}`,
       preview_text: 'Three options ready for tomorrow morning.',
       preview_at: ago(1),
       unread_count: unreadBySession.ses_pm ?? 0,
@@ -62,7 +62,7 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
       last_activity_at: ago(12),
       last_message_author: 'agent',
       summary: { text: 'CI rerun started after transient SQLite lock.' },
-      preview_message_id: 'msg_ses_in_pr',
+      preview_message_id: `msg_ses_in_pr_${unreadBySession.ses_in_pr ?? 0}`,
       preview_text: 'CI rerun started after transient SQLite lock.',
       preview_at: ago(12),
       unread_count: unreadBySession.ses_in_pr ?? 0,
@@ -77,7 +77,7 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
       last_activity_at: ago(26),
       last_message_author: 'agent',
       summary: { text: 'Found 2 issues in dependencies; upgrading fixes both.' },
-      preview_message_id: 'msg_ses_cso',
+      preview_message_id: `msg_ses_cso_${unreadBySession.ses_cso ?? 0}`,
       preview_text: 'Found 2 issues in dependencies; upgrading fixes both.',
       preview_at: ago(26),
       unread_count: unreadBySession.ses_cso ?? 0,
@@ -94,7 +94,7 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
       last_activity_at: ago(52),
       last_message_author: 'agent',
       summary: { text: 'Only the Desktop signature is left.' },
-      preview_message_id: 'msg_ses_in_release',
+      preview_message_id: `msg_ses_in_release_${unreadBySession.ses_in_release ?? 0}`,
       preview_text: 'Only the Desktop signature is left.',
       preview_at: ago(52),
       unread_count: unreadBySession.ses_in_release ?? 0,
@@ -164,12 +164,23 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
     const sessionId = match?.[1] ?? '';
     const body = (route.request().postDataJSON() ?? {}) as { until_message_id?: string };
     markReadCalls.push({ sessionId, untilMessageId: body.until_message_id });
-    if (sessionId && !body.until_message_id) {
+    if (sessionId) {
       const next = { ...unreadBySession };
-      delete next[sessionId];
+      const current = next[sessionId] ?? 0;
+      const cutoffMatch = body.until_message_id?.match(/_(\d+)$/);
+      const cleared = cutoffMatch ? Number(cutoffMatch[1]) : current;
+      const remaining = Math.max(0, current - cleared);
+      if (remaining > 0) next[sessionId] = remaining;
+      else delete next[sessionId];
       unreadBySession = next;
     }
-    await route.fulfill({ json: { ok: true } });
+    await route.fulfill({
+      json: {
+        updated: 1,
+        unread_counts: {},
+        unread_by_session: { ...unreadBySession },
+      },
+    });
   });
 
   const emitUnreadChanged = (sessionId: string, unreadCount: number) => {
@@ -177,14 +188,20 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
     if (unreadCount > 0) next[sessionId] = unreadCount;
     else delete next[sessionId];
     unreadBySession = next;
-    const counts = Object.values(unreadBySession).filter((n) => n > 0);
-    const payload = {
-      session_id: sessionId,
-      unread_count: unreadCount,
-      unread_total: counts.reduce((sum, n) => sum + n, 0),
-      unread_sessions: counts.length,
+    const updatedRow = makeSessions().find((row) => row.session_id === sessionId);
+    if (updatedRow) {
+      const sessionEnvelope = { type: 'inbox.session.updated', data: updatedRow };
+      wsRoute?.send(`event: inbox.session.updated\ndata: ${JSON.stringify(sessionEnvelope)}\n\n`);
+    }
+    const unreadEnvelope = {
+      type: 'inbox.unread.changed',
+      data: {
+        session_id: sessionId,
+        unread_counts: {},
+        unread_by_session: { ...unreadBySession },
+      },
     };
-    wsRoute?.send(`event: unread_changed\ndata: ${JSON.stringify(payload)}\n\n`);
+    wsRoute?.send(`event: inbox.unread.changed\ndata: ${JSON.stringify(unreadEnvelope)}\n\n`);
   };
 
   return { denied, markReadCalls, emitUnreadChanged, hasSocket: () => wsRoute !== null };
@@ -321,11 +338,13 @@ test('Mark all read holds writes for Undo, shows a mid-hold reply, restores on U
   await expect.poll(() => markReadCalls.length).toBe(2);
   expect(markReadCalls).toEqual(
     expect.arrayContaining([
-      { sessionId: 'ses_pm', untilMessageId: 'msg_ses_pm' },
-      { sessionId: 'ses_in_pr', untilMessageId: 'msg_ses_in_pr' },
+      { sessionId: 'ses_pm', untilMessageId: 'msg_ses_pm_1' },
+      { sessionId: 'ses_in_pr', untilMessageId: 'msg_ses_in_pr_3' },
     ]),
   );
   await expect(page.getByText(zh.workbench.inbox.allMarkedRead)).toHaveCount(0);
+  // The reply that arrived after msg_ses_in_pr_3 remains unread on the sidebar Inbox link.
+  await expect(page.locator('aside a[href="/inbox"]')).toContainText('1');
   expect(denied).toEqual([]);
 });
 

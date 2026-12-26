@@ -25,8 +25,8 @@ const open = async (page: Page, query = '') => {
   await expect(rows(page)).toHaveCount(60);
 };
 const enter = async (page: Page, id: number) => {
-  // The card itself opens the conversation: press its preview, away from 「Mark read」.
-  await row(page, id).locator('.line-clamp-3').click();
+  // The row itself opens the conversation: press its summary, away from 「Mark read」.
+  await row(page, id).locator('.text-scope-body').click();
   await expect(page.getByTestId('chat-detail')).toBeVisible();
 };
 

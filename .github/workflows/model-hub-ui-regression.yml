@@ -193,7 +193,7 @@ jobs:
               npm run test:project-order
           - shard: workbench-and-settings
             suites: |
-              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts
+              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts inbox-two.spec.ts topic-rows.spec.ts
               # Against the built app: StrictMode's dev double-mount drops the picker's first open.
               npm run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts
               npm run test:model-provider

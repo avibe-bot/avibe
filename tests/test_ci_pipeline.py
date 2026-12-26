@@ -1172,7 +1172,8 @@ _NIGHTLY_BROWSER_COMMANDS = (
     "run test:project-order",
     "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
     "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts "
-    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts",
+    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts "
+    "inbox-two.spec.ts topic-rows.spec.ts",
     "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts",
     "run test:model-provider",
     "run test:web-fetch",

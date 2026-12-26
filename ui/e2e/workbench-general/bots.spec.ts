@@ -1445,7 +1445,8 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
   })).toEqual([36, '0px', 'none']);
   await expect(page.locator('header').getByRole('button')).toHaveCount(0);
-  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toBeVisible();
+  await expect(page.locator('main [data-inbox-bell]')).toBeVisible();
+  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toHaveCount(0);
   await search.click();
   await expect(page).toHaveURL(/\/search/);
 });
