@@ -48,7 +48,6 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     ...feed.actions,
     totalUnread: Object.values(feed.unreadBySession).reduce((a, b) => a + b, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    unreadByCategory: { bot: 1, session: 149 },
     nextCursor: 'cursor_next',
     feedStatus: 'loaded',
     loading: false,

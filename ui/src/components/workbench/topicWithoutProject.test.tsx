@@ -38,7 +38,7 @@ const card = (project: string | null) => {
   };
   return (
     <InboxCard
-      session={session} unread={0} quiet={false} inBotSection={false} bot={undefined} botLabel="" canChat minute={0}
+      session={session} unread={0} quiet={false} bot={undefined} botLabel="" canChat minute={0}
       t={((key: string) => key) as unknown as TFunction} onOpen={() => undefined} onMarkRead={() => undefined}
     />
   );

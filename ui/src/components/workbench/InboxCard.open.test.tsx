@@ -30,7 +30,6 @@ const card = (unread = 2) => (
       session={session(unread)}
       unread={unread}
       quiet={false}
-      inBotSection={false}
       bot={undefined}
       botLabel=""
       canChat

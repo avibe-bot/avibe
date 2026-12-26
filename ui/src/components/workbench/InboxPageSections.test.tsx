@@ -9,7 +9,7 @@ import { BotRosterContext } from '../../context/BotRosterContext';
 import { NotificationPreferencesContext } from '../../context/NotificationPreferencesContext';
 import type { Bot } from '../../lib/bots';
 import { writeInboxFilter } from '../../lib/inboxFilterMemory';
-import { unreadByCategory, type NotificationPreferences } from '../../lib/notificationPreferences';
+import { type NotificationPreferences } from '../../lib/notificationPreferences';
 import { InboxPage } from './InboxPage';
 
 const feed = vi.hoisted(() => ({
@@ -22,7 +22,6 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     ...feed,
     totalUnread: Object.values(feed.unreadBySession).reduce((sum, n) => sum + n, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    unreadByCategory: unreadByCategory(feed.unreadBySession, new Set(['ses_cso'])),
     nextCursor: null,
     loading: false,
     loadingMore: false,

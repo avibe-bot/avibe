@@ -118,7 +118,6 @@ describe('a Bot roster change', () => {
 
     expect(ids(state)).not.toContain(`ses_${removal.removed}`);
     expect(state.current!.unreadBySession).toEqual(removal.after.unread_by_session);
-    expect(state.current!.unreadByCategory).toEqual(fixture.unread_by_category);
     // The server's badge_total for the same data (tests/test_notification_badge_parity.py).
     expect(state.current!.badgeTotal).toBe(fixture.badge_total);
     expect(setAppBadge).toHaveBeenLastCalledWith(fixture.badge_total);

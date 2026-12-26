@@ -2,7 +2,6 @@ import { createContext, use, useContext, useEffect, useLayoutEffect, useState, u
 
 import type { InboxSession } from './ApiContext';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
-import type { UnreadByCategory } from '../lib/notificationPreferences';
 
 // The Inbox state contract and the context handle every consumer reads.
 // `WorkbenchInboxProvider.tsx` owns the feed, the SSE subscription and the
@@ -28,8 +27,6 @@ export interface InboxState {
   totalUnread: number;
   /** Number of sessions with ≥1 unread reply — the header "N unread" count. */
   unreadSessions: number;
-  /** ``totalUnread`` split into Bot conversations and ordinary Sessions. */
-  unreadByCategory: UnreadByCategory;
   /** The aggregate badge: unread in categories whose notifications are on
    *  (docs/plans/workbench-refinements.md §1). The sidebar icon, the app icon and
    *  the tab favicon all show this; with every switch on it is ``totalUnread``. */
@@ -96,7 +93,6 @@ const INITIAL_INBOX_STATE: InboxState = {
   unreadLoaded: false,
   totalUnread: 0,
   unreadSessions: 0,
-  unreadByCategory: { bot: 0, session: 0 },
   badgeTotal: 0,
   nextCursor: null,
   feedStatus: 'pending',

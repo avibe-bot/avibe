@@ -23,7 +23,6 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     ...feed,
     totalUnread: 0,
     unreadSessions: 0,
-    unreadByCategory: { bot: 0, session: 0 },
     nextCursor: null,
     loading: false,
     loadingMore: false,
