@@ -44,6 +44,8 @@ export type ChangedVariant = 'today' | 'line' | 'edge' | 'pencil';
 export interface Version {
   text: string;
   at: string;
+  /** The buttons offered under that wording. */
+  buttons?: string[];
 }
 
 export interface LabState {
@@ -51,6 +53,8 @@ export interface LabState {
   changed: ChangedVariant;
   /** Every wording a changed message has had, the current one last. */
   versions: Record<string, Version[]>;
+  /** A name for a message, by which a frame or the strip finds it. */
+  cases: Record<string, string>;
   /** The changed message whose old and new words stand open in its bubble. */
   open: string | null;
   busy: boolean;
@@ -69,6 +73,7 @@ interface LabSetup {
   variant?: SeenVariant;
   changed?: ChangedVariant;
   versions?: Record<string, Version[]>;
+  cases?: Record<string, string>;
   /** What the partner adds to its last message each time it rewrites it. */
   tails?: string[];
   busy?: boolean;
@@ -82,7 +87,7 @@ export const labTime = () => new Date().toISOString();
 
 function createLab() {
   let setup: LabSetup | null = null;
-  let state: LabState = { variant: 'emoji', changed: 'today', versions: {}, open: null, busy: false, messages: [], seen: {}, said: '' };
+  let state: LabState = { variant: 'emoji', changed: 'today', versions: {}, cases: {}, open: null, busy: false, messages: [], seen: {}, said: '' };
   const listeners = new Set<() => void>();
   let turnOpen = false;
   let answerNext = true;
@@ -182,6 +187,7 @@ function createLab() {
         variant: next.variant ?? 'emoji',
         changed: next.changed ?? 'today',
         versions: next.versions ?? {},
+        cases: next.cases ?? {},
         open: null,
         busy: next.busy ?? false,
         messages: next.messages,

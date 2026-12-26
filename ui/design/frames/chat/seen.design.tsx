@@ -8,7 +8,7 @@ import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
 
 import regionUrl from '../../assets/annotation-region.svg';
 import { frames, type FrameSpec } from '../../frame';
-import { CHANGED_VARIANTS, ChangedLayer, ChangedStrip } from '../../kit/changed-lab';
+import { ChangedLayer, ChangedStrip } from '../../kit/changed-lab';
 import { type ChangedVariant, lab, labTime, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version } from '../../kit/seen-lab';
 import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import type { DesignResponder } from '../../shell/network';
@@ -113,47 +113,135 @@ const now = () => {
 };
 const mine = (text: string, minutesAgo: number, extra: Partial<WorkbenchMessage> = {}) => row('user', text, { ...stamp(minutesAgo), ...extra });
 
-// ----- The same conversation with messages that were changed -----
+// ----- A conversation whose partner rewrote its messages: the kinds of message a history must hold -----
 
 /** What the partner adds to its last message each time it rewrites it. */
 const TAILS = ['图我再核一遍。', '图核过了，七张都对。', '图核过了，七张都对；链接也都能打开。', '图和链接都核过了，周一上午发。', '图和链接都核过了，周一上午十点发。', '图和链接都核过了，周一上午十点发，发之前我告诉你。'];
-/** Earlier wordings, oldest first, of messages the partner rewrote before he answered them. */
-const REWRITTEN: Record<string, string[]> = {
-  '标题现在是「话题，和一个伙伴聊一件事」。': ['标题现在是「话题：和一个伙伴，聊一件事」。'],
-  '都点过了，没有坏的；错字改了两处。': ['都点过了，没有坏的。', '都点过了，没有坏的；错字改了一处。'],
-};
-/** Edited by him in the context page: the words the partner remembers were changed by a person. */
-const EDITED: Record<string, string> = { '换完了，七张图都是这一版的。': '换完了，六张图都是这一版的。' };
-const HIS_EDITED = '不要砍事实';
-/** Rewritten twenty minutes ago, after he had read it: news to him when he opens the topic. */
-const LAST = { now: '好，最后一版放在这里，周一上午发之前我再对一遍。', was: '好，最后一版放在这里，周一见。' };
 
-function changedHistory(): { messages: WorkbenchMessage[]; versions: Record<string, Version[]> } {
+/** A progress message: a list whose lines get ticked off, twelve versions of it. */
+const STEPS = ['列出这一版改了什么', '提纲', '话题那段', '余额那段', '急停那段', '配图，浅色深色各一张', '英文版', '核对链接和版本号'];
+const progress = (done: number, more: { pictures?: boolean; docs?: boolean; note?: boolean } = {}) =>
+  [
+    '更新说明，我按这个顺序做：',
+    '',
+    ...STEPS.map((step, index) => `- [${index < done ? 'x' : ' '}] ${index === 5 && more.pictures ? '配图，浅色深色各一张，共七张' : step}`),
+    ...(more.docs === undefined ? [] : [`- [${more.docs ? 'x' : ' '}] 文档站同步`]),
+    ...(more.note ? ['', '都做完了，最后一版在下面。'] : []),
+  ].join('\n');
+/** Seconds after the first wording; the fifth and sixth are one second apart. */
+const PROGRESS: [string, number][] = [
+  [progress(0), 0],
+  [progress(1), 95],
+  [progress(2), 210],
+  [progress(3), 340],
+  [progress(4), 505],
+  [progress(4, { docs: false }), 506],
+  [progress(5, { docs: false }), 640],
+  [progress(5, { docs: false, pictures: true }), 700],
+  [progress(6, { docs: false, pictures: true }), 880],
+  [progress(7, { docs: false, pictures: true }), 1010],
+  [progress(8, { docs: true, pictures: true }), 1130],
+  [progress(8, { docs: true, pictures: true, note: true }), 1190],
+];
+
+/** A long message with headings, a table and code: one paragraph changes, then one cell of the table. */
+const draft = (stop: string, every: string) =>
+  [
+    '## 3.2.14 更新说明（草稿）',
+    '',
+    '### 话题',
+    '',
+    '「项目」改叫「话题」。一个话题里，你和一个伙伴聊一件事；原来的会话都还在，只是换了个地方。',
+    '',
+    '### 余额',
+    '',
+    '| 来源 | 显示什么 | 多久更新 |',
+    '| --- | --- | --- |',
+    `| 订阅 | 剩余额度和重置时间 | ${every} |`,
+    `| 中转 | 余额，按密钥分开 | ${every} |`,
+    '| 只给限额的来源 | 最紧的那条限额 | 每次请求后 |',
+    '',
+    '### 急停',
+    '',
+    stop,
+    '',
+    '### 升级',
+    '',
+    '不需要重新登录，也不需要重新配对手机。命令行用户照旧：',
+    '',
+    '```bash',
+    'vibe update',
+    'vibe status',
+    '```',
+    '',
+    '旧版本的链接照样能打开。',
+  ].join('\n');
+const STOP = { was: '「急停」搬到每个对话右上角的菜单里。', now: '「急停」搬到每个对话右上角的菜单里，最后一项。它只停下这一轮，别的都不变。' };
+const DRAFT: [string, number][] = [[draft(STOP.was, '每 10 分钟'), 0], [draft(STOP.now, '每 10 分钟'), 50], [draft(STOP.now, '每 5 分钟'), 95]];
+
+interface Said {
+  who: 'he' | 'it';
+  /** Minutes ago. */
+  at: number;
+  text?: string;
+  /** A rewritten message: its wordings, oldest first, each with the seconds after the first. */
+  versions?: [string, number][];
+  /** The name the strip and the frames find it by. */
+  key?: string;
+  edited?: boolean;
+}
+const TALK: Said[] = [
+  { who: 'he', at: 110, text: '帮我写这一版的更新说明' },
+  { who: 'he', at: 109.5, text: '先列个顺序，做到哪一步让我看得见' },
+  { who: 'it', at: 109, key: 'progress', versions: PROGRESS },
+  { who: 'he', at: 88, text: '标题再短一点' },
+  { who: 'it', at: 87.5, key: 'short', versions: [['标题现在是「话题：和一个伙伴，聊一件事」。', 0], ['标题现在是「话题，和一个伙伴聊一件事」。', 14]] },
+  { who: 'he', at: 86, text: '还是长' },
+  { who: 'he', at: 85.8, text: '就叫「话题」' },
+  { who: 'it', at: 85.5, text: '好，就叫「话题」。' },
+  { who: 'he', at: 84, text: '升级提示那段你打算怎么放' },
+  {
+    who: 'it', at: 83.5, key: 'anew',
+    versions: [['升级提示我想放在最后，用一句话带过：这一版改动不大，升级后照常使用即可。', 0], ['「不需要重新登录」放在最前面，单独一行。老用户最怕的是这个，先回答它，别的改动都往后排。', 40]],
+  },
+  { who: 'he', at: 82, text: '对，就这么放' },
+  { who: 'he', at: 81.5, text: '草稿整篇发我' },
+  { who: 'it', at: 80, key: 'long', versions: DRAFT },
+  { who: 'he', at: 76, text: '可以' },
+  { who: 'he', at: 75, text: '截图换了吗' },
+  { who: 'it', at: 74.5, key: 'edited', edited: true, text: '换完了，七张图都是这一版的。' },
+  { who: 'he', at: 73, edited: true, text: '发之前给我看最后一版' },
+  { who: 'he', at: 62, text: '今天先到这' },
+  // Rewritten twenty minutes ago, after he had read it: news to him when he opens the topic.
+  { who: 'it', at: 61, key: 'last', versions: [['好，最后一版放在这里，周一见。', 0], ['好，最后一版放在这里，周一上午发之前我再对一遍。', 41 * 60]] },
+];
+const CASES = [
+  { key: 'progress', label: '进度' },
+  { key: 'short', label: '短句' },
+  { key: 'anew', label: '重写' },
+  { key: 'long', label: '长文' },
+  { key: 'edited', label: '已编辑' },
+  { key: 'last', label: '最新' },
+];
+
+function changedHistory(): { messages: WorkbenchMessage[]; versions: Record<string, Version[]>; cases: Record<string, string> } {
   const versions: Record<string, Version[]> = {};
-  const rows = history();
+  const cases: Record<string, string> = {};
   const after = (iso: string, seconds: number) => new Date(new Date(iso).getTime() + seconds * 1000).toISOString();
-  const messages = rows.map((each, index) => {
-    const text = each.text ?? '';
-    if (each.author === 'user') return text === HIS_EDITED ? { ...each, edited: true } : each;
-    if (REWRITTEN[text]) {
-      const all = [...REWRITTEN[text], text];
-      versions[each.id] = all.map((wording, step) => ({ text: wording, at: after(each.created_at, step * 14) }));
-      const at = versions[each.id][all.length - 1].at;
-      // He was there: every wording has been on his screen.
-      return { ...each, revision: all.length, revised_at: at, updated_at: at, read_at: after(at, 5), seen_revision: all.length };
-    }
-    if (EDITED[text]) {
-      versions[each.id] = [{ text: EDITED[text], at: each.created_at }, { text, at: after(each.created_at, 31 * 60) }];
-      return { ...each, edited: true };
-    }
-    if (index === rows.length - 1) {
-      const at = stamp(20).created_at;
-      versions[each.id] = [{ text: LAST.was, at: each.created_at }, { text: LAST.now, at }];
-      return { ...each, text: LAST.now, revision: 2, revised_at: at, updated_at: at, seen_revision: 1 };
-    }
-    return each;
+  const messages = TALK.map((said, index) => {
+    const times = stamp(said.at);
+    if (said.who === 'he') return row('user', said.text ?? '', { ...times, ...(said.edited ? { edited: true } : {}) });
+    const all = said.versions ?? [[said.text ?? '', 0]];
+    const made = row('agent', all[all.length - 1][0], { ...times, ...(said.edited ? { edited: true } : {}) });
+    if (said.key) cases[made.id] = said.key;
+    if (all.length < 2) return made;
+    versions[made.id] = all.map(([text, seconds]) => ({ text, at: after(times.created_at, seconds) }));
+    const at = versions[made.id][all.length - 1].at;
+    // The last one he had read before it was rewritten; every other wording has been on his screen.
+    const last = index === TALK.length - 1;
+    return { ...made, revision: all.length, revised_at: at, updated_at: at, read_at: last ? after(times.created_at, 20) : after(at, 5), seen_revision: last ? 1 : all.length };
   });
-  return { messages, versions };
+  return { messages, versions, cases };
 }
 
 // ----- What he can send with one tap -----
@@ -229,7 +317,7 @@ function begin(opening: Opening) {
   const real = Object.getPrototypeOf(Date) as DateConstructor;
   if (typeof real?.now === 'function') globalThis.Date = real;
   const tail = (opening.tail ?? []).map((each, index, all) => ({ row: mine(each.text, (all.length - index) * 0.4, each.extra), seen: each.seen }));
-  const past = opening.changed ? changedHistory() : { messages: history(), versions: {} };
+  const past = opening.changed ? changedHistory() : { messages: history(), versions: {}, cases: {} };
   lab.begin({
     sessionId: TOPIC_ID,
     messages: [...past.messages, ...tail.map((each) => each.row)],
@@ -237,6 +325,7 @@ function begin(opening: Opening) {
     variant: opening.variant,
     changed: opening.changed,
     versions: past.versions,
+    cases: past.cases,
     tails: TAILS,
     busy: opening.busy,
     answers: opening.answers ?? [],
@@ -309,20 +398,25 @@ const rest = (variant: SeenVariant, size: { width: number; height: number }, nam
   },
 });
 
-const isChanged = (value: string | null): value is ChangedVariant => CHANGED_VARIANTS.some((each) => each.id === value);
 const OWN = '好，就这样';
-const CHANGED_NAME: Record<ChangedVariant, string> = { today: '今天', line: 'A 一行字', edge: 'B 页边', pencil: 'C 只有笔' };
-/** The changed mark at rest, on the end of the conversation; `open`: after one tap on the last message's mark. */
-const changedAt = (changed: ChangedVariant, size: { width: number; height: number }, name: string, open = false): FrameSpec => ({
+const changedPage = (touch: boolean) => (
+  <SeenLab partner={who} film={{ at: null }} asTouch={touch}>
+    <Page />
+    <ChangedLayer />
+  </SeenLab>
+);
+const CASE_NAME: Record<string, string> = { progress: '进度消息，十二版', short: '一句话', anew: '几乎全部重写', long: '长文：标题、表格、代码', last: '最新一条，他读过之后改的' };
+/** The sheet a tap on 「改过」 opens, on one kind of message; `back`: that many versions earlier. */
+const sheet = (key: string, back = 0, size: { width: number; height: number } = phone): FrameSpec => ({
   ...revising,
   ...size,
-  name: `${name}-${changed}${open ? '-open' : ''}`,
-  title: `改过 · ${CHANGED_NAME[changed]}${open ? ' · 点开：旧的和新的在原地' : ' · 停着的样子'}`,
-  wait: 600,
-  ...(open ? { click: [changed === 'edge' ? '[data-changed-edge] >> nth=-1' : '[data-changed-mark] >> nth=-1'] } : {}),
+  name: `changed-sheet-${key}${back ? `-back${back}` : ''}${size.width < 768 ? '' : '-desk'}`,
+  title: `改过 · 点开看每一版 · ${CASE_NAME[key]}${back ? `，往回 ${back} 版` : '，停在最新一版'}`,
+  wait: 500,
+  click: [`[data-changed-mark="${key}"]`, ...Array.from({ length: back }, () => '[data-history-older]')],
   render: () => {
-    begin({ variant: 'face', changed });
-    return <SeenLab partner={who} film={{ at: null }} asTouch={size.width < 768}><Page /><ChangedLayer /></SeenLab>;
+    begin({ variant: 'face', changed: 'line' });
+    return changedPage(size.width < 768);
   },
 });
 
@@ -347,22 +441,41 @@ const designFrames = frames([
     ...revising,
     ...phone,
     name: 'changed-try',
-    title: '改过的标记，拿在手里试：上面换方案，让它改一次、连改五次，点标记看旧的和新的',
+    title: '改过，拿在手里试：点「改过」看每一版；让它改一次、连改五次、开着的时候改',
     render: () => {
-      const changed = asked.get('c');
       const variant = asked.get('v');
-      begin({ variant: isVariant(variant) ? variant : 'face', changed: isChanged(changed) ? changed : 'line', answers: ANSWERS });
+      begin({ variant: isVariant(variant) ? variant : 'face', changed: 'line', answers: ANSWERS });
       return (
-        <SeenLab partner={who} strip={<ChangedStrip own={OWN} />} asTouch={asked.get('touch') === '1'}>
+        <SeenLab partner={who} strip={<ChangedStrip own={OWN} cases={CASES} />} asTouch={asked.get('touch') === '1'}>
           <Page />
           <ChangedLayer />
         </SeenLab>
       );
     },
   },
-  ...CHANGED_VARIANTS.map((each) => changedAt(each.id, phone, 'changed')),
-  ...CHANGED_VARIANTS.filter((each) => each.id !== 'today').map((each) => changedAt(each.id, phone, 'changed', true)),
-  ...CHANGED_VARIANTS.map((each) => changedAt(each.id, { width: 1280, height: 800 }, 'changed-desk')),
+  {
+    ...revising,
+    ...phone,
+    name: 'changed-rest',
+    title: '改过 · 停着的样子：标记在气泡下面那一行，先标记，后时间',
+    wait: 600,
+    render: () => {
+      begin({ variant: 'face', changed: 'line' });
+      return changedPage(true);
+    },
+  },
+  sheet('last'),
+  sheet('short'),
+  sheet('short', 1),
+  sheet('anew'),
+  sheet('progress'),
+  sheet('progress', 4),
+  sheet('progress', 6),
+  sheet('progress', 11),
+  sheet('long'),
+  sheet('long', 1),
+  sheet('long', 0, { width: 1280, height: 800 }),
+  sheet('progress', 0, { width: 1280, height: 800 }),
 ]);
 
 export default designFrames;

@@ -170,8 +170,8 @@ async function seenWalk() {
   const dir = join(out, '_walk');
   await mkdir(dir, { recursive: true });
   const walkTheme = theme ?? 'light';
-  // The changed mark: rewritten once, five times in ten seconds, opened, and his own message after it.
-  for (const changed of ['today', 'line', 'edge', 'pencil']) {
+  // The changed mark and its sheet: opened, gone back through, rewritten while it is open, five rewrites.
+  {
     const page = await context.newPage();
     const notes = [];
     page.on('console', (message) => {
@@ -185,44 +185,68 @@ async function seenWalk() {
         notes.push(`${name}: ${String(error).split('\n')[0]}`);
       }
     };
-    const snap = (name) => page.screenshot({ path: join(dir, `changed-${changed}-${name}.png`) });
-    const marks = () => page.evaluate(() => [...document.querySelectorAll('[data-changed-mark], [data-changed-edge], [data-head-stamp], [data-since-line], [data-message-edited]')].map((el) => {
-      const box = el.getBoundingClientRect();
-      const kind = Object.keys(el.dataset).find((key) => /^(changedMark|changedEdge|headStamp|sinceLine|messageEdited)$/.test(key));
-      return `${kind}@${Math.round(box.left)},${Math.round(box.top)} ${Math.round(box.width)}x${Math.round(box.height)} ${(el.textContent ?? '').trim()}`;
+    const snap = (name) => page.screenshot({ path: join(dir, `changed-${name}.png`) });
+    const head = () => page.evaluate(() => (document.querySelector('[data-history-head]')?.textContent ?? '').trim());
+    const marked = () => page.evaluate(() => ({
+      ins: [...document.querySelectorAll('[data-history-body] ins')].map((el) => el.textContent).slice(0, 6),
+      del: [...document.querySelectorAll('[data-history-body] del')].map((el) => el.textContent).slice(0, 6),
+      pieces: [...document.querySelectorAll('[data-history-body] [data-changed-piece]')].map((el) => `${el.dataset.changedPiece}:${el.tagName}:${(el.textContent ?? '').trim().slice(0, 24)}`).slice(0, 8),
+      scroll: Math.round(document.querySelector('[data-history-body]')?.scrollTop ?? -1),
+      sheet: (() => { const box = document.querySelector('[data-history-sheet]')?.getBoundingClientRect(); return box ? `${Math.round(box.top)},${Math.round(box.height)}` : ''; })(),
     }));
+    const place = () => page.evaluate(() => {
+      const el = document.querySelector('[data-changed-mark="last"]');
+      const box = el?.getBoundingClientRect();
+      return box ? `${Math.round(box.left)},${Math.round(box.top)} ${el.dataset.look}` : '';
+    });
     const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
     const seen = {};
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/changed-try')}&theme=${walkTheme}&lang=zh&c=${changed}&touch=1`);
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/changed-try')}&theme=${walkTheme}&lang=zh&touch=1`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
-    await step('open', async () => { await page.waitForTimeout(500); await snap('00-open'); seen.open = await marks(); });
-    await step('once', async () => { await chip('它改一次'); await page.waitForTimeout(700); await snap('01-once'); seen.once = await marks(); });
+    await step('open', async () => { await page.waitForTimeout(500); await snap('00-open'); seen.rest = await place(); });
+    for (const [key, back] of [['short', 1], ['anew', 1], ['progress', 11], ['long', 2]]) {
+      await step(key, async () => {
+        await chip({ short: '短句', anew: '重写', progress: '进度', long: '长文' }[key]);
+        await page.waitForTimeout(300);
+        await page.click(`[data-changed-mark="${key}"]`, { timeout: 3000 });
+        await page.waitForTimeout(500);
+        const walk = [{ head: await head(), ...(await marked()) }];
+        for (let index = 0; index < back; index += 1) {
+          await page.click('[data-history-older]', { timeout: 3000 });
+          await page.waitForTimeout(120);
+          walk.push({ head: await head(), ...(await marked()) });
+        }
+        seen[key] = walk;
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(400);
+      });
+    }
+    await step('while open', async () => {
+      await chip('最新');
+      await chip('5 秒后改');
+      await page.click('[data-changed-mark="last"]', { timeout: 3000 });
+      await page.waitForTimeout(600); await snap('01-last-open'); const first = { head: await head(), ...(await marked()) };
+      await page.waitForTimeout(5200); await snap('02-rewritten-while-open'); const arrived = { head: await head(), ...(await marked()) };
+      await page.click('[data-history-newer]', { timeout: 3000 });
+      await page.waitForTimeout(200); await snap('03-the-new-one'); const next = { head: await head(), ...(await marked()) };
+      seen.whileOpen = [first, arrived, next];
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(400);
+    });
     await step('burst', async () => {
       await chip('连改五次');
       const places = [];
       for (let index = 0; index < 22; index += 1) {
         await page.waitForTimeout(500);
-        places.push((await marks()).filter((each) => /^(changedMark|changedEdge|headStamp)/.test(each)).slice(-1)[0] ?? '');
-        if (index === 5) await snap('02-burst-mid');
+        places.push(await place());
       }
-      // Where the last mark stood through the burst: it must not jump.
-      seen.burst = [...new Set(places.map((each) => each.split(' ')[0]))];
-      await snap('03-burst-end');
+      // Where the mark stood through five rewrites: one place.
+      seen.burst = [...new Set(places)];
+      await snap('04-burst-end');
     });
-    await step('tap', async () => {
-      if (changed === 'today') return;
-      await page.click(changed === 'edge' ? '[data-changed-edge] >> nth=-1' : '[data-changed-mark] >> nth=-1', { timeout: 3000 });
-      await page.waitForTimeout(400); await snap('04-opened'); seen.opened = await marks();
-      await page.click('[data-changed-mark] >> nth=-1', { timeout: 3000 });
-      await page.waitForTimeout(400); await snap('05-closed');
-    });
-    await step('own', async () => { await chip('我发一条'); await page.waitForTimeout(2000); await snap('06-his-own-seen'); seen.own = await marks(); });
-    await step('his edited', async () => {
-      await page.locator('[data-transcript-side="end"] [data-message-edited], [data-message-edited]').first().scrollIntoViewIfNeeded({ timeout: 3000 });
-      await page.waitForTimeout(500); await snap('07-his-own-edited');
-    });
-    await writeFile(join(dir, `changed-${changed}.json`), JSON.stringify({ notes, seen }, null, 1));
+    await step('own', async () => { await chip('我发一条'); await page.waitForTimeout(2000); await snap('05-his-own-seen'); });
+    await writeFile(join(dir, 'changed.json'), JSON.stringify({ notes, seen }, null, 1));
     await page.close();
   }
   if (prefixes.every((each) => each.startsWith('chat/seen/changed'))) return;
