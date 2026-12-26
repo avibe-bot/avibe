@@ -28,6 +28,7 @@ import asyncio
 from collections import OrderedDict
 import copy
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import logging
@@ -37,6 +38,8 @@ import re
 import threading
 import time
 from typing import Any, Optional, Sequence
+
+from core.folder_health import FolderTimeout, read_folder
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +363,42 @@ def _skills_list_cache_key_and_fingerprint(
     return cache_key, tuple(fp_parts), sigs
 
 
+async def _project_command(cmd, cwd, timeout, *, writes):
+    """The supervisor changes directory in its child, never on the Web loop."""
+    from core.command_runner import SupervisedCommandStartupError, run_supervised_command
+    from core.process_isolation import DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS
+    from core.watch_worker import decode_watch_worker_spawn_errno
+
+    # The supervisor signals the whole tree on timeout. Even the drain after
+    # SIGKILL may stick on a volume, so bound our wait for that cleanup too.
+    task = asyncio.create_task(run_supervised_command(
+        command=cmd, cwd=cwd, timeout_seconds=timeout, label="askill", env=_subprocess_env(cmd[0]),
+        hide_console=True,
+    ))
+    try:
+        done, _ = await asyncio.wait([task], timeout=timeout + DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS + 2)
+        result = task.result() if done else None
+    except SupervisedCommandStartupError as exc:
+        raise LookupError('askill_not_found') from exc
+    finally:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            await asyncio.sleep(0)  # Deliver cancellation to the supervisor before answering.
+    if result is None or result.timed_out:
+        # A command can also be waiting on the network. Require independent
+        # evidence against the folder before naming it in the response.
+        try:
+            await read_folder(cwd, lambda: os.path.isdir(cwd))
+        except FolderTimeout as exc:
+            exc.pending_write |= writes
+            raise
+        raise SkillsError('askill_timeout', f'askill timed out after {timeout:.0f}s')
+    if not result.stdout and decode_watch_worker_spawn_errno(result.stderr) == errno.ENOENT:
+        raise LookupError('askill_not_found')
+    return result.stdout.encode(), result.stderr.encode()
+
+
 async def _run_askill(
     askill_path: str,
     args: list[str],
@@ -377,7 +416,7 @@ async def _run_askill(
     """
     if not askill_path:
         raise LookupError("askill_not_found")
-    if cwd is not None and not os.path.isdir(cwd):
+    if cwd is not None and not await read_folder(cwd, lambda: os.path.isdir(cwd)):
         # A deleted/moved project folder also makes create_subprocess_exec raise
         # FileNotFoundError; distinguish it from a missing askill binary so the
         # UI reports the actionable problem (the project path) not "not installed".
@@ -391,7 +430,7 @@ async def _run_askill(
     epoch_before = -1
     if use_list_cache:
         snapshot_ns = time.time_ns()
-        computed = _skills_list_cache_key_and_fingerprint(askill_path, args, cwd)
+        computed = await read_folder(cwd, lambda: _skills_list_cache_key_and_fingerprint(askill_path, args, cwd))
         if computed is not None:
             cache_key, fp_before, sigs_before = computed
             with _SKILLS_LIST_CACHE_LOCK:
@@ -404,23 +443,26 @@ async def _run_askill(
     is_mutation = bool(args and args[0] in {"add", "remove", "update"})
     cmd = [askill_path, *args, "--json"]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=cwd,
-            env=_subprocess_env(askill_path),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        if cwd is not None:
+            preview = len(args) == 3 and args[0] == "add" and args[-1] == "--list"
+            out, err = await _project_command(cmd, cwd, timeout, writes=is_mutation and not preview)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=_subprocess_env(askill_path),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                logger.info("askill timed out after %ss: %s", timeout, " ".join(args))
+                raise SkillsError("askill_timeout", f"askill timed out after {timeout:.0f}s")
     except FileNotFoundError as err:
         raise LookupError("askill_not_found") from err
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (asyncio.TimeoutError, TimeoutError):
-        proc.kill()
-        await proc.communicate()
-        logger.info("askill timed out after %ss: %s", timeout, " ".join(args))
-        raise SkillsError("askill_timeout", f"askill timed out after {timeout:.0f}s")
     finally:
         if is_mutation:
             _invalidate_skills_list_cache()
@@ -444,7 +486,10 @@ async def _run_askill(
         and data.get("ok") is True
         and all(_sig_is_cacheable(sig, snapshot_ns) for sig in sigs_before)
     ):
-        computed_after = _skills_list_cache_key_and_fingerprint(askill_path, args, cwd)
+        try:
+            computed_after = await read_folder(cwd, lambda: _skills_list_cache_key_and_fingerprint(askill_path, args, cwd))
+        except FolderTimeout:
+            return data  # A failed cache fill cannot invalidate the completed list.
         if computed_after is not None and computed_after[1] == fp_before:
             entry = _SkillsListCacheEntry(fingerprint=fp_before, payload=copy.deepcopy(data))
             with _SKILLS_LIST_CACHE_LOCK:
@@ -881,7 +926,7 @@ def _require_skill_create_access(user_context: Any) -> None:
     raise SkillAccessError()
 
 
-def _require_skill_use_access(
+async def _require_skill_use_access(
     context: Any,
     *,
     scope: str,
@@ -907,7 +952,9 @@ def _require_skill_use_access(
     from storage.db import get_cached_sqlite_engine
     from storage.models import scope_settings, scopes
 
-    resolved_dir = os.path.realpath(os.path.abspath(os.path.expanduser(project_dir)))
+    resolved_dir = await read_folder(
+        project_dir, lambda: os.path.realpath(os.path.abspath(os.path.expanduser(project_dir))),
+    )
     engine = get_cached_sqlite_engine()
     with engine.connect() as connection:
         project_id = connection.execute(
@@ -1124,7 +1171,7 @@ async def list_skills(
     source / installSource / timestamps natively (askill v0.1.13+).
     """
     context = resolve_resource_access_context(user_context)
-    _require_skill_use_access(context, scope=scope, project_dir=project_dir)
+    await _require_skill_use_access(context, scope=scope, project_dir=project_dir)
     _agent_flags(backends)  # Retained request field: validate, then apply unified semantics.
     args = ["list", *_list_scope_flag(scope)]
     result = await _run_askill(askill_path, args, cwd=_cwd_for(scope, project_dir))
@@ -1393,7 +1440,7 @@ async def check(
     ``uncheckable``) plus ``localVersion`` / ``remoteVersion``.
     """
     context = resolve_resource_access_context(user_context)
-    _require_skill_use_access(context, scope=scope, project_dir=project_dir)
+    await _require_skill_use_access(context, scope=scope, project_dir=project_dir)
     args = ["check", *_target_scope_flag(scope)]
     result = await _run_askill(askill_path, args, cwd=_cwd_for(scope, project_dir))
     filtered = _filter_skill_listing(
