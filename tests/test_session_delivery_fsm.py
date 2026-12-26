@@ -10763,7 +10763,7 @@ async def test_terminal_commit_publishes_replyless_inbox_settlement(
     updates = [payload for event, payload in published if event == "inbox.session.updated"]
     assert updates
     assert updates[-1]["session_id"] == "ses_fsm"
-    assert updates[-1]["replied"] is False
+    assert updates[-1]["preview_text"] == "prior answer"
     with engine.connect() as conn:
         assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
 
