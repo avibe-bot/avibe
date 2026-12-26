@@ -299,6 +299,14 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect([rewritten.textContent, edited.textContent]).toEqual(['改过', '已编辑']);
     expect(edited.className).toBe(rewritten.className);
     expect(time.className).toContain('font-mono');
+    // Marks are not words of the conversation: a selection across bubbles leaves them out.
+    for (const mark of [rewritten, edited]) expect(mark.className).toContain('select-none');
+  });
+
+  it('says nothing under a withdrawn message, also when it was edited before', () => {
+    const { container } = renderRow(makeBotMessage({ revision: 3, revised_at: new Date(2026, 11, 22, 15, 48, 0).toISOString(), withdrawn: true, text: '', edited: true }), { lng: 'zh' });
+    expect(container.querySelector('[data-head-stamp]')?.textContent).toBe('15:48 撤回');
+    expect(container.querySelector('[data-message-edited], [data-message-rewritten]')).toBeNull();
   });
 
   it('gives his own edited message the same mark, after the time', () => {

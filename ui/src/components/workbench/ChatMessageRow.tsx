@@ -1098,11 +1098,11 @@ const MessageRowInner = memo(function MessageRowInner({
       {quickRepliesNode}
       {vaultRequestsNode}
       {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
-      <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full items-center gap-0.5">
+      <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
         {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
           <ChangedMark kind="rewritten" news={showSinceLine} title={changedAt} className="pl-1" />
         )}
-        {message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
         {time}
       </div>
     </div>

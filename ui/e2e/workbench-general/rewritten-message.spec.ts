@@ -1084,6 +1084,18 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
         });
         expect(layout).toEqual({ clipped: false, inOrder: true, fits: true, height: plain });
 
+        // Copied across the bubbles: the words, and neither the marks nor what they say to a screen reader.
+        const copied = await page.evaluate(() => {
+          const selection = getSelection()!;
+          selection.selectAllChildren(document.querySelector('[data-testid="chat-transcript"]')!);
+          const text = selection.toString();
+          selection.removeAllRanges();
+          return text;
+        });
+        expect(copied).toContain(messages[1].text);
+        expect(copied).not.toContain(tText(lang, '改过', 'Rewritten'));
+        expect(copied).not.toContain(tText(lang, '已编辑', 'Edited'));
+
         if (SHOTS_DIR) {
           mkdirSync(SHOTS_DIR, { recursive: true });
           await page.waitForTimeout(250);

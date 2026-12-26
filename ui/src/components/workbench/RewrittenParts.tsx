@@ -28,7 +28,7 @@ export function HeadStamp({
  * Said in the line under a bubble, which holds what is true of this message; the head says who speaks
  * (ui/design: chat/changed). `news`: the reader has not seen this change yet, in the unread's mint and
  * dot, and in words for whoever hears the page. One element from the first change on, so that five
- * changes in a row move nothing.
+ * changes in a row move nothing. Never part of what a reader copies or quotes from the conversation.
  */
 export function ChangedMark({ kind, news = false, title, className }: {
   kind: 'rewritten' | 'edited';
@@ -42,7 +42,7 @@ export function ChangedMark({ kind, news = false, title, className }: {
       {...{ [`data-message-${kind}`]: '' }}
       title={title}
       className={clsx(
-        'inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium leading-none',
+        'inline-flex shrink-0 select-none items-center gap-1 whitespace-nowrap text-[11px] font-medium leading-none',
         news ? 'text-mint-ink' : 'text-foreground/80',
         className,
       )}
