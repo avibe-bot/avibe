@@ -1782,13 +1782,12 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
     from core.mention_resolution import enrich_message_rows_in_conn
     from storage import revision_replies
 
-    limit = 50
-    saved = revision_replies.wordings(conn, session_id, message_id, number, limit + 1)
-    if len(saved) < 2:
+    saved, total = revision_replies.wordings(conn, session_id, message_id, number, limit=50)
+    if total < 2:
         return None
 
     rows = []
-    for revision, at, display in reversed(saved[:limit]):
+    for revision, at, display in reversed(saved):
         # If a retry brought the latest wording back, keep its original time but the live revision.
         if revision == saved[0].revision:
             item = current
@@ -1807,12 +1806,8 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
     versions = []
     for item in rows:
         content = {k: item['content'][k] for k in ('quick_replies', 'references', 'citations') if k in item['content']}
-        versions.append(dict(revision=item['revision'], at=item['at'], text=item['text'], content=content,
-                             withdrawn=item['withdrawn']))
-    result = dict(message_id=message_id, versions=versions)
-    if len(saved) > limit:
-        result['truncated'] = True
-    return result
+        versions.append(dict(revision=item['revision'], at=item['at'], text=item['text'], content=content))
+    return dict(message_id=message_id, versions=versions, total=total)
 
 
 @context_visibility.masked

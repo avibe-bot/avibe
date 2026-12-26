@@ -59,15 +59,14 @@ def test_versions_follow_the_readers_transcript(topic, management_http, room):
         assert response.status_code == 200, response.text
         result = response.get_json()
         versions = result.pop('versions')
-        assert result == {'message_id': mid}
+        assert result == {'message_id': mid, 'total': 3}
         for item in versions:
             assert datetime.fromisoformat(item['at'].replace('Z', '+00:00')).utcoffset() == timedelta(0)
         assert versions[-1]['at'] == live['revised_at']
         assert [{k: v for k, v in item.items() if k != 'at'} for item in versions] == [
-            dict(revision=1, text='original', withdrawn=False, content={'quick_replies': ['yes', 'no']}),
-            dict(revision=2, text='', withdrawn=True, content={}),
-            dict(revision=3, text='original', withdrawn=False, content={}),
-            dict(revision=live['revision'], text=live['text'], withdrawn=live['withdrawn'],
+            dict(revision=1, text='original', content={'quick_replies': ['yes', 'no']}),
+            dict(revision=3, text='original', content={}),
+            dict(revision=live['revision'], text=live['text'],
                  content={k: live['content'][k] for k in ('quick_replies', 'references', 'citations')}),
         ]
 
@@ -88,7 +87,7 @@ def test_ten_rejected_retries_keep_only_the_partners_words_and_times(topic, mana
     for _ in range(10):
         assert _post(mid, held=1).status_code == 502
     assert _get(owner, MAIN, mid).get_json() == {
-        'message_id': mid, 'versions': [*before[:2], {**before[2], 'revision': 23}],
+        'message_id': mid, 'total': 3, 'versions': [*before[:2], {**before[2], 'revision': 23}],
     }
 
 
@@ -169,7 +168,10 @@ def test_only_the_latest_fifty_are_read_in_order(topic, management_http):
     with engine.begin() as conn:
         mid = _original(conn, MAIN)
         for n in range(2, 201):
-            _edit(conn, MAIN, mid, n, text=str(n) + 'x' * 4096)
+            if n in (100, 190):
+                _edit(conn, MAIN, mid, n, text='', withdrawn=True)
+            else:
+                _edit(conn, MAIN, mid, n, text=str(n) + 'x' * 4096)
     reads = []
 
     def trace(conn, cursor, sql, args, *_):
@@ -183,11 +185,13 @@ def test_only_the_latest_fifty_are_read_in_order(topic, management_http):
         result = _get(owner, MAIN, mid).get_json()
     finally:
         event.remove(engine, 'before_cursor_execute', trace)
-    assert result['truncated'] is True
-    assert [v['revision'] for v in result['versions']] == list(range(151, 201))
-    lookup, (sql, args) = reads
+    assert result['total'] == 198 and 'truncated' not in result
+    assert [v['revision'] for v in result['versions']] == [n for n in range(150, 201) if n != 190]
+    lookup, (sql, args), count = reads
     assert 'revision=?' in lookup[0]
-    assert 'LIMIT' in sql and args[-1] == 51
+    assert 'LIMIT' in sql and args[-1] == 50
+    assert 'display_json' not in count[0]
     with engine.connect() as conn:
-        plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]
-    assert len(plan) == 1 and 'SEARCH message_revisions' in plan[0] and 'message_id=?' in plan[0]
+        for statement, params in ((sql, args), count):
+            plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, params)]
+            assert len(plan) == 1 and 'SEARCH message_revisions' in plan[0] and 'message_id=?' in plan[0]

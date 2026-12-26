@@ -60,17 +60,22 @@ def wordings(conn: Connection, sid: str, mid: str, revision: int, limit: int):
     with message_revisions.optional(conn):
         current = _snapshot(conn, sid, mid, revision)
         if not current:
-            return []
+            return [], 0
         origin = _origin(current)
         if not 1 < origin <= revision:
-            return []
-        # A freeze precludes further edits. Its resolved origin is the last authored wording.
-        rows = conn.exec_driver_sql('''SELECT revision, at, display_json FROM message_revisions
-            WHERE message_id=? AND author_session_id=? AND revision<=? AND (revision=1 OR op_key IS NOT NULL)
-            ORDER BY revision DESC LIMIT ?''', (mid, sid, origin, limit)).all()
+            return [], 0
+        # A freeze precludes further edits. Seek from its resolved origin and use the small
+        # command receipts to exclude withdrawals without decoding old message bodies.
+        authored = ''' FROM message_revisions WHERE message_id=? AND author_session_id=? AND revision<=?
+            AND (revision=1 OR (op_key IS NOT NULL AND json_extract(receipt_json,'$.withdrawn')=0))'''
+        rows = conn.exec_driver_sql('SELECT revision, at, display_json' + authored + ' ORDER BY revision DESC LIMIT ?',
+                                    (mid, sid, origin, limit)).all()
         if rows and rows[0].revision == origin:
-            return rows
-    return []
+            earlier = 0
+            if len(rows) == limit and rows[-1].revision > 1:
+                earlier = conn.exec_driver_sql('SELECT count(*)' + authored, (mid, sid, rows[-1].revision - 1)).scalar_one()
+            return rows, len(rows) + earlier
+    return [], 0
 
 
 def _visible(conn, sid, mid, author, cut, *, pending=False):
