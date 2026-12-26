@@ -713,18 +713,29 @@ describe('the message he quotes', () => {
     expect(above()).toBe('All seven are in.');
   });
 
-  it('returns with a message no page saw answered and the instance never had', async () => {
+  it.each([
+    ['goes again with it', false],
+    ['but not the other sentence he has picked since', true],
+  ])('returns with a message no page saw answered, and when the instance had it after all %s', async (_, another) => {
     vi.useFakeTimers();
+    const sentence = (text: string) => ({ message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok' as const, text, selection: text });
     serve();
     const real = mocks.apiFetch.getMockImplementation()!;
+    let had: object[] = [];
     mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => (
-      path.includes('/messages?') ? Response.json({ messages: [], next_after_id: null, next_before_id: null }) : real(path, init)));
+      path.includes('/messages?') ? Response.json({ messages: had, next_after_id: null, next_before_id: null }) : real(path, init)));
     window.localStorage.setItem(`${UNACKNOWLEDGED_SEND_PREFIX}${SESSION}:lost`, JSON.stringify({
       version: 1, sessionId: SESSION, clientId: 'lost', principal: 'remote:user-a', text: 'Which ones?', attachments: [], sentAt: Date.now(),
-      quote: { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' },
+      quote: sentence('things are open'),
     }));
     await mountChat();
     await settle(2_000);
     expect(above()).toBe('things are open');
+    if (another) act(() => sessionDraftQuotes.set(SESSION, sentence('seven are in')));
+    had = [REPORT, { ...REPORT, id: 'mine', author: 'user', type: 'user', source: 'user', text: 'Which ones?', metadata: { client_message_id: 'lost' }, created_at: '2026-12-03T01:00:00Z' }];
+    act(() => void window.dispatchEvent(new Event('online')));
+    await settle(60_000);
+    expect(document.querySelector('[data-message-id="mine"]')).not.toBeNull();
+    expect(above()).toBe(another ? 'seven are in' : null);
   });
 });

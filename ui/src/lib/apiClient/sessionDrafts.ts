@@ -2,7 +2,7 @@ import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
-import { joinDraft, splitDraft, type QuoteTarget } from '../draftWithQuote';
+import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
@@ -47,8 +47,6 @@ export function sessionDraftServerState(payload: unknown): SessionDraftServerSta
     updatedAt: typeof row?.updated_at === 'string' && row.updated_at ? row.updated_at : null,
   };
 }
-
-const sameQuote = (one: QuoteTarget | null, other: QuoteTarget | null) => JSON.stringify(one) === JSON.stringify(other);
 
 export function createSessionDraftsController(transport: ApiTransport) {
   clearLegacySessionDraftReplyKeys();
@@ -119,11 +117,13 @@ export function createSessionDraftsController(transport: ApiTransport) {
       // whose returned draft text differs from the stored form of what we sent
       // (`storage/message_deliveries.py:4243`) as not saved so the local copy
       // stays dirty and syncs up once the chat is brought back.
+      // The same for the quote: it names the same message, or it was not saved.
       const stored = splitDraft(server.text);
-      if (res.ok && hasServerDraft && stored.text !== (text.trim() ? text : '')) {
+      if (res.ok && hasServerDraft
+        && (stored.text !== (text.trim() ? text : '') || stored.quote?.message_id !== quote?.message_id)) {
         return { ok: false };
       }
-      // The instance finds the quoted words itself. What it holds then counts, also when it can hold none of it.
+      // The instance finds the quoted words itself. How it holds them counts.
       if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
         sessionDraftQuotes.read(sessionId, server.text, payloadJson.draft.quote);
       }

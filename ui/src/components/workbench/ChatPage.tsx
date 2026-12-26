@@ -56,6 +56,7 @@ import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryReques
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
+import { sameQuote } from '../../lib/draftWithQuote';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
@@ -2319,7 +2320,8 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        if (composerRef.current.withdrawUnsent(send) && send.quote && sessionDraftQuotes.get(sessionId)?.message_id === send.quote.message_id) {
+        if (composerRef.current.withdrawUnsent(send) && send.quote
+          && sameQuote(sessionDraftQuotes.target(sessionId), quoteToSend(send.quote))) {
           setDraftQuote(null);
         }
       }
