@@ -1366,8 +1366,8 @@ function Test-UvToolOwnsItsLaunchers {
 
 # Each live process that removal must wait for, as "pid command": one that runs
 # from, or names on its command line, a path about to be deleted. The
-# uninstaller's own process tree never counts. An integer PID alone means a
-# possible worker whose paths could not be checked, not a confirmed match.
+# uninstaller's own process tree never counts. Return the process record
+# instead of a match string when a possible worker's paths are unreadable.
 function Get-BlockingProcesses {
     param([string[]]$Paths)
 
@@ -1399,12 +1399,13 @@ function Get-BlockingProcesses {
     # very worker we must find. Break stale links before walking either way.
     foreach ($process in $processes) {
         $parent = $byId[$process.Parent]
-        if ($parent -and $parent.Row.CreationDate -gt $process.Row.CreationDate) {
+        if ($parent -and (-not $parent.Row.CreationDate -or -not $process.Row.CreationDate -or
+            $parent.Row.CreationDate.ToUniversalTime() -gt $process.Row.CreationDate.ToUniversalTime())) {
             $process.Parent = 0
         }
     }
     $own = @{}
-    for ($id = $PID; $id -and -not $own.ContainsKey($id); $id = $byId[$id].Parent) {
+    for ($id = $PID; $id -and $byId.ContainsKey($id) -and -not $own.ContainsKey($id); $id = $byId[$id].Parent) {
         $own[$id] = $true
     }
     $descendants = @{ $PID = $true }
@@ -1426,7 +1427,11 @@ function Get-BlockingProcesses {
         if (-not $text.Trim()) {
             # Protected system processes routinely omit both fields. Check
             # ownership only for names that could be running the installation.
-            if ($row.Name -notmatch '^(pythonw?[0-9.]*|vibe|avibe(-desktop)?|uvx?|node|opencode|cloudflared|cmd|powershell|pwsh)\.exe$') {
+            if ($row.Name -notmatch '^pythonw?[0-9.]*\.exe$' -and $row.Name -notin @(
+                'vibe.exe', 'vibe-remote.exe', 'avibe.exe', 'avibe-desktop.exe', 'avault.exe', 'uv.exe', 'uvx.exe',
+                'node.exe', 'esbuild.exe', 'opencode.exe', 'cloudflared.exe', 'claude.exe', 'codex.exe',
+                'cmd.exe', 'powershell.exe', 'pwsh.exe'
+            )) {
                 continue
             }
             try {
@@ -1435,9 +1440,9 @@ function Get-BlockingProcesses {
                 $owner = $null
             }
             # Only a known different owner rules the worker out.
-            if ($owner.ReturnValue -ne 0 -or !$owner.Sid -or
+            if (-not $owner -or $owner.ReturnValue -ne 0 -or !$owner.Sid -or
                 $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                $process.Id
+                $process
             }
             continue
         }
@@ -1806,8 +1811,8 @@ function Uninstall-Avibe {
         try {
             $running = @(Get-BlockingProcesses -Paths $doomed)
         } catch {
-            $running = $null
-            break
+            Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
+            return 1
         }
         if ($running.Count -eq 0) {
             if ($clear) { break }
@@ -1818,11 +1823,12 @@ function Uninstall-Avibe {
         }
         Start-Sleep -Seconds 1
     }
-    $unreadable = @($running | Where-Object { $_ -is [int] })
-    if ($null -eq $running -or $unreadable.Count) {
-        Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
-        foreach ($id in $unreadable) { Write-Host "  pid $id" }
-        return 1
+    $unreadable = @($running | Where-Object { $_ -isnot [string] })
+    if ($unreadable.Count) {
+        Write-Warning "The uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
+        foreach ($item in $unreadable) { Write-Host "  pid $($item.Id) $($item.Row.Name)" }
+        $running = @($running | Where-Object { $_ -is [string] })
+        if (-not $running.Count) { return 1 }
     }
     if ($running.Count -gt 0) {
         Write-Warning "These processes still use what the uninstall would delete, so nothing was removed:"

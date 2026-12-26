@@ -1318,7 +1318,8 @@ def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_ove
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
 @pytest.mark.parametrize(
-    "case", ["gap", "late-gap", "reused-ancestor", "reused-parent", "unreadable", "unknown-owner", "recovers", "clear"]
+    "case",
+    ["gap", "late-gap", "reused-ancestor", "reused-parent", "unreadable", "unknown-owner", "mixed", "recovers", "clear"],
 )
 def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, case):
     command = r"""
@@ -1334,24 +1335,27 @@ def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, ca
     }
     function Get-CimInstance {
         $script:looks++
-        $parent = if ($env:CASE -eq 'reused-ancestor') { 4242 } else { 0 }
-        [pscustomobject]@{ ProcessId = $PID; ParentProcessId = $parent; CreationDate = 2 }
-        [pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; Name = 'System' }
-        [pscustomobject]@{ ProcessId = 8; ParentProcessId = 0; Name = 'node.exe' }
+        $parent = if ($env:CASE -eq 'reused-ancestor') { 4242 } else { 9999 }
+        [pscustomobject]@{ ProcessId = $PID; ParentProcessId = $parent; CreationDate = [datetime]'2026-01-02' }
+        [pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; Name = 'System'; ExecutablePath = ''; CommandLine = '' }
+        [pscustomobject]@{ ProcessId = 8; ParentProcessId = 0; Name = 'node.exe'; ExecutablePath = ''; CommandLine = '' }
         if (($env:CASE -eq 'gap' -and $script:looks -eq 1) -or
             ($env:CASE -eq 'late-gap' -and $script:looks -eq 6) -or $env:CASE -eq 'clear') { return }
         $worker = [pscustomobject]@{
-            ProcessId = 4242; ParentProcessId = 0; CreationDate = 3; Name = 'python.exe'
+            ProcessId = 4242; ParentProcessId = 0; CreationDate = [datetime]'2026-01-03'; Name = 'python.exe'
             ExecutablePath = $null; CommandLine = $null
         }
-        if ($env:CASE -eq 'reused-parent') { $worker.ParentProcessId = $PID; $worker.CreationDate = 1 }
+        if ($env:CASE -eq 'reused-parent') { $worker.ParentProcessId = $PID; $worker.CreationDate = [datetime]'2026-01-01' }
         if ($env:CASE -eq 'recovers') {
             if ($script:looks -gt 1) { $worker.CommandLine = 'python other.py' }
+        } elseif ($env:CASE -eq 'mixed') {
+            [pscustomobject]@{ ProcessId = 4243; ParentProcessId = 0; ExecutablePath = ''; CommandLine = $env:AVIBE_HOME }
         } elseif ($env:CASE -notin 'unreadable', 'unknown-owner') {
             $worker.CommandLine = "python $env:AVIBE_HOME\logs"
         }
         $worker
     }
+    Set-StrictMode -Version 2.0
     "status=$(Uninstall-Avibe | Select-Object -Last 1) looks=$script:looks"
     """
     output = _powershell(layout, shell, command, CASE=case)
@@ -1361,9 +1365,12 @@ def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, ca
         assert not layout.avibe_home.exists()
         return
     assert output[-1].startswith("status=1 ") and "pid 4242" in text, text
-    if case in ("unreadable", "unknown-owner"):
-        assert "No process list is available here" in text
-    else:
+    if case in ("unreadable", "unknown-owner", "mixed"):
+        assert "cannot confirm" in text and "pid 4242 python.exe" in text and "looks=6" in text
+        assert "No process list" not in text
+    if case == "mixed":
+        assert "pid 4243 " in text
+    if case not in ("unreadable", "unknown-owner"):
         assert STOP_THEM.strip() in text
     assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
     assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
