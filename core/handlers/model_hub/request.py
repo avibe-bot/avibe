@@ -43,6 +43,7 @@ class VibeyStream:
     """One gateway POST, shared by every re-rendered hop, never sent upstream."""
 
     patient: bool = False
+    last_source: str | None = None  # A single portable thread recovery; never a Source health change.
     early_cut: bool = False
     # Only a previously cut (Source, model) gets full patience on re-entry.
     cut_hops: set[tuple[str, str]] = field(default_factory=set)

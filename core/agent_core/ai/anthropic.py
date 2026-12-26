@@ -43,6 +43,7 @@ from core.agent_core.ai._common import (
     PinUnavailable,
     REFUSED,
     pin_refusal,
+    portable_endpoint,
     join_endpoint_url,
     json_object,
     native_declaration,
@@ -243,6 +244,7 @@ class AnthropicAdapter(ProviderAdapter):
         plain_replay: str | None = None
         replacement = False
         unsupported_replay = False
+        portable_replay = False
         attempt: threads.Attempt | None = None
         response_id: str | None = None
         lossless = True
@@ -1017,9 +1019,11 @@ class AnthropicAdapter(ProviderAdapter):
 
                 speculative = bool(attempt and attempt.mode != "full")
                 explicit_thread_refusal = False
-                silence_replay = plain_replay == FIRST_BYTE_CUT.reason and not continuations
+                silence_replay = (plain_replay == FIRST_BYTE_CUT.reason or portable_replay) and not continuations
                 recovering_thread = silence_replay or (unsupported_replay and not continuations)
-                if recovering_thread and self._gateway:
+                if portable_replay:
+                    wire = replace(wire, headers={**wire.headers, THREAD_RECOVERY_HEADER: "portable"})
+                elif recovering_thread and self._gateway:
                     # The failed attempt was pinned to this exact Source. Keep
                     # its authorization, but not the thread beta or declarations.
                     replay_headers = {**wire.headers, THREAD_RECOVERY_HEADER: "1",
@@ -1036,8 +1040,12 @@ class AnthropicAdapter(ProviderAdapter):
                 prior_receipts = len(successful_wires or ())
                 http_error_status: int | None = None
 
-                def record_http_error(status: int, body: str) -> None:
-                    nonlocal http_error_status, explicit_thread_refusal
+                alternative = False
+
+                def record_http_error(status: int, body: str, headers: Mapping[str, str]) -> None:
+                    nonlocal http_error_status, explicit_thread_refusal, alternative
+                    alternative = (self._gateway and status == 409 and not deferred and not continuations
+                                   and headers.get(THREAD_RECOVERY_HEADER) == "portable")
                     http_error_status = status
                     threads.record_http_error(attempt.record, status, body, hub=self._gateway)
                     explicit_thread_refusal = attempt.record.get("error_code") == THREAD_UNSUPPORTED
@@ -1111,7 +1119,7 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
-                            if event.refusal is not None and event.refusal.kind == "image":
+                            if not portable_replay and event.refusal is not None and event.refusal.kind == "image":
                                 # A plain replay would send the same refused picture. Let the loop change it.
                                 yield event
                                 return
@@ -1307,8 +1315,12 @@ class AnthropicAdapter(ProviderAdapter):
                     uses.clear()
                     next_index = 0
                     response_counts.clear()
-                    continue
-                if unavailable is not None and continuations == 0:
+                    if not alternative or plain_replay != FIRST_BYTE_CUT.reason:
+                        continue
+                    # Re-render the whole history and tool declarations; never just remove the pin.
+                    portable_replay = True
+                    sending = replace(request, endpoint=portable_endpoint(request.endpoint))
+                elif unavailable is not None and continuations == 0:
                     # The pinned Source cannot serve this content; nothing reached a model. The loop renders the
                     # request again for a fresh hop (§3.5).
                     terminal = assembler.terminal(pin_refusal(assembler, request.endpoint, unavailable))
@@ -1378,6 +1390,8 @@ class AnthropicAdapter(ProviderAdapter):
                     if terminal is not None:
                         yield terminal
                     return
+                if portable_replay:
+                    assembler.hosted_render_omitted = prepared.hosted_render_omitted
                 transformed_messages, loaded_images = prepared.messages, prepared.loaded_images
                 if first_sent is not None and _binding_prefix(
                     sending, transformed_messages, loaded_images
