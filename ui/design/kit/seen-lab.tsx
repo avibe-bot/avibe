@@ -48,8 +48,33 @@ export interface Version {
   buttons?: string[];
 }
 
+/** An emoji somebody put on a message: he, the partner, or another person who can read the topic. */
+export interface Reaction {
+  emoji: string;
+  by: 'he' | 'it' | 'other';
+}
+/** What a message quotes, as the server serves it (`quote` on a row). `sentence`: words were picked, not the
+ *  whole message; `changed`: the quoted message was rewritten since. */
+export interface Quote {
+  message_id: string;
+  author: 'user' | 'agent';
+  text: string;
+  state: 'ok' | 'withdrawn';
+  kind?: 'image' | 'file';
+  name?: string;
+  sentence?: boolean;
+  changed?: boolean;
+}
+
 export interface LabState {
   variant: SeenVariant;
+  /** `false`: the lab's own seen signs are off (another layer draws them). */
+  signs: boolean;
+  reactions: Record<string, Reaction[]>;
+  /** What he is about to quote: a message, and the words picked from it (null: the whole message). */
+  draft: { id: string; text: string | null } | null;
+  /** The seen sign: the system's emoji, or the drawn pair. */
+  eyes: 'emoji' | 'drawn';
   changed: ChangedVariant;
   /** Every wording a changed message has had, the current one last. */
   versions: Record<string, Version[]>;
@@ -71,6 +96,9 @@ interface LabSetup {
   /** Of his messages, the ones not seen yet; every other one is seen. */
   unseen?: string[];
   variant?: SeenVariant;
+  signs?: boolean;
+  reactions?: Record<string, Reaction[]>;
+  eyes?: 'emoji' | 'drawn';
   changed?: ChangedVariant;
   versions?: Record<string, Version[]>;
   cases?: Record<string, string>;
@@ -87,7 +115,10 @@ export const labTime = () => new Date().toISOString();
 
 function createLab() {
   let setup: LabSetup | null = null;
-  let state: LabState = { variant: 'emoji', changed: 'today', versions: {}, cases: {}, open: null, busy: false, messages: [], seen: {}, said: '' };
+  let state: LabState = {
+    variant: 'emoji', signs: true, reactions: {}, draft: null, eyes: 'emoji',
+    changed: 'today', versions: {}, cases: {}, open: null, busy: false, messages: [], seen: {}, said: '',
+  };
   const listeners = new Set<() => void>();
   let turnOpen = false;
   let answerNext = true;
@@ -103,6 +134,27 @@ function createLab() {
   const emit = (event: string, data: unknown) => designNetwork.emit(event, data);
   const unseenIds = () => state.messages.filter((each) => each.author === 'user' && !state.seen[each.id]).map((each) => each.id);
 
+  const quoteOf = (id: string, sentence: string | null): Quote | null => {
+    const target = state.messages.find((each) => each.id === id) as (WorkbenchMessage & { withdrawn?: boolean }) | undefined;
+    if (!target) return null;
+    const author = target.author === 'user' ? 'user' : 'agent';
+    if (target.withdrawn) return { message_id: id, author, text: '', state: 'withdrawn' };
+    const first = (target.text ?? '').split('\n').find((line) => line.trim() !== '') ?? '';
+    const files = ((target.content as { attachments?: { kind?: string; name?: string }[] } | null)?.attachments ?? []);
+    const text = sentence ?? first.replace(/^[#>\-*\s]+/, '').trim();
+    return {
+      message_id: id, author, text, state: 'ok',
+      ...(sentence ? { sentence: true } : {}),
+      ...(!text && files[0] ? (files[0].kind === 'image' ? { kind: 'image' as const } : { kind: 'file' as const, name: files[0].name }) : {}),
+    };
+  };
+  /** What he sends carries what he was about to quote. */
+  const quoted = (row: WorkbenchMessage): WorkbenchMessage => {
+    if (!state.draft) return row;
+    const quote = quoteOf(state.draft.id, state.draft.text);
+    state = { ...state, draft: null };
+    return quote ? ({ ...row, quote } as WorkbenchMessage) : row;
+  };
   const endTurn = () => {
     turnOpen = false;
     if (!state.busy) emit('turn.end', { session_id: sessionId() });
@@ -185,6 +237,10 @@ function createLab() {
       for (const each of next.messages) if (each.author === 'user' && !unseen.has(each.id)) seen[each.id] = true;
       state = {
         variant: next.variant ?? 'emoji',
+        signs: next.signs ?? true,
+        reactions: next.reactions ?? {},
+        draft: null,
+        eyes: next.eyes ?? 'emoji',
         changed: next.changed ?? 'today',
         versions: next.versions ?? {},
         cases: next.cases ?? {},
@@ -194,6 +250,25 @@ function createLab() {
         seen,
         said: '',
       };
+    },
+    setEyes: (eyes: 'emoji' | 'drawn') => set({ eyes }),
+    setDraft: (draft: LabState['draft']) => set({ draft }),
+    /** A quote of a message as the server would serve it: the words picked, or its first line. */
+    quoteOf,
+    /** An emoji on a message. The same one again takes it back; another one takes its place. */
+    react(id: string, emoji: string, by: Reaction['by'] = 'he') {
+      const had = state.reactions[id] ?? [];
+      const mine = had.find((each) => each.by === by);
+      const rest = had.filter((each) => each.by !== by);
+      set({ reactions: { ...state.reactions, [id]: mine?.emoji === emoji ? rest : [...rest, { emoji, by }] } });
+    },
+    /** The partner says something, pointing at a message of his (and at words in it). */
+    answerTo(text: string, to?: string, sentence?: string) {
+      if (!setup) return;
+      const row = { ...setup.makeAgent(text), ...(to ? { quote: quoteOf(to, sentence ?? null) } : {}) } as WorkbenchMessage;
+      set({ messages: [...state.messages, row] });
+      emit('message.new', row);
+      endTurn();
     },
     setChanged: (changed: ChangedVariant) => set({ changed, open: null }),
     toggleOpen: (id: string) => set({ open: state.open === id ? null : id }),
@@ -230,7 +305,7 @@ function createLab() {
     post(body: unknown): Promise<WorkbenchMessage | Record<string, never>> {
       const sent = (body ?? {}) as { text?: string; content?: Record<string, unknown>; metadata?: Record<string, unknown> };
       if (!setup) return Promise.resolve({});
-      const row = setup.makeUser(String(sent.text ?? ''), { content: sent.content ?? {}, metadata: sent.metadata ?? {} });
+      const row = quoted(setup.makeUser(String(sent.text ?? ''), { content: sent.content ?? {}, metadata: sent.metadata ?? {} }));
       return new Promise((resolve) => {
         window.setTimeout(() => {
           addUser(row);
@@ -241,7 +316,7 @@ function createLab() {
     /** A ready message, as if sent from here: it arrives by the stream, as a message from another device does. */
     say(text: string, extra?: Partial<WorkbenchMessage>) {
       if (!setup) return;
-      const row = setup.makeUser(text, extra);
+      const row = quoted(setup.makeUser(text, extra));
       addUser(row);
       emit('message.new', row);
     },
@@ -503,6 +578,7 @@ const centre = (rect: DOMRect) => ({ x: rect.left + rect.width / 2, y: rect.top 
 function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { name: string; avatar: BotAvatarSpec | null }) {
   const first = memory.first;
   memory.first = false;
+  if (!state.signs) return;
   if (memory.variant !== state.variant) {
     clear(root, memory);
     memory.variant = state.variant;

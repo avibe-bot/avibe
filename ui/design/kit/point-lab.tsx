@@ -1,0 +1,871 @@
+// SCRATCH, a prototype to try with a finger (never merged). ONE THING on the shipped chat page: an action
+// that points at one message. Three forms of it, and one place on the bubble for the first two:
+//   seen        the eyes on his last seen message (the owner chose them on 2026-12-26). The partner answers:
+//               they slide to where its face appears and become it. It only reacts: they turn into that
+//               emoji where they are. It does nothing: they stay.
+//   reactions   an emoji on a message, his or the partner's (or another reader's): the same small pill on the
+//               bubble's inner top corner, straddling its edge, where the eyes stand. His own is on mint; a
+//               second tap takes it back.
+//   quotes      a message that answers another one carries it: the quoted words at the top of its bubble,
+//               quiet, over a hairline. Shown when something stands between the two, or when words were
+//               picked. A tap goes to the quoted message, the words light up once, and a round button
+//               beside "to the latest" takes him back to where he was.
+// How he does it: the shipped selection bar (long press, then a bar) gets a row of emojis above its actions
+// and its 引用 puts the quote into the box instead of pasting text; a plain tap on a bubble brings the same
+// two rows without selecting anything; with a mouse two small buttons stand beside the bubble under the pointer.
+// Everything is put on from outside; nothing in src/ is touched.
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { Copy, SmilePlus, TextQuote, Undo2, X } from 'lucide-react';
+
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import BotEmojiCatalog from '@/components/workbench/bots/BotEmojiCatalog';
+import type { WorkbenchMessage } from '@/context/ApiContext';
+import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
+
+import { after, chip, lab, type LabState, play, type Quote, type Reaction } from './seen-lab';
+
+const WORD = { quote: '引用', copy: '复制', more: '更多表情', picture: '图片', file: '文件', withdrawn: '已撤回', back: '回到刚才', seen: '已看到', close: '关闭', drop: '不引用了' };
+/** The emojis at hand. */
+const QUICK = ['👍', '❤️', '😂', '🎉', '👀'];
+const ICON = {
+  quote: renderToStaticMarkup(<TextQuote className="size-3.5 shrink-0" aria-hidden="true" />),
+  quoteSmall: renderToStaticMarkup(<TextQuote className="mt-1 size-3 shrink-0" aria-hidden="true" />),
+  react: renderToStaticMarkup(<SmilePlus className="size-4 shrink-0" aria-hidden="true" />),
+  close: renderToStaticMarkup(<X className="size-3.5 shrink-0" aria-hidden="true" />),
+  pencil:
+    '<svg viewBox="0 0 24 24" class="mt-1 size-3 shrink-0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.4 3.6a2 2 0 0 1 2.8 2.8L7.5 18.1 3.5 19l.9-4L16.4 3.6z" /></svg>',
+};
+
+// ----- What is open on the page: the bar at a bubble, the catalog, the way back -----
+
+interface Ui {
+  /** The two rows at a bubble: which message, and where its bubble stands in the window. */
+  bar: { id: string; top: number; bottom: number; left: number; right: number; end: boolean; emojisOnly?: boolean } | null;
+  /** The catalog of all emojis, for a message. */
+  more: string | null;
+  /** After a tap on a quote: the message he came from. */
+  returnTo: string | null;
+  /** The words to light up once the quoted message stands on the page. */
+  flash: { id: string; text: string | null } | null;
+}
+function createUi() {
+  let state: Ui = { bar: null, more: null, returnTo: null, flash: null };
+  const listeners = new Set<() => void>();
+  return {
+    get: () => state,
+    set(next: Partial<Ui>) {
+      state = { ...state, ...next };
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+const ui = createUi();
+let goTo: (id: string) => void = () => {};
+/** The bar a press has just closed: the tap that follows on the same bubble does not open it again. */
+let closed: { id: string; at: number } | null = null;
+
+// ----- Where things stand on a row -----
+
+interface Parts {
+  row: HTMLElement;
+  column: HTMLElement;
+  bubble: HTMLElement;
+  /** His own message: the bubble stands at the right, its inner corner is the left one. */
+  end: boolean;
+}
+function partsOf(root: ParentNode, id: string): Parts | null {
+  const row = root.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+  const column = row?.firstElementChild as HTMLElement | null | undefined;
+  if (!row || !column) return null;
+  const own = Array.from(column.children).find((each) => each.className.includes('rounded-tr-md')) as HTMLElement | undefined;
+  const bubble = own ?? column.querySelector<HTMLElement>(':scope > [data-message-bubble]');
+  return bubble ? { row, column, bubble, end: Boolean(own) } : null;
+}
+const bubbleOf = (target: EventTarget | null): { id: string; parts: Parts } | null => {
+  const row = target instanceof Element ? target.closest<HTMLElement>('[data-message-id]') : null;
+  const id = row?.dataset.messageId;
+  const parts = id && row?.parentElement ? partsOf(row.parentElement, id) : null;
+  return id && parts && target instanceof Node && parts.bubble.contains(target) ? { id, parts } : null;
+};
+const barAt = (id: string, parts: Parts, emojisOnly = false) => {
+  const box = parts.bubble.getBoundingClientRect();
+  ui.set({ bar: { id, top: box.top, bottom: box.bottom, left: box.left, right: box.right, end: parts.end, emojisOnly } });
+};
+
+// ----- The pill on the bubble's inner top corner: reactions, and the eyes -----
+
+const EYES_EMOJI = '👀';
+/** The drawn pair: two small eyes that look at his words. Ours, the same on every system. */
+const drawnEyes = () =>
+  `<span class="flex items-center gap-px" data-drawn-eyes="">${[0, 1]
+    .map(() => '<span class="relative block shrink-0 border border-muted bg-surface" style="width:7px;height:10px;border-radius:50%"><span class="absolute block rounded-full bg-foreground" style="width:4px;height:4px;left:1.5px;top:3px"></span></span>')
+    .join('')}</span>`;
+const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : `<span class="text-[13px] leading-none">${EYES_EMOJI}</span>`);
+
+interface Item {
+  key: string;
+  html: string;
+  emoji?: string;
+  mine?: boolean;
+}
+function itemsOf(reactions: Reaction[], eyes: boolean, mode: LabState['eyes']): Item[] {
+  const items: Item[] = [];
+  for (const each of reactions) {
+    const had = items.find((item) => item.emoji === each.emoji);
+    if (had) {
+      had.mine = had.mine || each.by === 'he';
+      had.key = `${had.key}+`;
+    } else items.push({ key: `r:${each.emoji}`, emoji: each.emoji, mine: each.by === 'he', html: '' });
+  }
+  for (const item of items) {
+    const count = reactions.filter((each) => each.emoji === item.emoji).length;
+    item.key = `r:${item.emoji}:${count}:${item.mine ? 'mine' : ''}`;
+    item.html = `<span class="text-[13px] leading-none">${item.emoji}</span>${count > 1 ? `<span class="text-[10px] tabular-nums leading-none text-muted">${count}</span>` : ''}`;
+  }
+  if (eyes) items.push({ key: `eyes:${mode}`, html: eyesHtml(mode) });
+  return items;
+}
+
+interface PillMemory {
+  keys: string[];
+  eyes: boolean;
+}
+const PILL = 'absolute z-10 flex h-[22px] items-center gap-px rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
+
+function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, PillMemory>, first: boolean) {
+  const { bubble } = parts;
+  let pill = bubble.querySelector<HTMLElement>(':scope > [data-point-pill]');
+  const had = memory.get(id) ?? { keys: [], eyes: false };
+  if (items.length === 0) {
+    memory.delete(id);
+    if (pill) {
+      const gone = pill;
+      after(play(gone, [{ transform: 'none', opacity: 1 }, { transform: 'scale(0.5)', opacity: 0 }], 140, { fill: 'forwards' }), () => gone.remove());
+      delete gone.dataset.pointPill;
+    }
+    return;
+  }
+  const keys = items.map((each) => each.key);
+  if (pill && keys.join('|') === had.keys.join('|')) return;
+  const isNew = !pill;
+  // What stood there already (a row that comes back onto the page) is put back without a move.
+  const quiet = first || (isNew && keys.join('|') === had.keys.join('|'));
+  if (!pill) {
+    pill = document.createElement('span');
+    pill.dataset.pointPill = '';
+    pill.className = PILL;
+    // Half above the bubble's top edge, half below, on its inner corner; it grows away from the bubble.
+    pill.style.top = '-11px';
+    pill.style[parts.end ? 'right' : 'left'] = 'calc(100% - 14px)';
+    bubble.style.position = 'relative';
+    bubble.appendChild(pill);
+  }
+  pill.replaceChildren(
+    ...items.map((item) => {
+      const el = document.createElement(item.emoji ? 'button' : 'span');
+      el.className = `flex h-[18px] items-center gap-0.5 rounded-full px-1 ${item.mine ? 'bg-mint/25' : ''}`;
+      el.innerHTML = item.html;
+      if (item.emoji) {
+        (el as HTMLButtonElement).type = 'button';
+        el.dataset.emoji = item.emoji;
+        el.setAttribute('aria-pressed', String(Boolean(item.mine)));
+        el.addEventListener('click', (event) => {
+          event.stopPropagation();
+          lab.react(id, item.emoji!, 'he');
+        });
+      } else {
+        el.dataset.pointEyes = '';
+        el.setAttribute('role', 'img');
+        el.setAttribute('aria-label', WORD.seen);
+      }
+      if (!quiet && !had.keys.includes(item.key)) {
+        // The eyes turned into the partner's emoji where they stood: a turn. Anything else new: a pop.
+        const turned = had.eyes && !items.some((each) => !each.emoji) && item.emoji !== undefined && !had.keys.some((key) => key.startsWith(`r:${item.emoji}:`));
+        if (turned) play(el, [{ transform: 'scaleX(0.1)' }, { transform: 'scaleX(1.15)', offset: 0.6 }, { transform: 'none' }], 260);
+        else if (!isNew) play(el, [{ transform: 'scale(0.3)', opacity: 0 }, { transform: 'scale(1.15)', opacity: 1, offset: 0.55 }, { transform: 'none', opacity: 1 }], 300);
+      }
+      return el;
+    }),
+  );
+  if (isNew && !quiet) {
+    play(pill, [{ transform: 'scale(0.3) rotate(-14deg)', opacity: 0 }, { transform: 'scale(1.15) rotate(6deg)', opacity: 1, offset: 0.55 }, { transform: 'none', opacity: 1 }], 340);
+  }
+  // Never past the page's own margin: a pill at a full-width bubble moves in over its corner.
+  pill.style.transform = '';
+  const box = pill.getBoundingClientRect();
+  const room = parts.row.getBoundingClientRect();
+  const over = parts.end ? room.left + 16 - box.left : box.right - (room.right - 16);
+  if (over > 0) pill.style.transform = `translateX(${parts.end ? over : -over}px)`;
+  memory.set(id, { keys, eyes: items.some((each) => !each.emoji) });
+}
+
+// ----- A quote at the top of a bubble -----
+
+function drawQuote(id: string, parts: Parts, quote: Quote | null) {
+  const { bubble } = parts;
+  let el = bubble.querySelector<HTMLButtonElement>(':scope > [data-point-quote]');
+  if (!quote) {
+    el?.remove();
+    return;
+  }
+  const key = JSON.stringify(quote);
+  if (el?.dataset.pointQuote === key) {
+    if (el !== bubble.firstElementChild) bubble.insertBefore(el, bubble.firstChild);
+    return;
+  }
+  if (!el) {
+    el = document.createElement('button');
+    el.type = 'button';
+    el.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const now = lab.get().messages.find((each) => each.id === id) as (WorkbenchMessage & { quote?: Quote }) | undefined;
+      if (!now?.quote || now.quote.state !== 'ok') return;
+      ui.set({ bar: null, returnTo: id, flash: { id: now.quote.message_id, text: now.quote.sentence ? now.quote.text : null } });
+      goTo(now.quote.message_id);
+    });
+  }
+  el.dataset.pointQuote = key;
+  // Quiet words over a hairline: the bubble stays one surface.
+  el.className = 'mb-2 flex w-full items-start gap-1.5 border-b border-edge pb-2 text-left text-xs leading-5 text-muted disabled:cursor-default';
+  el.disabled = quote.state !== 'ok';
+  const words =
+    quote.state !== 'ok'
+      ? WORD.withdrawn
+      : quote.kind === 'image'
+        ? WORD.picture
+        : quote.kind === 'file'
+          ? (quote.name ?? WORD.file)
+          : quote.text;
+  el.innerHTML = `${ICON.quoteSmall}<span class="line-clamp-2 min-w-0 break-words">${escape(words)}</span>${quote.changed ? ICON.pencil : ''}`;
+  if (quote.state === 'ok' && quote.kind === 'image') {
+    const target = lab.get().messages.find((each) => each.id === quote.message_id);
+    const url = (target?.content as { attachments?: { url?: string }[] } | null)?.attachments?.[0]?.url;
+    if (url) {
+      const picture = document.createElement('img');
+      picture.className = 'size-9 shrink-0 rounded object-cover';
+      picture.alt = '';
+      picture.src = url;
+      el.insertBefore(picture, el.children[1] ?? null);
+    }
+  }
+  bubble.insertBefore(el, bubble.firstChild);
+}
+const escape = (text: string) => text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
+
+// ----- The quote he is about to send: above the box, as a picture he attached stands there -----
+
+function drawDraft(state: LabState) {
+  const composer = document.querySelector<HTMLElement>('[data-composer-root]');
+  if (!composer) return;
+  let el = composer.querySelector<HTMLElement>(':scope > [data-point-draft]');
+  const quote = state.draft ? lab.quoteOf(state.draft.id, state.draft.text) : null;
+  if (!quote) {
+    el?.remove();
+    return;
+  }
+  const key = JSON.stringify(quote);
+  if (el?.dataset.pointDraft === key) return;
+  if (!el) {
+    el = document.createElement('div');
+    composer.insertBefore(el, composer.firstChild);
+  }
+  el.dataset.pointDraft = key;
+  el.className = 'flex items-center gap-1.5 rounded-lg border border-edge bg-surface py-1 pl-2.5 pr-1 text-xs leading-5 text-muted';
+  const words = quote.kind === 'image' ? WORD.picture : quote.kind === 'file' ? (quote.name ?? WORD.file) : quote.text;
+  el.innerHTML = `${ICON.quote}<span class="min-w-0 flex-1 truncate">${escape(words)}</span><button type="button" class="grid size-7 shrink-0 place-items-center rounded-full text-muted" aria-label="${WORD.drop}">${ICON.close}</button>`;
+  el.querySelector('button')?.addEventListener('click', () => lab.setDraft(null));
+}
+
+// ----- The shipped selection bar: a row of emojis above its actions, and its 引用 puts the quote in the box -----
+
+const ITEM = 'inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap px-3 text-[13px] font-medium text-foreground';
+function selectionTarget(): { id: string; text: string } | null {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.anchorNode) return null;
+  const from = bubbleOf(selection.anchorNode.parentElement);
+  const to = bubbleOf(selection.focusNode?.parentElement ?? null);
+  if (!from || !to || from.id !== to.id) return null;
+  const text = selection.toString().replace(/\s+/g, ' ').trim();
+  return text ? { id: from.id, text } : null;
+}
+function dressToolbar(bar: HTMLElement) {
+  if (bar.dataset.pointDressed !== undefined) return;
+  const target = selectionTarget();
+  if (!target) return;
+  bar.dataset.pointDressed = '';
+  bar.style.flexWrap = 'wrap';
+  bar.style.maxWidth = 'min(calc(100vw - 16px), 340px)';
+  const keep = (event: Event) => event.preventDefault();
+  const done = () => window.getSelection()?.removeAllRanges();
+  // The emojis: a row of their own, over a hairline.
+  const row = document.createElement('div');
+  row.dataset.pointEmojis = '';
+  row.className = 'flex w-full basis-full items-center justify-between border-b border-border px-1';
+  const mine = (lab.get().reactions[target.id] ?? []).find((each) => each.by === 'he')?.emoji;
+  for (const emoji of QUICK) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `grid size-10 place-items-center rounded-full text-xl leading-none ${emoji === mine ? 'bg-mint/25' : ''}`;
+    button.textContent = emoji;
+    button.addEventListener('pointerdown', keep);
+    button.addEventListener('click', () => {
+      const now = selectionTarget() ?? target;
+      lab.react(now.id, emoji, 'he');
+      done();
+    });
+    row.appendChild(button);
+  }
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'grid size-10 place-items-center rounded-full text-muted';
+  more.setAttribute('aria-label', WORD.more);
+  more.innerHTML = ICON.react;
+  more.addEventListener('pointerdown', keep);
+  more.addEventListener('click', () => {
+    ui.set({ more: (selectionTarget() ?? target).id });
+    done();
+  });
+  row.appendChild(more);
+  bar.insertBefore(row, bar.firstChild);
+  // Its own 引用 pastes the words into the box; here the quote goes above the box and travels with the message.
+  const shipped = Array.from(bar.querySelectorAll('button')).find((each) => each.textContent?.trim() === WORD.quote);
+  const quote = document.createElement('button');
+  quote.type = 'button';
+  quote.className = ITEM;
+  quote.innerHTML = `<span class="text-muted">${ICON.quote}</span>${WORD.quote}`;
+  quote.addEventListener('pointerdown', keep);
+  quote.addEventListener('click', () => {
+    const now = selectionTarget() ?? target;
+    lab.setDraft({ id: now.id, text: now.text });
+    done();
+  });
+  if (shipped) {
+    shipped.style.display = 'none';
+    bar.insertBefore(quote, shipped);
+  } else {
+    const rule = document.createElement('span');
+    rule.className = 'h-5 w-px bg-border';
+    row.after(quote, rule);
+  }
+  // The bar measures itself again, now that it is taller.
+  document.dispatchEvent(new Event('selectionchange'));
+}
+
+// ----- With a mouse: two small buttons beside the bubble under the pointer -----
+
+function hoverButtons(root: HTMLElement) {
+  const el = document.createElement('div');
+  el.dataset.pointHover = '';
+  el.className = 'absolute z-10 hidden items-center gap-0.5';
+  let at: { id: string; parts: Parts } | null = null;
+  const button = (label: string, html: string, act: (id: string, parts: Parts) => void) => {
+    const made = document.createElement('button');
+    made.type = 'button';
+    made.className = 'grid size-7 place-items-center rounded-full text-muted hover:bg-surface hover:text-foreground';
+    made.setAttribute('aria-label', label);
+    made.innerHTML = html;
+    made.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (at) act(at.id, at.parts);
+    });
+    el.appendChild(made);
+  };
+  button(WORD.more, ICON.react, (id, parts) => barAt(id, parts, true));
+  button(WORD.quote, ICON.quote, (id) => lab.setDraft({ id, text: null }));
+  const fine = window.matchMedia('(hover: hover) and (pointer: fine)');
+  const over = (event: MouseEvent) => {
+    if (!fine.matches) return;
+    const row = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-message-id]') : null;
+    const id = row?.dataset.messageId;
+    const parts = id && row?.parentElement ? partsOf(row.parentElement, id) : null;
+    if (!id || !parts) return;
+    if (at?.id === id && el.isConnected) return;
+    at = { id, parts };
+    parts.column.style.position = 'relative';
+    parts.column.appendChild(el);
+    el.style.display = 'flex';
+    el.style.top = `${parts.bubble.offsetTop + 14}px`;
+    el.style.left = parts.end ? '' : `${parts.bubble.offsetLeft + parts.bubble.offsetWidth + 6}px`;
+    el.style.right = parts.end ? `${parts.column.offsetWidth - parts.bubble.offsetLeft + 6}px` : '';
+  };
+  const out = (event: MouseEvent) => {
+    if (event.relatedTarget instanceof Node && root.contains(event.relatedTarget)) return;
+    el.style.display = 'none';
+    at = null;
+  };
+  root.addEventListener('mouseover', over);
+  root.addEventListener('mouseleave', out);
+  return () => {
+    root.removeEventListener('mouseover', over);
+    root.removeEventListener('mouseleave', out);
+    el.remove();
+  };
+}
+
+// ----- The words light up once -----
+
+function lightUp(parts: Parts, text: string) {
+  const want = text.replace(/\s+/g, '');
+  const walker = document.createTreeWalker(parts.bubble, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => (node.parentElement?.closest('[data-point-quote], [data-point-pill]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  // Every letter that is not a space, with the place it stands at.
+  const letters: { node: Text; at: number }[] = [];
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    for (let index = 0; index < node.data.length; index += 1) if (!/\s/.test(node.data[index])) letters.push({ node, at: index });
+  }
+  const from = letters.map((each) => each.node.data[each.at]).join('').indexOf(want);
+  if (from < 0 || want.length === 0) return;
+  const range = document.createRange();
+  range.setStart(letters[from].node, letters[from].at);
+  const last = letters[from + want.length - 1];
+  range.setEnd(last.node, last.at + 1);
+  const home = parts.bubble.getBoundingClientRect();
+  parts.bubble.style.position = 'relative';
+  for (const box of Array.from(range.getClientRects())) {
+    const light = document.createElement('span');
+    light.className = 'pointer-events-none absolute rounded-sm bg-mint/40';
+    light.style.left = `${box.left - home.left - 1}px`;
+    light.style.top = `${box.top - home.top - 1}px`;
+    light.style.width = `${box.width + 2}px`;
+    light.style.height = `${box.height + 2}px`;
+    parts.bubble.appendChild(light);
+    // Once: in, a moment, out.
+    const run = light.animate([{ opacity: 0 }, { opacity: 1, offset: 0.12 }, { opacity: 1, offset: 0.75 }, { opacity: 0 }], { duration: 1800, easing: 'ease-out', fill: 'forwards' });
+    void run.finished.then(() => light.remove(), () => light.remove());
+  }
+}
+
+// ----- After every change of the lab or of the page -----
+
+interface Memory {
+  first: boolean;
+  pills: Map<string, PillMemory>;
+  /** Where the eyes stood, and the answer they have already flown to. */
+  eyesAt: string | null;
+  flown: string | null;
+}
+
+function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { name: string; avatar: BotAvatarSpec | null }) {
+  const first = memory.first;
+  memory.first = false;
+  const rows = state.messages as (WorkbenchMessage & { quote?: Quote | null })[];
+
+  // The eyes: on his last seen message, until the partner speaks below it or puts its own emoji on it.
+  let last = -1;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].author === 'user' && state.seen[rows[index].id]) {
+      last = index;
+      break;
+    }
+  }
+  const seenId = last >= 0 ? rows[last].id : null;
+  const answer = last >= 0 ? rows.slice(last + 1).find((each) => each.author !== 'user') : undefined;
+  const reacted = seenId ? (state.reactions[seenId] ?? []).some((each) => each.by === 'it') : false;
+  let eyesAt = seenId && !answer && !reacted ? seenId : null;
+
+  // The partner answered: the eyes fly to the answer's face, once it stands on the page.
+  if (answer && memory.eyesAt === seenId && seenId && memory.flown !== answer.id && !first) {
+    const to = partsOf(root, answer.id);
+    const from = partsOf(root, seenId)?.bubble.querySelector<HTMLElement>('[data-point-eyes]');
+    if (!to) eyesAt = seenId; // The answer is not on the page yet: they wait for it.
+    else {
+      memory.flown = answer.id;
+      const face = to.bubble.previousElementSibling?.firstElementChild as HTMLElement | null | undefined;
+      if (from && face) fly(root, from, face, state.eyes);
+    }
+  }
+  if (first && answer) memory.flown = answer.id;
+  memory.eyesAt = eyesAt;
+
+  const marked = new Set<string>([...Object.keys(state.reactions), ...(eyesAt ? [eyesAt] : []), ...memory.pills.keys()]);
+  for (const id of marked) {
+    const items = itemsOf(state.reactions[id] ?? [], id === eyesAt, state.eyes);
+    const parts = partsOf(root, id);
+    if (parts) drawPill(id, parts, items, memory.pills, first);
+    // Known from the start, also where the row is not on the page yet.
+    else if (first && items.length > 0) memory.pills.set(id, { keys: items.map((each) => each.key), eyes: items.some((each) => !each.emoji) });
+  }
+
+  // Quotes: shown when something stands between the two messages, or when words were picked.
+  rows.forEach((each, index) => {
+    if (!each.quote) return;
+    const parts = partsOf(root, each.id);
+    if (!parts) return;
+    const between = index === 0 || rows[index - 1].id !== each.quote.message_id;
+    drawQuote(each.id, parts, each.quote.sentence || between || each.quote.state !== 'ok' ? each.quote : null);
+  });
+  drawDraft(state);
+  void partner;
+}
+
+/** The eyes leave the pill and become the answer's face. */
+function fly(root: HTMLElement, from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
+  const home = root.getBoundingClientRect();
+  const start = from.getBoundingClientRect();
+  const end = face.getBoundingClientRect();
+  const ghost = document.createElement('span');
+  ghost.className = 'pointer-events-none absolute z-20 grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
+  ghost.style.width = '22px';
+  ghost.style.height = '22px';
+  ghost.style.left = `${start.left + start.width / 2 - 11 - home.left}px`;
+  ghost.style.top = `${start.top + start.height / 2 - 11 - home.top}px`;
+  ghost.innerHTML = eyesHtml(mode);
+  root.appendChild(ghost);
+  const dx = end.left + end.width / 2 - (start.left + start.width / 2);
+  const dy = end.top + end.height / 2 - (start.top + start.height / 2);
+  const grow = end.width / 22 || 1;
+  // The face appears as the eyes arrive; the name waits for what travels across its place.
+  play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], 360, { easing: 'linear' });
+  for (const beside of Array.from(face.parentElement?.children ?? [])) {
+    if (beside !== face) play(beside, [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }], 440, { easing: 'linear' });
+  }
+  after(
+    play(ghost, [{ transform: 'none', opacity: 1 }, { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 1, offset: 0.82 }, { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 0 }], 360, { fill: 'forwards' }),
+    () => ghost.remove(),
+  );
+}
+
+// ----- The parts drawn by React: the two rows at a bubble, the catalog, the way back -----
+
+function BubbleBar() {
+  const state = useSyncExternalStore(ui.subscribe, ui.get);
+  const all = useSyncExternalStore(lab.subscribe, lab.get);
+  const bar = state.bar;
+  const el = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = el.current;
+    if (!bar || !node) return;
+    // Above the bubble when there is room, else under it; never past the window's edge.
+    const height = node.offsetHeight;
+    const width = node.offsetWidth;
+    const above = bar.top - height - 8;
+    node.style.top = `${above >= 8 ? above : Math.min(window.innerHeight - height - 8, bar.bottom + 8)}px`;
+    const wish = (bar.end ? bar.left : bar.right) - width / 2;
+    node.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, wish))}px`;
+    play(node, [{ opacity: 0, transform: 'scale(0.96)' }, { opacity: 1, transform: 'none' }], 140);
+  }, [bar]);
+  useEffect(() => {
+    if (!bar) return;
+    const close = (event: Event) => {
+      if (event.target instanceof Node && el.current?.contains(event.target)) return;
+      closed = { id: bar.id, at: performance.now() };
+      ui.set({ bar: null });
+    };
+    const scrolled = () => ui.set({ bar: null });
+    const timer = window.setTimeout(() => document.addEventListener('pointerdown', close, true), 0);
+    window.addEventListener('scroll', scrolled, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointerdown', close, true);
+      window.removeEventListener('scroll', scrolled, true);
+    };
+  }, [bar]);
+  if (!bar) return null;
+  const mine = (all.reactions[bar.id] ?? []).find((each) => each.by === 'he')?.emoji;
+  const done = () => ui.set({ bar: null });
+  return createPortal(
+    <div ref={el} role="toolbar" data-point-bar="" className="fixed z-[60] flex w-max max-w-[calc(100vw-16px)] flex-col rounded-lg border border-edge bg-popover shadow-elevation-2">
+      <div className={`flex items-center justify-between px-1 ${bar.emojisOnly ? '' : 'border-b border-border'}`}>
+        {QUICK.map((emoji) => (
+          <button
+            key={emoji}
+            type="button"
+            className={`grid size-10 place-items-center rounded-full text-xl leading-none ${emoji === mine ? 'bg-mint/25' : ''}`}
+            onClick={() => {
+              lab.react(bar.id, emoji, 'he');
+              done();
+            }}
+          >
+            {emoji}
+          </button>
+        ))}
+        <button type="button" className="grid size-10 place-items-center rounded-full text-muted" aria-label={WORD.more} onClick={() => ui.set({ bar: null, more: bar.id })}>
+          <SmilePlus className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+      {bar.emojisOnly ? null : (
+        <div className="flex items-center">
+          <button
+            type="button"
+            className={ITEM}
+            onClick={() => {
+              lab.setDraft({ id: bar.id, text: null });
+              done();
+            }}
+          >
+            <TextQuote className="size-3.5 text-muted" aria-hidden="true" />
+            {WORD.quote}
+          </button>
+          <span className="h-5 w-px bg-border" />
+          <button
+            type="button"
+            className={ITEM}
+            onClick={() => {
+              const text = lab.get().messages.find((each) => each.id === bar.id)?.text ?? '';
+              void navigator.clipboard?.writeText(text).catch(() => undefined);
+              done();
+            }}
+          >
+            <Copy className="size-3.5 text-muted" aria-hidden="true" />
+            {WORD.copy}
+          </button>
+        </div>
+      )}
+    </div>,
+    document.body,
+  );
+}
+
+function MoreEmojis() {
+  const state = useSyncExternalStore(ui.subscribe, ui.get);
+  const all = useSyncExternalStore(lab.subscribe, lab.get);
+  const id = state.more;
+  return (
+    <Dialog open={Boolean(id)} onOpenChange={(open) => (!open ? ui.set({ more: null }) : undefined)}>
+      <DialogContent mobileSheetHeight="tall" closeLabel={WORD.close} aria-describedby={undefined} className="flex flex-col gap-3 overflow-hidden md:h-[32rem] md:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="text-sm">{WORD.more}</DialogTitle>
+        </DialogHeader>
+        <div className="flex min-h-0 flex-1 flex-col">
+          {id ? (
+            <BotEmojiCatalog
+              current={(all.reactions[id] ?? []).find((each) => each.by === 'he')?.emoji ?? null}
+              columns={8}
+              onPick={(emoji) => {
+                lab.react(id, emoji, 'he');
+                ui.set({ more: null });
+              }}
+            />
+          ) : null}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Inside the lab's room: the pills, the quotes, the bars, the jump and the way back. */
+export function PointLayer({ partner }: { partner: { name: string; avatar: BotAvatarSpec | null } }) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const path = useRef(location.pathname);
+  path.current = location.pathname;
+  const state = useSyncExternalStore(ui.subscribe, ui.get);
+  // The page's own jump: it goes to the message, loads around it when it is far, and marks its row.
+  useEffect(() => {
+    goTo = (id: string) => navigate({ pathname: path.current, search: `?msg=${encodeURIComponent(id)}` }, { replace: true });
+    return () => {
+      goTo = () => {};
+    };
+  }, [navigate]);
+  useLayoutEffect(() => {
+    const root = anchor.current?.closest<HTMLElement>('[data-seen-room]');
+    if (!root) return;
+    const memory: Memory = { first: true, pills: new Map(), eyesAt: null, flown: null };
+    let working = false;
+    const observer = new MutationObserver(() => sync());
+    const sync = () => {
+      if (working) return;
+      working = true;
+      observer.disconnect();
+      try {
+        apply(root, lab.get(), memory, partner);
+        // The quoted message stands on the page: its words light up, once.
+        const flash = ui.get().flash;
+        const parts = flash ? partsOf(root, flash.id) : null;
+        if (flash && parts) {
+          ui.set({ flash: null });
+          if (flash.text) window.setTimeout(() => lightUp(parts, flash.text!), 380);
+        }
+      } finally {
+        observer.observe(root, { childList: true, subtree: true });
+        working = false;
+      }
+    };
+    sync();
+    const stop = lab.subscribe(sync);
+    const stopUi = ui.subscribe(sync);
+    // The shipped selection bar is put on the page when words are selected.
+    const bars = new MutationObserver(() => {
+      for (const bar of document.querySelectorAll<HTMLElement>('body > [role="toolbar"]:not([data-point-bar])')) dressToolbar(bar);
+    });
+    bars.observe(document.body, { childList: true });
+    // A plain tap on a bubble brings the two rows, without selecting anything.
+    const tap = (event: MouseEvent) => {
+      if (!(event.target instanceof Element) || event.target.closest('a, button, input, textarea, summary, img, video, [role="button"], [data-point-quote], [data-point-pill]')) return;
+      if (!window.getSelection()?.isCollapsed) return;
+      const hit = bubbleOf(event.target);
+      if (!hit) return;
+      if (closed && closed.id === hit.id && performance.now() - closed.at < 600) return;
+      barAt(hit.id, hit.parts);
+    };
+    root.addEventListener('click', tap);
+    const stopHover = hoverButtons(root);
+    window.addEventListener('resize', sync);
+    return () => {
+      observer.disconnect();
+      bars.disconnect();
+      stop();
+      stopUi();
+      stopHover();
+      root.removeEventListener('click', tap);
+      window.removeEventListener('resize', sync);
+    };
+  }, [partner]);
+  // The way back stands beside the page's own "to the latest".
+  const back = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const root = anchor.current?.closest<HTMLElement>('[data-seen-room]');
+    const row = root?.querySelector('[data-message-id]');
+    let scroller = row?.parentElement ?? null;
+    while (scroller && scroller.scrollHeight <= scroller.clientHeight + 4) scroller = scroller.parentElement;
+    const host = scroller?.parentElement;
+    if (!host || !state.returnTo) return;
+    const holder = document.createElement('div');
+    holder.dataset.pointBack = '';
+    host.appendChild(holder);
+    back.current = holder;
+    const made = createRoot(holder);
+    const to = state.returnTo;
+    made.render(
+      <Button
+        type="button"
+        variant="secondary"
+        size="icon"
+        aria-label={WORD.back}
+        className="motion-pop-in absolute bottom-3 left-1/2 size-9 -translate-x-[calc(50%+2.75rem)] rounded-full bg-popover shadow-elevation-2 hover:bg-popover active:bg-popover"
+        onClick={() => {
+          ui.set({ returnTo: null });
+          goTo(to);
+        }}
+      >
+        <Undo2 className="size-4" />
+      </Button>,
+    );
+    return () => {
+      made.unmount();
+      holder.remove();
+    };
+  }, [state.returnTo]);
+  return (
+    <>
+      <span ref={anchor} hidden />
+      <BubbleBar />
+      <MoreEmojis />
+    </>
+  );
+}
+
+// ----- The strip above the page -----
+
+export interface PartnerActs {
+  /** Its answers, in turn. */
+  answers: string[];
+  /** A message of his to answer when it answers an older one, and the words it picks. */
+  older: () => { id: string } | null;
+  sentence: () => { id: string; text: string } | null;
+}
+
+export function PointStrip({ own, acts, sights }: { own: string[]; acts: PartnerActs; sights: { key: string; label: string }[] }) {
+  const state = useSyncExternalStore(lab.subscribe, lab.get);
+  const dark = new URLSearchParams(window.location.search).get('theme') === 'dark';
+  const turn = useRef(0);
+  const said = useRef(0);
+  const next = () => acts.answers[turn.current++ % acts.answers.length];
+  const lastOfHis = () => [...state.messages].reverse().find((each) => each.author === 'user')?.id;
+  const remember = (key: string, value: string) => {
+    const query = new URLSearchParams(window.location.search);
+    query.set(key, value);
+    window.history.replaceState(null, '', `?${query.toString()}`);
+  };
+  return (
+    <div data-agent-hidden="" className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-background px-2 py-1.5">
+      <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+        <span className="shrink-0 text-xs text-muted">它</span>
+        <button type="button" className={chip(false)} onClick={() => lab.answerTo(next(), lastOfHis())}>
+          回最后一条
+        </button>
+        <button
+          type="button"
+          className={chip(false)}
+          onClick={() => {
+            const to = acts.older();
+            if (to) lab.answerTo(next(), to.id);
+          }}
+        >
+          回前面的
+        </button>
+        <button
+          type="button"
+          className={chip(false)}
+          onClick={() => {
+            const to = acts.sentence();
+            if (to) lab.answerTo(next(), to.id, to.text);
+          }}
+        >
+          引一句
+        </button>
+        <button
+          type="button"
+          className={chip(false)}
+          onClick={() => {
+            const id = lastOfHis();
+            if (id) lab.react(id, '👍', 'it');
+          }}
+        >
+          只表态
+        </button>
+      </div>
+      <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+        <button type="button" className={chip(false)} onClick={() => lab.say(own[said.current++ % own.length])}>
+          我发一条
+        </button>
+        {sights.map((each) => (
+          <button
+            key={each.key}
+            type="button"
+            className={chip(false)}
+            onClick={() => {
+              const id = Object.entries(lab.get().cases).find(([, key]) => key === each.key)?.[0];
+              if (id) goTo(id);
+            }}
+          >
+            {each.label}
+          </button>
+        ))}
+        <button
+          type="button"
+          className={`${chip(false)} ml-auto`}
+          onClick={() => {
+            const eyes = state.eyes === 'emoji' ? 'drawn' : 'emoji';
+            lab.setEyes(eyes);
+            remember('eyes', eyes);
+          }}
+        >
+          {state.eyes === 'emoji' ? '画的眼睛' : '系统 👀'}
+        </button>
+        <button
+          type="button"
+          className={chip(false)}
+          onClick={() => {
+            const query = new URLSearchParams(window.location.search);
+            query.set('theme', dark ? 'light' : 'dark');
+            window.location.search = `?${query.toString()}`;
+          }}
+        >
+          {dark ? '浅色' : '深色'}
+        </button>
+      </div>
+    </div>
+  );
+}

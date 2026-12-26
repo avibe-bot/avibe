@@ -166,10 +166,118 @@ async function shoot(frame, t) {
 
 // SCRATCH (the seen lab), never merged.
 const seenLines = [];
+// Pointing at one message: the eyes, reactions and quotes, walked as a hand would.
+async function pointWalk(dir, walkTheme) {
+  const page = await context.newPage();
+  const notes = [];
+  page.on('console', (message) => {
+    if (message.type() === 'error') notes.push(`console: ${message.text()}`);
+  });
+  page.on('pageerror', (error) => notes.push(`page: ${String(error)}`));
+  const seen = {};
+  const step = async (name, act) => {
+    try {
+      await act();
+    } catch (error) {
+      notes.push(`${name}: ${String(error).split('\n')[0]}`);
+    }
+  };
+  let shot = 0;
+  const snap = (name) => page.screenshot({ path: join(dir, `point-${String(shot++).padStart(2, '0')}-${name}.png`) });
+  const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
+  const facts = () => page.evaluate(() => ({
+    pills: [...document.querySelectorAll('[data-point-pill]')].map((el) => { const b = el.getBoundingClientRect(); return `${Math.round(b.left)},${Math.round(b.top)} ${el.textContent}${el.querySelector('[data-point-eyes]') ? ' +eyes' : ''}`; }).slice(-5),
+    quotes: [...document.querySelectorAll('[data-point-quote]')].map((el) => (el.textContent ?? '').slice(0, 24)).slice(-4),
+    draft: document.querySelector('[data-point-draft]')?.textContent ?? null,
+    bar: Boolean(document.querySelector('[data-point-bar]')),
+    back: Boolean(document.querySelector('[data-point-back] button')),
+    rows: document.querySelectorAll('[data-message-id]').length,
+    last: [...document.querySelectorAll('[data-message-id]')].slice(-1)[0]?.textContent?.slice(0, 40) ?? '',
+  }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1`);
+  await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
+  await step('open', async () => { await page.waitForTimeout(600); await snap('open'); seen.open = await facts(); });
+  await step('only reacts', async () => { await chip('只表态'); await page.waitForTimeout(120); await snap('eyes-turning'); await page.waitForTimeout(500); await snap('eyes-turned'); seen.reacted = await facts(); });
+  await step('he sends', async () => { await chip('我发一条'); await page.waitForTimeout(700); await snap('sent'); await page.waitForTimeout(1300); await snap('seen'); seen.seen = await facts(); });
+  await step('it answers', async () => { await chip('回最后一条'); await page.waitForTimeout(130); await snap('eyes-flying'); await page.waitForTimeout(700); await snap('answered'); seen.answered = await facts(); });
+  await step('answers an older one', async () => {
+    await chip('我发一条'); await page.waitForTimeout(1900);
+    await chip('我发一条'); await page.waitForTimeout(1900);
+    await chip('回前面的'); await page.waitForTimeout(800); await snap('answer-older'); seen.older = await facts();
+  });
+  await step('quotes a sentence', async () => { await chip('引一句'); await page.waitForTimeout(800); await snap('quote-sentence'); seen.sentence = await facts(); });
+  await step('jump and back', async () => {
+    await page.locator('[data-point-quote]:not([disabled])').last().click({ timeout: 3000 });
+    await page.waitForTimeout(900); await snap('jumped-words-lit'); seen.jumped = await facts();
+    await page.click('[data-point-back] button', { timeout: 3000 });
+    await page.waitForTimeout(1200); await snap('back'); seen.back = await facts();
+  });
+  await step('tap a bubble', async () => {
+    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await page.waitForTimeout(300); await snap('bar'); seen.bar = await facts();
+    await page.click('[data-point-bar] button:text-is("❤️")', { timeout: 3000 });
+    await page.waitForTimeout(500); await snap('his-reaction'); seen.hisReaction = await facts();
+    await page.locator('[data-point-pill] button[data-emoji="❤️"]').last().click({ timeout: 3000 });
+    await page.waitForTimeout(400); seen.takenBack = await facts();
+  });
+  await step('he quotes', async () => {
+    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await page.click(`[data-point-bar] button:has-text("引用")`, { timeout: 3000 });
+    await page.waitForTimeout(300); await snap('draft-quote'); seen.draft = await facts();
+    const field = page.locator('[contenteditable="true"]:visible').first();
+    await field.click({ timeout: 3000 });
+    await page.keyboard.type('这句再短一点');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(900); await snap('sent-with-quote'); seen.sentWithQuote = await facts();
+  });
+  await step('selects words', async () => {
+    await page.evaluate(() => {
+      const bubble = [...document.querySelectorAll('[data-message-bubble]')].slice(-1)[0];
+      const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (node) => (node.parentElement?.closest('[data-point-quote], [data-point-pill]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+      const node = walker.nextNode();
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.setEnd(node, Math.min(4, node.data.length));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    await page.waitForTimeout(1100); await snap('selection-bar');
+    seen.selectionBar = await page.evaluate(() => { const bar = document.querySelector('body > [role="toolbar"]:not([data-point-bar])'); return bar ? { dressed: bar.dataset.pointDressed !== undefined, text: (bar.textContent ?? '').slice(0, 60), box: (() => { const b = bar.getBoundingClientRect(); return `${Math.round(b.left)},${Math.round(b.top)} ${Math.round(b.width)}x${Math.round(b.height)}`; })() } : null; });
+    await page.click('body > [role="toolbar"] [data-point-emojis] button:text-is("😂")', { timeout: 3000 });
+    await page.waitForTimeout(500); await snap('reacted-from-selection'); seen.fromSelection = await facts();
+  });
+  await step('more emojis', async () => {
+    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await page.click('[data-point-bar] button[aria-label="更多表情"]', { timeout: 3000 });
+    await page.waitForTimeout(900); await snap('catalog');
+    await page.keyboard.press('Escape'); await page.waitForTimeout(400);
+  });
+  await step('the seeded ones', async () => {
+    for (const label of ['看表态', '看引用']) {
+      await chip(label);
+      await page.waitForTimeout(1200); await snap(`sight-${label === '看表态' ? 'reactions' : 'quotes'}`);
+    }
+    // Screen by screen through the end of the conversation as it was opened.
+    await page.evaluate(() => { const row = document.querySelector('[data-message-id]'); let el = row?.parentElement; while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement; window.__scroller = el; });
+    for (let index = 0; index < 5; index += 1) {
+      await page.evaluate(() => { window.__scroller.scrollTop += 520; });
+      await page.waitForTimeout(450); await snap(`scroll-${index}`);
+    }
+  });
+  await writeFile(join(dir, 'point.json'), JSON.stringify({ notes, seen }, null, 1));
+  await page.close();
+}
 async function seenWalk() {
   const dir = join(out, '_walk');
   await mkdir(dir, { recursive: true });
   const walkTheme = theme ?? 'light';
+  if (prefixes.every((each) => each.startsWith('chat/seen/point'))) {
+    await pointWalk(dir, walkTheme);
+    return;
+  }
   // The changed mark and its sheet: opened, gone back through, rewritten while it is open, five rewrites.
   {
     const page = await context.newPage();

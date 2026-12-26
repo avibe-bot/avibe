@@ -513,7 +513,7 @@ export function ChangedLayer() {
     <>
       <span ref={anchor} hidden />
       <style>{`
-        [data-seen-room] [data-head-stamp] { display: none; }
+        [data-seen-room] :not([data-message-withdrawn]) > [data-transcript-head] [data-head-stamp] { display: none; }
         [data-seen-room] [data-message-bubble] { position: relative; }
         [data-seen-room] [data-since-line] { position: absolute; bottom: 0; opacity: 0; pointer-events: none; }
         [data-seen-room] [data-transcript-head] [data-message-edited] { display: none; }

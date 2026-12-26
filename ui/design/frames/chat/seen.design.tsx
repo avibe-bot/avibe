@@ -9,7 +9,8 @@ import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
 import regionUrl from '../../assets/annotation-region.svg';
 import { frames, type FrameSpec } from '../../frame';
 import { ChangedLayer, ChangedStrip } from '../../kit/changed-lab';
-import { type ChangedVariant, lab, labTime, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version } from '../../kit/seen-lab';
+import { type PartnerActs, PointLayer, PointStrip } from '../../kit/point-lab';
+import { type ChangedVariant, lab, labTime, type Quote, type Reaction, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version } from '../../kit/seen-lab';
 import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import type { DesignResponder } from '../../shell/network';
 import { agentsApi } from '../../shell/teamFixtures';
@@ -255,6 +256,89 @@ function changedHistory(): { messages: WorkbenchMessage[]; versions: Record<stri
   return { messages, versions, cases };
 }
 
+// ----- A conversation in which messages point at messages: reactions, quotes, and the eyes -----
+
+function pointHistory(): { messages: WorkbenchMessage[]; versions: Record<string, Version[]>; cases: Record<string, string>; reactions: Record<string, Reaction[]> } {
+  const base = history();
+  const versions: Record<string, Version[]> = {};
+  const cases: Record<string, string> = {};
+  const reactions: Record<string, Reaction[]> = {};
+  const rows: WorkbenchMessage[] = [...base];
+  const said = (author: 'user' | 'agent', at: number, text: string, extra: Record<string, unknown> = {}) => {
+    const made = row(author, text, { ...stamp(at), ...extra } as Partial<WorkbenchMessage>);
+    rows.push(made);
+    return made;
+  };
+  const quote = (to: WorkbenchMessage, sentence: string | null, extra: Partial<Quote> = {}): Quote => ({
+    message_id: to.id,
+    author: to.author === 'user' ? 'user' : 'agent',
+    text: sentence ?? (to.text ?? '').split('\n')[0],
+    state: 'ok',
+    ...(sentence ? { sentence: true } : {}),
+    ...extra,
+  });
+  const first = base[0];
+  const measured = base.find((each) => each.text?.startsWith('是测的'))!;
+  const today = base.find((each) => each.text === '今天先到这')!;
+  // The partner's and another reader's on one message of his.
+  reactions[today.id] = [{ emoji: '👍', by: 'it' }, { emoji: '🎉', by: 'other' }];
+
+  said('user', 14, '英文版的标题定了吗');
+  const title = said('agent', 13.5, '定了，叫 Topics。');
+  reactions[title.id] = [{ emoji: '👍', by: 'he' }];
+  const shot = said('user', 12, '', picture);
+  reactions[shot.id] = [{ emoji: '👍', by: 'it' }];
+  said('agent', 11.5, '收到，放在第一屏。');
+  const long = said('user', 10, LONG);
+  // Rewritten before he answered: the mark under it, and his heart on it.
+  const was = stamp(9).created_at;
+  const now = stamp(8.7).created_at;
+  const upgrade = said('agent', 9, '升级提示改好了，一百四十字，放在最前面。', { revision: 2, revised_at: now, updated_at: now, read_at: stamp(8.6).created_at, seen_revision: 2 });
+  versions[upgrade.id] = [{ text: '升级提示改好了，一百六十字。', at: was }, { text: upgrade.text ?? '', at: now }];
+  reactions[upgrade.id] = [{ emoji: '❤️', by: 'he' }];
+  cases[upgrade.id] = 'react';
+  // He picked the words before it was rewritten: his quote keeps them as they stood.
+  said('user', 8.5, '这句可以', { quote: quote(upgrade, '一百六十字', { changed: true }) });
+  const ok = said('user', 8, '好');
+  reactions[ok.id] = [{ emoji: '👍', by: 'it' }];
+  const kept = said('agent', 7, '这句我照你的写。', { quote: quote(long, '不需要重新登录，也不需要重新配对手机') });
+  cases[kept.id] = 'quote';
+  said('user', 6, '这个数再核一遍', { quote: quote(measured, '三台机器各跑了十次') });
+  const again = said('agent', 5.5, '核过了，还是十次。');
+  reactions[again.id] = [{ emoji: '👍', by: 'he' }, { emoji: '👍', by: 'other' }];
+  said('agent', 5, '图我换成浅色那张了。', { quote: quote(shot, null, { text: '', kind: 'image' }) });
+  const gone = said('agent', 4.5, '', { withdrawn: true, revision: 2, revised_at: stamp(4.3).created_at, updated_at: stamp(4.3).created_at });
+  said('user', 4, '刚才那条怎么撤了', { quote: { message_id: gone.id, author: 'agent', text: '', state: 'withdrawn' } });
+  said('agent', 3.5, '说错了一个数，改好再发。');
+  said('user', 3, '最开始那条再看一眼', { quote: quote(first, null) });
+  const order = said('agent', 2.5, '看了，顺序没变：先列改了什么，再写。');
+  reactions[order.id] = [{ emoji: '👍', by: 'he' }, { emoji: '❤️', by: 'other' }];
+  said('user', 1, '发之前再提醒我一下');
+  return { messages: rows, versions, cases, reactions };
+}
+const POINT_OWN = ['标题再短一点', '这段放最前面，别的往后排，字数不要超', '发之前给我看一眼', '英文版也照这个改'];
+const POINT_ANSWERS = ['好，先不发。', '收到，我改完放在这里。', '明白，按第一版来。', '这句我改了，你再看一眼。'];
+const pointActs: PartnerActs = {
+  answers: POINT_ANSWERS,
+  // A message of his that is not the last one: something then stands between it and the answer.
+  older: () => {
+    const his = lab.get().messages.filter((each) => each.author === 'user' && (each.text ?? '') !== '');
+    const to = his[his.length - 3] ?? his[0];
+    return to ? { id: to.id } : null;
+  },
+  // Words picked from one of his recent messages: its longest clause.
+  sentence: () => {
+    const his = lab.get().messages.filter((each) => each.author === 'user').slice(-6);
+    const to = [...his].sort((a, b) => (b.text ?? '').length - (a.text ?? '').length)[0];
+    const clause = (to?.text ?? '').split(/[，。；：,.;:]/).map((each) => each.trim()).sort((a, b) => b.length - a.length)[0];
+    return to && clause ? { id: to.id, text: clause } : null;
+  },
+};
+const SIGHTS = [
+  { key: 'react', label: '看表态' },
+  { key: 'quote', label: '看引用' },
+];
+
 // ----- What he can send with one tap -----
 
 const LONG =
@@ -313,6 +397,8 @@ function fixtures(): WorkbenchFixtures {
 
 interface Opening {
   variant: SeenVariant;
+  /** The conversation in which messages point at messages; the lab's own seen signs are off. */
+  point?: boolean;
   /** The conversation with its changed messages, and which mark they carry. */
   changed?: ChangedVariant;
   busy?: boolean;
@@ -328,12 +414,19 @@ function begin(opening: Opening) {
   const real = Object.getPrototypeOf(Date) as DateConstructor;
   if (typeof real?.now === 'function') globalThis.Date = real;
   const tail = (opening.tail ?? []).map((each, index, all) => ({ row: mine(each.text, (all.length - index) * 0.4, each.extra), seen: each.seen }));
-  const past = opening.changed ? changedHistory() : { messages: history(), versions: {}, cases: {} };
+  const past = opening.point
+    ? pointHistory()
+    : opening.changed
+      ? { ...changedHistory(), reactions: {} }
+      : { messages: history(), versions: {}, cases: {}, reactions: {} };
   lab.begin({
     sessionId: TOPIC_ID,
     messages: [...past.messages, ...tail.map((each) => each.row)],
     unseen: tail.filter((each) => !each.seen).map((each) => each.row.id),
     variant: opening.variant,
+    signs: !opening.point,
+    reactions: past.reactions,
+    eyes: asked.get('eyes') === 'drawn' ? 'drawn' : 'emoji',
     changed: opening.changed,
     versions: past.versions,
     cases: past.cases,
@@ -487,6 +580,39 @@ const designFrames = frames([
   sheet('long', 1),
   sheet('long', 0, { width: 1280, height: 800 }),
   sheet('progress', 0, { width: 1280, height: 800 }),
+  {
+    ...revising,
+    ...phone,
+    name: 'point-try',
+    title: '指向一条消息，拿在手里试：眼睛、表态、引用；上面让伙伴回答、只表态、引一句',
+    render: () => {
+      begin({ variant: 'emoji', point: true, changed: 'line' });
+      return (
+        <SeenLab partner={who} strip={<PointStrip own={POINT_OWN} acts={pointActs} sights={SIGHTS} />} asTouch={asked.get('touch') === '1'}>
+          <Page />
+          <ChangedLayer />
+          <PointLayer partner={who} />
+        </SeenLab>
+      );
+    },
+  },
+  ...[phone, { width: 1280, height: 800 }].map((size): FrameSpec => ({
+    ...revising,
+    ...size,
+    name: size.width < 768 ? 'point-rest' : 'point-rest-desk',
+    title: '指向一条消息 · 停着的样子：末尾这一屏',
+    wait: 600,
+    render: () => {
+      begin({ variant: 'emoji', point: true, changed: 'line' });
+      return (
+        <SeenLab partner={who} film={{ at: null }} asTouch={size.width < 768}>
+          <Page />
+          <ChangedLayer />
+          <PointLayer partner={who} />
+        </SeenLab>
+      );
+    },
+  })),
 ]);
 
 export default designFrames;
