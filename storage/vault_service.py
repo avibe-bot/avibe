@@ -4316,6 +4316,7 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
     require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     purge_expired_passkey_change(conn)
+    _purge_expired_compat(conn)
     if _live_compat(conn):
         raise VaultPasskeyResetError("passkey_compat_in_flight", "passkey_compat_in_flight")
     if _read_rotation(conn):
@@ -7544,11 +7545,12 @@ def _compat_blocker(conn: Connection) -> str | None:
     operations = (vault_standard_upgrade.OPERATION, vault_standard_upgrade.KEY_OPERATION,
                   "register_webauthn_factor", AUTH_FACTOR_REGISTRATION_AUTHZ_OPERATION)
     now = datetime.now(timezone.utc)
-    for op, expiry in conn.execute(select(c.operation, c.expires_at).where(
+    with conn.execute(select(c.operation, c.expires_at).where(
         c.operation.in_(operations), c.consumed_at.is_(None), c.expires_at >= now.strftime("%Y-%m-%dT%H:%M:%S"),
-    )):
-        if (_parse_iso_datetime(expiry) or now) > now:
-            return "conversion_in_flight" if op in operations[:2] else "registration_in_flight"
+    )) as result:
+        for op, expiry in result:
+            if (_parse_iso_datetime(expiry) or now) > now:
+                return "conversion_in_flight" if op in operations[:2] else "registration_in_flight"
     return None
 
 
@@ -7727,7 +7729,8 @@ def _compat_cutover(conn: Connection, slot: dict, payload: dict, *, stage: bool)
     expired = _expire_rotated_requests(conn, "request-expired-passkey-compat-added")
     audit(conn, "vault-passkey-compat-added", delivery={"protected_row_count": slot["protected_count"],
           "updated_field_count": updated, "expired_request_count": expired})
-    return {"committed": True, "wrap_meta": slot["new_wrap_meta"], "added_copy_id": slot["added_copy_id"]}
+    return {"committed": True, "wrap_meta": slot["new_wrap_meta"], "added_copy_id": slot["added_copy_id"],
+            "expired_pending_requests": expired}
 
 
 def _advance_compat(conn: Connection, slot: dict, action: str, payload: dict, binding: str, host: str) -> dict:

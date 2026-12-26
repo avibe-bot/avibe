@@ -15,7 +15,10 @@ from storage import vault_policy, vault_webauthn
 
 META_KEY = "vault.passkey_compat_staged.v1"
 MAX_COPIES = 4
-DEVICES = ("ios", "macos", "windows", "linux", "android", "other")
+DEVICES = ("ios", "ipados", "macos", "windows", "linux", "android", "other")
+# Existing entries bind this token verbatim in their AAD. Only writers and
+# diagnostics are restricted to the classes this release can produce.
+_STORED_DEVICE = re.compile(r"[a-z0-9_-]{1,32}")
 DOMAINS = {
     "passkey_compat_b1": b"avibe:compat-pair-b1:v1\n",
     "passkey_compat_a": b"avibe:compat-pair-a:v1\n",
@@ -73,7 +76,8 @@ def validate_entries(base: dict) -> None:
     for entry in entries:
         if (not isinstance(entry, dict) or set(entry) != {
             "v", "kdf", "credential_id", "prf_salt", "copy_id", "nonce", "wrapped", "created_at", "device_class",
-        } or type(entry["v"]) is not int or entry["v"] != 1 or entry["device_class"] not in DEVICES
+        } or type(entry["v"]) is not int or entry["v"] != 1
+                or not isinstance(entry["device_class"], str) or not _STORED_DEVICE.fullmatch(entry["device_class"])
                 or any(entry[k] != primary[k] for k in ("kdf", "credential_id", "prf_salt"))):
             raise ValueError("invalid copy")
         copy_id = entry["copy_id"]
@@ -102,7 +106,8 @@ def check_append(old: dict, new: dict, payload: dict, device: str) -> None:
             or ("root_meta" in old and new["root_meta"]["nonce"] == old["root_meta"]["nonce"])
             or len(entries) != len(previous) + 1
             or vault_policy.canonical_json(entries[:-1]) != vault_policy.canonical_json(previous)
-            or entries[-1]["device_class"] != device or entries[-1]["copy_id"] != payload["added_copy_id"]
+            or device not in DEVICES or entries[-1]["device_class"] != device
+            or entries[-1]["copy_id"] != payload["added_copy_id"]
             or any(entries[-1]["nonce"] == item["nonce"] for item in [*old["copies"], *previous])):
         raise ValueError("not a single append")
 

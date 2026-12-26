@@ -320,14 +320,18 @@ def _public_key_from_cose(public_key_cose: bytes):
     # The first CBOR item is the credentialPublicKey; trailing bytes belong to
     # extension data and should not make registration fail.
     cose = _cbor_decode_first(public_key_cose)
-    if not isinstance(cose, dict):
+    if not isinstance(cose, dict) or any(type(label) is bool for label in cose):
         raise WebAuthnVerificationError("invalid COSE public key")
     alg = cose.get(3)
-    if alg not in SUPPORTED_ALGS:
+    if type(alg) is not int or alg not in SUPPORTED_ALGS:
         raise WebAuthnVerificationError("unsupported WebAuthn public key algorithm")
     kty = cose.get(1)
+    if type(kty) is not int:
+        raise WebAuthnVerificationError("invalid COSE key type")
     if alg == ALG_ES256:
-        if kty != 2 or cose.get(-1) != 1 or not isinstance(cose.get(-2), bytes) or not isinstance(cose.get(-3), bytes):
+        curve = cose.get(-1)
+        if (kty != 2 or type(curve) is not int or curve != 1
+                or not isinstance(cose.get(-2), bytes) or not isinstance(cose.get(-3), bytes)):
             raise WebAuthnVerificationError("invalid ES256 COSE public key")
         x = int.from_bytes(cose[-2], "big")
         y = int.from_bytes(cose[-3], "big")
@@ -351,7 +355,7 @@ def pairing_factor(row: dict) -> dict:
     reader = _CborReader(raw)
     cose = reader.decode()
     key, alg = _public_key_from_cose(raw)
-    if (alg != row["alg"] or reader.pos > 8192
+    if (type(row["alg"]) is not int or alg != row["alg"] or reader.pos > 8192
             or (alg == ALG_ES256 and (len(cose[-2]) != 32 or len(cose[-3]) != 32))
             or (alg == ALG_RS256 and (key.key_size < 2048 or key.public_numbers().e != 65537))):
         raise WebAuthnVerificationError("unsupported pairing key")

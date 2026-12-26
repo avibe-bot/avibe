@@ -18,7 +18,7 @@ from sqlalchemy import select, text
 from storage import vault_passkey_compat as compat, vault_service as vs, vault_setup, vault_webauthn as wa
 from storage.models import state_meta, vault_audit, vault_auth_factors, vault_operation_challenges as challenges, vault_requests, vault_secrets
 from tests.vault_passkey_change_helpers import ORIGIN, RP, PasskeyChange, b64, canonical, envelope
-from tests.vault_passkey_compat_helpers import BUILD, DIAG, PAIR, PATH, PIN, VECTOR, Pairing, digest
+from tests.vault_passkey_compat_helpers import BUILD, DIAG, PAIR, PATH, PIN, VECTOR, Pairing, digest, entry
 from tests.vault_record_helpers import vault_member_request
 from tests.vault_webauthn_helpers import _cbor
 from vibe import api, ui_server, vault_sandbox_release as release
@@ -81,7 +81,9 @@ def test_http_complete_all_root_shapes(monkeypatch, shape):
         write(vault_secrets.update().values(kind="keypair", signer_kind="hd-seed", **envelope(p.flow.base, "hd-seed")))
     before = rows(vault_secrets)
     result = p.finish()
-    assert result == {"committed": True, "wrap_meta": json.dumps(p.new), "added_copy_id": p.added["copy_id"]}
+    assert result == {"committed": True, "wrap_meta": json.dumps(p.new), "added_copy_id": p.added["copy_id"],
+                      "expired_pending_requests": 1 if shape == "mixed" else 0}
+    assert type(result["expired_pending_requests"]) is int
     assert p.protected_count == len(before) and p.new["copies"] == p.flow.base["copies"]
     assert meta() is None and not [c for c in rows(challenges) if c["secret_id"] == p.tx]
     assert rows(vault_auth_factors)[0]["sign_count"] == 4
@@ -447,6 +449,61 @@ def test_closed_audit_payload_mapping_rejections_and_limit(monkeypatch):
     p.call(DIAG, {**body, "source_surface": "ios_app", "os_version": "18.0.1"})
     p.call(DIAG, body, status=429)
     assert len(rows(vault_audit)) == len(before) + 13
+
+
+def test_cose_rejects_boolean_curve_and_label(monkeypatch):
+    p = Pairing(monkeypatch)
+    raw = p.flow.old.public_key_cose()
+    assert raw.startswith(bytes.fromhex("a5010203262001"))
+    # CBOR true is not integer 1, even though Python compares them equal.
+    for offset in (1, 6):
+        bad = raw[:offset] + b"\xf5" + raw[offset + 1:]
+        write(vault_auth_factors.update().values(public_key=b64(bad)))
+        assert p.call("prepare")["blocked_reason"] == "compat_unsupported_root"
+
+
+def test_reset_retires_expired_pairing_including_consumed_proof(monkeypatch):
+    p = Pairing(monkeypatch)
+    write(vault_secrets.delete())
+    p.join(p.begin())
+    assert any(c["secret_id"] == p.tx and c["consumed_at"] for c in rows(challenges))
+    write(state_meta.update().where(state_meta.c.key == compat.META_KEY).values(
+        value_json=json.dumps({**meta(), "expires_at": "2001-01-01T00:00:00Z"})))
+    assert p.flow.post("/api/vault/passkey/reset", {})["reset"]
+    assert meta() is None and not any(c["secret_id"] == p.tx for c in rows(challenges))
+
+
+def test_future_device_class_survives_ipados_append_but_is_not_writable(monkeypatch):
+    p = Pairing(monkeypatch)
+    monkeypatch.setattr(ui_server, "_DIAGNOSTIC_TIMES", [])
+    diagnostic = {"outcome_code": "passkey_cancelled", "device_class": "ipados", "source_surface": "web",
+                  "browser_family": "safari", "os_version": "unknown", "browser_version": "18.1", "copy_count": 2}
+    p.call(DIAG, diagnostic)
+    assert json.loads(rows(vault_audit)[-1]["delivery"]) == diagnostic
+    future = {**entry(p.flow.base["copies"][0]), "device_class": "visionos"}
+    setup = meta(vault_setup.META_KEY)
+    invalid = ("VisionOS", "", "x" * 33, "non.ascii", "iøS")
+    for device in (*invalid, "visionos"):
+        base = {**p.flow.base, "passkey_compat": [{**future, "device_class": device}]}
+        save_setup({**setup, "wrap_meta": json.dumps(base)})
+        write(vault_secrets.update().values(**envelope(base)))
+        if device != "visionos":
+            assert p.call("prepare")["blocked_reason"] == "compat_unsupported_root"
+            assert p.call("begin", VECTOR["begin"], status=409)["code"] == "compat_unsupported_root"
+            assert not p.flow.status()["can_change"]
+    assert p.flow.status()["can_change"]
+    for device in (*invalid, "visionos"):
+        p.call("begin", {**VECTOR["begin"], "device_class": device, "expected_old_root_sha256": digest(base)}, status=400)
+        p.call(DIAG, {**diagnostic, "device_class": device}, status=400)
+    body = p.transfer(p.join(p.begin("ipados")))
+    assert p.ctx["deviceClass"] == p.a_ctx["deviceClass"] == "ipados"
+    for device in (*invalid, "visionos"):
+        candidate = {**p.new, "passkey_compat": [future, {**p.added, "device_class": device}]}
+        p.call("stage", {**body, "new_wrap_meta": json.dumps(candidate)}, p.b, 400)
+    result = p.call("commit", p.stage(body), p.b)
+    stored = json.loads(result["wrap_meta"])["passkey_compat"]
+    assert canonical(stored[0]) == canonical(future) and stored[1]["device_class"] == "ipados"
+    assert p.flow.status()["can_change"]
 
 
 def test_cross_language_wire_fixture():

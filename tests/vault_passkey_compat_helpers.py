@@ -60,7 +60,7 @@ class Pairing:
             assert set(slot) == {"state", "tx_id", "expires_at"}
         return slot
 
-    def begin(self):
+    def begin(self, device="ios"):
         prepared = self.call("prepare")
         assert prepared["eligible"], prepared["blocked_reason"]
         self.base = json.loads(prepared["wrap_meta"])
@@ -71,7 +71,7 @@ class Pairing:
                  "epk_b": VECTOR["epk_b"], "r_b": VECTOR["r_b"]}
         self.commitment = hashlib.sha256(b"avibe:compat-sas-commit-b:v1\n" + canonical(value)).hexdigest()
         self.start = {"expected_old_root_sha256": self.old, "commit_b": self.commitment,
-                      "device_class": "ios", "replace_copy_id": None}
+                      "device_class": device, "replace_copy_id": None}
         result = self.call("begin", self.start)
         assert set(result) == {"initiator_token", "tx_id", "context_b1", "protected_count"}
         self.tx, self.b, self.ctx = result["tx_id"], result["initiator_token"], result["context_b1"]
@@ -122,7 +122,7 @@ class Pairing:
         assert result["protected_count"] == self.protected_count
         self.sample = result["sample_record"]
         existing = self.base.get("passkey_compat", [])
-        self.added = entry(self.base["copies"][0], len(existing) + 1)
+        self.added = {**entry(self.base["copies"][0], len(existing) + 1), "device_class": self.start["device_class"]}
         self.new = {**self.base, "passkey_compat": [*existing, self.added]}
         if "root_meta" in self.new:
             self.new["root_meta"] = box(bytes([70 + len(existing)]))
