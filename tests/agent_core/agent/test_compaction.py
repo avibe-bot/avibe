@@ -1406,14 +1406,19 @@ async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batch
 
 
 @pytest.mark.parametrize("first", [4, 5])  # halfway at the next input, or still in the first Turn
-async def test_recent_checkpoint_starts_at_the_first_input_before_the_cut(first):
+async def test_recent_checkpoint_keeps_the_fitting_half_even_before_the_next_input(first):
     store = InMemoryTranscriptStore()
     await _history_on_a_large_window(store, [2_700] * first)
     model = Model(reads(8 - first), [[OVERFLOW], [Done(assistant(CHECKPOINT))]])
     await run(make_agent(model, store=store, tools=[reader(tokens(2_700))]), "second turn")
     normal, recent = model.checkpoint_requests
     start = normal.messages.index(UserMessage((text("second turn"),)))
-    assert recent.messages[:-1] == normal.messages[start:-1]
+    if first == 4:
+        assert recent.messages[:-1] == normal.messages[start:-1]
+    else:
+        # The fifth read and its result, then the reply, fit before the new input. Don't skip them.
+        assert recent.messages[0] == UserMessage((text("Older messages were omitted to fit this request."),))
+        assert recent.messages[1:-1] == normal.messages[start - 3:-1]
 
 
 async def test_google_accepts_a_recent_checkpoint_inside_a_200_step_turn():

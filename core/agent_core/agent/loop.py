@@ -2631,22 +2631,17 @@ class Agent:
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
         # Select history against the ordinary reserve, not the bonus space an empty view would offer.
         room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
-        # A previous checkpoint already opens the request as user. Otherwise prefer a real input
-        # before the verbatim tail; inside one long Turn, budget the notice before the first call.
+        # Keep the earliest whole batch that fits, even mid-Turn. Only a response without a
+        # preceding checkpoint needs room for a user message before it.
         reserve = message_tokens(_TRIM_NOTICE, extra=fixed.extra)
-        first_input = fallback = cut
+        start = len(view.units)
         for i in range(len(view.units) - 1, skip - 1, -1):
             unit = view.units[i]
             room -= unit_tokens(unit, extra=fixed.extra)
             if room < 0:
                 break
-            if i >= cut:
-                continue
-            if view.checkpoint is not None or unit.lead.kind == "input":
-                first_input = i
-            elif room >= reserve:
-                fallback = i
-        start = first_input if first_input < cut else fallback
+            if view.checkpoint is not None or unit.lead.kind == "input" or room >= reserve:
+                start = i
         return replace(turn, skip_units=start) if start < cut else None
 
     def _checkpoint_turn(
