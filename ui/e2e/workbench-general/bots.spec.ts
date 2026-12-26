@@ -52,9 +52,9 @@ const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
 const INBOX = {
   sessions: [
-    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', replied: false, preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
-    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', replied: false, preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
-    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', replied: false, preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
+    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
+    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
+    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
   ],
   next_cursor: null,
   unread_by_session: { ses_cso: 2, ses4project1: 3 },
@@ -211,19 +211,17 @@ for (const theme of ['light'] as const) {
     await expect(page.getByRole('menu').getByRole('menuitem', { name: '移出伙伴' })).toHaveCount(0);
     await page.keyboard.press('Escape');
 
-    // The Inbox popover: Bots above Sessions, and a Bot row is the Bot
-    // (docs/plans/workbench-refinements.md §1).
+    // The Inbox popover: one list, the newest first, and a Bot row is the Bot.
     await inbox.hover();
     const popover = page.getByRole('dialog', { name: '收件箱' });
     await expect(popover).toBeVisible();
-    const botsHeader = popover.getByText('伙伴', { exact: true });
-    const sessionsHeader = popover.getByText('会话', { exact: true });
-    await expect(botsHeader).toBeVisible();
-    await expect(sessionsHeader).toBeVisible();
-    expect((await botsHeader.boundingBox())!.y).toBeLessThan((await sessionsHeader.boundingBox())!.y);
     // Each conversation is a row the reader presses (its title is the link).
     const peekRows = popover.locator('[data-inbox-peek-id]');
-    await expect(peekRows.filter({ hasText: '首席安全官' })).toContainText('avault');
+    await expect(peekRows).toHaveCount(3);
+    await expect(peekRows.nth(0)).toContainText('首席安全官');
+    await expect(peekRows.nth(0)).toContainText('avault');
+    await expect(peekRows.nth(1)).toContainText('Fix the cache break');
+    await expect(popover.getByText('伙伴', { exact: true })).toHaveCount(0);
     await expect(peekRows.filter({ hasText: '中文项目' })).toContainText('Fix the cache break');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
     expect(denied).toEqual([]);
@@ -250,7 +248,9 @@ for (const theme of ['light'] as const) {
     await expect(inbox).toHaveText('2');
     await inbox.hover();
     const popover = page.getByRole('dialog', { name: '收件箱' });
-    await expect(popover.getByText('免打扰')).toHaveCount(1);
+    // The muted kind is grey on its own row, the other keeps the mint that asks for attention.
+    await expect(popover.locator('[data-inbox-peek-id="ses4project1"]')).not.toHaveClass(/bg-mint/);
+    await expect(popover.locator('[data-inbox-peek-id="ses_cso"]')).toHaveClass(/bg-mint/);
     const bell = popover.getByRole('button', { name: '通知设置' });
     await expect(bell).toContainText('仅伙伴');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
@@ -272,12 +272,12 @@ for (const theme of ['light'] as const) {
     await expect(page.getByRole('switch', { name: '会话消息' })).toHaveAttribute('aria-checked', 'true');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-settings-${theme}.png` });
 
-    // The full Inbox: the same two sections, and the switches behind one button.
+    // The full Inbox: the same one list, and the switches behind one button.
     await open(page, '/inbox', { lang: 'zh', theme });
     const main = page.getByRole('main');
     await expect(main.getByRole('button', { name: /^通知：全部/ })).toBeVisible();
-    await expect(main.locator('section').first()).toContainText('首席安全官');
-    await expect(main.locator('section').nth(1)).toContainText('Fix the cache break');
+    await expect(main.locator('[data-inbox-session-id]').first()).toContainText('首席安全官');
+    await expect(main.locator('[data-inbox-session-id]').nth(1)).toContainText('Fix the cache break');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-page-${theme}.png` });
     // That one switch was the only write.
     expect(saved).toEqual([{ sessions: true }]);

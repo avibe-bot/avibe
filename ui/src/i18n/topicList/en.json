@@ -81,9 +81,6 @@
       "newChat": "New topic"
     },
     "inbox": {
-      "sections": {
-        "sessions": "Topics"
-      },
       "emptyBody": "New replies from your Agents show up here.",
       "moreUnreadBeyond": "More unread conversations may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread conversations aren't in this preview — open the full inbox."

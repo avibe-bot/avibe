@@ -345,7 +345,10 @@ def test_complete_registered_api_management_inventory():
     # + 10 direct Owner friendship methods.
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
-    assert len(endpoints) == 526
+    # + 1 Viewer message versions read, gated by the projected transcript row.
+    assert len(endpoints) == 527
+    assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
@@ -530,6 +533,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
+        "GET /api/sessions/example/messages/example/versions": "viewer",
         "GET /api/media/example/thumb": "viewer",
         "GET /api/media/example/preview": "viewer",
         "POST /api/sessions/example/reset": "editor",

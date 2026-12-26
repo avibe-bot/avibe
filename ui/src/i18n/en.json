@@ -5269,9 +5269,7 @@
       "loadError": "Couldn't load the Inbox.",
       "allClearBody": "No unread agent messages right now. Switch to \"All\" to browse history.",
       "backToCanvas": "Back to canvas",
-      "agent": "Agent",
       "you": "You",
-      "replied": "Replied",
       "loadMore": "Load more",
       "moreUnreadBeyond": "More unread sessions may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread sessions aren't in this preview — open the full inbox.",
@@ -5307,12 +5305,6 @@
       "pendingRequestCount_one": "{{count}} pending request",
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
-      "sections": {
-        "bots": "Bots",
-        "sessions": "Sessions",
-        "muted": "Muted",
-        "markRead": "Mark section read"
-      },
       "navQuiet": "Inbox, unread with notifications off"
     },
     "modules": {
@@ -6482,7 +6474,6 @@
     "mainDefaultName": "Vibey",
     "mainBadge": "Main",
     "mainRole": "Your first point of contact: talks things through with you, hands work on, and follows it up",
-    "tag": "Bot",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "Handle: how the CLI names this Bot; fixed once created",

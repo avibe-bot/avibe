@@ -27,7 +27,6 @@ import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types'
 import { countTopicUnread } from '@/lib/topicList/unread';
 import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
 import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
-import { unreadByCategory } from '@/lib/notificationPreferences';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
@@ -60,9 +59,6 @@ function notificationActions(preference: WorkbenchFixtures['desktopNotifications
   };
 }
 
-/** The Bots' Sessions, which the Inbox files under Bots rather than Sessions. */
-const botSessionIds = (fixtures: WorkbenchFixtures) => new Set((fixtures.bots ?? []).map((bot) => bot.session_id));
-
 function inboxValue(fixtures: WorkbenchFixtures): InboxState {
   const unreadBySession = fixtures.unreadBySession ?? {};
   const counts = Object.values(unreadBySession);
@@ -72,7 +68,6 @@ function inboxValue(fixtures: WorkbenchFixtures): InboxState {
     unreadBySession,
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
-    unreadByCategory: unreadByCategory(unreadBySession, botSessionIds(fixtures)),
     // Every notification switch on, as a new install has them.
     badgeTotal: totalUnread,
     unreadSessions: counts.filter((n) => n > 0).length,

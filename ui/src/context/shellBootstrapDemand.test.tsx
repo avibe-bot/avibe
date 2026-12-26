@@ -865,7 +865,7 @@ describe('Demand-driven shell bootstrap', () => {
         view.rerender(tree({ preferences: sessionsMuted, loaded: true, update: async () => true }));
         await settle();
         expect(setAppBadge).toHaveBeenLastCalledWith(2);
-        expect(latest).toMatchObject({ totalUnread: 10, badgeTotal: 2, unreadByCategory: { bot: 2, session: 8 } });
+        expect(latest).toMatchObject({ totalUnread: 10, badgeTotal: 2 });
 
         view.rerender(tree({ preferences: { ...sessionsMuted, enabled: false }, loaded: true, update: async () => true }));
         await settle();

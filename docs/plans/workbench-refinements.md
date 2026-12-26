@@ -117,13 +117,12 @@ it is still delivered, listed, and unread.
 
 ### UI
 
-- Inbox popover and Inbox page: two sections, Bots first, then Sessions. Each
-  section header shows its unread count; a quiet section shows a grey count and
-  a "Muted" mark. The popover shows up to three Bot rows and three Session
-  rows, unread first within each, with the existing "more unread in the full
-  Inbox" link per section. A Bot row is avatar, display name, and preview; it
-  needs no Bot tag inside its own section. The page keeps Unread/All and adds
-  "mark this section read" to the Sessions header.
+- Inbox popover and Inbox page: one list, the newest first (owner, 2026-12-26;
+  before, Bots and Sessions were two sections). Every row leads with the face of
+  who answers there: a Bot's avatar, a topic's partner, or the Agent's mark. A
+  row of a muted kind is marked unread in grey. The popover shows the newest
+  five rows, with the "more unread in the full Inbox" link when an unread one is
+  older than these. The page keeps Unread/All and one "Mark all read".
 - `NotificationMenu`: the master switch, Bot messages, Session messages (with a
   one-line note when Sessions are off), this device's push state with Test or
   Enable, and a link to Settings › Notifications. It opens from a bell in the
