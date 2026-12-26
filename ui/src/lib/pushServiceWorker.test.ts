@@ -229,6 +229,27 @@ describe('push service worker notification launches', () => {
     expect(options.data).toEqual({ url: url ?? '/inbox' });
   });
 
+  it.each([[undefined, true, undefined], [true, false, true]])('new words (%s) take the place of a notification without a sound', async (quiet, renotify, silent) => {
+    const source = await readFile(new URL('../../public/push-sw.js', import.meta.url), 'utf8');
+    const handlers = new Map<string, (event: unknown) => void>();
+    const showNotification = vi.fn(async (_title: string, _options: Record<string, unknown>) => {});
+    const worker = {
+      location: { origin: 'https://avibe.local' },
+      clients: { matchAll: vi.fn(async () => []) },
+      registration: { showNotification },
+      addEventListener: (type: string, handler: (event: unknown) => void) => handlers.set(type, handler),
+    };
+    runInNewContext(source, { self: worker, navigator: {}, URL, Response, Date, Number, JSON, Promise });
+    let completion: Promise<unknown> | undefined;
+    handlers.get('push')?.({
+      data: { json: () => ({ title: 'Avibe', body: 'New words', tag: 'session:one', ...(quiet ? { quiet } : {}) }) },
+      waitUntil: (promise: Promise<unknown>) => { completion = promise; },
+    });
+    await completion;
+    const options = showNotification.mock.calls[0][1];
+    expect([options.tag, options.renotify, options.silent]).toEqual(['session:one', renotify, silent]);
+  });
+
   it('takes over from an older worker without waiting for a suspended app to close', async () => {
     const source = await readFile(new URL('../../public/push-sw.js', import.meta.url), 'utf8');
     const handlers = new Map<string, (event: unknown) => void>();

@@ -80,7 +80,8 @@ def test_real_serializer_and_pywebpush_capture_is_decryptable():
     assert _header(captured, "content-encoding") == "aes128gcm"
     assert _header(captured, "ttl") == "43200"
     assert "urgency" not in {key.lower() for key in captured["headers"]}
-    assert "topic" not in {key.lower() for key in captured["headers"]}
+    # The name APNs replaces this message's notification by, when its words change.
+    assert len(_header(captured, "topic")) == 32
     authorization = _header(captured, "authorization")
     token = authorization.split(" t=", 1)[1].split(",", 1)[0]
     claims = json.loads(_b64url_decode(token.split(".")[1]))
