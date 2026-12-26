@@ -18900,6 +18900,7 @@ async def test_folder_task_stays_queued_until_its_directory_recovers(tmp_path, m
     queued = service.request_store.enqueue_task_run(task.id, source_kind='scheduler', task=task)
     assert str(cwd) in _in_use()
     monitor = service.controller.folder_monitor = FolderMonitor(service.controller)
+    monitor.devices[str(cwd)] = '-1'
     try:
         await monitor.probe(str(cwd))
         assert folder_silence(cwd).reason == 'missing'

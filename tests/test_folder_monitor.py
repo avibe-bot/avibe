@@ -25,10 +25,12 @@ def start(monkeypatch):
     monkeypatch.setattr(fm, 'set_state_meta', store.__setitem__)
 
     @contextlib.asynccontextmanager
-    async def monitor(*paths):
+    async def monitor(*paths, detached=()):
         roots = {str(p) for p in paths}
         monkeypatch.setattr(fm, '_in_use', lambda: roots)
         service = fm.FolderMonitor(SimpleNamespace(_t=lambda key, **kwargs: t(key, 'en', **kwargs)))
+        # A mounted image was seen on another device before the test removed it.
+        service.devices.update({str(path): '-1' for path in detached})
         try:
             yield service
         finally:
@@ -47,10 +49,10 @@ async def test_folder_child_deadline_does_not_wait_for_kill_or_duplicate(start, 
     killed = asyncio.Event()
 
     async def launch(*args, **kwargs):
-        launches.append(args[-1])
-        if args[-1] == str(stuck):
-            return SimpleNamespace(wait=asyncio.Event().wait, kill=killed.set, returncode=None)
-        return SimpleNamespace(wait=lambda: asyncio.sleep(0, result=10), returncode=10)
+        launches.append(args[-2])
+        if args[-2] == str(stuck):
+            return SimpleNamespace(communicate=asyncio.Event().wait, kill=killed.set, returncode=None)
+        return SimpleNamespace(communicate=lambda: asyncio.sleep(0, result=(b'', None)), returncode=10)
 
     monkeypatch.setattr(fm.asyncio, 'create_subprocess_exec', launch)
     async with start(stuck, tmp_path) as service:
@@ -65,12 +67,12 @@ async def test_folder_child_deadline_does_not_wait_for_kill_or_duplicate(start, 
 
 
 @pytest.mark.asyncio
-async def test_folder_missing_neighbour_flicker_restart_and_recovery(start, tmp_path, monkeypatch):
+async def test_folder_missing_drive_neighbour_flicker_restart_and_recovery(start, tmp_path, monkeypatch):
     sent = []
-    monkeypatch.setattr('core.web_push_notifications.push_folder_alert', lambda text, pending: sent.append(text))
+    monkeypatch.setattr('core.web_push_notifications.push_folder_alert', lambda text, pending: pending() and not sent.append(text))
     missing = tmp_path / 'disk'
     other = tmp_path / 'ssd'
-    async with start(missing, other, tmp_path) as service:
+    async with start(missing, other, tmp_path, detached=(missing, other)) as service:
         await until(lambda: len(service.snapshot) == 2 and str(tmp_path) in service.known)
         assert not await service.blocked(str(tmp_path))
         assert await service.blocked(str(missing))
@@ -79,6 +81,7 @@ async def test_folder_missing_neighbour_flicker_restart_and_recovery(start, tmp_
         await service.probe(str(missing))
         await until(lambda: len(service.snapshot) == 1)
         assert not sent
+        service.devices[str(missing)] = '-1'
         missing.rmdir()
         await service.probe(str(missing))
         await until(lambda: len(service.snapshot) == 2)
@@ -88,7 +91,7 @@ async def test_folder_missing_neighbour_flicker_restart_and_recovery(start, tmp_
         await until(lambda: len(service.alerted) == 2)
         assert sent == ["Avibe can't read “ssd +1” right now."]
         await asyncio.sleep(.05)
-    async with start(missing, other, tmp_path) as service:
+    async with start(missing, other, tmp_path, detached=(missing, other)) as service:
         await until(lambda: len(service.snapshot) == 2)
         assert max(r['since'] for r in service.snapshot) == since
         missing.mkdir()
@@ -138,6 +141,7 @@ async def test_folder_watch_resumes_same_activation_without_failure(start, tmp_p
     async def cycle(*args, **kwargs):
         calls.append(1)
         if len(calls) == 1:
+            monitor.devices[str(cwd)] = '-1'
             cwd.rmdir()
         return _CycleResult(exit_code=code, stdout='', stderr='', timed_out=False)
 
@@ -162,3 +166,55 @@ async def test_folder_watch_resumes_same_activation_without_failure(start, tmp_p
         finally:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_deleted_folder_or_inconclusive_probe_does_not_hold_work(start, tmp_path, monkeypatch):
+    path = str(tmp_path / 'deleted')
+    async with start(path, tmp_path) as service:
+        await until(lambda: path in service.known)
+        assert not await service.blocked(path)
+        assert folder_silence(path) is None
+        for failure in ('signal', 'spawn'):
+            async def failed(*args, **kwargs):
+                if failure == 'spawn':
+                    raise OSError('process limit')
+                return SimpleNamespace(communicate=lambda: asyncio.sleep(0, result=(b'', None)), returncode=-9)
+            with monkeypatch.context() as ctx:
+                ctx.setattr(fm.asyncio, 'create_subprocess_exec', failed)
+                service.known.discard(str(tmp_path))
+                await service.probe(str(tmp_path))
+                assert not await service.blocked(str(tmp_path))
+        assert not service.snapshot
+
+
+@pytest.mark.asyncio
+async def test_folder_retry_rebuilds_group_and_does_not_repeat_on_return_to_use(start, tmp_path, monkeypatch):
+    a, b = tmp_path / 'a', tmp_path / 'b'
+    attempts = []
+
+    def push(text, pending):
+        attempts.append(text)
+        if len(attempts) == 1:
+            report_folder(str(b), None)
+            assert not pending()
+            return False
+        return pending()
+
+    monkeypatch.setattr('core.web_push_notifications.push_folder_alert', push)
+    async with start(a, b, detached=(a, b)) as service:
+        await until(lambda: len(service.snapshot) == 2)
+        monkeypatch.setattr(fm, 'time', SimpleNamespace(time=lambda: max(r['since'] for r in service.snapshot) + 11))
+        service.wake.set()
+        await until(lambda: attempts and not service.sending)
+        assert not service.alerted
+        b.mkdir()
+        service.next_alert = 0
+        service.wake.set()
+        await until(lambda: str(a) in service.alerted)
+        assert attempts[-1] == "Avibe can't read “a” right now."
+        service.live.discard(str(a))
+        await service.publish()
+        service.live.add(str(a))
+        await service.publish()
+        assert str(a) in service.alerted and len(attempts) == 2

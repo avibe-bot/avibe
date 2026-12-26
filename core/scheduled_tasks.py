@@ -2997,7 +2997,10 @@ class ScheduledTaskService:
         task = self.store.get_task(pending.task_id)
         if not task:
             return False
-        path = task.cwd or await self._run_runtime_sync(self._bound_session_workdir, task)
+        from core.folder_monitor import target_path
+
+        scope = None if task.has_command else task.metadata.get('session_scope_id') or task.deliver_key or task.session_key
+        path = task.cwd or await self._run_runtime_sync(target_path, task.session_id, scope)
         return await monitor.blocked(path or self._runtime_default_workdir())
 
     async def _process_pending_request(
@@ -6466,12 +6469,11 @@ class ScheduledTaskService:
         run a user's command. ``runtime.default_cwd`` is where this install's Agent turns
         already run, so it is the same answer the escalation Session would get.
 
-        Validated here rather than trusted: an unset or deleted ``default_cwd`` must fall
-        through to the fallback below, not fail the fire with ``workdirMissing``.
+        The caller validates the path through the bounded reader, never on the loop.
         """
 
         config = getattr(self.controller, "config", None)
-        candidate = getattr(getattr(config, "runtime", None), "default_cwd", None)
+        candidate = getattr(getattr(config, "runtime", config), "default_cwd", None)
         if not isinstance(candidate, str) or not candidate.strip():
             return None
         resolved = os.path.abspath(os.path.expanduser(candidate.strip()))
@@ -6596,7 +6598,7 @@ class ScheduledTaskService:
             spawn_cwd = str(stable_cwd)
 
         monitor = getattr(self.controller, 'folder_monitor', None)
-        if not monitor and not await read_folder(spawn_cwd, lambda: os.path.isdir(spawn_cwd)):
+        if not await read_folder(spawn_cwd, lambda: os.path.isdir(spawn_cwd)):
             # Do NOT spawn: ``create_subprocess_exec`` would raise a bare
             # ``NotADirectoryError``/``FileNotFoundError`` whose text does not name the
             # directory the user configured.
@@ -6607,7 +6609,7 @@ class ScheduledTaskService:
                 if task.timeout_seconds is not None
                 else COMMAND_TASK_DEFAULT_TIMEOUT_SECONDS
             )
-            check = asyncio.get_running_loop().call_later(3, monitor.stall) if monitor else None
+            check = asyncio.get_running_loop().call_later(3, monitor.probe, spawn_cwd) if monitor else None
             try:
                 result = await run_supervised_command(
                     command=task.command,

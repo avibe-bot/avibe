@@ -3044,7 +3044,7 @@ class ManagedWatchService:
                 return
             cwd_error = None
             try:
-                if not monitor and watch.cwd:
+                if watch.cwd:
                     cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     raise FileNotFoundError(cwd_error)
@@ -3070,7 +3070,7 @@ class ManagedWatchService:
                     ):
                         return
                     continue
-                if not monitor and watch.cwd:
+                if watch.cwd:
                     cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
@@ -3085,8 +3085,10 @@ class ManagedWatchService:
             if not self._owns_service_instance():
                 return
 
-            if monitor and watch.cwd and result.exit_code and (result.timed_out or result.exit_code in (4, 126) or
-                                          'EINTR' in result.stderr or 'Interrupted system call' in result.stderr):
+            if monitor and watch.cwd and result.exit_code and (
+                result.timed_out or result.exit_code in (4, 126) or 'EINTR' in result.stderr
+                or 'Interrupted system call' in result.stderr
+            ):
                 if await monitor.interrupted(watch.cwd) and not result.timed_out:
                     continue
             if _is_done_cycle(watch, result):
@@ -3281,7 +3283,7 @@ class ManagedWatchService:
         spawn_cwd = _watch_spawn_cwd(watch)
         loop = asyncio.get_running_loop()
         monitor = getattr(self.controller, 'folder_monitor', None)
-        check = loop.call_later(3, monitor.stall) if monitor and watch.cwd else None
+        check = loop.call_later(3, monitor.probe, watch.cwd) if monitor and watch.cwd else None
         defer_pid_persist = watch.id in self._defer_pid_persist_watches
         pid_persisted = False
         pid_persist_handle: Optional[asyncio.TimerHandle] = None
@@ -3365,6 +3367,9 @@ class ManagedWatchService:
                 timed_out=True,
             )
 
+        if watch_worker.decode_watch_worker_spawn_errno(result.stderr) and monitor and watch.cwd:
+            if await monitor.interrupted(watch.cwd):
+                raise InterruptedError(watch.cwd)
         # The worker's own status 1 is not an exit by the waiter, even when
         # that waiter uses 1 as an ordinary waiting code.
         if watch.mode == "forever" and result.exit_code == 1 and watch_worker.decode_watch_worker_error(result.stderr):

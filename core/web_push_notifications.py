@@ -1661,10 +1661,10 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
 def push_folder_alert(text, pending):
     # Controller only. Never place folder names in the shared Inbox or its history.
     payload = dict(title="Avibe", body=text, tag="folders", url="/", session_id=WORKSPACE_NOTICE_SESSION_ID)
-    threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
+    return _send_to_enabled_subscriptions(payload, pending)
 
 
-def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None) -> None:
+def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None) -> bool:
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
     deadline = time.monotonic() + _ON_SCREEN_DELAY
     cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
@@ -1686,6 +1686,7 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None)
         if deferred:
             time.sleep(max(0.0, deadline - time.monotonic()))
             _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
+    return attempt["disposition"] == WEB_PUSH_DISPOSITION_SENT
 
 
 def _record_workspace_skip(attempt, reason):

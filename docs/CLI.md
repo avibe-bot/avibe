@@ -1190,7 +1190,7 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
-While a working directory is unreadable (for example, while macOS is waiting on a folder permission prompt), new Tasks wait and resume once the folder is readable again. If it stays unreadable for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push.
+When reading a working directory hangs (for example, while macOS is waiting on a folder permission prompt), is interrupted (`EINTR`), or the drive is known to be disconnected, new Tasks wait and resume once the folder is readable again. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
 
 ### `vibe send`
 
@@ -1632,7 +1632,7 @@ per-cycle timeout, while any positive value is persisted unchanged. A waiter exi
 listed in `--retry-exit-code` means "still waiting": the watch records it as
 `last_exit_code` and keeps `last_error` for real failures.
 
-While a working directory is unreadable, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with an unreadable folder does not count as a failure. If it stays unreadable for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push.
+When reading a working directory hangs, is interrupted (`EINTR`), or the drive is known to be disconnected, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with that state does not count as a failure. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
 
 ### `vibe version`
 

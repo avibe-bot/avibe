@@ -1,30 +1,43 @@
-"""Controller-owned probes. Only the child ever touches the project directory."""
+"""One controller owns the probes, shared folder-health projection and outage alerts."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
 import os
-import stat
 import sys
+import threading
 import time
 
 from core.chat_discovery import get_state_meta, set_state_meta
 from core.folder_health import folder_silence, on_folder_change, read_folder, report_folder
 from core.inbox_events import bus
+from core.process_isolation import isolated_subprocess_kwargs
 from storage.db import get_cached_sqlite_engine
 
-_ALERTED = "folders.alerted"
+_ALERTED = 'folders.alerted'
 _CHILD = """
 import os, sys
+path, previous = sys.argv[1:]
 try:
-    os.stat(sys.argv[1])
-    with os.scandir(sys.argv[1]) as entries:
-        next(entries, None)
+    try:
+        device = os.stat(path).st_dev
+        with os.scandir(path) as entries:
+            next(entries, None)
+        print(device)
+    except FileNotFoundError:
+        # Only a missing volume counts. Never guess from a missing worktree.
+        while path != os.path.dirname(path):
+            path = os.path.dirname(path)
+            try:
+                device = os.stat(path).st_dev
+            except FileNotFoundError:
+                continue
+            if path == '/Volumes' or (previous and previous != str(device)):
+                sys.exit(11)
+            break
 except InterruptedError: sys.exit(10)
-except (FileNotFoundError, NotADirectoryError): sys.exit(11)
-except PermissionError: sys.exit(12)
-except OSError: sys.exit(13)
+except OSError: pass
 """
 
 
@@ -32,9 +45,10 @@ def _in_use() -> set[str]:
     with get_cached_sqlite_engine().connect() as conn:
         rows = conn.exec_driver_sql("""
             WITH jobs AS (
-                SELECT session_id, cwd FROM run_definitions
-                WHERE retired_at IS NULL AND deleted_at IS NULL AND enabled = 1
-                UNION ALL SELECT r.session_id, d.cwd FROM agent_runs r
+                SELECT session_id, cwd, CASE WHEN json_valid(metadata_json) THEN
+                    coalesce(json_extract(metadata_json, '$.session_scope_id'), deliver_key, legacy_session_key) END scope
+                FROM run_definitions WHERE retired_at IS NULL AND deleted_at IS NULL AND enabled = 1
+                UNION ALL SELECT r.session_id, d.cwd, NULL FROM agent_runs r
                 LEFT JOIN run_definitions d ON r.definition_id = d.id
                 WHERE r.status IN ('pending','queued','running','processing')
             ), busy AS (
@@ -44,9 +58,20 @@ def _in_use() -> set[str]:
             )
             SELECT s.workdir, p.workdir FROM busy b JOIN agent_sessions s ON s.id = b.session_id
             LEFT JOIN scope_settings p ON p.scope_id = s.scope_id
-            UNION ALL SELECT cwd, NULL FROM jobs
+            UNION ALL SELECT j.cwd, p.workdir FROM jobs j LEFT JOIN scope_settings p
+            ON p.scope_id = CASE WHEN instr(j.scope,'::thread::') > 0
+                THEN substr(j.scope,1,instr(j.scope,'::thread::')-1) ELSE j.scope END
         """)
-        return {os.path.abspath(path) for row in rows for path in row if path}
+        return {os.path.abspath(os.path.expanduser(path)) for row in rows for path in row if path}
+
+
+def target_path(session_id, scope=None):
+    with get_cached_sqlite_engine().connect() as conn:
+        if session_id:
+            return conn.exec_driver_sql('SELECT workdir FROM agent_sessions WHERE id=?', (session_id,)).scalar()
+        if scope:
+            return conn.exec_driver_sql('SELECT workdir FROM scope_settings WHERE scope_id=?',
+                                        (scope.partition('::thread::')[0],)).scalar()
 
 
 class FolderMonitor:
@@ -54,6 +79,7 @@ class FolderMonitor:
         self.controller = controller
         self.loop = asyncio.get_running_loop()
         self.known = set()
+        self.devices = {}
         self.live = set()
         self.silent = {}
         self.alerted = {}
@@ -63,6 +89,8 @@ class FolderMonitor:
         self.wake = asyncio.Event()
         self.refresh = True
         self.snapshot = []
+        self.sending = False
+        self.next_alert = 0
         on_folder_change(lambda path, state: self.loop.call_soon_threadsafe(self.changed, path, state))
         self.task = self.loop.create_task(self.run())
 
@@ -73,20 +101,25 @@ class FolderMonitor:
             self.silent[path] = state
         else:
             self.silent.pop(path, None)
+            self.alerted.pop(path, None)
         self.wake.set()
 
     def stall(self):
         self.refresh = True
         self.wake.set()
 
-    def check_later(self, task):
-        handle = self.loop.call_later(3, self.stall)
+    def check_later(self, task, session_id):
+        async def check():
+            path = await asyncio.to_thread(target_path, session_id)
+            if path and not task.done():
+                self.probe(path)
+        handle = self.loop.call_later(3, lambda: self.loop.create_task(check()))
         task.add_done_callback(lambda _: handle.cancel())
 
     async def blocked(self, path):
         if not path:
             return False
-        path = os.path.abspath(path)
+        path = os.path.abspath(os.path.expanduser(path))
         if folder_silence(path):
             if path not in self.live:
                 self.stall()
@@ -96,20 +129,18 @@ class FolderMonitor:
             return True
         try:
             info = await read_folder(path, lambda: os.stat(path))
-            if not stat.S_ISDIR(info.st_mode):
-                raise NotADirectoryError(path)
+            self.devices[path] = str(info.st_dev)
         except OSError:
-            self.probe(path)
-            return True
+            return await self.interrupted(path)
         return bool(folder_silence(path))
 
     async def interrupted(self, path):
-        self.stall()
         if not folder_silence(path):
-            await asyncio.shield(self.probe(os.path.abspath(path)))
+            await asyncio.shield(self.probe(path))
         return bool(folder_silence(path))
 
     def probe(self, path):
+        path = os.path.abspath(os.path.expanduser(path))
         if path not in self.probes:
             job = self.probes[path] = self.loop.create_task(self._probe(path))
             job.add_done_callback(lambda _: self.probes.pop(path, None))
@@ -119,28 +150,38 @@ class FolderMonitor:
         async with self.slots:
             if path in self.children and self.children[path].returncode is None:
                 return
+            previous = folder_silence(path)
             try:
                 child = self.children[path] = await asyncio.create_subprocess_exec(
-                    sys.executable, '-ISB', '-c', _CHILD, path, stderr=asyncio.subprocess.DEVNULL,
+                    sys.executable, '-ISB', '-c', _CHILD, path, self.devices.get(path, ''),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    **isolated_subprocess_kwargs(console=False),
                 )
                 try:
-                    code = await asyncio.wait_for(child.wait(), 3)
+                    data, _ = await asyncio.wait_for(child.communicate(), 3)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     with contextlib.suppress(OSError):
                         child.kill()
                     raise
                 self.children.pop(path)
-                if code not in (0, 10, 11, 12, 13):
+                if child.returncode not in (0, 10, 11):
+                    logging.warning('Inconclusive folder probe: %s', child.returncode)
                     return
-                reason = {10: 'eintr', 11: 'missing', 12: 'denied', 13: 'hang'}.get(code)
+                reason = {10: 'eintr', 11: 'missing'}.get(child.returncode)
+                if data.strip().isdigit():
+                    self.devices[path] = data.strip().decode()
             except asyncio.TimeoutError:
                 reason = 'hang'
             except (OSError, ValueError):
                 logging.exception('Could not launch folder probe')
                 return
-            self.known.add(path)
-            report_folder(path, reason)
-            self.wake.set()
+            finally:
+                self.known.add(path)  # Inconclusive probes never gate ordinary work.
+            if folder_silence(path) is previous:
+                if not reason:
+                    self.alerted.pop(path, None)
+                report_folder(path, reason)
+                self.wake.set()
 
     async def run(self):
         try:
@@ -148,6 +189,7 @@ class FolderMonitor:
                 previous = await asyncio.to_thread(get_state_meta, _ALERTED)
                 if isinstance(previous, dict):
                     self.alerted = {p: t for p, t in previous.items() if isinstance(t, (int, float))}
+            saved = self.alerted.copy()
             retry = self.loop.time() + 15
             while True:
                 self.wake.clear()
@@ -155,11 +197,18 @@ class FolderMonitor:
                     if self.refresh or (self.silent and self.loop.time() >= retry):
                         full, self.refresh = self.refresh, False
                         self.live = await asyncio.to_thread(_in_use)
+                        default = getattr(getattr(self.controller, 'config', None), 'default_cwd', None)
+                        if default:
+                            self.live.add(os.path.abspath(os.path.expanduser(default)))
                         self.known.intersection_update(self.live)
                         for path in self.live if full else self.live.intersection(self.silent):
                             self.probe(path)
                         retry = self.loop.time() + 15
                     await self.publish()
+                    if saved != self.alerted:
+                        current = self.alerted.copy()
+                        await asyncio.to_thread(set_state_meta, _ALERTED, current)
+                        saved = current
                 except Exception:
                     logging.exception('Folder monitoring failed')
                     self.refresh = True
@@ -182,23 +231,37 @@ class FolderMonitor:
             self.snapshot = rows
             bus.publish('folders.changed', {'silent_folders': rows})
         due = [r for r in rows if r['folder'] not in self.alerted]
-        ready = {p: t for p, t in self.alerted.items() if p in self.live and (p in self.silent or p not in self.known)}
-        if due and time.time() >= max(r['since'] for r in due) + 10:
+        if not due or self.sending or self.loop.time() < self.next_alert:
+            return
+        if time.time() >= max(r['since'] for r in due) + 10:
             # A drive may have returned during the grace period without another reader.
             await asyncio.gather(*(asyncio.shield(self.probe(r['folder'])) for r in due))
-            if all(self.silent.get(r['folder']) == folder_silence(r['folder']) and folder_silence(r['folder'])
-                   and r['since'] == folder_silence(r['folder']).since for r in due):
-                ready.update((r['folder'], r['since']) for r in due)
-                self.notify(due)
-        if ready != self.alerted:
-            self.alerted = ready
-            await asyncio.to_thread(set_state_meta, _ALERTED, ready)
+            if all(self.current(r) for r in due):
+                self.sending = True
+                threading.Thread(target=self.notify, args=(due,), daemon=True).start()
+
+    def current(self, row):
+        state = folder_silence(row['folder'])
+        return state and state.since == row['since'] and row in self.snapshot
 
     def notify(self, rows):
         from core.web_push_notifications import push_folder_alert
 
-        first = rows[0]
-        label = os.path.basename(first['folder']) + (f' +{len(rows)-1}' if len(rows) > 1 else '')
-        prompt = first['reason'] == 'macos_prompt_possible'
-        text = self.controller._t('harness.folderMacQuestion' if prompt else 'harness.folderUnreadable', folder=label)
-        push_folder_alert(text, lambda: all(folder_silence(row['folder']) for row in rows))
+        sent = False
+        try:
+            first = rows[0]
+            label = os.path.basename(first['folder']) + (f' +{len(rows)-1}' if len(rows) > 1 else '')
+            prompt = first['reason'] == 'macos_prompt_possible'
+            text = self.controller._t('harness.folderMacQuestion' if prompt else 'harness.folderUnreadable', folder=label)
+            sent = push_folder_alert(text, lambda: all(self.current(r) for r in rows))
+        finally:
+            if not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.sent, rows, sent)
+
+    def sent(self, rows, success):
+        self.sending = False
+        if success:
+            self.alerted.update((r['folder'], r['since']) for r in rows if self.current(r))
+        else:
+            self.next_alert = self.loop.time() + 15
+        self.wake.set()

@@ -14275,7 +14275,7 @@ class SessionTurnManager:
                     return
             task = asyncio.create_task(_runner(), name="internal-dispatch-async")
             if monitor := getattr(self.controller, 'folder_monitor', None):
-                monitor.check_later(task)
+                monitor.check_later(task, session_id)
             self.in_flight[session_id] = Turn(
                 task=task,
                 context=context,
@@ -16684,7 +16684,7 @@ class SessionTurnManager:
             self.pop_turn_sink(session_key, done)
             return False
         if monitor := getattr(self.controller, 'folder_monitor', None):
-            monitor.check_later(task)
+            monitor.check_later(task, session_id)
         self.in_flight[session_id] = Turn(
             task=task,
             context=context,
