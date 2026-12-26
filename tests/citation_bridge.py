@@ -658,6 +658,16 @@ def _stored_rows(seen: set[str]) -> list[dict[str, Any]]:
     return fresh
 
 
+def with_local_report(text: str, home: str) -> str:
+    """Back the recorded example URL with a real, test-owned file for Web registration."""
+    placeholder = 'file:///tmp/avibe-citation-bridge/report.txt'
+    if placeholder not in text:
+        return text
+    report = Path(home) / 'report.txt'
+    report.write_text('report', encoding='utf-8')
+    return text.replace(placeholder, report.as_uri())
+
+
 def build_rows() -> list[dict[str, Any]]:
     """Drive the real dispatcher once per surface and read the rows back."""
     sources = {ref: source(ref, url, title) for ref, (url, title) in ROW_SOURCES.items()}
@@ -669,6 +679,8 @@ def build_rows() -> list[dict[str, Any]]:
             seen: set[str] = set()
             for case in ROW_CASES:
                 reply = _row_reply(sources, case.get("text", ROW_TEXT))
+                if case['platform'] == 'avibe':
+                    reply = with_local_report(reply, home)
                 registered, bundle = register_citations(
                     reply, sources, unresolved_label=UNRESOLVED_LABEL
                 )
