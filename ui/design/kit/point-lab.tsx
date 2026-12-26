@@ -120,6 +120,7 @@ interface Player {
   loadAnimation(options: Record<string, unknown>): {
     totalFrames: number;
     isLoaded: boolean;
+    frameRate: number;
     play(): void;
     playSegments(segment: [number, number], force: boolean): void;
     goToAndStop(value: number, isFrame: boolean): void;
@@ -188,6 +189,12 @@ function prepare(emoji: string): Promise<void> {
   return preparing.get(emoji)!;
 }
 const calmly = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+/** While a drawing in it plays, the pill is larger: at 18 px a drawing's own motion is too small to be seen.
+ *  It grows out of the bubble's corner, away from the words, and settles as the play ends. */
+function grow(pill: Element | null | undefined, ms: number) {
+  if (!pill || calmly()) return;
+  pill.animate([{ scale: '1' }, { scale: '1.45', offset: 0.1 }, { scale: '1.45', offset: 0.8 }, { scale: '1' }], { duration: ms, easing: 'ease-in-out' });
+}
 /** Puts the drawing into `el` (which shows the system's glyph until then). `once`: it plays, then stands. */
 function dress(el: HTMLElement, emoji: string, once: boolean) {
   if (!FILES[emoji]) return;
@@ -204,14 +211,21 @@ function dress(el: HTMLElement, emoji: string, once: boolean) {
     ([lottie, file]) => {
       if (!el.isConnected) return;
       el.innerHTML = '';
-      const run = lottie.loadAnimation({ container: el, renderer: 'svg', loop: false, autoplay: false, animationData: copy(file) });
+      // The eyes may be given more time: they look about that many times.
+      const times = emoji === EYES ? EYES_TIMES : 1;
+      const run = lottie.loadAnimation({ container: el, renderer: 'svg', loop: times > 1 ? times - 1 : false, autoplay: false, animationData: copy(file) });
       run.addEventListener('complete', () => {
         run.destroy();
         delete el.dataset.playing;
         still();
       });
       // Once through, ending on the frame it stands on.
-      const start = () => (STANDS[emoji] ? run.playSegments([0, STANDS[emoji]], true) : run.play());
+      const start = () => {
+        const ms = (((STANDS[emoji] ?? run.totalFrames) / (run.frameRate || 60)) * 1000) * times;
+        grow(el.closest('[data-point-pill]'), Math.max(900, ms));
+        if (STANDS[emoji]) run.playSegments([0, STANDS[emoji]], true);
+        else run.play();
+      };
       if (run.isLoaded) start();
       else run.addEventListener('DOMLoaded', start);
     },
@@ -232,8 +246,11 @@ const glyph = (emoji: string, size = 18, flip = false) =>
 const EYES = '👀';
 const at = (x: number, y: number) => `translate(${x}px, ${y}px)`;
 const REST = at(1, 1.5);
-/** How long the drawn pupils roll, in ms: one number (`?roll=4` gives four seconds). */
-const ROLL_MS = (Number(new URLSearchParams(window.location.search).get('roll')) || 2.6) * 1000;
+/** How long the eyes move, in seconds: one number (`?roll=4`). Not given: the drawn pupils roll for 2.6 s
+ *  (twice round); the set's pair plays its two seconds once, and once more for every two seconds asked for. */
+const ROLL = Number(new URLSearchParams(window.location.search).get('roll')) || 0;
+const ROLL_MS = (ROLL || 2.6) * 1000;
+const EYES_TIMES = ROLL ? Math.max(1, Math.round(ROLL / 2)) : 1;
 const drawnEyes = () =>
   `<span class="flex items-center gap-px">${[0, 1]
     .map(
@@ -243,8 +260,9 @@ const drawnEyes = () =>
     .join('')}</span>`;
 const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : glyph(EYES, 18, true));
 /** The drawn pair arrives: it opens, the pupils roll (round and round, for ROLL_MS), one blink, and they rest. */
-function rollEyes(el: HTMLElement) {
+function rollEyes(el: HTMLElement, pill: HTMLElement) {
   if (calmly()) return;
+  grow(pill, ROLL_MS + 420);
   const eyes = Array.from(el.querySelectorAll<HTMLElement>('[data-eye]'));
   const pupils = Array.from(el.querySelectorAll<HTMLElement>('[data-pupil]'));
   for (const eye of eyes) eye.animate([{ transform: 'scaleY(0)' }, { transform: 'scaleY(1)' }], { duration: 140, easing: 'ease-out' });
@@ -313,6 +331,7 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
     pill.className = PILL;
     // Half above the bubble's top edge, half below, on its inner corner; it grows away from the bubble.
     pill.style.top = '-12px';
+    pill.style.transformOrigin = parts.end ? 'right bottom' : 'left bottom';
     pill.style[parts.end ? 'right' : 'left'] = 'calc(100% - 14px)';
     bubble.style.position = 'relative';
     bubble.appendChild(pill);
@@ -342,7 +361,7 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
         el.setAttribute('role', 'img');
         el.setAttribute('aria-label', WORD.seen);
         // The drawn pair arrives: it rolls. (The set's own pair plays as every drawing does.)
-        if (fresh && !drawing) rollEyes(el);
+        if (fresh && !drawing) rollEyes(el, pill!);
       }
       if (fresh) {
         // The eyes turned into the partner's emoji where they stood: a turn. Anything else new: a pop.
