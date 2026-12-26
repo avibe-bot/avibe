@@ -2805,6 +2805,7 @@ def list_inbox_sessions(
                 "partner": partner,
                 "agent_backend": backend,
                 **({'message_id': row['preview_id'], **coordinates} if coordinates else {}),
+                "preview_message_id": row["preview_id"],
                 "preview_text": preview,
                 **({"_summary_end": len(words)} if words != preview else {}),
                 "preview_at": row["preview_at"],

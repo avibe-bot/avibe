@@ -119,6 +119,7 @@ async def test_windows_find_inbox_and_disabled_stream_share_public_fields(displa
         with engine.connect() as conn:
             card = messages.get_inbox_session(conn, SID)
             row = messages.get_message(conn, mid)
+        assert card['preview_message_id'] == mid
         held = held or json.dumps({'type': 'message.updated', 'data': row})
         frame = json.loads(_workbench_payload_for_delivery(instance_owner_context(), 'message.updated', held))['data']
         for value in [*rows, card, hit, row, frame]:
@@ -144,7 +145,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
         _change(conn, mid, text='')
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == 'previous' and card['message_id'] == first
-        assert card['summary'] == {'text': 'previous'}
+        assert card['summary'] == {'text': 'previous'} and card['preview_message_id'] == first
         assert card['last_activity_at'] == before['last_activity_at'] and card['preview_at'] != before['preview_at']
         assert card['unread_count'] == before['unread_count'] - 1
         for i in range(20):
@@ -155,7 +156,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
                 assert messages.get_inbox_session(conn, SID)['preview_text'] == 'previous'
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == '' and card['preview_at'] is None and 'message_id' not in card
-        assert card['summary'] is None
+        assert card['summary'] is None and card['preview_message_id'] is None
         assert messages.get_message(conn, mid)['withdrawn']
 
 

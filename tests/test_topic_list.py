@@ -689,7 +689,7 @@ def test_inbox_summary_uses_the_notice_and_the_current_reader(management_http, t
         other = _chat(conn, private, title='Private room', session_id='seslongprivatereferencewithmorethanthirtytwoletters')
         _answer(conn, sid, 'Older answer')
         text = f'**#<{other}>**\nNotice here. More details.'
-        _answer(conn, sid, text, kind='notify', content={'references': [{'kind': 'session', 'title': 'stale'}]})
+        notice = _answer(conn, sid, text, kind='notify', content={'references': [{'kind': 'session', 'title': 'stale'}]})
         footer_sid = _chat(conn, public)
         _answer(conn, footer_sid, f'#<{other}>\nFooter', content={'result_footer': 'Footer'})
         raw = [messages_service.get_inbox_session(conn, key) for key in (sid, footer_sid)]
@@ -706,8 +706,33 @@ def test_inbox_summary_uses_the_notice_and_the_current_reader(management_http, t
             event = _event('inbox.session.updated', dict(item, summary={'text': 'stale'}), context)
             assert event['summary'] == card['summary'] == summary
             assert event['preview_text'] == card['preview_text']
+            assert event['preview_message_id'] == card['preview_message_id'] == item['preview_message_id']
             assert '_summary_end' not in card and '_summary_end' not in event
+        assert cards[sid]['preview_message_id'] == notice
         assert cards[sid]['preview_text'].endswith('Notice here. More details.')
+
+
+def test_inbox_preview_is_a_read_boundary_even_without_revision_coordinates(management_http, tmp_path):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        sid = _chat(conn, _create(conn, tmp_path / 'chat'))
+        _answer(conn, sid, 'First')
+        _answer(conn, sid, 'Second')
+        anchor = _answer(conn, sid, 'Output', kind='output')
+        raw = messages_service.get_inbox_session(conn, sid)
+    viewer = management_http('viewer')
+    card, = viewer('GET', f'/api/inbox?session={sid}').get_json()['sessions']
+    event = _event('inbox.session.updated', raw, AuthorizationContext(instance_role='viewer'))
+    for row in (event, card):
+        assert row['unread_count'] == 2 and row['preview_message_id'] == anchor
+        assert 'message_id' not in row and 'revision' not in row
+    with db.begin() as conn:
+        later = _answer(conn, sid, 'New reply')
+    response = viewer('POST', f'/api/sessions/{sid}/mark-read', payload={'until_message_id': card['preview_message_id']})
+    assert response.status_code == 200
+    with db.connect() as conn:
+        unread = select(messages.c.id).where(messages.c.session_id == sid, messages.c.read_at.is_(None))
+        assert conn.execute(unread).scalars().all() == [later]
 
 
 def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state):
