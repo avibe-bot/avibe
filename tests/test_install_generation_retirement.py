@@ -2059,13 +2059,22 @@ def test_path_key_strips_windows_extended_prefix(monkeypatch):
     assert retention._path_key(r"\\?\UNC\server\share\Avibe") == "//server/share/avibe"
 
 
-def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_non_utf8_locale(tmp_path):
-    """Exact protocol from launcher.rs LIVE_RUNTIME_TREES_SCRIPT must decode UTF-8 bytes
-    via sys.stdin.buffer and emit UTF-8 bytes via sys.stdout.buffer regardless of locale."""
+def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_cp1252_pipes(tmp_path):
+    """Execute the exact LIVE_RUNTIME_TREES_SCRIPT embedded in launcher.rs with
+    CP1252 text-mode pipes (reproducing Windows stdio encoding while keeping
+    UTF-8 filesystem encoding on Linux) and verify non-ASCII paths round-trip."""
+    import re
+
     repo_root = Path(__file__).resolve().parents[1]
     launcher_rs = (repo_root / "desktop" / "runtime-host" / "src" / "launcher.rs").read_text(encoding="utf-8")
-    assert "sys.stdin.buffer.read().decode('utf-8')" in launcher_rs
-    assert "sys.stdout.buffer.write(" in launcher_rs
+    match = re.search(
+        r"const LIVE_RUNTIME_TREES_SCRIPT:\s*&str\s*=\s*concat!\((.*?)\);",
+        launcher_rs,
+        re.DOTALL,
+    )
+    assert match is not None, "LIVE_RUNTIME_TREES_SCRIPT not found in launcher.rs"
+    embedded_script = "".join(json.loads(lit) for lit in re.findall(r'"(?:\\.|[^"\\])*"', match.group(1)))
+    assert "sys.stdin.buffer" in embedded_script and "sys.stdout.buffer" in embedded_script
 
     profile = tmp_path / "José 中文"
     live_tree = profile / "trees.noindex" / "3.2.15rc22"
@@ -2083,25 +2092,21 @@ def test_desktop_helper_script_roundtrips_non_ascii_utf8_under_non_utf8_locale(t
         stderr=subprocess.DEVNULL,
     )
     try:
-        probe_code = (
-            "import json, os, sys\n"
-            "import vibe.install_generations as ig\n"
-            f"ig.psutil.pids = lambda: [os.getpid(), {worker.pid}]\n"
-            "candidates = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
-            "sys.stdout.buffer.write(json.dumps(ig.live_runtime_trees(candidates), ensure_ascii=False).encode('utf-8'))\n"
-            "sys.stdout.buffer.flush()\n"
+        # Hermetically scope psutil.pids before executing the exact embedded script.
+        harness = (
+            "import os, vibe.install_generations as _ig\n"
+            f"_ig.psutil.pids = lambda: [os.getpid(), {worker.pid}]\n"
+            + embedded_script
         )
         env = {
             **os.environ,
             "AVIBE_HOME": str(tmp_path / "home"),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONCOERCECLOCALE": "0",
-            "PYTHONUTF8": "0",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "cp1252",
             "PYTHONPATH": str(repo_root),
         }
         result = subprocess.run(
-            [sys.executable, "-c", probe_code],
+            [sys.executable, "-c", harness],
             input=json.dumps([str(live_tree), str(idle_tree)], ensure_ascii=False).encode("utf-8"),
             capture_output=True,
             env=env,
