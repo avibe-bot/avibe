@@ -379,6 +379,21 @@ def test_words_join_a_turn_only_of_the_person_it_runs_for(talk, here, management
         assert waiting(owner, here) == [asked['id']]
 
 
+@pytest.mark.parametrize('metadata,joins', [({}, True), ({'resource_user_context': 'gone'}, False), ({'resource_user_context': None}, False),
+                                            ({'scheduled_provenance': {'platform_specific': {'message_metadata': {'resource_user_context': []}}}}, False)])
+def test_who_cannot_be_read_is_nobody_and_joins_no_turn(talk, metadata, joins):  # noqa: F811
+    engine, _, wakes = talk
+    owner = local_owner()
+    send(owner, PERSON, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        words = {'id': 'msg_x', 'message_id': None, 'snapshot_json': json.dumps({'metadata_json': json.dumps(metadata)})}
+        assert store.for_same_person(conn, words, turn) is joins
+        assert not store.for_same_person(conn, {**words, 'snapshot_json': None}, turn)
+        assert not store.for_same_person(conn, words, {**turn, 'initial_delivery_id': 'msg_gone'})
+
+
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
     from core.input_admission import DefaultAdmissionPolicy, InputEnvelope, InputProvenance, InputSender
 

@@ -1024,9 +1024,9 @@ def admitted_authority(snapshot: Any) -> dict[str, Any] | None:
     spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
     nested = spec.get("message_metadata") if isinstance(spec, Mapping) else None
     for value in (metadata, nested):
-        context = value.get("resource_user_context") if isinstance(value, Mapping) else None
-        if isinstance(context, dict):
-            return context
+        if isinstance(value, Mapping) and "resource_user_context" in value:
+            context = value["resource_user_context"]
+            return context if isinstance(context, dict) else {}  # One that cannot be read is somebody unknown.
     return None
 
 
@@ -1036,11 +1036,13 @@ def for_same_person(conn: Connection, delivery: Mapping[str, Any], turn: Mapping
     from vibe.authorization import AuthorizationContext, instance_owner_context, same_person
 
     def person(row):
-        authority = admitted_authority(message_for_delivery(conn, row) or row["snapshot_json"]) if row else None
-        if authority is None:
+        snapshot = (message_for_delivery(conn, row) or row["snapshot_json"]) if row else None
+        authority = admitted_authority(snapshot)
+        if snapshot and authority is None:
             return instance_owner_context()
-        # A snapshot that no longer holds is nobody, not the Owner.
-        return resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: authority}) or AuthorizationContext(is_remote=True)
+        # What is gone, or no longer holds, is nobody, not the Owner.
+        return (resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: authority}) if authority else None
+                ) or AuthorizationContext(is_remote=True)
 
     return same_person(person(delivery), person(get_delivery(conn, turn["initial_delivery_id"])))
 

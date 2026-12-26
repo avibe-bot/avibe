@@ -329,27 +329,20 @@ def _scope_id_from_session_key(session_key: str) -> Optional[str]:
     return "::".join(parts[:3])
 
 
-def _harness_resource_context(
-    source: str, platform: str, user_id: str, message_metadata: object,
-) -> Optional[dict[str, Any]]:
+def _harness_resource_context(message_metadata: object) -> Optional[dict[str, Any]]:
     """Recover durable remote authority for synthetic Harness turns.
 
-    Avibe Harness authors are synthetic (``scheduled``, a definition, a mark on a
+    Harness authors are synthetic (``scheduled``, a definition, a mark on a
     Show Page, a retry), so matching ``message.user_id`` cannot identify the
     Workbench editor behind them.  Only the persisted resource snapshot is an
-    authority source, and only who came from afar has one: every entry drops the
+    authority source, whichever chat the work goes to, and only who came from
+    afar has one (a person writing in a chat app has none): every entry drops the
     key from what it is given (``metadata_with_resource_user_context``);
     malformed snapshots become an anonymous remote caller and are rejected by
     the existing ACL checks rather than falling back to local Owner authority.
     """
 
-    if (
-        platform != "avibe"
-        or user_id.startswith("remote:")  # He is named, and his snapshot has to name him too: see the caller.
-        or not isinstance(message_metadata, Mapping)
-    ):
-        return None
-    if _RESOURCE_USER_CONTEXT_METADATA_KEY not in message_metadata:
+    if not isinstance(message_metadata, Mapping) or _RESOURCE_USER_CONTEXT_METADATA_KEY not in message_metadata:
         return None
     snapshot = message_metadata.get(_RESOURCE_USER_CONTEXT_METADATA_KEY)
     if not isinstance(snapshot, Mapping):
@@ -539,9 +532,8 @@ def caller_context_from_platform_payload(
             if subject and authorization_user_id == f"remote:{subject}":
                 resource_user_context = dict(raw_resource_context)
 
-    harness_resource_context = _harness_resource_context(
-        source, platform, user_id, message_metadata
-    )
+    # A person of the page is named, and his snapshot had to name him too.
+    harness_resource_context = None if is_remote else _harness_resource_context(message_metadata)
     if harness_resource_context is not None:
         # Keep ``is_remote`` true even for an invalid snapshot.  An empty remote
         # context fails closed in resource ACLs; treating it as local would grant

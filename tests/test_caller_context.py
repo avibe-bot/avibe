@@ -558,7 +558,8 @@ def test_remote_workbench_caller_without_matching_snapshot_fails_closed() -> Non
                        # Who stands on the message is a mark on a Show Page, a retry, a definition: never a person.
                        ("scheduled", "tsk_member123"), ("backend_failure_retry", "workbench"), (None, "show_evt_1")]
 )
-def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger, author) -> None:
+@pytest.mark.parametrize("platform", ["avibe", "slack"])
+def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger, author, platform) -> None:
     from modules.im import MessageContext
 
     snapshot = {
@@ -574,8 +575,8 @@ def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(tr
                 "message_metadata": {"resource_user_context": snapshot},
             }
         ),
-        message=MessageContext(user_id=author, channel_id="task-1", platform="avibe"),
-        fallback_platform="avibe",
+        message=MessageContext(user_id=author, channel_id="task-1", platform=platform),
+        fallback_platform=platform,
     )
 
     assert context is not None and context.is_remote
