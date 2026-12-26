@@ -7337,8 +7337,10 @@
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
     "seen": "已看到",
+    "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "more": "更多表情",
+      "changed": "有改动",
       "failed": "表情没有放上，请重试。"
     },
     "quote": {

@@ -13,7 +13,7 @@ import { canBeQuoted } from '../../lib/messageQuotes';
 import { AT_HAND, REACTION_EMOJIS } from '../../lib/reactionEmojis';
 import { myReaction } from '../../lib/reactions';
 import { copyTextToClipboard } from '../../lib/utils';
-import { Drawing } from './MessageMarks';
+import { Drawing } from './EmojiDrawing';
 
 const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
 
@@ -160,6 +160,12 @@ function EmojiPicker({ message, onReact, onClose }: { message?: WorkbenchMessage
             </Suspense>
           )}
         </div>
+        <p className="text-center text-[11px] text-muted">
+          <a href="https://googlefonts.github.io/noto-emoji-animation/" target="_blank" rel="noreferrer" className="hover:underline">Noto Emoji</a>
+          {' · Google · '}
+          <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer" className="hover:underline">CC BY 4.0</a>
+          {` · ${t('chat.react.changed')}`}
+        </p>
       </DialogContent>
     </Dialog>
   );

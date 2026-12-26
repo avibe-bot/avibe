@@ -555,8 +555,12 @@ def _extract_module_references_from_source(source: str) -> tuple[set[str], list[
     return specifiers, dynamic_reasons, file_ref_strs
 
 
+#: Pictures and data taken by their address. No code comes in by them, and a change of any asset runs everything anyway.
+_ASSET_GLOB = re.compile(r"(?:\.\./)+assets/(?:[\w-]+/)*\*\.(?:webp|png|svg|json)")
+
+
 def _is_node_modules_only_glob(tokens: list[tuple[str, str]], lparen_idx: int) -> bool:
-    """Return True iff `import.meta.glob(...)` only globs `/node_modules/...` literals."""
+    """Return True iff `import.meta.glob(...)` only globs `/node_modules/...` literals, or files of `assets/`."""
     n = len(tokens)
     j = lparen_idx + 1
     if j >= n:
@@ -564,7 +568,8 @@ def _is_node_modules_only_glob(tokens: list[tuple[str, str]], lparen_idx: int) -
     # Single string literal: import.meta.glob('/node_modules/...')
     if tokens[j][0] == "str":
         if j + 1 < n and tokens[j + 1] in (("punct", ")"), ("punct", ",")):
-            return tokens[j][1].startswith(("/node_modules/", "!/node_modules/", "!**/"))
+            return (tokens[j][1].startswith(("/node_modules/", "!/node_modules/", "!**/"))
+                    or _ASSET_GLOB.fullmatch(tokens[j][1]) is not None)
         return False
     # Array of string literals: import.meta.glob(['/node_modules/...', '!**/...'])
     if tokens[j] == ("punct", "["):

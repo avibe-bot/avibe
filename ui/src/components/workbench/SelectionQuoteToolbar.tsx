@@ -7,7 +7,7 @@ import { Button } from '../ui/button';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
 import { AT_HAND } from '../../lib/reactionEmojis';
 import { copyTextToClipboard } from '../../lib/utils';
-import { Drawing } from './MessageMarks';
+import { Drawing } from './EmojiDrawing';
 
 type SelectionRect = {
   top: number;
