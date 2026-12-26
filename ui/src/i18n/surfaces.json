@@ -1990,7 +1990,6 @@
     "bots.running",
     "bots.latest",
     "bots.statusAt",
-    "bots.openConversation",
     "bots.menu.label",
     "bots.menu.editProfile",
     "agentsMd.title",
