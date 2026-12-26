@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
+from core.daemon_pool import DaemonPool
+
 
 @dataclass(frozen=True)
 class FolderSilence:
@@ -198,16 +200,22 @@ class _Access:
             if not self.slot.done():
                 self.slot.set_result(None)
 
-    def start(self, operation):
+    def start(self, operation, pool=None):
         context = contextvars.copy_context()
 
         def run():
+            if pool is not None:
+                with _lock:
+                    self.began = time.monotonic()
+                    self.waiting_since = None
             _worker.access = self
             error = None
             try:
                 value = context.run(operation)
             except BaseException as exc:
                 error = exc
+            finally:
+                del _worker.access
             with _lock:
                 hung = self in _hung
                 self.release()
@@ -224,6 +232,12 @@ class _Access:
 
         # Even a private ThreadPoolExecutor would join the syscall at interpreter exit.
         try:
+            if pool is not None:
+                # Reserve the directory before enqueueing, not a worker per waiter.
+                # As with shared_root, time in the queue isn't disk silence.
+                with _lock:
+                    self.waiting_since = self.began
+                return pool.submit(run)
             threading.Thread(target=run, daemon=True, name="folder-read").start()
         except BaseException:
             self.release()
@@ -266,12 +280,12 @@ async def _wait(future, timeout):
 
 
 async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
-                      abandon: Callable[[_T], None] | None = None) -> _T:
+                      abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
     while previous := access.acquire():
         await _wait(previous.slot, previous.remaining())
-    access.start(operation)
+    job = access.start(operation, pool)
     try:
         while not await _wait(access.result, access.remaining()):
             if access.remaining():
@@ -279,7 +293,10 @@ async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout:
             access.detach(abandon, timeout=True)
             raise FolderTimeout(access.silent_key, started=True, seconds=int(time.monotonic() - access.began))
     except asyncio.CancelledError:
-        access.detach(abandon, timeout=False)
+        if job is not None and job.cancel():
+            access.release()
+        else:
+            access.detach(abandon, timeout=False)
         raise
     return access.result.result()
 

@@ -5,8 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
+
+import anyio
+import httpx
 
 from core import file_browser_service as fs
 from storage import media_service, settings_service
@@ -63,6 +68,65 @@ def _seed_media(tmp_path, monkeypatch, sqlite_schema_db_factory, *, filename: st
             content_type=content_type,
         )
     return engine, target, token
+
+
+async def test_silent_pictures_leave_both_page_pools_and_other_pictures_free(
+    tmp_path, monkeypatch, sqlite_schema_db_factory,
+):
+    engine, target, token = _seed_media(
+        tmp_path, monkeypatch, sqlite_schema_db_factory,
+        filename='quiet.png', payload=b'picture', content_type='image/png',
+    )
+    other = tmp_path / 'other' / 'ok.png'
+    other.parent.mkdir()
+    other.write_bytes(b'other')
+    with engine.begin() as conn:
+        healthy = media_service.register(conn, scope_id=None, session_id='sess_media', kind='image',
+                                         source='agent_reply', local_path=str(other.resolve()))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(1))
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    previous = limiter.total_tokens
+    limiter.total_tokens = 1
+    entered, release = asyncio.Event(), threading.Event()
+    workers = []
+    source = target.resolve()
+    resolve = Path.resolve
+
+    def parked(self, *args, **kwargs):
+        if self == source and not release.is_set():
+            workers.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(12)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', parked)
+    transport = httpx.ASGITransport(app=ui_server.app, client=('127.0.0.1', 1))
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:5123') as client:
+        url = f'/api/media/{token}'
+        jobs = [asyncio.create_task(client.get(url + suffix)) for suffix in ('', '/thumb?w=640', '/preview')]
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            _, csrf, picture = await asyncio.wait_for(asyncio.gather(
+                asyncio.to_thread(int), client.get('/api/csrf-token'), client.get(f'/api/media/{healthy}'),
+            ), 2)
+            assert csrf.status_code == 200 and picture.content == b'other'
+            _, pending = await asyncio.wait(jobs, timeout=5)
+            assert not pending
+            assert [j.result().status_code for j in jobs] == [404, 404, 404]
+            assert len(workers) == 1
+            release.set()
+            for _ in range(100):
+                response = await client.get(url)
+                if response.status_code == 200:
+                    break
+                await asyncio.sleep(.01)
+            assert response.content == b'picture'
+        finally:
+            release.set()
+            limiter.total_tokens = previous
+            await asyncio.gather(*jobs, return_exceptions=True)
+            engine.dispose()
 
 
 def test_media_etag_conditional_get_mutation_range_and_security_gates(
@@ -133,6 +197,13 @@ def test_media_etag_conditional_get_mutation_range_and_security_gates(
         assert ranged.headers["Cache-Control"] == "private, no-cache"
         assert ranged.headers["ETag"] == etag
         assert ranged.headers["Vary"] == "Cookie"
+
+        multipart = client.get(f'/api/media/{token}', headers={'Range': 'bytes=0-9,40-47'})
+        assert multipart.status_code == 206
+        assert multipart.headers['Content-Type'].startswith('multipart/byteranges; boundary=')
+        assert len(multipart.content) == int(multipart.headers['Content-Length'])
+        assert payload[:10] in multipart.content and payload[40:48] in multipart.content
+        assert payload[10:40] not in multipart.content
 
         # File mutation changes ETag so stale If-None-Match gets 200 with updated bytes.
         updated = b"mutated-video-bytes" * 64

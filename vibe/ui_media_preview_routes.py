@@ -19,6 +19,7 @@ from urllib.parse import quote
 from fastapi import Request as FastAPIRequest
 from fastapi.responses import Response as FastAPIResponse
 
+from core.folder_health import FolderTimeout
 from core.media_derivatives import (
     DEFAULT_THUMB_WIDTH,
     DerivativeResult,
@@ -30,7 +31,8 @@ from core.media_derivatives import (
     should_redirect_cold_video_preview,
 )
 from vibe.ui_compat import jsonify, request
-from vibe.ui_static_compression import _StaticFileResponse, if_none_match_matches
+from vibe.ui_file_pool import MediaFileResponse, generate_media, media_step
+from vibe.ui_static_compression import if_none_match_matches
 
 
 def _ui_server():
@@ -39,8 +41,8 @@ def _ui_server():
     return ui_server
 
 
-class _PinnedMediaFileResponse(_StaticFileResponse):
-    """``_StaticFileResponse`` that holds an eviction pin until delivery finishes."""
+class _PinnedMediaFileResponse(MediaFileResponse):
+    """A media response that holds an eviction pin until delivery finishes."""
 
     def __init__(
         self,
@@ -109,7 +111,7 @@ def _revalidate_canonical_source(stored: str) -> tuple[Path, os.stat_result] | N
     return candidate, source_stat
 
 
-def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str, os.stat_result] | None:
+async def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str, os.stat_result] | None:
     """Authorize ``token`` and validate the backing file on disk.
 
     Mirrors ``vibe.ui_server._registered_media_response``: returns ``None`` for
@@ -118,18 +120,12 @@ def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str,
     (such as HTML or SVG).
     """
     from core.media_types import is_inline_safe_type, resolve_media_row_type
-    from storage import media_service
-
     ui_server = _ui_server()
-    engine = ui_server._projects_engine()
-    with engine.connect() as conn:
-        row = media_service.get_by_token(conn, token)
-        if row and not ui_server._request_can_read_media_row(conn, token, row):
-            row = None
-    if not row or row.get("revoked_at"):
+    row = await asyncio.to_thread(ui_server._authorized_media_row, token)
+    if not row:
         return None
 
-    validated = _revalidate_canonical_source(row["local_path"])
+    validated = await media_step(row['local_path'], _revalidate_canonical_source, row['local_path'])
     if validated is None:
         return None
     candidate, source_stat = validated
@@ -180,6 +176,11 @@ def _prepare_served_target(
     )
 
 
+def _release_abandoned_target(target):
+    if target is not None and target[-1] is not None:
+        target[-1]()  # Response construction never took ownership of the eviction pin.
+
+
 def _build_media_response(
     *,
     starlette_request: FastAPIRequest,
@@ -226,7 +227,7 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
 
     async def handler():
         width = _parse_requested_thumb_width(request.args.get("w"))
-        resolved = await asyncio.to_thread(_authorize_and_resolve_media, token)
+        resolved = await _authorize_and_resolve_media(token)
         if resolved is None:
             return jsonify({"error": "not_found"}), 404
         row, candidate, mime_type, _source_stat = resolved
@@ -234,16 +235,17 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
         derivative: DerivativeResult | None = None
         if mime_base.startswith("image/"):
             try:
-                derivative = await asyncio.to_thread(
+                derivative = await generate_media(
                     get_or_create_image_thumbnail,
                     candidate,
                     max_width=width,
                     require_canonical=True,
                 )
-            except UnsafeMediaSourceError:
+            except (UnsafeMediaSourceError, FolderTimeout):
                 return jsonify({"error": "not_found"}), 404
-        prepared = await asyncio.to_thread(
-            _prepare_served_target,
+        prepared = await media_step(
+            candidate, _prepare_served_target,
+            abandon=_release_abandoned_target,
             variant=f"thumb:{width}",
             row=row,
             candidate=candidate,
@@ -271,7 +273,7 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
     """Serve a faststart MP4 preview for an authorized video token, or fall back to original."""
 
     async def handler():
-        resolved = await asyncio.to_thread(_authorize_and_resolve_media, token)
+        resolved = await _authorize_and_resolve_media(token)
         if resolved is None:
             return jsonify({"error": "not_found"}), 404
         row, candidate, mime_type, _source_stat = resolved
@@ -279,25 +281,25 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
         derivative: DerivativeResult | None = None
         if mime_base.startswith("video/"):
             try:
-                derivative = await asyncio.to_thread(
+                derivative = await generate_media(
                     get_or_warm_video_preview,
                     candidate,
                     require_canonical=True,
                 )
-            except UnsafeMediaSourceError:
+            except (UnsafeMediaSourceError, FolderTimeout):
                 return jsonify({"error": "not_found"}), 404
             if derivative is None:
                 try:
-                    redirect_cold = await asyncio.to_thread(
-                        should_redirect_cold_video_preview,
+                    redirect_cold = await media_step(
+                        candidate, should_redirect_cold_video_preview,
                         candidate,
                         require_canonical=True,
                     )
                 except UnsafeMediaSourceError:
                     return jsonify({"error": "not_found"}), 404
                 if redirect_cold:
-                    revalidated = await asyncio.to_thread(
-                        _revalidate_canonical_source,
+                    revalidated = await media_step(
+                        candidate, _revalidate_canonical_source,
                         row["local_path"],
                     )
                     if revalidated is None:
@@ -313,8 +315,9 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
                             "Referrer-Policy": "no-referrer",
                         },
                     )
-        prepared = await asyncio.to_thread(
-            _prepare_served_target,
+        prepared = await media_step(
+            candidate, _prepare_served_target,
+            abandon=_release_abandoned_target,
             variant="preview",
             row=row,
             candidate=candidate,
