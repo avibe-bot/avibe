@@ -547,12 +547,22 @@ function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
   const dy = end.y + face.offsetHeight / 2 - (start.y + from.offsetHeight / 2);
   const grow = face.offsetWidth / 22 || 1;
   // The face appears as the eyes arrive; the name waits for what travels across its place.
-  play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], 360, { easing: 'linear' });
+  play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], 400, { easing: 'linear' });
   for (const beside of Array.from(face.parentElement?.children ?? [])) {
-    if (beside !== face) play(beside, [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }], 440, { easing: 'linear' });
+    if (beside !== face) play(beside, [{ opacity: 0 }, { opacity: 0, offset: 0.75 }, { opacity: 1 }], 480, { easing: 'linear' });
   }
+  // The way takes four fifths of the time, on a curve of its own; the last fifth they give way to the face.
   after(
-    play(ghost, [{ transform: 'none', opacity: 1 }, { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 1, offset: 0.82 }, { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 0 }], 360, { fill: 'forwards' }),
+    play(
+      ghost,
+      [
+        { transform: 'none', opacity: 1, easing: 'cubic-bezier(0.3, 0.7, 0.2, 1)' },
+        { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 1, offset: 0.8, easing: 'linear' },
+        { transform: `translate(${dx}px, ${dy}px) scale(${grow})`, opacity: 0 },
+      ],
+      400,
+      { easing: 'linear', fill: 'forwards' },
+    ),
     () => ghost.remove(),
   );
 }

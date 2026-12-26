@@ -207,7 +207,7 @@ async function pointWalk(dir, walkTheme) {
   await step('he sends', async () => { await chip('我发一条'); await page.waitForTimeout(700); await snap('sent'); await page.waitForTimeout(1300); await snap('seen'); seen.seen = await facts(); });
   await step('it answers', async () => {
     await chip('回最后一条');
-    for (const at of [90, 80, 80, 80]) { await page.waitForTimeout(at); await snap('eyes-flying'); }
+    for (const at of [40, 30, 30, 30, 30, 30, 60]) { await page.waitForTimeout(at); await snap('eyes-flying'); }
     await page.waitForTimeout(600); await snap('answered'); seen.answered = await facts();
   });
   await step('drawn eyes', async () => {
