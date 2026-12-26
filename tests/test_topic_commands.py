@@ -169,7 +169,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
             assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                                 await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
-        link = rf'{fact}: {"he" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
+        link = rf'{fact}: {"they" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
         assert re.fullmatch(rf'Sent as main/\d+\.\n{link}', said)
         assert re.fullmatch(rf'Changed main/\d+\..*\n{link}', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
@@ -205,7 +205,7 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
     with engine.begin() as conn:
         projects_service.archive_project(conn, project['id'])
     fact = rf'{speaking} was archived by the user on \S+ \S+'
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: he can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: they can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
     for argv, begins in ((('send', speaking), 'Not sent'), (('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
     with engine.begin() as conn:
@@ -233,7 +233,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
     # Archived, it can be brought back by its own partner alone, so nobody else is told how.
     assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: he can read it, not write in it\.',
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: they can read it, not write in it\.',
                         await vibe('send', 'main', words=f'See #<{other}>.'))
 
 

@@ -170,7 +170,7 @@ def way_back(topic: Mapping[str, Any]) -> str:
 def print_put_away(payload: Mapping[str, Any]) -> None:
     """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
     for topic in payload.get("put_away") or ():
-        reader = "he" if topic.get("by") == "user" and topic.get("at") else "the user"
+        reader = "they" if topic.get("by") == "user" and topic.get("at") else "the user"
         print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
 
 
@@ -646,7 +646,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable"})
+_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:
