@@ -186,7 +186,7 @@ async function pointWalk(dir, walkTheme) {
   const snap = (name) => page.screenshot({ path: join(dir, `point-${String(shot++).padStart(2, '0')}-${name}.png`) });
   const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
   const facts = () => page.evaluate(() => ({
-    pills: [...document.querySelectorAll('[data-point-pill]')].map((el) => { const b = el.getBoundingClientRect(); return `${Math.round(b.left)},${Math.round(b.top)} ${el.textContent}${el.querySelector('[data-point-eyes]') ? ' +eyes' : ''}`; }).slice(-5),
+    pills: [...document.querySelectorAll('[data-point-pill]')].map((el) => { const b = el.getBoundingClientRect(); return `${Math.round(b.left)},${Math.round(b.top)} ${[...el.querySelectorAll('[data-emoji]')].map((item) => item.dataset.emoji + (item.querySelector('svg') ? '(drawn)' : '') + (item.textContent ?? '').replace(/[^0-9]/g, '')).join(' ')}${el.querySelector('[data-point-eyes]') ? ' +eyes' + (el.querySelector('[data-point-eyes] svg') ? '(drawn)' : '') : ''}`; }).slice(-5),
     quotes: [...document.querySelectorAll('[data-point-quote]')].map((el) => (el.textContent ?? '').slice(0, 24)).slice(-4),
     draft: document.querySelector('[data-point-draft]')?.textContent ?? null,
     bar: Boolean(document.querySelector('[data-point-bar]')),
@@ -203,19 +203,30 @@ async function pointWalk(dir, walkTheme) {
   await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1`);
   await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
   await step('open', async () => { await page.waitForTimeout(600); await snap('open'); seen.open = await facts(); });
-  await step('only reacts', async () => { await chip('只表态'); await page.waitForTimeout(120); await snap('eyes-turning'); await page.waitForTimeout(500); await snap('eyes-turned'); seen.reacted = await facts(); });
-  await step('he sends', async () => { await chip('我发一条'); await page.waitForTimeout(700); await snap('sent'); await page.waitForTimeout(1300); await snap('seen'); seen.seen = await facts(); });
+  await step('only reacts', async () => {
+    await chip('只表态'); await page.waitForTimeout(120); await snap('eyes-turning');
+    for (const at of [300, 350, 400]) { await page.waitForTimeout(at); await snap('thumb-plays'); }
+    await page.waitForTimeout(600); await snap('eyes-turned'); seen.reacted = await facts();
+  });
+  await step('he sends', async () => {
+    await chip('我发一条'); await page.waitForTimeout(700); await snap('sent');
+    await page.waitForTimeout(850);
+    for (const at of [200, 350, 400, 400, 400, 500]) { await page.waitForTimeout(at); await snap('eyes-playing'); }
+    seen.seen = await facts();
+  });
   await step('it answers', async () => {
     await chip('回最后一条');
     for (const at of [40, 30, 30, 30, 30, 30, 60]) { await page.waitForTimeout(at); await snap('eyes-flying'); }
     await page.waitForTimeout(600); await snap('answered'); seen.answered = await facts();
   });
   await step('drawn eyes', async () => {
-    await chip('画的眼睛'); await chip('我发一条'); await page.waitForTimeout(1900); await snap('drawn-eyes-seen');
-    await chip('只表态'); await page.waitForTimeout(500); await snap('drawn-eyes-turned');
-    await chip('我发一条'); await page.waitForTimeout(1900);
-    await chip('回最后一条'); await page.waitForTimeout(170); await snap('drawn-eyes-flying'); await page.waitForTimeout(600);
-    await chip('系统 👀');
+    await chip('画的'); await chip('我发一条');
+    await page.waitForTimeout(1600);
+    for (const at of [150, 300, 400, 500, 600, 900]) { await page.waitForTimeout(at); await snap('drawn-eyes-rolling'); }
+    await chip('只表态'); await page.waitForTimeout(700); await snap('drawn-eyes-turned');
+    await chip('我发一条'); await page.waitForTimeout(1900 + 3000);
+    await chip('回最后一条'); await page.waitForTimeout(170); await snap('drawn-eyes-flying'); await page.waitForTimeout(700);
+    await chip('成套的');
   });
   await step('answers an older one', async () => {
     await chip('我发一条'); await page.waitForTimeout(1900);
@@ -232,7 +243,8 @@ async function pointWalk(dir, walkTheme) {
   await step('tap a bubble', async () => {
     await tapLast();
     await page.waitForTimeout(300); await snap('bar'); seen.bar = await facts();
-    await page.click('[data-point-bar] button:text-is("❤️")', { timeout: 3000 });
+    await page.click('[data-point-bar] button[aria-label="❤️"]', { timeout: 3000 });
+    for (const at of [250, 400, 500]) { await page.waitForTimeout(at); await snap('his-reaction-plays'); }
     await page.waitForTimeout(500); await snap('his-reaction'); seen.hisReaction = await facts();
     await page.locator('[data-point-pill] button[data-emoji="❤️"]').last().click({ timeout: 3000 });
     await page.waitForTimeout(400); seen.takenBack = await facts();
@@ -262,7 +274,7 @@ async function pointWalk(dir, walkTheme) {
     });
     await page.waitForTimeout(1100); await snap('selection-bar');
     seen.selectionBar = await page.evaluate(() => { const bar = document.querySelector('body > [role="toolbar"]:not([data-point-bar])'); return bar ? { dressed: bar.dataset.pointDressed !== undefined, text: (bar.textContent ?? '').slice(0, 60), box: (() => { const b = bar.getBoundingClientRect(); return `${Math.round(b.left)},${Math.round(b.top)} ${Math.round(b.width)}x${Math.round(b.height)}`; })() } : null; });
-    await page.click('body > [role="toolbar"] [data-point-emojis] button:text-is("😂")', { timeout: 3000 });
+    await page.click('body > [role="toolbar"] [data-point-emojis] button[aria-label="😂"]', { timeout: 3000 });
     await page.waitForTimeout(500); await snap('reacted-from-selection'); seen.fromSelection = await facts();
   });
   await step('more emojis', async () => {

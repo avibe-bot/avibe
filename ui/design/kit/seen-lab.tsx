@@ -75,8 +75,9 @@ export interface LabState {
   reactions: Record<string, Reaction[]>;
   /** What he is about to quote: a message, and the words picked from it (null: the whole message). */
   draft: { id: string; text: string | null } | null;
-  /** The seen sign: the system's emoji, or the drawn pair. */
-  eyes: 'emoji' | 'drawn';
+  /** The eyes: the animated set's own pair, played once when his message is seen; or the drawn pair, which
+   *  opens, rolls for a moment and rests. */
+  eyes: 'noto' | 'drawn';
   changed: ChangedVariant;
   /** Every wording a changed message has had, the current one last. */
   versions: Record<string, Version[]>;
@@ -100,7 +101,7 @@ interface LabSetup {
   variant?: SeenVariant;
   signs?: boolean;
   reactions?: Record<string, Reaction[]>;
-  eyes?: 'emoji' | 'drawn';
+  eyes?: 'noto' | 'drawn';
   changed?: ChangedVariant;
   versions?: Record<string, Version[]>;
   cases?: Record<string, string>;
@@ -118,7 +119,7 @@ export const labTime = () => new Date().toISOString();
 function createLab() {
   let setup: LabSetup | null = null;
   let state: LabState = {
-    variant: 'emoji', signs: true, reactions: {}, draft: null, eyes: 'emoji',
+    variant: 'emoji', signs: true, reactions: {}, draft: null, eyes: 'noto',
     changed: 'today', versions: {}, cases: {}, open: null, busy: false, messages: [], seen: {}, said: '',
   };
   const listeners = new Set<() => void>();
@@ -242,7 +243,7 @@ function createLab() {
         signs: next.signs ?? true,
         reactions: next.reactions ?? {},
         draft: null,
-        eyes: next.eyes ?? 'emoji',
+        eyes: next.eyes ?? 'noto',
         changed: next.changed ?? 'today',
         versions: next.versions ?? {},
         cases: next.cases ?? {},
@@ -253,7 +254,7 @@ function createLab() {
         said: '',
       };
     },
-    setEyes: (eyes: 'emoji' | 'drawn') => set({ eyes }),
+    setEyes: (eyes: 'noto' | 'drawn') => set({ eyes }),
     setDraft: (draft: LabState['draft']) => set({ draft }),
     /** A quote of a message as the server would serve it: the words picked, or its first line. */
     quoteOf,
@@ -262,6 +263,8 @@ function createLab() {
       const had = state.reactions[id] ?? [];
       const mine = had.find((each) => each.by === by);
       const rest = had.filter((each) => each.by !== by);
+      // The partner's emoji is what its Turn came to.
+      if (by === 'it') endTurn();
       set({ reactions: { ...state.reactions, [id]: mine?.emoji === emoji ? rest : [...rest, { emoji, by }] } });
     },
     /** The partner says something, pointing at a message of his (and at words in it). */

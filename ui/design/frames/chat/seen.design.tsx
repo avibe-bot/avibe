@@ -316,7 +316,7 @@ function pointHistory(): { messages: WorkbenchMessage[]; versions: Record<string
   said('user', 1, '发之前再提醒我一下');
   return { messages: rows, versions, cases, reactions };
 }
-const POINT_OWN = ['标题再短一点', '这段放最前面，别的往后排，字数不要超', '发之前给我看一眼', '英文版也照这个改'];
+const POINT_OWN = ['标题再短一点', '好', '这段放最前面，别的往后排，字数不要超', '发之前给我看一眼', '英文版也照这个改'];
 const POINT_ANSWERS = ['好，先不发。', '收到，我改完放在这里。', '明白，按第一版来。', '这句我改了，你再看一眼。'];
 const pointActs: PartnerActs = {
   answers: POINT_ANSWERS,
@@ -426,7 +426,7 @@ function begin(opening: Opening) {
     variant: opening.variant,
     signs: !opening.point,
     reactions: past.reactions,
-    eyes: asked.get('eyes') === 'drawn' ? 'drawn' : 'emoji',
+    eyes: asked.get('eyes') === 'drawn' ? 'drawn' : 'noto',
     changed: opening.changed,
     versions: past.versions,
     cases: past.cases,

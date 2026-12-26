@@ -1,11 +1,15 @@
 // SCRATCH, a prototype to try with a finger (never merged). ONE THING on the shipped chat page: an action
 // that points at one message. Three forms of it, and one place on the bubble for the first two:
-//   seen        the eyes on his last seen message (the owner chose them on 2026-12-26). The partner answers:
-//               they slide to where its face appears and become it. It only reacts: they turn into that
-//               emoji where they are. It does nothing: they stay.
+//   seen        the eyes on his last seen message (the owner chose them on 2026-12-26). They say "received",
+//               an event: from the animated set they play once (two seconds, they look about) and stand; the
+//               drawn pair (on a switch) opens, rolls for a moment and rests. The partner answers: they slide
+//               to where its face appears and become it. It only reacts: they turn into that emoji where they
+//               are. It does nothing: they stay.
 //   reactions   an emoji on a message, his or the partner's (or another reader's): the same small pill on the
 //               bubble's inner top corner, straddling its edge, where the eyes stand. Every emoji stands on
 //               the plain pill, his own too, with a count when there are more; a second tap takes his back.
+//               One set of drawings (animated Noto Emoji): a reaction plays once when it is put there, then
+//               stands still as the same drawing; one the set has no file for stays the system's glyph.
 //   quotes      a message that answers another one carries it: the quoted words at the top of its bubble,
 //               quiet, over a hairline. Shown when something stands between the two, or when words were
 //               picked. A tap goes to the quoted message, the words light up once, and a round button
@@ -15,6 +19,8 @@
 // two rows without selecting anything; with a mouse two small buttons stand beside the bubble under the pointer.
 // Everything is put on from outside; nothing in src/ is touched.
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+// The player as a file of its own, put on the page at first use.
+import playerUrl from '../vendor/lottie_light.min.js?url';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -105,13 +111,141 @@ const barAt = (id: string, parts: Parts, emojisOnly = false) => {
 
 // ----- The pill on the bubble's inner top corner: reactions, and the eyes -----
 
-const EYES_EMOJI = '👀';
-/** The drawn pair: two small eyes that look at his words. Ours, the same on every system. */
+// ----- One set of drawings: Google's animated Noto Emoji (CC BY 4.0), played by lottie-web's light build -----
+// An emoji that has a file is drawn from it: it plays once when it is put on a message and then stands still
+// as the same drawing; the row at hand shows the same drawings, still. One without a file stays the system's
+// glyph. The files and the player are in the package (never fetched from outside) and load at first use.
+
+interface Player {
+  loadAnimation(options: Record<string, unknown>): {
+    totalFrames: number;
+    isLoaded: boolean;
+    goToAndStop(value: number, isFrame: boolean): void;
+    addEventListener(name: string, then: () => void): void;
+    destroy(): void;
+  };
+}
+const FILES: Record<string, () => Promise<{ default: unknown }>> = {
+  '👀': () => import('../assets/noto/1f440.json'),
+  '👍': () => import('../assets/noto/1f44d.json'),
+  '❤️': () => import('../assets/noto/2764_fe0f.json'),
+  '😂': () => import('../assets/noto/1f602.json'),
+  '🎉': () => import('../assets/noto/1f389.json'),
+  '✅': () => import('../assets/noto/2705.json'),
+};
+let player: Promise<Player> | null = null;
+const loadPlayer = () =>
+  (player ??= new Promise<Player>((resolve, reject) => {
+    const have = () => (window as unknown as { lottie?: Player }).lottie;
+    if (have()) return resolve(have()!);
+    const script = document.createElement('script');
+    script.src = playerUrl;
+    script.onload = () => (have() ? resolve(have()!) : reject(new Error('no player')));
+    script.onerror = () => reject(new Error('no player'));
+    document.head.appendChild(script);
+  }));
+const data = new Map<string, Promise<unknown>>();
+const fileOf = (emoji: string) => {
+  if (!data.has(emoji)) data.set(emoji, FILES[emoji]().then((file) => file.default));
+  return data.get(emoji)!;
+};
+const copy = (file: unknown) => JSON.parse(JSON.stringify(file));
+/** Each drawing standing still (its last frame), as markup: fifty reactions cost fifty small pictures, no player. */
+const stills = new Map<string, string>();
+const preparing = new Map<string, Promise<void>>();
+function prepare(emoji: string): Promise<void> {
+  if (!FILES[emoji]) return Promise.resolve();
+  if (!preparing.has(emoji)) {
+    preparing.set(
+      emoji,
+      Promise.all([loadPlayer(), fileOf(emoji)]).then(
+        ([lottie, file]) =>
+          new Promise<void>((resolve) => {
+            const box = document.createElement('div');
+            box.style.cssText = 'position:absolute;left:-999px;top:0;width:18px;height:18px';
+            document.body.appendChild(box);
+            const run = lottie.loadAnimation({ container: box, renderer: 'svg', loop: false, autoplay: false, animationData: copy(file) });
+            const keep = () => {
+              run.goToAndStop(Math.max(0, run.totalFrames - 1), true);
+              stills.set(emoji, box.innerHTML);
+              run.destroy();
+              box.remove();
+              resolve();
+            };
+            if (run.isLoaded) keep();
+            else run.addEventListener('DOMLoaded', keep);
+          }),
+        () => undefined,
+      ),
+    );
+  }
+  return preparing.get(emoji)!;
+}
+const calmly = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+/** Puts the drawing into `el` (which shows the system's glyph until then). `once`: it plays, then stands. */
+function dress(el: HTMLElement, emoji: string, once: boolean) {
+  if (!FILES[emoji]) return;
+  const still = () => {
+    if (el.dataset.playing === undefined && stills.has(emoji)) el.innerHTML = stills.get(emoji)!;
+  };
+  if (!once || calmly()) {
+    if (stills.has(emoji)) still();
+    else void prepare(emoji).then(still);
+    return;
+  }
+  el.dataset.playing = '';
+  void Promise.all([loadPlayer(), fileOf(emoji), prepare(emoji)]).then(
+    ([lottie, file]) => {
+      if (!el.isConnected) return;
+      el.innerHTML = '';
+      const run = lottie.loadAnimation({ container: el, renderer: 'svg', loop: false, autoplay: true, animationData: copy(file) });
+      run.addEventListener('complete', () => {
+        run.destroy();
+        delete el.dataset.playing;
+        still();
+      });
+    },
+    () => {
+      delete el.dataset.playing;
+    },
+  );
+}
+/** A place for an emoji: the system's glyph, until its drawing stands there. */
+const glyph = (emoji: string, size = 18) =>
+  `<span data-glyph="${emoji}" class="grid shrink-0 place-items-center leading-none" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.78)}px">${emoji}</span>`;
+
+// ----- The eyes -----
+// From the set: its own pair, played once when his message is seen (two seconds: they look about), then still.
+// Drawn (the second choice): two small eyes that open, roll for a moment, and rest on his words.
+const EYES = '👀';
+const at = (x: number, y: number) => `translate(${x}px, ${y}px)`;
+const REST = at(1, 1.5);
+/** How long the drawn pupils roll, in ms: one number (`?roll=4` gives four seconds). */
+const ROLL_MS = (Number(new URLSearchParams(window.location.search).get('roll')) || 2.6) * 1000;
 const drawnEyes = () =>
-  `<span class="flex items-center gap-px" data-drawn-eyes="">${[0, 1]
-    .map(() => '<span class="relative block shrink-0 border border-muted bg-surface" style="width:7px;height:10px;border-radius:50%"><span class="absolute block rounded-full bg-foreground" style="width:4px;height:4px;left:1.5px;top:3px"></span></span>')
+  `<span class="flex items-center gap-px">${[0, 1]
+    .map(
+      () =>
+        `<span data-eye="" class="relative block shrink-0 border border-muted bg-surface" style="width:8px;height:11px;border-radius:50%"><span data-pupil="" class="absolute block rounded-full bg-foreground" style="width:4px;height:4px;left:1px;top:2.5px;transform:${REST}"></span></span>`,
+    )
     .join('')}</span>`;
-const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : `<span class="text-[13px] leading-none">${EYES_EMOJI}</span>`);
+const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : glyph(EYES));
+/** The drawn pair arrives: it opens, the pupils roll (round and round, for ROLL_MS), one blink, and they rest. */
+function rollEyes(el: HTMLElement) {
+  if (calmly()) return;
+  const eyes = Array.from(el.querySelectorAll<HTMLElement>('[data-eye]'));
+  const pupils = Array.from(el.querySelectorAll<HTMLElement>('[data-pupil]'));
+  for (const eye of eyes) eye.animate([{ transform: 'scaleY(0)' }, { transform: 'scaleY(1)' }], { duration: 140, easing: 'ease-out' });
+  // Once round: up from his words, along the top, down the other side, back along the bottom.
+  const round = [at(1, 1.5), at(1.2, 0), at(0.8, -1.6), at(0, -2), at(-0.8, -1.6), at(-1.2, 0), at(-0.8, 1.6), at(0, 2), at(1, 1.5)];
+  const turns = Math.max(1, Math.round(ROLL_MS / 1300));
+  const frames = Array.from({ length: turns }, () => round).flat().map((transform) => ({ transform }));
+  for (const pupil of pupils) pupil.animate(frames, { duration: ROLL_MS, delay: 160, easing: 'ease-in-out' });
+  window.setTimeout(() => {
+    if (!el.isConnected) return;
+    for (const eye of eyes) eye.animate([{ transform: 'scaleY(1)' }, { transform: 'scaleY(0.1)', offset: 0.45 }, { transform: 'scaleY(1)' }], { duration: 160, easing: 'ease-in-out' });
+  }, ROLL_MS + 260);
+}
 
 interface Item {
   key: string;
@@ -131,7 +265,7 @@ function itemsOf(reactions: Reaction[], eyes: boolean, mode: LabState['eyes']): 
   for (const item of items) {
     const count = reactions.filter((each) => each.emoji === item.emoji).length;
     item.key = `r:${item.emoji}:${count}:${item.mine ? 'mine' : ''}`;
-    item.html = `<span class="text-[13px] leading-none">${item.emoji}</span>${count > 1 ? `<span class="text-[10px] tabular-nums leading-none text-muted">${count}</span>` : ''}`;
+    item.html = `${glyph(item.emoji!)}${count > 1 ? `<span class="pr-0.5 text-[10px] tabular-nums leading-none text-muted">${count}</span>` : ''}`;
   }
   if (eyes) items.push({ key: `eyes:${mode}`, html: eyesHtml(mode) });
   return items;
@@ -141,7 +275,7 @@ interface PillMemory {
   keys: string[];
   eyes: boolean;
 }
-const PILL = 'absolute z-10 flex h-[22px] items-center gap-px rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
+const PILL = 'absolute z-10 flex h-6 items-center gap-px rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
 
 function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, PillMemory>, first: boolean) {
   const { bubble } = parts;
@@ -166,7 +300,7 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
     pill.dataset.pointPill = '';
     pill.className = PILL;
     // Half above the bubble's top edge, half below, on its inner corner; it grows away from the bubble.
-    pill.style.top = '-11px';
+    pill.style.top = '-12px';
     pill.style[parts.end ? 'right' : 'left'] = 'calc(100% - 14px)';
     bubble.style.position = 'relative';
     bubble.appendChild(pill);
@@ -175,8 +309,12 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
     ...items.map((item) => {
       const el = document.createElement(item.emoji ? 'button' : 'span');
       // On the plain pill, his own too: no ground of its own (the owner, 2026-12-26).
-      el.className = 'flex h-[18px] items-center gap-0.5 rounded-full px-1';
+      el.className = 'flex h-5 items-center gap-0.5 rounded-full';
       el.innerHTML = item.html;
+      // New on this message: it plays once. Put back, or there from the start: it stands still.
+      const fresh = !quiet && !had.keys.includes(item.key);
+      const drawing = el.querySelector<HTMLElement>('[data-glyph]');
+      if (drawing) dress(drawing, drawing.dataset.glyph!, fresh);
       if (item.emoji) {
         (el as HTMLButtonElement).type = 'button';
         el.dataset.emoji = item.emoji;
@@ -189,6 +327,8 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
         el.dataset.pointEyes = '';
         el.setAttribute('role', 'img');
         el.setAttribute('aria-label', WORD.seen);
+        // The drawn pair arrives: it rolls. (The set's own pair plays as every drawing does.)
+        if (fresh && !drawing) rollEyes(el);
       }
       if (!quiet && !had.keys.includes(item.key)) {
         // The eyes turned into the partner's emoji where they stood: a turn. Anything else new: a pop.
@@ -319,7 +459,9 @@ function dressToolbar(bar: HTMLElement) {
     button.type = 'button';
     button.className = 'grid size-10 place-items-center rounded-full text-xl leading-none';
     button.setAttribute('aria-pressed', String(emoji === mine));
-    button.textContent = emoji;
+    button.setAttribute('aria-label', emoji);
+    button.innerHTML = glyph(emoji, 26);
+    dress(button.firstElementChild as HTMLElement, emoji, false);
     button.addEventListener('pointerdown', keep);
     button.addEventListener('click', () => {
       const now = selectionTarget() ?? target;
@@ -526,6 +668,8 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
   return at === home ? { x, y } : null;
 }
 
+const dxSign = (from: HTMLElement, to: HTMLElement) => (to.getBoundingClientRect().left < from.getBoundingClientRect().left ? -1 : 1);
+
 /** The eyes leave the pill and become the answer's face. They travel inside the transcript, so that they
  *  go with it when it scrolls to show the answer. */
 function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
@@ -539,15 +683,19 @@ function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
   if (!start || !end) return;
   const ghost = document.createElement('span');
   ghost.className = 'pointer-events-none absolute z-20 grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
-  ghost.style.width = '22px';
-  ghost.style.height = '22px';
-  ghost.style.left = `${start.x + from.offsetWidth / 2 - 11}px`;
-  ghost.style.top = `${start.y + from.offsetHeight / 2 - 11}px`;
+  ghost.style.width = '24px';
+  ghost.style.height = '24px';
+  ghost.style.left = `${start.x + from.offsetWidth / 2 - 12}px`;
+  ghost.style.top = `${start.y + from.offsetHeight / 2 - 12}px`;
   ghost.innerHTML = eyesHtml(mode);
+  const drawing = ghost.querySelector<HTMLElement>('[data-glyph]');
+  if (drawing) dress(drawing, EYES, false);
+  // On their way the drawn ones look where they go.
+  for (const pupil of ghost.querySelectorAll<HTMLElement>('[data-pupil]')) pupil.style.transform = at(dxSign(from, face), 1.5);
   home.appendChild(ghost);
   const dx = end.x + face.offsetWidth / 2 - (start.x + from.offsetWidth / 2);
   const dy = end.y + face.offsetHeight / 2 - (start.y + from.offsetHeight / 2);
-  const grow = face.offsetWidth / 22 || 1;
+  const grow = face.offsetWidth / 24 || 1;
   // The face appears as the eyes arrive; the name waits for what travels across its place.
   play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], 400, { easing: 'linear' });
   for (const beside of Array.from(face.parentElement?.children ?? [])) {
@@ -616,13 +764,21 @@ function BubbleBar() {
             type="button"
             className="grid size-10 place-items-center rounded-full text-xl leading-none"
             aria-pressed={emoji === mine}
+            aria-label={emoji}
             onClick={() => {
               lab.react(bar.id, emoji, 'he');
               done();
             }}
-          >
-            {emoji}
-          </button>
+            // The same drawing as on the bubble, standing still.
+            ref={(el) => {
+              const drawing = el?.firstElementChild as HTMLElement | null | undefined;
+              if (drawing && drawing.dataset.dressed === undefined) {
+                drawing.dataset.dressed = '';
+                dress(drawing, emoji, false);
+              }
+            }}
+            dangerouslySetInnerHTML={{ __html: glyph(emoji, 26) }}
+          />
         ))}
         <button type="button" className="grid size-10 place-items-center rounded-full text-muted" aria-label={WORD.more} onClick={() => ui.set({ bar: null, more: bar.id })}>
           <SmilePlus className="size-4" aria-hidden="true" />
@@ -707,6 +863,8 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
     const root = anchor.current?.closest<HTMLElement>('[data-seen-room]');
     if (!root) return;
     const memory: Memory = { first: true, pills: new Map(), eyesAt: null, flown: null };
+    // The set's drawings are made ready as the page opens, so that what stands there stands as a drawing.
+    for (const emoji of Object.keys(FILES)) void prepare(emoji);
     let working = false;
     const observer = new MutationObserver(() => sync());
     const sync = () => {
@@ -893,17 +1051,20 @@ export function PointStrip({ own, acts, sights }: { own: string[]; acts: Partner
             {each.label}
           </button>
         ))}
-        <button
-          type="button"
-          className={`${chip(false)} ml-auto`}
-          onClick={() => {
-            const eyes = state.eyes === 'emoji' ? 'drawn' : 'emoji';
-            lab.setEyes(eyes);
-            remember('eyes', eyes);
-          }}
-        >
-          {state.eyes === 'emoji' ? '画的眼睛' : '系统 👀'}
-        </button>
+        <span className="ml-auto shrink-0 text-xs text-muted">眼睛</span>
+        {(['noto', 'drawn'] as const).map((eyes) => (
+          <button
+            key={eyes}
+            type="button"
+            className={chip(state.eyes === eyes)}
+            onClick={() => {
+              lab.setEyes(eyes);
+              remember('eyes', eyes);
+            }}
+          >
+            {eyes === 'noto' ? '成套的' : '画的'}
+          </button>
+        ))}
         <button
           type="button"
           className={chip(false)}
