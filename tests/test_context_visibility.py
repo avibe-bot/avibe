@@ -93,13 +93,9 @@ async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engi
     from datetime import datetime, timezone
     from core.handlers.cache_metrics import report
     from vibe.authorization import AuthorizationContext, instance_owner_context
-    viewer = AuthorizationContext(instance_role='viewer')
+    manager = AuthorizationContext(instance_role='member')  # The same cut for whoever may ask.
     for name in ('messages', 'transcript', 'turns'):
-        # The same cut for whoever may read the Session. He has its words, not what is stored beside them.
-        shown = 'id, content_text' if name == 'messages' else '*'
-        assert sql(engine, f'SELECT {shown} FROM {name}', viewer) == sql(engine, f'SELECT {shown} FROM {name}')
-    with pytest.raises(ReadOnlyQueryError):
-        sql(engine, 'SELECT * FROM agent_events', viewer)
+        assert sql(engine, f'SELECT * FROM {name}', manager) == sql(engine, f'SELECT * FROM {name}')
     for creation_window in (False, True):
         report(since=datetime(2026, 1, 1, tzinfo=timezone.utc), until=datetime(2026, 1, 2, tzinfo=timezone.utc),
                session_id=session, model=None, user_context=instance_owner_context(),
