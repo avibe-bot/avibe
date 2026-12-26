@@ -9977,12 +9977,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     error = _pin_unavailable()
                     if not hosted.in_flight and outcome.kind in (RawOutcomeKind.NETWORK_ERROR, RawOutcomeKind.TIMEOUT):
                         # A hint, not an admission. After a long wait the launch chain may be stale.
-                        async with self._mutation_lock:
-                            current = self._invocation_resolution(self.store.load(), backend, model_id, supply_channel, request=request)
-                        error.data["alternative"] = any(
-                            h.source_id != source.id and not self._effort_refused(h.source, h.model_id, request)
-                            for h in current.candidate_hops
-                        )
+                        try:
+                            async with self._mutation_lock:
+                                current = self._invocation_resolution(self.store.load(), backend, model_id, supply_channel, request=request)
+                            error.data["alternative"] = any(
+                                h.source_id != source.id and not self._effort_refused(h.source, h.model_id, request)
+                                for h in current.candidate_hops
+                            )
+                        except Exception:
+                            pass  # No hint: preserve the original pinned handback.
                     raise error
                 # A failure normal routing would fail over from. The Source's
                 # health is settled as usual; the request goes back to Vibey,

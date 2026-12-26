@@ -209,7 +209,8 @@ async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['answer', 'two_resets', 'both_silent', 'stop', 'in_flight', 'completed_search', 'removed'])
+@pytest.mark.parametrize('case', ['answer', 'two_resets', 'both_silent', 'stop', 'in_flight', 'completed_search',
+                                  'removed', 'hint_failed', 'reset_then_silence'])
 async def test_thread_recovers_on_the_next_source_in_the_same_turn(tmp_path, monkeypatch, case):
     """MH-RUNTIME-013: the final send is patient but never starts a new chain walk."""
     import asyncio
@@ -225,14 +226,14 @@ async def test_thread_recovers_on_the_next_source_in_the_same_turn(tmp_path, mon
 
     primary, backup = [_source(sid, sid, vendor='anthropic', protocol='anthropic', model_id='claude-test')
                        for sid in ('src_primary01', 'src_backup001')]
-    early = case == 'two_resets'
-    failures = 2 if early else 1
+    early = case in ('two_resets', 'reset_then_silence')
+    failures = 2 if case == 'two_resets' else 1
     failure = RawOutcomeKind.NETWORK_ERROR if early else RawOutcomeKind.TIMEOUT
-    target = primary if case in ('in_flight', 'removed') else backup
+    target = primary if case in ('in_flight', 'removed', 'hint_failed') else backup
     success = _outcome(RawOutcomeKind.SUCCESS, source_id=target.id)
     final = LiveInvokeHandle(success, (SUCCESS.encode(),))
-    if case == 'both_silent':
-        final = InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT, source_id=backup.id))
+    if case in ('both_silent', 'reset_then_silence'):
+        final = InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT, source_id=primary.id if early else backup.id))
     if case == 'stop':
         final = BlockingLiveInvokeHandle(success)
     svc = _vibey_service(tmp_path, [primary, backup], handles=[
@@ -245,10 +246,19 @@ async def test_thread_recovers_on_the_next_source_in_the_same_turn(tmp_path, mon
 
     async def engine(source_id, model_id, request, *args, **kwargs):
         assert request.vibey_stream.patient
-        if len(svc.adapter.requests) < failures or case == 'both_silent':
+        if len(svc.adapter.requests) < failures or case in ('both_silent', 'reset_then_silence'):
+            reset = early and len(svc.adapter.requests) < failures
             request.vibey_stream.hops.append(dict(source_id=source_id, policy='full', limit_ms=600000,
-                                                 cut_ms=None if early else 600000, first_byte_ms=None, first_output_ms=None))
-            clock.advance(3 if early else 601)
+                                                 cut_ms=None if reset else 600000, first_byte_ms=None, first_output_ms=None))
+            clock.advance(3 if reset else 600)
+            if case == 'hint_failed':
+                load = svc.store.load
+
+                def fail_once():
+                    monkeypatch.setattr(svc.store, 'load', load)
+                    raise OSError('config read unavailable')
+
+                monkeypatch.setattr(svc.store, 'load', fail_once)
             if case == 'removed':
                 routes = svc.store.config.agents['vibey'].routes
                 routes['menu-alias'] = replace(routes['menu-alias'], hops=routes['menu-alias'].hops[:1])
@@ -293,11 +303,18 @@ async def test_thread_recovers_on_the_next_source_in_the_same_turn(tmp_path, mon
         elif case != 'in_flight':
             events = await run(agent)
         sends = svc.adapter.requests
+        if case == 'reset_then_silence':
+            # The recovery create has already spent the extra wait. Never grant a third deadline.
+            assert [s['thread']['type'] for s in sends] == ['create', 'create']
+            assert [item[0] for item in svc.adapter.invocations] == [primary.id, primary.id]
+            assert events[-1].cause.kind == 'stalled' and not events[-1].cause.retryable
+            assert clock.elapsed == 603 and not clock.delays
+            return
         assert [s.get('thread', {}).get('type') for s in sends] == ['create'] * failures + [None]
         assert [item[0] for item in svc.adapter.invocations] == [primary.id] * failures + [target.id]
         assert svc.store.config.sources[0].state.status == 'standby'
         assert sends[-1].plain_thread_recovery and not clock.delays
-        if case in ('in_flight', 'removed'):
+        if case in ('in_flight', 'removed', 'hint_failed'):
             assert sends[-1].pinned_hop == (primary.id, ep.model_id)
             assert sends[0]['messages'] == sends[-1]['messages']
             if case == 'in_flight':
