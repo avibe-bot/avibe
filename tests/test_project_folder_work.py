@@ -1,5 +1,6 @@
 """A Project drive cannot occupy the HTTP loop, a shared worker or the SQLite writer."""
 import asyncio
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -235,6 +236,26 @@ async def test_stuck_tree_drain_cannot_hold_the_request(tmp_path, monkeypatch):
     finally:
         release.set()
         await asyncio.sleep(0)
+
+
+def test_full_disk_preserves_instructions_and_reports_reason_without_a_path(tmp_path, monkeypatch):
+    client, headers = _client()
+    project = _create(client, tmp_path, headers).get_json()['id']
+    target = tmp_path / 'AGENTS.md'
+    target.write_bytes(b'old')
+    claude = tmp_path / 'CLAUDE.md'
+    claude.write_bytes(b'legacy')
+
+    def full(fd):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(target))
+
+    monkeypatch.setattr(os, 'fsync', full)
+    response = client.put(f'/api/projects/{project}/agents-md', json={'content': 'new'}, headers=headers)
+    assert target.read_bytes() == b'old' and claude.read_bytes() == b'legacy'
+    assert response.status_code == 507
+    message = response.get_json()['error']['message']
+    assert os.strerror(errno.ENOSPC).lower() == message.lower()
+    assert not list(tmp_path.glob('.avibe-*.tmp'))
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='creating a link may need elevation')

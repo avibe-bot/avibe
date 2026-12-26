@@ -644,10 +644,10 @@ def test_the_change_time_an_edit_compares_moves_with_every_write(tmp_path):
 
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows file metadata")
-@pytest.mark.parametrize("tool", ["write", "edit"])
+@pytest.mark.parametrize("tool", ["write", "edit", "project-editor"])
 async def test_a_written_file_keeps_its_named_streams_and_encryption(tmp_path, make_ctx, tool):
     """A downloaded file keeps its Mark of the Web, and a file encrypted on its own stays encrypted."""
-    target = tmp_path / "f.txt"
+    target = tmp_path / ("AGENTS.md" if tool == "project-editor" else "f.txt")
     target.write_bytes(b"old\n")
     zone = "[ZoneTransfer]\r\nZoneId=3\r\n"
     with open(f"{target}:Zone.Identifier", "w", encoding="ascii", newline="") as stream:
@@ -655,14 +655,21 @@ async def test_a_written_file_keeps_its_named_streams_and_encryption(tmp_path, m
     subprocess.run(["cipher", "/e", str(target)], capture_output=True, check=True)
     assert os.stat(target).st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED
 
-    result = await _replace_with(tool, make_ctx, "f.txt")
+    if tool == "project-editor":
+        from vibe.project_agents_md import save_agents_md
 
-    assert not result.is_error, result_text(result)
-    assert target.read_bytes() == b"new\n"
+        before = (_icacls(target), target.stat().st_ino)
+        save_agents_md(tmp_path, "new\n", symlink=False)
+        assert (_icacls(target), target.stat().st_ino) == before
+        assert target.read_bytes() == b"new\r\n"
+    else:
+        result = await _replace_with(tool, make_ctx, "f.txt")
+        assert not result.is_error, result_text(result)
+        assert target.read_bytes() == b"new\n"
     with open(f"{target}:Zone.Identifier", encoding="ascii", newline="") as stream:
         assert stream.read() == zone
     assert os.stat(target).st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED
-    assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
 
 
 @pytest.mark.parametrize('sync_number', [1, 2] if WINDOWS else [1])

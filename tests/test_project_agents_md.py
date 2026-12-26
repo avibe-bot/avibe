@@ -3,6 +3,11 @@ CLAUDE.md symlink reconciliation that backs the workbench editor."""
 
 import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
+
+import pytest
 
 from vibe.project_agents_md import read_agents_md, save_agents_md
 
@@ -38,6 +43,137 @@ def test_read_prefers_agents_over_claude(tmp_path: Path):
 
 
 # --- save_agents_md: symlink ON ------------------------------------------
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='existing Windows files are deliberately rewritten in place')
+@pytest.mark.parametrize('stop', ['opened', 'first_chunk', 'flushed', 'synced', 'mode', 'closed', 'before_swap', 'after_swap'])
+def test_exit_during_save_leaves_whole_linked_instructions(tmp_path, stop):
+    """Exit without Python cleanup, including after opening the old truncating writer."""
+    target = tmp_path / 'shared' / 'rules'
+    target.parent.mkdir()
+    target.write_bytes(b'old rules')
+    target.chmod(0o640)
+    link = tmp_path / 'AGENTS.md'
+    link.symlink_to('shared/rules')
+    claude = tmp_path / 'CLAUDE.md'
+    claude.write_bytes(b'legacy')
+    result = subprocess.run([sys.executable, '-c', r'''
+import os, sys
+from contextlib import contextmanager
+from pathlib import Path
+from vibe.project_agents_md import save_agents_md
+
+folder, stop = Path(sys.argv[1]), sys.argv[2]
+def cut(point):
+    if point == stop:
+        os._exit(71)
+
+path_open, fdopen = Path.open, os.fdopen
+sync, chmod, replace = os.fsync, os.fchmod, os.replace
+
+def open_path(path, mode='r', *args, **kwargs):
+    handle = path_open(path, mode, *args, **kwargs)
+    if 'w' in mode:
+        cut('opened')
+    return handle
+
+@contextmanager
+def staged(fd, mode):
+    with fdopen(fd, mode) as handle:
+        cut('opened')
+        class Writer:
+            def write(self, data):
+                written = handle.write(data)
+                cut('first_chunk')
+                return written
+            def flush(self):
+                handle.flush()
+                cut('flushed')
+            fileno = handle.fileno
+        yield Writer()
+    cut('closed')
+
+def swap(source, destination):
+    cut('before_swap')
+    replace(source, destination)
+    cut('after_swap')
+
+Path.open, os.fdopen, os.replace = open_path, staged, swap
+os.fsync = lambda fd: (sync(fd), cut('synced'))[0]
+os.fchmod = lambda fd, mode: (chmod(fd, mode), cut('mode'))[0]
+save_agents_md(folder, 'a' * (1024 * 1024) + 'tail', True)
+''', str(tmp_path), stop], capture_output=True, timeout=30)
+    assert result.returncode == 71, result.stderr
+    assert link.is_symlink() and os.readlink(link) == 'shared/rules'
+    expected = b'a' * (1024 * 1024) + b'tail' if stop == 'after_swap' else b'old rules'
+    assert target.read_bytes() == expected
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert claude.read_bytes() == b'legacy' and not claude.is_symlink()
+    save_agents_md(tmp_path, 'next', True)
+    assert target.read_bytes() == b'next' and link.is_symlink()
+    assert claude.is_symlink() and claude.read_bytes() == b'next'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='creating a link may need elevation')
+def test_read_reverse_link_has_one_text_and_no_separate_claude(tmp_path):
+    (tmp_path / 'CLAUDE.md').write_text('shared')
+    (tmp_path / 'AGENTS.md').symlink_to('CLAUDE.md')
+    assert read_agents_md(tmp_path) == {
+        'source': 'agents', 'content': 'shared', 'symlinked': True, 'claude_is_regular_file': False,
+    }
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='creating a link may need elevation')
+@pytest.mark.parametrize('toggle', [True, False])
+@pytest.mark.parametrize('kind', ['relative', 'absolute', 'chain', 'loop', 'chain-loop', 'through-link'])
+def test_save_preserves_reverse_links_and_repairs_the_old_loop(tmp_path, toggle, kind):
+    agents, claude = tmp_path / 'AGENTS.md', tmp_path / 'CLAUDE.md'
+    if kind.startswith('chain'):
+        (tmp_path / 'via').symlink_to('CLAUDE.md')
+        agents.symlink_to('via')
+    else:
+        agents.symlink_to(claude if kind == 'absolute' else 'CLAUDE.md')
+    original = os.readlink(agents)
+    if kind.endswith('loop'):
+        claude.symlink_to('AGENTS.md')
+        assert read_agents_md(tmp_path)['content'] == ''
+    else:
+        if kind == 'through-link':
+            claude.symlink_to('shared')
+        claude.write_text('old')
+    result = save_agents_md(tmp_path, 'saved', toggle)
+    assert agents.read_text() == claude.read_text() == 'saved'
+    assert not result['migrated']
+    for answer in (result, read_agents_md(tmp_path)):
+        assert answer['symlinked'] and not answer['claude_is_regular_file']
+    if kind.endswith('loop'):
+        assert not agents.is_symlink() and os.readlink(claude) == 'AGENTS.md'
+    else:
+        assert os.readlink(agents) == original
+        assert claude.is_symlink() == (kind == 'through-link')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='creating a link may need elevation')
+@pytest.mark.parametrize('change', ['different-bytes', 'same-bytes-through-claude'])
+def test_migration_rechecks_the_independent_copy_at_publication(tmp_path, monkeypatch, change):
+    agents, claude = tmp_path / 'AGENTS.md', tmp_path / 'CLAUDE.md'
+    claude.write_text('saved')
+    link = os.symlink
+
+    def retarget(*args, **kwargs):
+        link(*args, **kwargs)
+        if change == 'different-bytes':
+            agents.write_text('other')
+        else:
+            agents.unlink()
+            link('CLAUDE.md', agents)
+
+    monkeypatch.setattr(os, 'symlink', retarget)
+    result = save_agents_md(tmp_path, 'saved', True)
+    assert result['symlink_error'] and not result['migrated']
+    assert not claude.is_symlink() and claude.read_text() == 'saved'
+    assert agents.read_text() == ('other' if change == 'different-bytes' else 'saved')
+    assert not list(tmp_path.glob('.*.tmp'))
 
 
 def test_save_creates_symlink_on_empty_dir(tmp_path: Path):

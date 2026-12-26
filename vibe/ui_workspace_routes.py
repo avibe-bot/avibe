@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from functools import wraps
 import html
 from pathlib import Path
@@ -378,10 +379,14 @@ async def project_agents_md_save(project_id: str):
     except ui_server._ProjectNoFolder:
         return _project_no_folder_error()
     folder = Path(project_dir)
-    result = await file_work(
-        lambda: save_agents_md(folder, str(content), symlink) if folder.is_dir() else None,
-        root=folder, write=True,
-    )
+    try:
+        result = await file_work(lambda: save_agents_md(folder, str(content), symlink) if folder.is_dir() else None,
+                                 root=folder, write=True)
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+        from core.agent_core.tools.paths import os_reason
+        return jsonify({"ok": False, "error": {"code": "fs_error", "message": os_reason(exc)}}), 507
     if result is None:
         return jsonify({"error": f"project folder not found: {folder}"}), 400
     return jsonify({"ok": True, **result})
