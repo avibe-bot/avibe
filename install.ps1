@@ -1828,7 +1828,10 @@ function Uninstall-Avibe {
         Write-Warning "The uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
         foreach ($item in $unreadable) { Write-Host "  pid $($item.Id) $($item.Row.Name)" }
         $running = @($running | Where-Object { $_ -is [string] })
-        if (-not $running.Count) { return 1 }
+        if (-not $running.Count) {
+            Write-Host "  Stop them, then run the uninstall again."
+            return 1
+        }
     }
     if ($running.Count -gt 0) {
         Write-Warning "These processes still use what the uninstall would delete, so nothing was removed:"

@@ -1370,8 +1370,7 @@ def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, ca
         assert "No process list" not in text
     if case == "mixed":
         assert "pid 4243 " in text
-    if case not in ("unreadable", "unknown-owner"):
-        assert STOP_THEM.strip() in text
+    assert output[-2] == STOP_THEM.strip(), text
     assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
     assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
 
