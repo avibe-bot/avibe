@@ -20,7 +20,7 @@ const { values } = parseArgs({
 if (!values.manifest) throw new Error("--manifest is required")
 const stayMs = Number(values["stay-ms"])
 const manifest = JSON.parse(await readFile(values.manifest, "utf8"))
-const { origin, pages } = manifest
+const { origin, restartUrl, pages } = manifest
 
 async function openAndCheck(browser, label, url, check) {
   const context = await browser.newContext()
@@ -208,6 +208,126 @@ async function checkHmrInShow(browser, engine, pageEntry) {
   })
 }
 
+async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
+  assert(restartUrl, "restartUrl is required for open-tab restart check")
+  const showUrl = `${origin}${pageEntry.showPath}`
+  const publicUrl = `${origin}${pageEntry.publicPath}`
+  const showCtx = await browser.newContext()
+  const publicCtx = await browser.newContext()
+  const showPage = await showCtx.newPage()
+  const publicPage = await publicCtx.newPage()
+
+  const showErrors = { console: [], page: [], failed: [], bad: [] }
+  const publicErrors = { console: [], page: [], failed: [], bad: [] }
+  const hmrSockets = []
+  let collectShowErrors = true
+  let collectPublicErrors = true
+  let trackNavs = false
+  let mainNavsAfterRestart = 0
+
+  const stripQuery = (raw) => {
+    try { return new URL(raw).pathname } catch { return raw.split("?")[0] }
+  }
+
+  showPage.on("console", (msg) => { if (collectShowErrors && msg.type() === "error") showErrors.console.push(msg.text()) })
+  showPage.on("pageerror", (err) => { if (collectShowErrors) showErrors.page.push(String(err)) })
+  showPage.on("requestfailed", (req) => { if (collectShowErrors) showErrors.failed.push(`${req.method()} ${stripQuery(req.url())} (${req.failure()?.errorText ?? "failed"})`) })
+  showPage.on("response", (res) => { if (collectShowErrors && res.status() >= 400) showErrors.bad.push(`${res.status()} ${res.request().method()} ${stripQuery(res.url())}`) })
+  showPage.on("websocket", (ws) => { if (ws.url().includes("__vite_hmr")) hmrSockets.push(ws) })
+  showPage.on("framenavigated", (frame) => { if (trackNavs && frame === showPage.mainFrame()) mainNavsAfterRestart += 1 })
+
+  publicPage.on("console", (msg) => { if (collectPublicErrors && msg.type() === "error") publicErrors.console.push(msg.text()) })
+  publicPage.on("pageerror", (err) => { if (collectPublicErrors) publicErrors.page.push(String(err)) })
+  publicPage.on("requestfailed", (req) => { if (collectPublicErrors) publicErrors.failed.push(`${req.method()} ${stripQuery(req.url())} (${req.failure()?.errorText ?? "failed"})`) })
+  publicPage.on("response", (res) => { if (collectPublicErrors && res.status() >= 400) publicErrors.bad.push(`${res.status()} ${res.request().method()} ${stripQuery(res.url())}`) })
+
+  try {
+    const showResp = await showPage.goto(showUrl, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    assert(showResp && showResp.status() === 200, `open-tab show load failed (${showResp?.status()})`)
+    await waitForText(showPage, "#restart-heading", "Before restart v1")
+    const deadline1 = Date.now() + 10_000
+    while (hmrSockets.length === 0 && Date.now() < deadline1) {
+      await showPage.waitForTimeout(100)
+    }
+    assert(hmrSockets.length > 0, "Expected initial HMR WebSocket before restart")
+
+    const pubResp = await publicPage.goto(publicUrl, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    assert(pubResp && pubResp.status() === 200, `open-tab public load failed (${pubResp?.status()})`)
+    await waitForText(publicPage, "#restart-heading", "Before restart v1")
+
+    assert.deepEqual(showErrors, { console: [], page: [], failed: [], bad: [] }, "errors before restart on /show/")
+    assert.deepEqual(publicErrors, { console: [], page: [], failed: [], bad: [] }, "errors before restart on /p/")
+
+    // End the runtime and start a fresh one while both tabs remain open, then
+    // warm the page from a separate HTTP request (as when any tab opens it again).
+    const socketsBefore = hmrSockets.length
+    collectShowErrors = false
+    collectPublicErrors = false
+    trackNavs = true
+    const restarted = await fetch(restartUrl, { method: "POST" })
+    assert.equal(restarted.status, 200, `runtime restart endpoint failed (${restarted.status})`)
+
+    const warmResp = await fetch(showUrl)
+    assert.equal(warmResp.status, 200, `separate HTTP warm failed (${warmResp.status})`)
+    await warmResp.text()
+
+    // Wait for the untouched open /show/ tab to reconnect or auto-reload on its own.
+    const warmDeadline = Date.now() + 20_000
+    while (hmrSockets.length <= socketsBefore && mainNavsAfterRestart === 0 && Date.now() < warmDeadline) {
+      await showPage.waitForTimeout(100)
+    }
+    assert(
+      hmrSockets.length > socketsBefore || mainNavsAfterRestart > 0,
+      "Open /show/ tab did not reconnect or auto-reload after warming restarted runtime"
+    )
+    await waitForText(showPage, "#restart-heading", "Before restart v1", 15_000)
+    await showPage.waitForTimeout(500)
+
+    collectShowErrors = true
+    const targetFile = join(pageEntry.workspace, "src/pages/index.tsx")
+    await writeFile(
+      targetFile,
+      [
+        "export default function RestartOpenPage() {",
+        "  return (",
+        "    <main>",
+        '      <h1 id="restart-heading">After restart v2</h1>',
+        "    </main>",
+        "  )",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    )
+
+    // The open /show/ tab follows the file edit without any user reload.
+    await waitForText(showPage, "#restart-heading", "After restart v2", 20_000)
+    assert.deepEqual(showErrors, { console: [], page: [], failed: [], bad: [] }, "post-restart errors on /show/")
+
+    // The open /p/ tab returns cleanly after an ordinary reload.
+    collectPublicErrors = true
+    const reloadResp = await publicPage.reload({ waitUntil: "domcontentloaded", timeout: 30_000 })
+    assert(reloadResp && reloadResp.status() === 200, `public reload failed (${reloadResp?.status()})`)
+    await waitForText(publicPage, "#restart-heading", "After restart v2", 20_000)
+    assert.deepEqual(publicErrors, { console: [], page: [], failed: [], bad: [] }, "post-restart errors on /p/ reload")
+    console.log(`PASS ${engine}:10-restart-open-tab:show+public (sockets=${socketsBefore}->${hmrSockets.length} navs=${mainNavsAfterRestart})`)
+  } catch (err) {
+    const showBody = await showPage.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
+    const pubBody = await publicPage.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
+    console.error(`FAIL ${engine}:10-restart-open-tab`, {
+      hmrSockets: hmrSockets.length,
+      mainNavsAfterRestart,
+      showBody: showBody.slice(0, 300),
+      pubBody: pubBody.slice(0, 300),
+      showErrors,
+      publicErrors
+    })
+    throw err
+  } finally {
+    await Promise.allSettled([showCtx.close(), publicCtx.close()])
+  }
+}
+
 async function checkStayOpen(browser, engine, url) {
   await openAndCheck(browser, `${engine}:9-stay-open:public`, url, async (page) => {
     await waitForText(page, "#stay-heading", "Shared page open one minute")
@@ -220,7 +340,7 @@ const chromiumBrowser = await chromium.launch()
 const webkitBrowser = await webkit.launch()
 
 try {
-  // Chromium: cases 1-7 on both /show/ and /p/, plus case 8 on /show/.
+  // Chromium: cases 1-7 on both /show/ and /p/, case 8 on /show/, case 10 open-tab restart.
   for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
     await checkTemplate(chromiumBrowser, "chromium", surface, `${origin}${pages.template[pathKey]}`)
     await checkNpmPackages(chromiumBrowser, "chromium", surface, `${origin}${pages.npm_packages[pathKey]}`)
@@ -231,6 +351,7 @@ try {
     await checkApiHandler(chromiumBrowser, "chromium", surface, `${origin}${pages.api_handler[pathKey]}`)
   }
   await checkHmrInShow(chromiumBrowser, "chromium", pages.hmr_live)
+  await checkRuntimeRestartOpenTabs(chromiumBrowser, "chromium", pages.restart_open)
 
   // WebKit: cases 1 and 6 on both /show/ and /p/.
   for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
@@ -244,7 +365,7 @@ try {
     checkStayOpen(chromiumBrowser, "chromium", stayUrl),
     checkStayOpen(webkitBrowser, "webkit", stayUrl)
   ])
-  console.log("All Show Page browser checks passed (Chromium 1-9, WebKit 1, 6, 9).")
+  console.log("All Show Page browser checks passed (Chromium 1-10, WebKit 1, 6, 9).")
 } finally {
   await Promise.allSettled([chromiumBrowser.close(), webkitBrowser.close()])
 }
