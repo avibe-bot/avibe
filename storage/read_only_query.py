@@ -189,8 +189,8 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
         if "messages" in tables:
             for person in dict.fromkeys(re.findall(r"'(ses_[A-Za-z0-9_-]+)'", statement)):
                 if conn.execute(f"SELECT 1 FROM ({TOPICS_SQL}) WHERE person = ? LIMIT 1", (person,)).fetchone():
-                    return (f"messages keeps what {person} says in a topic under the topic's id. transcript has all of it "
-                            f"under session_id = '{person}', with a topic column.")
+                    return (f"messages keeps what {person} says in a topic under the topic's id. "
+                            f"transcript(at, topic, role, text) has all of it under session_id = '{person}'.")
         if (listed and tables & {"transcript", "turns"} and not by_topic
                 and conn.execute("SELECT 1 FROM agent_sessions WHERE visibility = 'topic' LIMIT 1").fetchone()):
             return ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "

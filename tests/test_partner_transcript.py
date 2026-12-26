@@ -184,9 +184,9 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
 
     raw = f"SELECT content_text FROM messages WHERE session_id='{PERSON}'"
     assert said_beside(raw, '--format', 'text').splitlines()[-1] == (
-        "messages keeps what ses_main says in a topic under the topic's id. transcript has all of it under "
-        "session_id = 'ses_main', with a topic column.")
-    assert "transcript has all of it" in json.loads(said_beside(raw))['note']
+        "messages keeps what ses_main says in a topic under the topic's id. transcript(at, topic, role, text) has all of it "
+        "under session_id = 'ses_main'.")
+    assert "has all of it under session_id = 'ses_main'" in json.loads(said_beside(raw))['note']
     # ``sessions`` and ``digests`` list a topic by its own id, so a join on ``session_id`` finds none of its words.
     joined = 'SELECT t.text FROM {} s JOIN transcript t ON t.{}=s.session_id WHERE s.session_id=(SELECT id FROM agent_sessions WHERE id GLOB \'{}\')'
     for listing in ('sessions', 'digests'):
