@@ -12412,25 +12412,27 @@ def agent_install_status(name, job_id):
 
 
 @app.route("/api/browse", methods=["POST"])
-def browse_directory():
+async def browse_directory():
     """List sub-directories of a given path for the directory picker UI."""
-    from vibe import api
+    from core.file_browser_work import BrowserTimeout, file_work
+    from vibe import api, ui_files_routes
 
     payload = request.json or {}
-    return jsonify(
-        api.browse_directory(
-            payload.get("path", "~"),
+    try:
+        return jsonify(await file_work(
+            api.browse_directory, payload.get("path") or "~", directory=True, quick=True,
             show_hidden=bool(payload.get("show_hidden", False)),
-        )
-    )
+        ))
+    except BrowserTimeout as exc:
+        return ui_files_routes._file_browser_error_response(exc)
 
 
 @app.route("/api/browse/favorites", methods=["GET"])
-def browse_favorites():
+async def browse_favorites():
     """OS-appropriate quick-access directories for the directory picker."""
     from vibe import api
 
-    return jsonify(api.browse_favorites())
+    return jsonify(await api.browse_favorites())
 
 
 # =============================================================================
@@ -12539,7 +12541,7 @@ def global_prompts_save():
 
 
 @app.route("/api/browse/mkdir", methods=["POST"])
-def browse_mkdir():
+async def browse_mkdir():
     """Create a new folder for the directory picker.
 
     Used by the workbench folder picker's "New Folder" button. Errors
@@ -12547,14 +12549,18 @@ def browse_mkdir():
     someone else's data dir.
     """
 
+    from core.file_browser_work import BrowserTimeout, file_work
     from storage import projects_service
+    from vibe import ui_files_routes
 
     payload = request.json or {}
     path = (payload.get("path") or "").strip()
     if not path:
         return jsonify({"error": "path is required"}), 400
     try:
-        resolved = projects_service.make_directory(path)
+        resolved = await file_work(projects_service.make_directory, path, write=True)
+    except BrowserTimeout as exc:
+        return ui_files_routes._file_browser_error_response(exc)
     except FileExistsError:
         return jsonify({"error": f"Folder already exists: {path}"}), 409
     except OSError as err:

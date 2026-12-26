@@ -871,6 +871,9 @@ def make_directory(path: str) -> str:
     a different folder when the user supplies an existing name.
     """
 
+    from core.file_browser_work import step
+
     folder = Path(path).expanduser().resolve()
+    step(publish=True)
     folder.mkdir(parents=True, exist_ok=False)
     return str(folder)
