@@ -21,32 +21,33 @@ resolution and the symlink reconciliation stays unit-testable in isolation.
 
 from __future__ import annotations
 
+from contextlib import closing
 import os
 from pathlib import Path
 import secrets
 
+from config.atomic_io import write_atomic
+from core.agent_core.tools.paths import Mutation
+from core.agent_core.tools.write import FileChanged, write_bytes
 from core.file_browser_work import step
+from core.live_database_files import is_link_resolution_loop
 
 AGENTS_FILENAME = "AGENTS.md"
 CLAUDE_FILENAME = "CLAUDE.md"
 
 
 def _claude_points_to_agents(claude: Path) -> bool:
-    """True when ``CLAUDE.md`` is a symlink that resolves to the sibling
-    ``AGENTS.md`` (the state the toggle maintains)."""
-    if not claude.is_symlink():
-        return False
+    """Either direction counts. A broken pair is not a shared text."""
+    agents = claude.parent / AGENTS_FILENAME
     try:
-        target = os.readlink(claude)
+        return (agents.is_symlink() or claude.is_symlink()) and agents.samefile(claude)
     except OSError:
         return False
-    resolved = (claude.parent / target).resolve()
-    return resolved == (claude.parent / AGENTS_FILENAME).resolve()
 
 
 def _is_regular_file(path: Path) -> bool:
-    """A real file, i.e. exists and is not a symlink."""
-    return path.exists() and not path.is_symlink()
+    """A separate real file that migration would replace, not shared instructions."""
+    return path.is_file() and not path.is_symlink() and not _claude_points_to_agents(path)
 
 
 def read_agents_md(project_dir: Path) -> dict:
@@ -71,6 +72,11 @@ def read_agents_md(project_dir: Path) -> dict:
     }
 
 
+class _EditorSave(Mutation):
+    def publish(self) -> None:
+        step(publish=True)
+
+
 def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
     """Write ``AGENTS.md`` and reconcile the ``CLAUDE.md`` symlink to ``symlink``.
 
@@ -82,7 +88,18 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
     agents = project_dir / AGENTS_FILENAME
     claude = project_dir / CLAUDE_FILENAME
     step(publish=True)
-    agents.write_text(content, encoding="utf-8")
+    data = content.replace("\n", os.linesep).encode("utf-8")
+    try:
+        with closing(write_bytes(str(agents), data, mutation=_EditorSave(str(project_dir)))) as chunks:
+            for _ in chunks:
+                step()
+    except OSError as exc:
+        # An old migration closed a loop. Replace only the broken entry, not its referent.
+        if (not is_link_resolution_loop(exc) or not agents.is_symlink() or not claude.is_symlink()
+                or claude.parent / claude.readlink() != agents):
+            raise
+        write_atomic(agents, data, before_replace=lambda: step(publish=True))
+        symlink = True
 
     migrated = False
     symlink_error: str | None = None
@@ -98,6 +115,8 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
                 step(publish=True)
                 os.symlink(AGENTS_FILENAME, tmp)  # relative target, sibling file
                 try:
+                    if agents.read_bytes() != data or (claude.exists() and agents.samefile(claude)):
+                        raise FileChanged()
                     step(publish=True)
                     os.replace(tmp, claude)
                 finally:
@@ -111,7 +130,7 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
     else:
         # Only remove the CLAUDE.md -> AGENTS.md link this feature manages; a
         # foreign symlink or a real CLAUDE.md file is left untouched.
-        if _claude_points_to_agents(claude):
+        if claude.is_symlink() and claude.parent / claude.readlink() == agents:
             try:
                 step(publish=True)
                 claude.unlink()
