@@ -1032,7 +1032,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
+            "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
             "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody\n"
@@ -1042,6 +1042,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
+            "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
             "example:\n"
             "  vibe send product <<'MSG_END'\n"
             "  The build is done.\n"

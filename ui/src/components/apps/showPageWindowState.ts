@@ -1,6 +1,11 @@
+import { isPartnerTopicId } from '../../lib/partnerTopicId';
 import { showPageEmbeddedPath, showPagePrivatePath, showPageLinkPath } from '../../apps/showPageAvatar';
 
 export type ShowPageWindowStatus = 'loading' | 'ready' | 'missing';
+
+/** An archived Session takes its page along. A topic with a partner (`top…`) is only ended: its page stays. */
+export const isShowPageGone = (sessionId: string, archived: boolean): boolean =>
+  archived && !isPartnerTopicId(sessionId);
 
 /** Apply a silent session read without withdrawing a working frame on transient errors. */
 export function showPageWindowStatusAfterRead(
@@ -12,7 +17,8 @@ export function showPageWindowStatusAfterRead(
   if (!session || typeof session !== 'object' || typeof (session as { id?: unknown }).id !== 'string') {
     return current === 'ready' ? 'ready' : 'missing';
   }
-  return (session as { status?: unknown }).status === 'archived' ? 'missing' : 'ready';
+  const { id, status } = session as { id: string; status?: unknown };
+  return isShowPageGone(id, status === 'archived') ? 'missing' : 'ready';
 }
 
 /** The framed page and its parent-owned controls share one lifecycle source. */
@@ -22,7 +28,7 @@ export function showPageWindowSource(
   archived: boolean,
   path?: unknown,
 ): string | null {
-  if (!sessionId || status === 'missing' || archived) return null;
+  if (!sessionId || status === 'missing' || isShowPageGone(sessionId, archived)) return null;
   return showPageEmbeddedPath(showPageLinkPath(sessionId, path) ?? showPagePrivatePath(sessionId));
 }
 

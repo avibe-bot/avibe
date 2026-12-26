@@ -957,7 +957,7 @@ def test_persist_agent_output_is_visible_without_activity_streaming(
     assert events["message.new"]["type"] == "output"
     assert events["message.new"]["text"] == "primary answer"
     assert events["inbox.session.updated"]["preview_text"] == "primary answer"
-    assert events["inbox.session.updated"]["replied"] is False
+    assert "replied" not in events["inbox.session.updated"]
 
     with engine.connect() as conn:
         transcript = messages_service.list_session_messages(

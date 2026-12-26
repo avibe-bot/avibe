@@ -27,7 +27,7 @@ vi.mock('./ApiContext', async () => {
 
 const row = (sessionId: string): InboxSession => ({
   session_id: sessionId, scope_id: null, project_id: null, project_name: null, title: sessionId,
-  last_activity_at: '2026-11-01T08:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-01T08:00:00Z', last_message_author: 'agent',
   preview_text: `Reply in ${sessionId}`, preview_at: null, unread_count: 1, unread: true,
 });
 const page = (id: string): InboxFeedResult => ({ sessions: [row(id)], next_cursor: null, unread_by_session: { [id]: 1 } });

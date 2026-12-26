@@ -18,7 +18,11 @@ from core.delivery_evidence import (
 from core.delivery_target import routed_delivery_context
 from core.folder_health import FolderTimeout
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
-from core.native_dispatch_phase import backend_dispatch_attempted, mark_prewrite_recovery_required
+from core.native_dispatch_phase import (
+    backend_dispatch_attempted,
+    mark_prewrite_input_retired,
+    mark_prewrite_recovery_required,
+)
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
@@ -505,11 +509,20 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
-    if isinstance(cause, FolderTimeout):
-        mark_prewrite_recovery_required(context, "folder_silent")
+    folder_timeout = isinstance(cause, FolderTimeout)
+    folder_spec = (getattr(context, "platform_specific", None) or {}) if folder_timeout else {}
+    primary_platform = getattr(controller, "primary_platform", None) if folder_timeout else None
+    primary_fallback = primary_platform if isinstance(primary_platform, str) else None
+    folder_background = bool(folder_spec.get("suppress_delivery")) if folder_timeout else False
+    if folder_timeout:
+        folder_platform = resolve_context_platform(
+            routed_delivery_context(context), fallback_platform=primary_fallback,
+        )
+        if (folder_platform == "avibe" or folder_background) and getattr(controller, "shutdown_requested", False) is not True:
+            mark_prewrite_recovery_required(context, "folder_silent")
         display_text = cause.message(controller)
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
-    hub_failure = None if isinstance(cause, FolderTimeout) else _model_hub_failure(controller, context, request, backend_name)
+    hub_failure = None if folder_timeout else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
             and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
@@ -645,8 +658,31 @@ async def emit_backend_failure(
     # Shutdown stops the Model Hub engine and backend processes before in-flight
     # Turns end, so a failure reported after it began names a symptom (gateway
     # down, process exited) instead of the cause. Say the restart interrupted it.
-    if getattr(controller, "shutdown_requested", False) is True:
+    shutdown = getattr(controller, "shutdown_requested", False) is True
+    folder_chat_resend = False
+    if folder_timeout and not shutdown:
+        notice_platform = resolve_context_platform(
+            routed_delivery_context(notice_context), fallback_platform=primary_fallback,
+        )
+        folder_chat_resend = (
+            backend_dispatch_attempted(context) is False
+            and bool(notice_platform)
+            and notice_platform != "avibe"
+            and not folder_background
+            and not harness_run_id
+            and not harness_failure_origin_run_id(context, request)
+            and not str(folder_spec.get("source_kind") or "").strip()
+            and getattr(context, "message_kind", None) != "system"
+            and folder_spec.get("message_kind") != "system"
+        )
+    if shutdown:
         visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
+    elif folder_chat_resend:
+        # A chat app has no Retry: tell the person to send the message again,
+        # and retire the input below only after proof this notice was delivered.
+        visible = f"{visible}\n{i18n_t('error.folderResend', _controller_language(controller))}"
+        if live_delivery is None:
+            live_delivery = DeliveryEvidence()
 
     # ``delivery`` is passed only when the emitter supports it. Durable Turn and
     # Harness contexts create the object automatically, but controller-like test
@@ -677,5 +713,10 @@ async def emit_backend_failure(
             live_delivery.delivered_id = str(receipt.message_id)
             live_delivery.send_returned = True
     finally:
+        # A chat app's input is retired only once the user was told to send it
+        # again, even if settling the turn then raises; an undelivered notice
+        # leaves it to the ordinary startup retries.
+        if folder_chat_resend and live_delivery is not None and live_delivery.delivered:
+            mark_prewrite_input_retired(context, "folder_silent")
         await settle_terminal_failure(notification_identity, live_delivery)
     return False

@@ -581,13 +581,15 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
+        prepared = {}
+
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
             row_metadata_for_write = dict(row_metadata)
             if origin.turn_id:
                 row_metadata_for_write["turn_id"] = origin.turn_id
-            hosted_media = _register_images(conn, origin.scope_id, session_id, stored_message)
+            hosted_media = _register_images(conn, origin.scope_id, session_id, prepared)
             if hosted_media:
                 row_metadata_for_write["hosted_media"] = hosted_media
             stored_model = session_cache.compact_payload(conn, session_id, model)
@@ -624,7 +626,7 @@ class SQLiteTranscriptStore:
                 payload=_with_carry_facts("response", stored_model, row_metadata), created_at=_epoch(row["created_at"]),
             )
 
-        return await self._write(session_id, work)
+        return await self._write(session_id, work, images=(stored_message, prepared))
 
     async def append_tool_result(
         self,
@@ -642,6 +644,7 @@ class SQLiteTranscriptStore:
         if details:
             payload["details"] = dict(details)
         payload = _canonical(payload, "tool result")
+        prepared = {}
 
         def work(conn: Connection) -> ContextEntry:
             # A call instance is settled once, whoever writes (a run, T2 at resume, a
@@ -652,7 +655,8 @@ class SQLiteTranscriptStore:
                 span.rows = int(settled is not None)
             if settled is not None:
                 return settled
-            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id,
+                                       prepared=prepared)
             if display_facts is not None:
                 response_id, facts = display_facts
                 if response_id and facts:
@@ -667,7 +671,7 @@ class SQLiteTranscriptStore:
                     )
             return entry
 
-        return await self._write(session_id, work)
+        return await self._write(session_id, work, images=(message, prepared))
 
     async def append_tool_result_with_display_facts(
         self,
@@ -845,10 +849,15 @@ class SQLiteTranscriptStore:
 
     # --- implementation -------------------------------------------------------
 
-    async def _write(self, session_id: str, work: Callable[[Connection], _T]) -> _T:
+    async def _write(self, session_id: str, work: Callable[[Connection], _T], *, images=None) -> _T:
+        async def land():
+            if images is not None:
+                await _prepare_images(*images)
+            return await asyncio.to_thread(self._commit, work)
+
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            commit = asyncio.ensure_future(asyncio.to_thread(self._commit, work))
+            commit = asyncio.ensure_future(land())
             try:
                 return await asyncio.shield(commit)
             except asyncio.CancelledError:
@@ -875,10 +884,11 @@ class SQLiteTranscriptStore:
         *,
         created_at: str | None = None,
         origin: _TurnOrigin | None = None,
+        prepared: dict | None = None,
     ) -> ContextEntry:
         origin = origin or _turn_origin(conn, session_id, agent_name, turn_id)
         seq = _next_context_seq(conn, session_id)
-        hosted_media = _register_images(conn, origin.scope_id, session_id, message) if message is not None else {}
+        hosted_media = _register_images(conn, origin.scope_id, session_id, prepared) if prepared else {}
         row = agent_events_service.append(
             conn,
             scope_id=origin.scope_id,
@@ -927,14 +937,9 @@ async def _settle(task: asyncio.Future[Any]) -> None:
 # --- allocation and attribution ----------------------------------------------
 
 
-def _register_images(
-    conn: Connection, scope_id: Optional[str], session_id: str, message: AssistantMessage | ToolResultMessage
-) -> dict[str, str]:
-    """Register generated images atomically and retain their exact media capabilities.
-
-    A projection must use this registration, not a later registration of a file
-    reusing the same path. Tokens are compact display metadata, not model context.
-    """
+async def _prepare_images(message: AssistantMessage | ToolResultMessage, prepared: dict) -> None:
+    """Hold the Session order, never a SQLite writer, while probing generated images."""
+    from core.folder_health import read_folder
 
     # WebFetchRecord shares the hosted envelope, not search/image fields.
     # Narrow before entering media registration so page results can commit.
@@ -944,17 +949,29 @@ def _register_images(
     elif message.hosted is not None and isinstance(message.hosted.record, HostedRecord):
         records = [message.hosted.record]
     else:
-        return {}
-    registered = {}
+        return
     for image in (image for record in records for image in record.images or ()):
-        registered[image.path] = media_service.register(
+        try:
+            info = await read_folder(Path(image.path).parent,
+                                     lambda path=image.path: media_service.prepare_reply_file(path, 'image'))
+        except (OSError, ValueError):
+            continue  # Preserve the reply, never mint a capability without evidence.
+        prepared[image.path] = info, image.mime
+
+
+def _register_images(conn: Connection, scope_id: Optional[str], session_id: str, prepared: dict) -> dict[str, str]:
+    """Register the exact media capabilities atomically with the owning row."""
+    registered = {}
+    for path, (info, mime) in prepared.items():
+        registered[path] = media_service.register(
             conn,
             scope_id=scope_id,
             session_id=session_id,
             kind="image",
             source=media_service.AGENT_CONTEXT_SOURCE,
-            local_path=str(Path(image.path).resolve()),
-            content_type=image.mime,
+            local_path=info[0],
+            content_type=mime,
+            prepared=info,
         )
     return registered
 

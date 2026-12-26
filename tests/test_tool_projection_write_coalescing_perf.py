@@ -1043,24 +1043,25 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
 async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_media_resolve(
     shared_engine, session, tmp_path, published, monkeypatch
 ):
-    """P2 regression: ``_persist_agent_message_attempt(existing_row_id=...)`` must acquire
-    ``reserve_write_lock(conn)`` right before ``_write_committed_row`` — AFTER
-    ``rewrite_agent_media``'s first filesystem ``Path.resolve()`` — so a final reply
-    with a ``file://`` link never holds SQLite's write lock across filesystem I/O."""
+    """A final reply must resolve the file before even entering its writer.
+
+    Probe the actual filesystem call, not a thread-local SQL connection: the
+    first resolve now runs on a different worker from the mirror transaction.
+    """
     from contextlib import closing
     from pathlib import Path
     import sqlite3
     import threading
 
-    from core import message_mirror, workbench_media
+    from core import message_mirror
 
     engine = shared_engine
     original_attempt = message_mirror._persist_agent_message_attempt
-    worker = threading.local()
+    attempts = []
 
     def track_attempt(ctx, canonical_type, body, **kw):
-        worker.row = kw.get("existing_row_id")
-        worker.kind = canonical_type
+        if kw.get('existing_row_id') and report.as_uri() in body:
+            attempts.append((bool(observations), str(report) in (kw.get('prepared') or {})))
         return original_attempt(ctx, canonical_type, body, **kw)
 
     monkeypatch.setattr(message_mirror, "_persist_agent_message_attempt", track_attempt)
@@ -1071,25 +1072,12 @@ async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(body))]])
 
     loop_tid = threading.get_ident()
-    observations: list[tuple[str, bool, bool, bool, str]] = []
-    orig_rewrite = workbench_media.rewrite_agent_media
-
-    def track_rewrite(conn, **kw):
-        worker.connection = conn
-        try:
-            return orig_rewrite(conn, **kw)
-        finally:
-            worker.connection = None
-
-    monkeypatch.setattr(workbench_media, "rewrite_agent_media", track_rewrite)
-
+    observations: list[tuple[bool, str]] = []
     orig_resolve = Path.resolve
     db_path = Path(engine.url.database).resolve(strict=True)
 
     def probe_resolve(self, *args, **kwargs):
-        conn = getattr(worker, "connection", None)
-        if self == report and conn is not None and not observations:
-            owns_tx = bool(conn.connection.driver_connection.in_transaction)
+        if self == report:
             with closing(sqlite3.connect(str(db_path), timeout=0)) as other:
                 try:
                     other.execute("BEGIN IMMEDIATE")
@@ -1097,16 +1085,13 @@ async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_
                     lock_result = "acquired"
                 except sqlite3.OperationalError as exc:
                     lock_result = str(exc)
-            observations.append(
-                (worker.kind, bool(worker.row), threading.get_ident() != loop_tid, owns_tx, lock_result)
-            )
+            observations.append((threading.get_ident() != loop_tid, lock_result))
         return orig_resolve(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", probe_resolve)
 
     await asyncio.wait_for(harness.agent.handle_message(harness.request("check")), timeout=10)
 
-    assert len(observations) == 1, observations
-    assert observations[0][1:3] == (True, True), observations
-    assert observations[0][3:] == (False, "acquired"), observations
+    assert observations and all(item == (True, 'acquired') for item in observations), observations
+    assert attempts == [(True, True)]
     assert "/api/media/" in harness.rows("result")[0]["content_text"]

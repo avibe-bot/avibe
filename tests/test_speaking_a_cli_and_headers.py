@@ -166,7 +166,7 @@ def test_send_room_refusals_idempotent_retry_and_uncertain(monkeypatch, capsys):
         (
             ["topk7m2x9qf4c"],
             {"ok": False, "code": "room_archived", "address": "topk7m2x9qf4c"},
-            "Not sent: topk7m2x9qf4c is archived.\n",
+            "Not sent: this topic was ended.\n",
         ),
         (
             ["topk7m2x9qf4c/999"],

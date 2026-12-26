@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 
 import { useApi, type ArchivePreview } from '../../context/ApiContext';
-import { useArchiveRestoreUiEnabled } from './sessionArchived';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -20,7 +19,7 @@ export interface ArchiveSessionDialogProps {
   sessionTitle?: string | null;
   /** Whether the session can be brought back after archiving (same predicate as
    *  the Bring back button: ``isSessionRestorableAfterArchive``). When false
-   *  (e.g. a ``background`` session or while held back), keeps the shipped
+   *  (e.g. a ``background`` session), keeps the shipped
    *  irreversible wording. */
   restorable?: boolean;
   open: boolean;
@@ -80,8 +79,7 @@ export function ArchiveSessionDialog({
 }: ArchiveSessionDialogProps) {
   const { t } = useTranslation();
   const api = useApi();
-  const defaultRestorable = useArchiveRestoreUiEnabled();
-  const effectiveRestorable = restorable ?? defaultRestorable;
+  const effectiveRestorable = restorable ?? true;
   const [busy, setBusy] = useState(false);
 
   // Retain the last open session's title, mode, and preview while the dialog is

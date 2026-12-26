@@ -5235,7 +5235,7 @@
     },
     "search": {
       "roleYou": "你",
-      "includeArchived": "包含已归档",
+      "includeArchived": "包含已归档的会话",
       "roleAutomated": "自动触发",
       "roleAgent": "助手",
       "title": "搜索",
@@ -5271,9 +5271,7 @@
       "loadError": "收件箱加载失败。",
       "allClearBody": "当前没有未读的 Agent 消息。切到\"全部\"可以浏览历史。",
       "backToCanvas": "回到画布",
-      "agent": "Agent",
       "you": "我",
-      "replied": "已回复",
       "loadMore": "加载更多",
       "moreUnreadBeyond": "还有未读会话在后面的分页里,点击「加载更多」查看。",
       "moreUnreadInFull": "有未读会话不在这个预览里,打开完整收件箱查看。",
@@ -5309,12 +5307,6 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "sections": {
-        "bots": "伙伴",
-        "sessions": "会话",
-        "muted": "免打扰",
-        "markRead": "本组全部已读"
-      },
       "navQuiet": "收件箱：有未读，通知已关闭"
     },
     "modules": {
@@ -6484,7 +6476,6 @@
     "mainDefaultName": "歪比",
     "mainBadge": "主伙伴",
     "mainRole": "你的第一联系人：和你商量，替你分派和跟进",
-    "tag": "伙伴",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "代号：命令行用它找到这位伙伴，创建后不变",
@@ -7105,7 +7096,6 @@
       "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
       "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，无法再修改。",
       "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
@@ -10631,7 +10621,10 @@
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
+    "ended": "话题已结束",
+    "endedPlaceholder": "接着说，话题会回到列表",
     "menu": {
+      "end": "结束话题",
       "move": "移到…",
       "moveTitle": "移到…",
       "noProject": "不放进项目",

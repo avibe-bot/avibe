@@ -66,12 +66,10 @@ import { ArchivedChatsPage } from './ArchivedChatsPage';
 import { ArchivedChatsRow } from './ArchivedChatsRow';
 import { Composer } from './Composer';
 import {
-  ARCHIVE_RESTORE_UI_ENABLED,
   isSessionRestorableAfterArchive,
   isSessionRestorableShape,
   markSessionArchived,
   markSessionRestored,
-  setArchiveRestoreUiEnabledForTests,
   WORKSPACE_NOTICE_SESSION_ID,
 } from './sessionArchived';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
@@ -144,60 +142,13 @@ function makeMessage(id: string, sessionId: string, text: string, createdAt: str
 
 afterEach(() => {
   cleanup();
-  setArchiveRestoreUiEnabledForTests(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
-});
-
-// ── 0. Hold-back gate (ARCHIVE_RESTORE_UI_ENABLED = false) ───────────────────
-
-describe('ARCHIVE_RESTORE_UI_ENABLED hold-back gate', () => {
-  it('holds back the footer row (no /archived link or limit=0 read), Bring back predicate, and reversible dialog wording while false', async () => {
-    expect(ARCHIVE_RESTORE_UI_ENABLED).toBe(false);
-    expect(isSessionRestorableAfterArchive(makeSession({ status: 'active' }))).toBe(false);
-    expect(isSessionRestorableShape(makeSession({ status: 'archived' }))).toBe(false);
-    expect(isSessionRestorableShape(makeSession({ id: 'top1234567890', status: 'archived', visibility: 'topic', partner: 'product' }))).toBe(false);
-
-    const listArchivedChats = vi.fn().mockResolvedValue({ total: 90, rows: [], next: null });
-    const getArchivePreview = vi.fn().mockResolvedValue({ tasks: 0, watches: 0, runs: 0, queued: 0, show_page_online: false });
-    const api = {
-      listArchivedChats,
-      getArchivePreview,
-      connectWorkbenchEvents: vi.fn(() => () => undefined),
-    } as unknown as ApiContextType;
-
-    render(
-      <I18nextProvider i18n={makeI18n('zh')}>
-        <ApiContext.Provider value={api}>
-          <MemoryRouter initialEntries={['/projects']}>
-            <ArchivedChatsRow variant="phone" />
-            <ArchiveSessionDialog
-              sessionId="seshold0001"
-              sessionTitle="待发布话题"
-              open
-              onOpenChange={() => undefined}
-              onConfirm={async () => undefined}
-            />
-          </MemoryRouter>
-        </ApiContext.Provider>
-      </I18nextProvider>,
-    );
-
-    expect(document.querySelector('[data-archived-entry]')).toBeNull();
-    expect(listArchivedChats).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.getByText('永久归档此会话？')).toBeTruthy());
-    expect(screen.getByText('会话「待发布话题」将被永久归档，且无法恢复。')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '永久归档' })).toBeTruthy();
-    expect(screen.queryByText(/之后可以找回/)).toBeNull();
-  });
 });
 
 // ── 1. Archive confirmation copy & i18n catalogs (zh + en, switch on & off) ──
 
 describe('ArchiveSessionDialog reversible copy and preview combinations', () => {
-  beforeEach(() => {
-    setArchiveRestoreUiEnabledForTests(true);
-  });
   const cases: Array<{
     label: string;
     preview: ArchivePreview;
@@ -331,8 +282,6 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
     }
     expect(zh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
     expect(en.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
-    expect(topicZh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
-    expect(topicEn.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
 
     const repoRoot = path.resolve(process.cwd(), '..');
     const vibeZh = JSON.parse(fs.readFileSync(path.join(repoRoot, 'vibe/i18n/zh.json'), 'utf8'));
@@ -388,9 +337,6 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
 // ── 2. Archived chat bar, restorable rules, archive_unfinished, project_archived ──
 
 describe('ArchivedChatBar, restorable gating, and useArchivedSessionRestore', () => {
-  beforeEach(() => {
-    setArchiveRestoreUiEnabledForTests(true);
-  });
   it('allows foreground chats and partner topics, and excludes chat-app, Bot main, background/system, and restorable=false', () => {
     expect(isSessionRestorableShape(makeSession())).toBe(true);
     expect(isSessionRestorableShape(makeSession({ scope_id: null, project_id: null }))).toBe(true);
@@ -884,9 +830,6 @@ describe('ArchivedChatBar, restorable gating, and useArchivedSessionRestore', ()
 // ── 3. Quiet "Archived · N" row via limit=0 ──────────────────────────────────
 
 describe('ArchivedChatsRow via limit=0', () => {
-  beforeEach(() => {
-    setArchiveRestoreUiEnabledForTests(true);
-  });
   it('queries limit=0, stays hidden at 0 or unknown, shows count with chevron and refreshes on SSE', async () => {
     let handlers: WorkbenchEventHandlers | null = null;
     const listArchivedChats = vi
@@ -1191,7 +1134,6 @@ describe('ArchivedChatsPage (/archived)', () => {
   });
 
   it('never draws an unreadable list as nothing archived and leaves the footer row out when count fails', async () => {
-    setArchiveRestoreUiEnabledForTests(true);
     const failingApi = {
       listArchivedChats: vi.fn().mockRejectedValue(new Error('network down')),
       connectWorkbenchEvents: vi.fn(() => () => undefined),
@@ -2146,16 +2088,8 @@ describe('localStore archive and restore invariants', () => {
     await recordLocalStoreStreamRow(msg2);
     expect((await readLocalStoreWindow(sid))?.messages.map((m) => m.id)).toEqual(['m1', 'm2']);
 
-    // Item 3: shipped editBlocked copy stays intact for constant OFF, while
-    // editBlockedReversible carries the reversible wording for constant ON.
-    expect(zh.chat.archived.editBlocked).toBe('该会话已归档，无法再修改。');
-    expect(en.chat.archived.editBlocked).toBe('This session is archived and can no longer be changed.');
     expect(zh.chat.archived.editBlockedReversible).toBe('该会话已归档，归档期间无法修改。');
     expect(en.chat.archived.editBlockedReversible).toBe("This session is archived and can't be changed while archived.");
-    expect(topicZh.chat.archived.editBlocked).toBe('该话题已归档，无法再修改。');
-    expect(topicEn.chat.archived.editBlocked).toBe('This topic is archived and can no longer be changed.');
-    expect(topicZh.chat.archived.editBlockedReversible).toBe('该话题已归档，归档期间无法修改。');
-    expect(topicEn.chat.archived.editBlockedReversible).toBe("This topic is archived and can't be changed while archived.");
 
     // Also verify SSE helper routes event='restored' to reopenLocalStoreSession.
     applyLocalStoreSessionActivity({ session_id: sid, event: 'restored' });
@@ -2164,7 +2098,6 @@ describe('localStore archive and restore invariants', () => {
 
 describe('ArchiveSessionDialog close motion (Item 4)', () => {
   afterEach(() => {
-    setArchiveRestoreUiEnabledForTests(null);
     cleanup();
     vi.restoreAllMocks();
   });

@@ -14,6 +14,7 @@ import { useShowPageInventory } from '../useShowPages';
 import { ShowPageAnnotationHost } from '../workbench/ShowPageAnnotationHost';
 import { AppWindow } from './AppWindow';
 import {
+  isShowPageGone,
   showPageWindowSource,
   showPageWindowStatusAfterRead,
   type ShowPageWindowStatus,
@@ -46,7 +47,7 @@ const ShowPageWindow: React.FC<{
         if (cancelled) return;
         setStatus((current) => showPageWindowStatusAfterRead(current, result));
         const session = result.session;
-        if (!session || typeof session.id !== 'string' || session.status === 'archived') return;
+        if (!session || typeof session.id !== 'string' || isShowPageGone(session.id, session.status === 'archived')) return;
         const liveTitle = (session.title ?? '').trim();
         if (liveTitle) setTitle(win.id, liveTitle);
       })

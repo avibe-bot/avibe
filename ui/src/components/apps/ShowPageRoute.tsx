@@ -13,6 +13,7 @@ import { Button } from '../ui/button';
 import { ShowPageAnnotateControl } from '../workbench/ShowPageAnnotateControl';
 import { ShowPageLaunchControl } from '../workbench/ShowPageLaunchControl';
 import { ShowPageShareControl } from '../workbench/ShowPageShareControl';
+import { isShowPageGone } from './showPageWindowState';
 import { useShowPageAnnotation } from '../workbench/useShowPageAnnotation';
 
 // The `/apps/show/:sessionId` route — a pinned Show Page opened as an app on the
@@ -81,7 +82,7 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
       .getSession(sessionId, { cache: true, handleError: false })
       .then((session) => {
         if (cancelled) return;
-        if (!session || typeof session.id !== 'string' || session.status === 'archived') {
+        if (!session || typeof session.id !== 'string' || isShowPageGone(session.id, session.status === 'archived')) {
           setState('missing');
           return;
         }

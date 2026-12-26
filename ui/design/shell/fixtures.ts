@@ -130,8 +130,6 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
-  /** Enable the reversible-archive / Bring back UI inside this design frame while held back in shipped builds. */
-  archiveRestoreUi?: boolean;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.
@@ -278,6 +276,7 @@ export const inboxRow = (
   preview: string,
   minutesAgo: number,
   unread = 0,
+  who: Pick<InboxSession, 'partner' | 'agent_backend'> = {},
 ): InboxSession => ({
   session_id: sessionId,
   scope_id: null,
@@ -286,7 +285,7 @@ export const inboxRow = (
   title,
   last_activity_at: at(minutesAgo),
   last_message_author: 'agent',
-  replied: false,
+  ...who,
   preview_text: preview,
   preview_at: at(minutesAgo),
   unread_count: unread,

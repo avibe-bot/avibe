@@ -127,6 +127,9 @@ def publish(engine, row) -> None:
     """After commit: the word itself, the chat's place in the list, unread and push."""
     from core import message_mirror
 
+    if 'reopened' in row:
+        message_mirror._publish_event('session.activity', row['reopened'])
+        return
     sid = row['session_id']
     message_mirror._publish_session_message(row)
     if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
@@ -187,8 +190,11 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
-          key: str, *, prepared=None, quick_replies=True) -> Spoken:
-    """Say something in one of the partner's rooms. Use run_update_event_transaction."""
+          key: str, *, prepared=None, quick_replies=True, reopen=False) -> Spoken:
+    """Say something in one of the partner's rooms. Use run_update_event_transaction.
+
+    An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
+    """
     reserve_write_lock(conn)
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
@@ -214,10 +220,14 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if not main:
         if binding.status != 'active':
             from storage.topic_list import put_away_for
+            from storage.workbench_sessions_service import reopen_topic
             from vibe.authorization import default_authorization_context
 
-            facts = put_away_for(conn, default_authorization_context(), [sid])
-            raise RoomRefused('room_archived', **(facts[0] if facts else {'address': address}))
+            reader = default_authorization_context()
+            if not reopen or not (back := reopen_topic(conn, sid, reader)):
+                raise RoomRefused('room_archived', **(put_away_for(conn, reader, [sid]) or [{'address': address}])[0])
+            conn.info[SPOKEN].append({'reopened': {'session_id': sid, 'event': 'restored', **{
+                key: back[key] for key in ('scope_id', 'project_id', 'visibility')}}})
         if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)

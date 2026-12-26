@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkbenchSession } from '../../context/ApiContext';
 import type { UnsavedChangesActionAuthorization } from '../../lib/unsavedChangesRegistry';
 import type { ArchiveSessionDialogProps } from './ArchiveSessionDialog';
-import { setArchiveRestoreUiEnabledForTests } from './sessionArchived';
 import { useSessionActions, type SessionActionsHandle, type SessionActionsOptions } from './useSessionActions';
 
 // The hook only needs four contexts and `t`. Mocking them (rather than mounting the
@@ -17,12 +16,13 @@ const mocks = vi.hoisted(() => ({
   setSessionPinned: vi.fn<(projectId: string | null, sessionId: string, pinned: boolean) => Promise<void>>(),
   archiveSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<void>>(),
   setSessionVisibility: vi.fn(),
+  restoreSession: vi.fn(),
   showToast: vi.fn(),
   authorizeRouteAction: vi.fn<() => UnsavedChangesActionAuthorization | null>(),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
-  useApi: () => ({ setSessionVisibility: mocks.setSessionVisibility }),
+  useApi: () => ({ setSessionVisibility: mocks.setSessionVisibility, restoreSession: mocks.restoreSession }),
 }));
 vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: mocks.showToast }) }));
 vi.mock('../../context/ComposerBridgeContext', () => ({ useComposerInsertTarget: () => null }));
@@ -107,6 +107,7 @@ beforeEach(() => {
   mocks.setSessionPinned.mockResolvedValue(undefined);
   mocks.archiveSession.mockResolvedValue(undefined);
   mocks.setSessionVisibility.mockResolvedValue(undefined);
+  mocks.restoreSession.mockResolvedValue({ session: session() });
   mocks.authorizeRouteAction.mockImplementation(grantedAuthorization);
 });
 
@@ -282,23 +283,51 @@ describe('a read-only session', () => {
     expect(mount(options()).canArchive).toBe(true);
   });
 
-  it('passes restorable=false while ARCHIVE_RESTORE_UI_ENABLED is false, and gates background vs foreground/partner topics when enabled', () => {
-    const fgHeld = mount(options({ session: session({ id: 'sesfg000001', visibility: 'foreground', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-    expect((fgHeld.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(false);
+  it('says whether the chat can come back: one in the foreground can, a background one cannot', () => {
+    const restorable = (visibility: 'foreground' | 'background') => (mount(options({ session: session({
+      id: 'sesfg000001', visibility, scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }))
+      .archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable;
+    expect([restorable('foreground'), restorable('background')]).toEqual([true, false]);
+  });
+});
 
-    setArchiveRestoreUiEnabledForTests(true);
-    try {
-      const bg = mount(options({ session: session({ id: 'sesbg000001', visibility: 'background', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-      expect((bg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(false);
+describe('a topic with a partner', () => {
+  const topic = session({ id: 'topk7m2x9qf4c', visibility: 'topic', partner: 'product', project_id: 'proj_1' });
 
-      const fg = mount(options({ session: session({ id: 'sesfg000001', visibility: 'foreground', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-      expect((fg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(true);
+  it('is ended from the first entry, at once, and 撤销 brings it back', async () => {
+    const onArchived = vi.fn();
+    const h = mount(options({ session: topic, onArchived, onMoveStart: vi.fn() }));
+    expect(h.actions.map((action) => action.id)).toEqual(['end', 'move', 'pin', 'rename']);
+    expect(h.actions[0]).toMatchObject({ label: 'topics.menu.end', mint: true });
+    expect(h.actions[0].danger).toBeUndefined();
+    expect(h.archiveDialog).toBeNull();
 
-      const topic = mount(options({ session: session({ id: 'top1234567890', visibility: 'topic', partner: 'product', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-      expect((topic.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(true);
-    } finally {
-      setArchiveRestoreUiEnabledForTests(null);
-    }
+    select(h, 'end');
+    select(h, 'end'); // A second tap before the first is answered.
+    await flush();
+    expect(mocks.archiveSession.mock.calls).toEqual([['proj_1', topic.id]]);
+    expect(onArchived).toHaveBeenCalledTimes(1);
+    const [message, , undo] = mocks.showToast.mock.calls[0];
+    expect(onArchived).toHaveBeenCalledWith(topic.id);
+    expect([message, undo.label]).toEqual(['topics.ended', 'common.undo']);
+    undo.onClick();
+    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id);
+  });
+
+  it('is ended by the keyboard too, and stays when the server refuses', async () => {
+    mocks.archiveSession.mockRejectedValue(new Error('no'));
+    const onArchived = vi.fn();
+    const h = mount(options({ session: topic, onArchived }));
+    expect(h.canArchive).toBe(true);
+    h.requestArchive();
+    await flush();
+    expect(mocks.archiveSession).toHaveBeenCalledTimes(1);
+    expect(onArchived).not.toHaveBeenCalled();
+    expect(mocks.showToast).not.toHaveBeenCalled(); // The request layer said it.
+  });
+
+  it('is not ended by who only reads it', () => {
+    expect(mount(options({ session: topic, lifecycleWritable: false })).actions.map((action) => action.id)).not.toContain('end');
   });
 });
 

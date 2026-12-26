@@ -3632,13 +3632,17 @@ def test_multi_im_client_transport_ready_callbacks_do_not_repeat_runtime_ready()
 
 
 @pytest.mark.parametrize("custom_prompt", ["", "Custom Agent：保留 {text}。"])
-def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, custom_prompt):
+def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, tmp_path, custom_prompt):
     import json
 
-    from core.system_prompt_injection import build_system_prompt_injection
     from modules.agents.opencode.caller_context import binding_path
 
-    monkeypatch.setattr("core.managed_skills.resolve_skills", lambda *_args, **_kwargs: [])
+    # Check what actually reaches OpenCode, whether discovery runs before or during assembly.
+    work = tmp_path / "work"
+    skill = work / ".agents/skills/bound-example/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: bound-example\ndescription: Only in this working folder\n---\nBody\n", encoding="utf-8")
+    catalog_row = "- bound-example: Only in this working folder"
     catalog_root = "/old-avibe-home/builtin-skills"
     monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", catalog_root)
     calls = []
@@ -3647,16 +3651,6 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
     recovery_order = []
     active_registrations = []
     shell_env = {}
-    prompt_skill_cwds = []
-
-    def build_prompt(**kwargs):
-        prompt_skill_cwds.append(kwargs.get("skills_cwd"))
-        return build_system_prompt_injection(**kwargs)
-
-    monkeypatch.setattr(
-        "modules.agents.opencode.agent.build_system_prompt_injection",
-        build_prompt,
-    )
 
     class _Server:
         async def ensure_directory_ready(self, directory):
@@ -3798,9 +3792,9 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
             ),
             message="hello",
             user_message="hello",
-            working_path="/tmp/work",
+            working_path=str(work),
             base_session_id="base",
-            composite_session_id="base:/tmp/work",
+            composite_session_id=f"base:{work}",
             session_key="avibe::c",
             vibe_agent_system_prompt=custom_prompt,
         )
@@ -3837,7 +3831,9 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
     ] == {"root": catalog_root}
     assert shell_env["AVIBE_SESSION_ID"] == "ses_test"
     assert shell_env["AVIBE_BUILTIN_SKILLS_ROOT"] == catalog_root
-    assert prompt_skill_cwds == ["/tmp/work"]
+    assert shell_env["AVIBE_SKILL_WORKING_DIR"] == str(work.resolve())
+    assert calls[0]["directory"] == str(work)
+    assert calls[0]["system"].count(catalog_row) == 1
 
     binding_failures = []
 
@@ -3865,5 +3861,6 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
 
     assert calls
     assert calls[0]["tools"] == {"question": False, "skill": False}
-    assert prompt_skill_cwds == ["/tmp/work", None]
+    assert calls[0]["directory"] == str(work)
+    assert catalog_row not in calls[0]["system"]
     assert binding_failures == []

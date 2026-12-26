@@ -1,5 +1,5 @@
 import asyncio
-from core.live_database_files import require_non_database_file
+from core.attachment_io import attachment_stream
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import io
 import json
@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 # every mention in it. ``replied_user`` keeps discord.py's default.
 USERS_ONLY_MENTIONS = discord.AllowedMentions(everyone=False, users=True, roles=False)
 
+# Bound temporary disk use at discord.py's largest boosted guild tier; Discord enforces the actual limit.
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _RUNTIME_RETRY_INITIAL_SECONDS = 1.0
 _RUNTIME_RETRY_MAX_SECONDS = 30.0
 
@@ -839,20 +841,17 @@ class DiscordBot(BaseIMClient):
     ) -> str:
         """Upload a local file to the Discord conversation."""
 
-        def open_attachment():
-            require_non_database_file(file_path)
-            return discord.File(file_path, filename=os.path.basename(file_path))
-
         async def _impl() -> str:
-            file_obj = await asyncio.to_thread(open_attachment)
-            try:
-                target = await self._resolve_target(context)
-                if target is None:
-                    raise RuntimeError("Discord channel not found")
-                message = await target.send(file=file_obj)
-                return str(message.id)
-            finally:
-                file_obj.close()
+            with await attachment_stream(file_path, max_bytes=_MAX_UPLOAD_BYTES) as stream:
+                file_obj = discord.File(stream, filename=os.path.basename(file_path))
+                try:
+                    target = await self._resolve_target(context)
+                    if target is None:
+                        raise RuntimeError("Discord channel not found")
+                    message = await target.send(file=file_obj)
+                    return str(message.id)
+                finally:
+                    file_obj.close()
 
         return await self._run_on_client_loop(_impl())
 
