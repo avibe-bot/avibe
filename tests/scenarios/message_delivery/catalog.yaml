@@ -633,6 +633,9 @@ scenarios:
       - tests/test_stop_keeps_unread.py::test_read_is_what_the_model_had_begun_to_answer
       - tests/test_stop_keeps_unread.py::test_a_steer_taken_in_while_the_stop_settles_still_runs
       - tests/test_stop_keeps_unread.py::test_a_stop_that_another_ending_overtook_keeps_the_words
+      - tests/test_stop_keeps_unread.py::test_a_stop_at_the_end_of_a_run_leaves_nothing_behind
+      - tests/test_stop_keeps_unread.py::test_words_from_a_chat_app_are_answered_there
+      - tests/test_stop_keeps_unread.py::test_the_sender_of_a_stopped_letter_is_told
       - tests/test_stop_keeps_unread.py::test_a_letter_and_his_words_keep_their_order_and_a_read_letter_does_not_return
       - tests/test_stop_keeps_unread.py::test_what_stays_as_it_was
       - tests/test_rooms.py::test_a_stop_puts_back_unread_words_in_their_room

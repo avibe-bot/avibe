@@ -3862,6 +3862,8 @@ class SessionTurnManager:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
         native_message_id = str(payload.get("native_message_id") or "").strip()
+        if payload.get("author") == "user":  # A copy after a Stop answers the message it was said with.
+            native_message_id = native_message_id or str((payload.get("metadata") or {}).get("carried_native_message_id") or "")
         context.message_id = (
             native_message_id
             if context.platform != "avibe" and native_message_id

@@ -3513,8 +3513,8 @@ def carry_accepted_inputs(
     """
     turn_id = str(turn["id"])
     reason = _carry_reason(turn)
-    # A failure or a final reply can win over a person's Stop. What was unread waits all the same.
-    if turn["backend"] == "vibey" and person_stop_origin(turn):
+    # A failure or a restart can win over a person's Stop. What was unread waits all the same.
+    if turn["backend"] == "vibey" and reason == "failed" and person_stop_origin(turn):
         reason = "stopped"
     stopped = turn["backend"] == "vibey" and reason in {"stopped", "stopped_unattributed"}
     parked_runs: dict[str, dict[str, Any]] = {}

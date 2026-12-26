@@ -1837,9 +1837,11 @@ class VibeyAgent(BaseAgent):
         An accepted steer belongs to the Turn that accepted it. A run that a terminating
         tool or a hook ``end`` closed before draining its queue therefore runs again for
         them: the earlier ones enter the context, the last starts the next run. A
-        stopped or failed run continues nothing (``_admit_returned_inputs``).
+        stopped or failed run continues nothing (``_admit_returned_inputs``), and with
+        such an input a Stop that arrives here still stops the Turn: only one that
+        leaves nothing unanswered completes.
         """
-        if run.stop_requested or run.reason not in _COMPLETED:
+        if run.reason not in _COMPLETED:
             return None
         pending = await run.agent.take_pending_inputs()
         if not pending:

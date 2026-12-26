@@ -1,6 +1,7 @@
 """A Stop ends one piece of work. What the partner had not read when it came is answered next, once."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -12,15 +13,22 @@ from storage import message_deliveries as store
 from storage.models import agent_sessions, messages, session_turns
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests.test_delegation_safety_net import _accept, _send, _steer_turn, harness  # noqa: F401
+from tests.test_quota_callers import callers, dispatch  # noqa: F401
+from tests.test_session_delivery_fsm import (  # noqa: F401
+    DeliveryRequest, _activate, _context, _fsm_schema_template, managers, steer_result,
+)
 from tests.test_vibey_agent import _Harness, _turn, engine, published, session  # noqa: F401
+
+
+_STOP_ASKED = {
+    "control_state": "waiting_terminal", "control_mode": "stop_only", "control_receipt_outcome": "accepted",
+    "control_receipt_json": '{"origin":"person_stop","kind":"stop_receipt"}',
+}
 
 
 def _settle(engine, turn_id, evidence, **values):  # noqa: F811
     with engine.begin() as conn:
-        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
-            control_state="waiting_terminal", control_mode="stop_only", control_receipt_outcome="accepted",
-            control_receipt_json='{"origin":"person_stop","kind":"stop_receipt"}',
-        ))
+        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(_STOP_ASKED))
         ending = {"outcome": "canceled", "settled_by": "stopped", "evidence_kind": "terminal_result", **values}
         return store.terminalize_turn(conn, turn_id, evidence=evidence, **ending)["changed"]
 
@@ -122,15 +130,87 @@ async def test_a_steer_taken_in_while_the_stop_settles_still_runs(engine, sessio
 @pytest.mark.parametrize("ending", [
     {"outcome": "failed", "settled_by": None, "evidence_kind": "restart_runtime_missing"},
     {"outcome": "failed", "settled_by": "terminal_result"},
-    {"outcome": "completed", "settled_by": "terminal_result"},
 ])
 def test_a_stop_that_another_ending_overtook_keeps_the_words(harness, ending):  # noqa: F811
-    """MESSAGE-DELIVERY-346: Killed after the Stop, broken off, or finished in the same moment: he asked for the Stop all the same."""
+    """MESSAGE-DELIVERY-346: Killed after the Stop, or broken off in the same moment: he asked for the Stop all the same."""
     h = harness
     turn = _accept(h, _send(h), finish=False)
     _steer_words(h, turn, "Mine")
     assert _settle(h.engine, turn, {}, **ending)
     assert _waiting(h.engine, "sesB") == ["Mine"]
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_the_sender_of_a_stopped_letter_is_told(callers, stopped):  # noqa: F811
+    """MESSAGE-DELIVERY-346: A failure of this kind runs a letter again by itself. Here he stopped it."""
+    h = callers
+    letter = dispatch(h)
+    turn = _accept(h, letter, finish=False)
+    if stopped:
+        with h.engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == turn).values(_STOP_ASKED))
+    h.gate._terminalize_durable_turn(
+        turn, "failed", settled_by="terminal_result", evidence_kind="terminal_result",
+        evidence={"settles_run": True, "result_text": "", "terminal_error": "gone",
+                  "output_provenance": {"turn_id": turn, "error_kind": "network"}},
+    )
+    h.gate._reconcile_terminal_agent_runs()
+    with h.engine.connect() as conn:
+        assert (store.get_delivery(conn, f"msg_{letter.id}~carry") is None) == stopped
+    # What the service's own sweep finds to report to the sender, once.
+    assert h.requests.get_run(letter.id)["status"] == ("failed" if stopped else "running")
+    assert [run["callback_session_id"] for run in h.requests.list_pending_callbacks()] == (["sesA"] if stopped else [])
+
+
+async def test_a_stop_at_the_end_of_a_run_leaves_nothing_behind(engine, session, tmp_path, published):  # noqa: F811
+    """MESSAGE-DELIVERY-346: The work was done, the next words were taken in, and then came the Stop."""
+    in_tool, go_on = asyncio.Event(), asyncio.Event()
+
+    async def tool(_arguments, _ctx):
+        in_tool.set()
+        await go_on.wait()
+        return ToolResult((text("handed off"),), terminate=True)
+
+    h = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("", calls=(ToolCallBlock(id="call_1", name="echo", arguments={}),)))], [Done(assistant("answer"))],
+    ], tools=[FakeTool("echo", execute=tool)])
+    request = h.request("Work")
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(in_tool.wait(), 5)
+    await _steer(h, session, request, "Next")
+    [run] = [runtime.run for runtime in h.agent._runtimes.values()]
+    run.stop_requested = True  # Without the abort that ends a run in the middle: this one ends by itself.
+    go_on.set()
+    await asyncio.wait_for(running, 5)
+    assert h.controller.terminals[0]["settled_by"] == "stopped"
+    assert _settle(engine, _turn(request.context), h.controller.terminal_evidence[0])
+    assert _waiting(engine, session) == ["Next"]
+    await h.agent.handle_message(h.request("Next", queued_id="dlv_steer_Next~carry"))
+    assert str(h.provider.requests[-1].messages).count("Next") == 1
+
+
+async def test_words_from_a_chat_app_are_answered_there(managers):  # noqa: F811
+    """MESSAGE-DELIVERY-346: In their thread, for their sender, and without a second message there."""
+    manager, _, engine, _, _ = managers  # noqa: F811
+    turn, _ = await _activate(manager)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == turn).values(backend="vibey"))
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    said = DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="From Slack", platform="slack", source="user", author="user",
+        message_type="user", author_id="U42", author_name="Ada", native_message_id="171.42",
+    )
+    first = await manager.deliver(said, context=_context())
+    assert _settle(engine, turn, {})
+    # The app delivers a message twice. The copy does not make it a new one.
+    assert (await manager.deliver(said, context=_context())).delivery_id == first.delivery_id
+    with engine.connect() as conn:
+        copy = store.get_delivery(conn, first.delivery_id + "~carry")
+        assert copy["state"] in ("queued", "claimed")
+    context = _context()
+    payload = manager._hydrate_delivery_context(context, copy)
+    assert (context.platform, context.message_id, context.user_id) == ("slack", "171.42", "U42")
+    assert (payload["type"], payload["native_message_id"]) == ("agent_initiated", None)
 
 
 def _steer_words(h, turn, body, *, now=None, **values):
