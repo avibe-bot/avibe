@@ -79,6 +79,10 @@ pub trait CredentialWrite: Send {
 }
 
 pub trait Credentials: Send + Sync + 'static {
+    /// An independent native namespace. Never fall back to the account jar.
+    fn device_proofs(&self) -> Option<Arc<dyn Credentials>> {
+        None
+    }
     fn read(&self, account_id: &str) -> Result<Option<Vec<u8>>, ClientError>;
     fn write(&self, account_id: &str, bytes: &[u8]) -> Result<(), ClientError>;
     fn erase(&self, account_id: &str) -> Result<(), ClientError>;
@@ -143,6 +147,10 @@ impl ConnectionStore {
     pub fn read_only(mut self) -> Self {
         self.writable = false;
         self
+    }
+    pub(super) fn proofs(&self, credentials: &dyn Credentials) -> super::device_proof::Proofs {
+        let store = self.writable.then(|| credentials.device_proofs()).flatten();
+        super::device_proof::Proofs::new(store, self.path.with_file_name("device-proof-retirements"))
     }
     pub fn load(&self, local_name: &str) -> Result<ConnectionRecord, ClientError> {
         match fs::read(&self.path) {

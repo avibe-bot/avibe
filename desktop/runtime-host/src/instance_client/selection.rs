@@ -129,11 +129,13 @@ impl Selection {
     }
 
     /// Returns true only after callback completion and current identity checks.
-    pub async fn authorize(
+    pub(super) async fn authorize(
         &mut self,
         account: &mut AccountFlow,
         state: &mut ClientState,
         decision: &str,
+        proofs: &super::device_proof::Proofs,
+        fresh: &mut Option<(String, String)>,
     ) -> Result<bool, ClientError> {
         if !matches!(decision, "inspect" | "approve" | "deny") {
             return Err(ClientError::new("invalid_action"));
@@ -179,9 +181,21 @@ impl Selection {
                 {
                     return Err(ClientError::new("invalid_authorization_redirect"));
                 }
-                let response = self.session.request(Method::GET, callback.as_str(), None).await?;
+                let mut proof = proofs.callback(state, &self.instance);
+                let sent = proof.clone().flatten();
+                let response = self.session.callback(&callback, proof.as_mut()).await?;
                 if !response.success() && !matches!(response.status, 302 | 303) {
-                    return Err(response.error());
+                    let error = response.error();
+                    // Never reflect an opaque cookie as a server error code.
+                    if sent
+                        .iter()
+                        .chain(proof.iter().flatten())
+                        .any(|value| error.code.contains(value))
+                        || super::device_proof::valid(&error.code)
+                    {
+                        return Err(ClientError::new("request_failed"));
+                    }
+                    return Err(error);
                 }
                 if let Some(location) = response.headers.get(LOCATION) {
                     let next = self
@@ -201,6 +215,7 @@ impl Selection {
                     }
                 }
                 self.readiness(state).await?;
+                *fresh = proof.flatten().map(|value| (self.instance.id.clone(), value));
                 state.consent = None;
                 Ok(true)
             }

@@ -343,6 +343,9 @@ impl Coordinator {
         inner.account = flow;
         inner.state.account = found.account.clone();
         inner.state.catalog = found.catalog.clone();
+        if let Some(account) = &inner.state.account.identity {
+            self.proofs.open(&account.id, Some(&inner.state.catalog), None);
+        }
         refresh_display(&mut inner);
         order_catalog(&mut inner);
         inner.state.revision += 1;

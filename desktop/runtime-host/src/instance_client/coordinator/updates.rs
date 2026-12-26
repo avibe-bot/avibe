@@ -59,10 +59,16 @@ impl CommittedUpdate {
     }
     /// Signs this session out of its instance, as its own page would, as far
     /// as the instance can be reached. Nothing waits on it.
-    pub(super) async fn sign_out(&self) {
+    pub(super) async fn sign_out(&self, keep_proof: bool) {
         let mut session = self.session();
         session.unfenced();
         let mut headers = HeaderMap::new();
+        if keep_proof {
+            headers.insert(
+                crate::instance_client::device_proof::HEADER,
+                HeaderValue::from_static("keep"),
+            );
+        }
         if let Some(token) = session
             .cookie_value("vibe_csrf_token")
             .and_then(|token| HeaderValue::from_str(&token).ok())

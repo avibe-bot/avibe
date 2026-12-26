@@ -2,7 +2,7 @@
 mod ceremony;
 #[cfg(test)]
 mod tests;
-use super::{account::CONTROL_PLANE, protocol::ClientError};
+use super::{account::CONTROL_PLANE, device_proof, protocol::ClientError};
 use async_trait::async_trait;
 use ceremony::{Ceremony, Fields, Route};
 use cookie_store::CookieStore;
@@ -178,7 +178,7 @@ fn remove_memory_only_cookies(store: &mut CookieStore) {
         .filter(|cookie| {
             matches!(
                 cookie.name(),
-                "__Host-avibe-sign-in-proof" | "__Host-avibe-sign-in-start"
+                "__Host-avibe-sign-in-proof" | "__Host-avibe-sign-in-start" | device_proof::COOKIE
             )
         })
         .map(|cookie| {
@@ -300,7 +300,10 @@ impl NativeSession {
             return;
         }
         for mut cookie in cookies {
-            if ceremony::reserved(cookie.name()) || !pair_is_safe(cookie.name(), cookie.value()) {
+            if cookie.name() == device_proof::COOKIE
+                || ceremony::reserved(cookie.name())
+                || !pair_is_safe(cookie.name(), cookie.value())
+            {
                 continue;
             }
             if cookie
@@ -371,6 +374,7 @@ impl NativeSession {
             Some(body),
             HeaderMap::new(),
             expected,
+            None,
         )
         .await
     }
@@ -385,6 +389,7 @@ impl NativeSession {
             None,
             HeaderMap::new(),
             Some(expected),
+            None,
         )
         .await
     }
@@ -405,7 +410,7 @@ impl NativeSession {
         {
             return Err(ClientError::new("invalid_action"));
         }
-        self.send_checked(Method::POST, path, Some(body), HeaderMap::new(), Some(expected))
+        self.send_checked(Method::POST, path, Some(body), HeaderMap::new(), Some(expected), None)
             .await
     }
     pub async fn request_with_headers(
@@ -415,7 +420,18 @@ impl NativeSession {
         body: Option<Value>,
         headers: HeaderMap,
     ) -> Result<Response, ClientError> {
-        self.send_checked(method, path, body, headers, None).await
+        self.send_checked(method, path, body, headers, None, None).await
+    }
+    pub(super) async fn callback(
+        &mut self,
+        url: &Url,
+        proof: Option<&mut Option<String>>,
+    ) -> Result<Response, ClientError> {
+        if self.ceremony.is_some() || url.scheme() != "https" || url.path() != "/auth/callback" {
+            return Err(ClientError::new("invalid_authorization_redirect"));
+        }
+        self.send_checked(Method::GET, url.as_str(), None, HeaderMap::new(), None, proof)
+            .await
     }
     async fn send_checked(
         &mut self,
@@ -424,6 +440,7 @@ impl NativeSession {
         body: Option<Value>,
         mut headers: HeaderMap,
         expected: Option<&FactorCookies>,
+        mut proof: Option<&mut Option<String>>,
     ) -> Result<Response, ClientError> {
         self.check()?;
         let url = self
@@ -456,6 +473,12 @@ impl NativeSession {
         if expected.is_some_and(|c| c.0 != pairs) {
             return Err(ClientError::new("account_changed"));
         }
+        if let Some(previous) = proof.as_deref() {
+            headers.insert(device_proof::HEADER, HeaderValue::from_static("1"));
+            if let Some(value) = previous {
+                pairs.push(format!("{}={value}", device_proof::COOKIE));
+            }
+        }
         if !pairs.is_empty() {
             let mut cookie =
                 HeaderValue::from_str(&pairs.join("; ")).map_err(|_| ClientError::new("invalid_cookie"))?;
@@ -483,6 +506,28 @@ impl NativeSession {
         let mut fields = Fields::default();
         let mut ordinary = Vec::new();
         for header in response.headers.get_all(SET_COOKIE) {
+            // Never put this cookie in a jar, propagate its header or fail
+            // normal sign-in for a malformed optional witness.
+            if header
+                .as_bytes()
+                .split(|b| *b == b'=')
+                .next()
+                .is_some_and(|name| name.trim_ascii() == device_proof::COOKIE.as_bytes())
+            {
+                if let Some(target) = proof.as_deref_mut() {
+                    if let Some(cookie) = header.to_str().ok().and_then(|raw| cookie::Cookie::parse(raw).ok()) {
+                        if cookie.domain().is_none()
+                            && cookie.path() == Some("/")
+                            && cookie.secure() == Some(true)
+                            && cookie.http_only() == Some(true)
+                            && device_proof::valid(cookie.value())
+                        {
+                            *target = Some(cookie.value().to_owned());
+                        }
+                    }
+                }
+                continue;
+            }
             let raw = header.to_str().map_err(|_| ClientError::new("invalid_cookie"))?;
             let cookie = cookie::Cookie::parse(raw).map_err(|_| ClientError::new("invalid_cookie"))?;
             if fields.capture(cookie.name(), raw) || (self.ceremony.is_some() && route == Route::Start) {
