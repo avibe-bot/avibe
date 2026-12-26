@@ -120,11 +120,17 @@ interface Player {
   loadAnimation(options: Record<string, unknown>): {
     totalFrames: number;
     isLoaded: boolean;
+    play(): void;
+    playSegments(segment: [number, number], force: boolean): void;
     goToAndStop(value: number, isFrame: boolean): void;
     addEventListener(name: string, then: () => void): void;
     destroy(): void;
   };
 }
+/** The frame a drawing stands on when it stands still. The set's files are loops that begin and end on the
+ *  emoji itself, so it is the first frame; the party popper begins and ends folded, and stands on its burst:
+ *  it plays up to there and stops. */
+const STANDS: Record<string, number> = { '🎉': 28 };
 const FILES: Record<string, () => Promise<{ default: unknown }>> = {
   '👀': () => import('../assets/noto/1f440.json'),
   '👍': () => import('../assets/noto/1f44d.json'),
@@ -166,7 +172,7 @@ function prepare(emoji: string): Promise<void> {
             document.body.appendChild(box);
             const run = lottie.loadAnimation({ container: box, renderer: 'svg', loop: false, autoplay: false, animationData: copy(file) });
             const keep = () => {
-              run.goToAndStop(Math.max(0, run.totalFrames - 1), true);
+              run.goToAndStop(STANDS[emoji] ?? 0, true);
               stills.set(emoji, box.innerHTML);
               run.destroy();
               box.remove();
@@ -198,24 +204,30 @@ function dress(el: HTMLElement, emoji: string, once: boolean) {
     ([lottie, file]) => {
       if (!el.isConnected) return;
       el.innerHTML = '';
-      const run = lottie.loadAnimation({ container: el, renderer: 'svg', loop: false, autoplay: true, animationData: copy(file) });
+      const run = lottie.loadAnimation({ container: el, renderer: 'svg', loop: false, autoplay: false, animationData: copy(file) });
       run.addEventListener('complete', () => {
         run.destroy();
         delete el.dataset.playing;
         still();
       });
+      // Once through, ending on the frame it stands on.
+      const start = () => (STANDS[emoji] ? run.playSegments([0, STANDS[emoji]], true) : run.play());
+      if (run.isLoaded) start();
+      else run.addEventListener('DOMLoaded', start);
     },
     () => {
       delete el.dataset.playing;
     },
   );
 }
-/** A place for an emoji: the system's glyph, until its drawing stands there. */
-const glyph = (emoji: string, size = 18) =>
-  `<span data-glyph="${emoji}" class="grid shrink-0 place-items-center leading-none" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.78)}px">${emoji}</span>`;
+/** A place for an emoji: the system's glyph, until its drawing stands there. `flip`: mirrored. */
+const glyph = (emoji: string, size = 18, flip = false) =>
+  `<span data-glyph="${emoji}" class="grid shrink-0 place-items-center leading-none" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.78)}px${flip ? ';transform:scaleX(-1)' : ''}">${emoji}</span>`;
 
 // ----- The eyes -----
-// From the set: its own pair, played once when his message is seen (two seconds: they look about), then still.
+// From the set: its own pair, played once when his message is seen (two seconds: they look to one side, blink,
+// to the other, blink, and back), then still. Mirrored, so that they begin and end looking at his words (the
+// set's pair looks down to the left; his bubble lies down to the right of the corner they stand on).
 // Drawn (the second choice): two small eyes that open, roll for a moment, and rest on his words.
 const EYES = '👀';
 const at = (x: number, y: number) => `translate(${x}px, ${y}px)`;
@@ -229,7 +241,7 @@ const drawnEyes = () =>
         `<span data-eye="" class="relative block shrink-0 border border-muted bg-surface" style="width:8px;height:11px;border-radius:50%"><span data-pupil="" class="absolute block rounded-full bg-foreground" style="width:4px;height:4px;left:1px;top:2.5px;transform:${REST}"></span></span>`,
     )
     .join('')}</span>`;
-const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : glyph(EYES));
+const eyesHtml = (mode: LabState['eyes']) => (mode === 'drawn' ? drawnEyes() : glyph(EYES, 18, true));
 /** The drawn pair arrives: it opens, the pupils roll (round and round, for ROLL_MS), one blink, and they rest. */
 function rollEyes(el: HTMLElement) {
   if (calmly()) return;
@@ -311,8 +323,10 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
       // On the plain pill, his own too: no ground of its own (the owner, 2026-12-26).
       el.className = 'flex h-5 items-center gap-0.5 rounded-full';
       el.innerHTML = item.html;
-      // New on this message: it plays once. Put back, or there from the start: it stands still.
-      const fresh = !quiet && !had.keys.includes(item.key);
+      // New on this message, or one more of it: it plays once. Put back, there from the start, or one of
+      // several taken away: it stands still.
+      const before = item.emoji ? had.keys.find((key) => key.startsWith(`r:${item.emoji}:`)) : undefined;
+      const fresh = !quiet && !had.keys.includes(item.key) && (!before || Number(before.split(':')[2]) < Number(item.key.split(':')[2]));
       const drawing = el.querySelector<HTMLElement>('[data-glyph]');
       if (drawing) dress(drawing, drawing.dataset.glyph!, fresh);
       if (item.emoji) {
@@ -330,7 +344,7 @@ function drawPill(id: string, parts: Parts, items: Item[], memory: Map<string, P
         // The drawn pair arrives: it rolls. (The set's own pair plays as every drawing does.)
         if (fresh && !drawing) rollEyes(el);
       }
-      if (!quiet && !had.keys.includes(item.key)) {
+      if (fresh) {
         // The eyes turned into the partner's emoji where they stood: a turn. Anything else new: a pop.
         const turned = had.eyes && !items.some((each) => !each.emoji) && item.emoji !== undefined && !had.keys.some((key) => key.startsWith(`r:${item.emoji}:`));
         if (turned) play(el, [{ transform: 'scaleX(0.1)' }, { transform: 'scaleX(1.15)', offset: 0.6 }, { transform: 'none' }], 260);
