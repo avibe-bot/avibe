@@ -2476,6 +2476,88 @@ def test_first_stream_read_times_out_before_headers_and_closes_when_released(tmp
     assert streams[0].closed
 
 
+def test_edit_during_a_borrowed_read_before_save_is_a_conflict(tmp_path, monkeypatch):
+    """The last flush can lend to a slow reader. Compare only after it returns."""
+    import asyncio
+    from core.file_browser_work import file_work
+
+    target = tmp_path / 'file'
+    target.write_text('before')
+    expected = fs.metadata(str(target))['mtime']
+    sync = os.fsync
+    flushing, resume = threading.Event(), threading.Event()
+    count = 0
+
+    def park(fd):
+        nonlocal count
+        count += 1
+        if count == 2:
+            flushing.set()
+            assert resume.wait(4)
+        return sync(fd)
+
+    def edit(path):
+        target.write_text('external edit')
+        os.utime(target, (expected + 2, expected + 2))
+        return fs.metadata(path)
+
+    async def run():
+        save = asyncio.create_task(file_work(fs.write_file, str(target), 'person', write=True, expected_mtime=expected))
+        try:
+            assert await asyncio.to_thread(flushing.wait, 3)
+            read = asyncio.create_task(file_work(edit, str(target), quick=True))
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        await read
+        with pytest.raises(ConflictError):
+            await save
+
+    monkeypatch.setattr(os, 'fsync', park)
+    asyncio.run(run())
+    assert target.read_text() == 'external edit'
+
+
+def test_files_capacity_waits_until_every_worker_is_actually_silent(tmp_path, monkeypatch):
+    """One free worker must keep serving the other folders. No overflow or queued late write."""
+    import asyncio
+    from core import file_browser_work as work
+    from core.folder_health import FolderPool
+
+    pool = FolderPool(2, thread_name_prefix='files-test')
+    monkeypatch.setattr(work, '_JOBS', pool)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    release = threading.Event()
+    roots = [tmp_path / str(i) for i in range(40)]
+    for root in roots:
+        root.mkdir()
+
+    async def run():
+        with pytest.raises(work.BrowserTimeout):
+            await work.file_work(release.wait, 6, root=tmp_path / 'blocked')
+        healthy = await asyncio.gather(*(work.file_work(root.is_dir, root=root, quick=True) for root in roots * 5))
+        assert healthy == [True] * 200
+        other = asyncio.create_task(work.file_work(release.wait, 6, root=tmp_path / 'other'))
+        await asyncio.sleep(0)
+        target = tmp_path / 'not-created'
+        with pytest.raises(work.BrowserTimeout) as exc:
+            await work.file_work(fs.make_directory, str(target), write=True)
+        assert exc.value.code == 'folder_silent_unchanged'
+        with pytest.raises(work.BrowserTimeout):
+            await other
+        release.set()
+        _await_disk(tmp_path / 'blocked')
+        _await_disk(tmp_path / 'other')
+        assert not target.exists()
+        assert await work.file_work(tmp_path.is_dir, root=tmp_path)
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        pool.shutdown()
+
+
 def test_flush_can_outlast_one_step_without_losing_the_save(tmp_path, monkeypatch):
     """A healthy writeback queue is not evidence that the next rename will stall."""
     from core import file_browser_work as work

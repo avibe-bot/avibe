@@ -4,37 +4,13 @@ from __future__ import annotations
 import os
 import threading
 import time
-from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from core.daemon_pool import DaemonPool
-from core.folder_health import FolderTimeout, allow_processing_time, folder_step, read_folder
+from core.folder_health import FolderPool, FolderTimeout, allow_processing_time, folder_step, read_folder
 
-# Reuse threads for streaming. Once all are busy, rely on the same per-root
-# daemon admission as Turn reads: a project with several silent subfolders
-# must not close the editor for every other project.
-class _Workers(DaemonPool):
-    def __init__(self):
-        super().__init__(8, thread_name_prefix='file-job')
-        self.available = threading.BoundedSemaphore(8)
-
-    def submit(self, fn):
-        if not self.available.acquire(blocking=False):
-            job = Future()
-            threading.Thread(target=self._run, args=(job, fn), daemon=True, name='file-job').start()
-            return job
-        try:
-            job = super().submit(fn)
-        except BaseException:
-            self.available.release()
-            raise
-        job.add_done_callback(lambda _: self.available.release())
-        return job
-
-
-_JOBS = _Workers()
+_JOBS = FolderPool(32, thread_name_prefix='file-job')
 _STEP_SECONDS = 3.0
 
 
@@ -87,6 +63,13 @@ def step(*, publish=False) -> None:
                 request.started = True
             return
     raise request.expire()
+
+
+def finishing_cleanup() -> None:
+    # Never raise or lend midway through rollback (or after deleting the
+    # source of a cross-device move). A caller timeout cannot cancel cleanup.
+    if _current.get() is not None:
+        allow_processing_time(30)
 
 
 @contextmanager

@@ -170,6 +170,32 @@ def shared_root(root: str | Path):
             access.release()
 
 
+class FolderPool(DaemonPool):
+    """Admit a bounded number of active roots; healthy contention just waits.
+
+    Under _lock. A reader borrowing an admitted worker's slot must not
+    queue behind it. If the reader hangs it inherits that admission.
+    """
+
+    def __init__(self, max_workers, *, thread_name_prefix):
+        super().__init__(max_workers, thread_name_prefix=thread_name_prefix)
+        self.active = set()
+        self.changed = Future()
+
+    def admit(self, access):
+        if len(self.active) < self._max_workers:
+            self.active.add(access)
+            access.lane = self
+            return None
+        if all(item.slot.done() for item in self.active):
+            raise FolderTimeout(access.key, started=False)
+        return self.changed
+
+    def notify(self):
+        ready, self.changed = self.changed, Future()
+        ready.set_result(None)
+
+
 class _Access:
     """Wake ordinary overlaps without using a worker; only the syscall frees the slot."""
 
@@ -186,6 +212,7 @@ class _Access:
         self.cooperative = False
         self.readers = {}
         self.parent = None
+        self.lane = None
         self.waiting_since = None
         self.silent_key = self.key
 
@@ -249,6 +276,9 @@ class _Access:
                 self.parent.waiting_since = None
             _hung.pop(self, None)
             self._wake()
+            if self.lane:
+                self.lane.active.remove(self)
+                self.lane.notify()
 
     def start(self, operation, pool=None):
         context = contextvars.copy_context()
@@ -303,6 +333,8 @@ class _Access:
                     _hung[self] = self.silent_key
                     report_folder(self.silent_key, "hang")
                 self._wake()
+                if self.lane:
+                    self.lane.notify()
 
     def detach(self, abandon, *, timeout):
         if timeout:
@@ -355,6 +387,9 @@ def folder_step(*, publish=False) -> None:
         if owner.waiting_since is not None:
             # The borrower is still in the syscall. It alone owns release.
             reader.parent = None
+            if owner.lane:
+                reader.lane = owner.lane
+                reader.lane.active.add(reader)
             owner.waiting_since = None
             raise reader.refusal()
 
@@ -394,6 +429,19 @@ async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, t
             previous.readers.pop(access, None)
     # Never freeze a lending writer behind unrelated disks that occupy a
     # pool. A borrower is already bounded by the lender's admission.
+    if not access.parent and isinstance(pool, FolderPool):
+        try:
+            with _lock:
+                access.waiting_since = access.began
+            while True:
+                with _lock:
+                    ready = pool.admit(access)
+                    if ready is None:
+                        break
+                await _wait(ready, None)
+        except BaseException:
+            access.release()
+            raise
     job = access.start(operation, None if access.parent else pool)
     try:
         while not await _wait(access.result, access.remaining()):

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from core.file_browser_work import BrowserTimeout, batch_items, browser_lock, finishing, step
+from core.file_browser_work import BrowserTimeout, batch_items, browser_lock, finishing, finishing_cleanup, step
 from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
@@ -1030,16 +1030,19 @@ def write_file(
                         handle.flush()
                         os.fsync(handle.fileno())
                     if expected_mtime is not None:
-                        try:
-                            disk_mtime = _mtime_seconds(target.stat())
-                        except FileNotFoundError as exc:
-                            raise ConflictError("conflict", "File was removed before save") from exc
-                        if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
-                            raise ConflictError("conflict", "File changed on disk")
                         _advance_mtime_token(Path(temp_name), expected_mtime)
                         with finishing():
                             os.fsync(handle.fileno())
                 _require_non_database_entry(target)
+                # Both flushes may lend the directory to a reader. Compare
+                # after the very last loan, directly at the publication fence.
+                if expected_mtime is not None:
+                    try:
+                        disk_mtime = _mtime_seconds(target.stat())
+                    except FileNotFoundError as exc:
+                        raise ConflictError("conflict", "File was removed before save") from exc
+                    if abs(disk_mtime - float(expected_mtime)) > _MTIME_CONFLICT_TOLERANCE_SECONDS:
+                        raise ConflictError("conflict", "File changed on disk")
                 step(publish=True)
                 os.replace(temp_name, target)
                 temp_name = ""
@@ -1674,6 +1677,7 @@ def _remove_created_cross_fs_move_target(target: Path, source: Path, created_tar
 
 
 def _remove_backup_path(path: Path) -> None:
+    finishing_cleanup()
     if _is_dir_no_follow(path):
         shutil.rmtree(path)
     else:
@@ -2067,6 +2071,7 @@ def _publish_staged_copy(stage: Path, target: Path, *, source_is_dir: bool, over
 
 
 def _remove_copy_stage_best_effort(path: Path) -> None:
+    finishing_cleanup()
     try:
         if _is_dir_no_follow(path):
             _make_copy_tree_removable(path)
@@ -2218,7 +2223,8 @@ def _write_delete_undo_metadata(path: Path, payload: dict[str, Any]) -> None:
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         os.write(fd, data)
-        os.fsync(fd)
+        with finishing():
+            os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -2476,7 +2482,8 @@ def _fsync_delete_undo_parent(parent_fd: int | None, parent: Path) -> None:
         _fsync_dir(parent)
         return
     try:
-        os.fsync(parent_fd)
+        with finishing():
+            os.fsync(parent_fd)
     except OSError:
         pass
 
