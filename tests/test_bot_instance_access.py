@@ -48,12 +48,12 @@ def _bot_denial(conn, row):
     return SessionTurnManager._remote_delivery_execution_denial(conn, row, web_bot_grant=grant)
 
 
-def signed_client(config, role):
+def signed_client(config, role, *, access_source=None, **membership):
     client = ui_server.app.test_client()
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
         remote_session_cookie(config, f"{role}@example.com", role, role=role,
-                              access_source="owner" if role == "owner" else "email"),
+                              access_source=access_source or ("owner" if role == "owner" else "email"), **membership),
         domain="alex.avibe.bot",
     )
     return client
@@ -705,6 +705,31 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
     assert "Quota wait view unavailable" in caplog.text and "private view failure" not in caplog.text
 
 
+def _paired_config(config, kind="personal"):
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_secret, cloud.backend_url, cloud.instance_kind = "instance-secret", "https://backend.test", kind
+    config.save()
+    config = remote_access.V2Config.load()
+    assert remote_access.binding_is_ready(config)
+    remote_access._replace_authorization_revision(config, 41)
+    return config
+
+
+def _assert_member_continuation_survives_refresh(config, delivery):
+    from storage import message_deliveries as store
+
+    captured = store.delivery_payload(delivery)["metadata"]["resource_user_context"]
+    assert captured["vibe_instance_authorization_revision"] == 41
+    assert store.web_bot_conversation_identity(delivery)
+    with create_sqlite_engine().begin() as conn:
+        assert conn.exec_driver_sql("UPDATE remote_access_authorizations SET claims_json="
+                                    "json_set(claims_json,'$.vibe_instance_authorization_revision',42) WHERE subject=?",
+                                    ("member",)).rowcount == 1
+    remote_access._replace_authorization_revision(config, 42)
+    with create_sqlite_engine().connect() as conn:
+        assert _bot_denial(conn, delivery) is None
+
+
 def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
     from storage import message_deliveries as store, quota_continuations as quota
     from tests.test_quota_continuation import _evidence
@@ -712,6 +737,7 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
     sid = "ses_visible"
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    installed_state = _paired_config(installed_state)
     client = signed_client(installed_state, "member")
     assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "member request"}).status_code == 202
     with create_sqlite_engine().begin() as conn:
@@ -753,6 +779,7 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
             assert ("waiting_for_quota" in payload) is visible
             if visible:
                 assert set(payload["waiting_for_quota"]) == {"source", "since"}
+    _assert_member_continuation_survives_refresh(installed_state, owner)
     assert quota.cancel_queued(create_sqlite_engine(), sid)
     roster = call(signed_client(installed_state, "viewer"), "GET", "/api/bots").get_json()["bots"]
     assert next(item for item in roster if item["session_id"] == sid)["last_turn_failed"] is True
@@ -816,6 +843,7 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
         before = message_deliveries.get_delivery(conn, inputs[0]["id"])
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    installed_state = _paired_config(installed_state)
     member = signed_client(installed_state, "member")
     payload = {"retry_for": notice["id"]}
     assert call(signed_client(installed_state, "viewer"), "POST", route, json=payload).status_code == 403
@@ -841,6 +869,7 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
         # Metadata alone cannot confer a browser grant on a Harness Delivery.
         without_binding = {**delivery, "delivery_history_json": "{}"}
         assert message_deliveries.web_bot_conversation_identity(without_binding) is None
+    _assert_member_continuation_survives_refresh(installed_state, delivery)
 
 
 def test_signed_owner_replays_materialized_bot_retry(installed_state, monkeypatch):
@@ -905,6 +934,36 @@ def _bot_context(session_id):
     )
 
 
+@pytest.mark.parametrize("kind", ["personal", "organization"])
+def test_web_bot_input_never_carries_a_lost_right(kind):
+    from itertools import product
+    from core.session_turns import _covers_web_bot_input
+
+    def grant(role, source, org_role=None, groups=()):
+        return AuthorizationContext(
+            instance_role=role, instance_access_source=source, instance_kind=kind, is_remote=True,
+            subject="person", email="person@example.com", instance_id="here",
+            organization_id="org" if org_role else None, organization_member_id="me" if org_role else None,
+            organization_role=org_role, group_ids=frozenset(groups),
+        )
+
+    grants = [grant("owner", "owner"), grant("owner", "email"), grant("member", "email"), grant("viewer", "email"),
+              grant("owner", "organization_group", "owner", "gh"), grant("member", "organization_group", "admin", "gh"),
+              grant("member", "organization_group", "member", "gh"), grant("member", "organization_group", "member", "g")]
+
+    def rights(context):
+        flags = {name for name, field in vars(AuthorizationContext).items()
+                 if isinstance(field, property) and getattr(context, name)}
+        roles = [None, "member", "admin", "owner"]
+        return flags | {("group", g) for g in context.group_ids} | {
+            ("org", role) for role in roles[:roles.index(context.organization_role) + 1]
+        }
+
+    for captured, current in product(grants, repeat=2):
+        if captured.can_chat:
+            assert _covers_web_bot_input(current, captured) == (rights(captured) <= rights(current)), (captured, current)
+
+
 @pytest.mark.parametrize("path", ["start", "steer"])
 @pytest.mark.parametrize(("role", "change", "allowed", "requests"), [
     ("member", "list", True, 1), ("owner", "list", True, 0),
@@ -915,6 +974,15 @@ def _bot_context(session_id):
     ("member", "changed_offline_5h", True, 1), ("owner", "changed_offline_5h", True, 0),
     ("member", "changed_offline_7h", False, 1), ("owner", "changed_offline_7h", True, 0),
     ("member", "raised", True, 1), ("member", "lowered", False, 1), ("member", "removed", False, 1),
+    ("owner", "demoted", False, 0), ("owner", "delegated_demoted", False, 0),
+    ("owner", "owner_source_lost", False, 0), ("owner", "owner_source_race", False, 0),
+    ("member", "email_changed", False, 0), ("member", "email_case", True, 0),
+    ("member", "org_group_lost", False, 0), ("member", "org_role_lowered", False, 0),
+    ("member", "org_changed", False, 0), ("member", "org_member_changed", False, 0),
+    ("member", "org_group_race", False, 0), ("member", "org_gained", True, 0),
+    ("member", "org_version_only", True, 0), ("member", "org_role_race", False, 0),
+    ("member", "email_race", False, 0), ("member", "kind_race", False, 0),
+    ("member", "reclassified", False, 0), ("member", "legacy_reclassified_expired", False, 0),
     ("member", "signed_out", False, 0), ("owner", "signed_out", False, 0),
     ("member", "repaired", False, 0), ("owner", "repaired", False, 0),
     ("owner", "expired", False, 0), ("owner", "revoked", False, 0),
@@ -928,13 +996,10 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
     from storage import message_deliveries as store
     from storage.models import remote_access_authorizations as authorizations
 
-    config = installed_state
+    membership = dict(organization_id="org", organization_member_id="person", organization_role="admin",
+                      group_ids=["first", "second"]) if change.startswith("org_") else {}
+    config = _paired_config(installed_state, "organization" if membership else "personal")
     cloud = config.remote_access.vibe_cloud
-    cloud.instance_secret, cloud.backend_url, cloud.instance_kind = "instance-secret", "https://backend.test", "personal"
-    config.save()
-    config = remote_access.V2Config.load()
-    assert remote_access.binding_is_ready(config)
-    remote_access._replace_authorization_revision(config, 41)
     monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
     monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
     scheduled = Mock()
@@ -942,7 +1007,7 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
     sid = "ses_visible"
-    client = signed_client(config, role)
+    client = signed_client(config, role, access_source="email" if change == "delegated_demoted" else None, **membership)
     assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "wait for me"}).status_code == 202
     key = dispatch.await_args.args[0]["user_message_id"]
     engine = create_sqlite_engine()
@@ -951,9 +1016,28 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
         queued = store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",),
                                     values={"state": "queued"})
         identity = store.web_bot_conversation_identity(queued)
-        if change == "refreshed":
-            conn.exec_driver_sql("UPDATE remote_access_authorizations SET claims_json="
-                                 "json_set(claims_json,'$.vibe_instance_authorization_revision',42) WHERE subject=?", (role,))
+        # A different request may already have refreshed this person's row.
+        changes = {
+            "refreshed": {}, "email_changed": {}, "email_case": {}, "owner_source_race": {}, "org_group_race": {},
+            "org_role_race": {}, "email_race": {}, "kind_race": {},
+            "demoted": {"vibe_instance_role": "member", "vibe_instance_access_source": "email"},
+            "delegated_demoted": {"vibe_instance_role": "member"},
+            "owner_source_lost": {"vibe_instance_access_source": "email"},
+            "org_group_lost": {"vibe_group_ids": ["first"]},
+            "org_role_lowered": {"vibe_organization_role": "member"},
+            "org_changed": {"vibe_organization_id": "other"},
+            "org_member_changed": {"vibe_organization_member_id": "other"},
+            "org_gained": {"vibe_group_ids": ["second", "first", "new"], "vibe_organization_role": "owner"},
+            "org_version_only": {"vibe_membership_version": "2"},
+        }
+        if change in changes:
+            record = conn.execute(select(authorizations).where(authorizations.c.subject == role)).one()
+            claims = json.loads(record.claims_json)
+            claims.update(changes[change], vibe_instance_authorization_revision=42)
+            email = {"email_changed": "other@example.com", "email_case": record.email.upper()}.get(change, record.email)
+            conn.execute(update(authorizations).where(authorizations.c.id == record.id).values(
+                claims_json=json.dumps(claims), email=email,
+            ))
         if change == "revoked":
             conn.execute(update(authorizations).where(authorizations.c.subject == role).values(authorization_state="revoked"))
         if change == "project":
@@ -964,6 +1048,23 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
                 conn, {"project_id": project["id"], "revision": 1, "mode": "restricted", "bindings": []},
             )
             assert applied.changed
+    if "reclassified" in change:
+        if change == "legacy_reclassified_expired":
+            # An older kindless snapshot can restore under the new pairing, but
+            # the original Personal sign-in cannot exceed the Organization TTL.
+            snapshot = json.loads(queued["snapshot_json"])
+            metadata = json.loads(snapshot["metadata_json"])
+            del metadata["resource_user_context"]["vibe_instance_kind"]
+            snapshot["metadata_json"] = json.dumps(metadata)
+            with engine.begin() as conn:
+                queued = store.cas_delivery(conn, key, expected_version=queued["version"], expected_states=("queued",),
+                                            values={"snapshot_json": json.dumps(snapshot)})
+            later = identity["iat"] + remote_access.ORGANIZATION_SESSION_TTL_SECONDS
+            assert later < identity["exp"]
+            monkeypatch.setattr(remote_access.time, "time", lambda: later)
+        config.remote_access.vibe_cloud.instance_kind = "organization"
+        config.save()
+        remote_access._transition_instance_binding(instance_id=cloud.instance_id, instance_kind="organization")
     if "offline" in change or change == "expired":
         later = identity["exp"] if change == "expired" else time.time() + (5 if change.endswith("5h") else 7) * 3600
         monkeypatch.setattr(remote_access.time, "time", lambda: later)
@@ -998,6 +1099,16 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             writer_checks.append(threading.get_ident() != loop_thread)
         answer = resolver(*args, **kwargs)
+        if change.endswith("_race"):
+            claims.update({
+                "owner_source_race": changes["owner_source_lost"], "org_group_race": changes["org_group_lost"],
+                "org_role_race": changes["org_role_lowered"], "kind_race": {"vibe_instance_kind": "organization"},
+                "email_race": {},
+            }[change])
+            with engine.begin() as conn:
+                conn.execute(update(authorizations).where(authorizations.c.id == record.id).values(
+                    claims_json=json.dumps(claims), email="other@example.com" if change == "email_race" else record.email,
+                ))
         if change == "sign_out_during_refresh":
             assert remote_access.revoke_browser_session(identity)
         if change == "pairing_during_refresh":
@@ -1049,7 +1160,8 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
             "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt, context=None,
         ))
     assert native.await_count == int(allowed)
-    assert writer_checks == ([] if change in {"signed_out", "repaired"} else [True])
+    rejected_locally = {"signed_out", "repaired", "email_changed", "expired", "reclassified", "legacy_reclassified_expired"}
+    assert writer_checks == ([] if change in rejected_locally else [True])
     assert issuer.call_count == requests
     if requests:
         assert issuer.call_args.args[1:] == ("POST", "authorization-context", {"sub": role, "email": f"{role}@example.com"})
@@ -1065,13 +1177,69 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
             assert saved["state"] == "retired" and saved["snapshot_json"] == queued["snapshot_json"]
             event = store.last_history_event(saved)
             assert event["web_unsent"] is True
-            if change not in {"withdrawn", "stop"}:
+            if change == "withdrawn":
+                assert event["outcome"] == "canceled" and event["receipt"] == {}
+            elif change == "stop" and path == "start":
+                assert event["outcome"] == "canceled" and event["receipt"]["kind"] == "user_stop_before_native_write"
+            elif change == "stop":
+                assert event["outcome"] == "refused" and event["receipt"]["reason"] == "prewrite_canceled"
+            else:
                 assert event["outcome"] == ("invalid_input" if path == "start" else "refused")
             item = next(item for item in store.list_queued(conn, sid, include_steering=True) if item["id"] == key)
             assert item["unsent"] and item["unconfirmed"] and item["text"] == "wait for me"
-        elif change == "raised":
+        elif change in {"raised", "org_gained"}:
             authority = store.execution_delivery_payload(conn, saved)["metadata"]["resource_user_context"]
             assert authority["vibe_instance_role"] == "member"
+            if membership:
+                assert authority["vibe_organization_role"] == "admin"
+                assert authority["vibe_group_ids"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_stop_before_bot_steer_keeps_local_and_remote_inputs_unsent(installed_state, monkeypatch, mixed):
+    from core.services.agent_steering import SteerOutcome, result
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    local = ui_server.app.test_client()
+    base, sid = "http://127.0.0.1:5123", "ses_visible"
+    route = f"/api/sessions/{sid}/messages"
+    assert local.post(route, json={"text": "local"}, base_url=base, headers=csrf_headers(local, base_url=base),
+                      environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 202
+    if mixed:
+        assert call(signed_client(installed_state, "member"), "POST", route, json={"text": "remote"}).status_code == 202
+    engine = create_sqlite_engine()
+    turn, attempt = store.new_turn_id(), store.new_attempt_id()
+    with engine.begin() as conn:
+        inputs = [store.get_delivery(conn, call.args[0]["user_message_id"]) for call in dispatch.await_args_list]
+        assert store.web_bot_conversation_identity(inputs[0]) is None
+        if mixed:
+            assert store.web_bot_conversation_identity(inputs[1])
+        initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
+        store.insert_turn(conn, turn_id=turn, session_id=sid, initial_delivery_id=initial["id"], state="active", backend="vibey")
+        claimed = store.open_steer_attempt_batch(conn, deliveries=inputs, turn_id=turn, attempt_id=attempt,
+                                                expected_native_turn_id="native-1")
+        target = store.get_turn(conn, turn)
+        assert store.cas_turn(conn, turn, expected_version=target["version"], expected_states=("active",), values={
+            "control_state": "interrupting", "control_mode": "stop_only", "control_attempt_id": store.new_attempt_id(),
+            "control_receipt_json": '{"origin":"person_stop"}',
+        })
+    manager = SessionTurnManager(build_context=_bot_context)
+    native = AsyncMock(return_value=result(SteerOutcome.ACCEPTED))
+    monkeypatch.setattr(manager, "_steer", native)
+    asyncio.run(manager._dispatch_steer_batch(
+        "vibey", claimed, logical_turn_id=turn, native_turn_id="native-1", attempt_id=attempt, context=None,
+    ))
+    native.assert_not_awaited()
+    with engine.connect() as conn:
+        for row in inputs:
+            saved = store.get_delivery(conn, row["id"])
+            event = store.last_history_event(saved)
+            assert saved["state"] == "retired" and saved["snapshot_json"] == row["snapshot_json"]
+            assert event["web_unsent"] and event["outcome"] == "refused"
+            assert event["receipt"]["reason"] == "prewrite_canceled"
 
 
 @pytest.mark.parametrize("restart", [False, True])
