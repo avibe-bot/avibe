@@ -421,11 +421,11 @@ function ControlsRow({ filter, onFilter }: { filter: InboxFilter; onFilter: (nex
     if (!whole || !words || !acts || !word) return undefined;
     const measure = () => {
       const shown = acts.querySelector<HTMLElement>('[data-inbox-bell-word]');
-      // The acts without the bell's word; the word with its gap; and 12 px of air between the two sides.
+      // The acts without the bell's word; the word with its gap; and 20 px of air between the two sides.
       const bare = acts.offsetWidth - (shown ? shown.offsetWidth + 6 : 0);
       const style = getComputedStyle(whole);
       const room = whole.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      setRoomy(words.offsetWidth + 12 + bare + word.offsetWidth + 6 <= room);
+      setRoomy(words.offsetWidth + 20 + bare + word.offsetWidth + 6 <= room);
     };
     measure();
     const observer = new ResizeObserver(measure);
