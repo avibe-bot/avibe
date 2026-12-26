@@ -2282,10 +2282,9 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        if (composerRef.current.withdrawUnsent(send) && send.quote
-          && sameQuote(sessionDraftQuotes.target(sessionId), quoteToSend(send.quote))) {
-          setDraftQuote(null);
-        }
+        // With another quote it is another message by now, and all of it stays.
+        const asSent = sameQuote(sessionDraftQuotes.target(sessionId), send.quote ? quoteToSend(send.quote) : null);
+        if (asSent && composerRef.current.withdrawUnsent(send) && send.quote) setDraftQuote(null);
       }
       if (!pass.retry || pass.running) return;
     }

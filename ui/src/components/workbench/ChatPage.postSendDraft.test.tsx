@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   composer: null as ComposerProps | null,
   boxText: 'typed so far',
+  withdrawUnsent: vi.fn((..._unsent: unknown[]) => true),
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
   capabilities: {
     can_chat: true,
@@ -110,7 +111,7 @@ vi.mock('./Composer', async () => {
       useImperativeHandle(props.ref, () => ({
         restoreUnsent: () => true,
         canRestoreUnsent: () => true,
-        withdrawUnsent: () => true,
+        withdrawUnsent: (...args: unknown[]) => mocks.withdrawUnsent(...args),
         readText: () => mocks.boxText,
         focusInput: () => undefined,
       }));
@@ -189,6 +190,7 @@ beforeEach(async () => {
   setLocalSnapshotPrincipal('remote:user-a');
   mocks.apiFetch.mockReset();
   mocks.composer = null;
+  mocks.withdrawUnsent.mockClear();
   mocks.boxText = 'typed so far';
   sessionDraftQuotes.discardAll();
   Object.defineProperty(document, 'visibilityState', {
@@ -734,9 +736,11 @@ describe('the message he quotes', () => {
   });
 
   it.each([
-    ['goes again with it', false],
-    ['but not the other sentence he has picked since', true],
-  ])('returns with a message no page saw answered, and when the instance had it after all %s', async (_, another) => {
+    ['goes again with it', 'things are open', undefined, null],
+    ['stays with the other sentence he has picked since', 'things are open', 'seven are in', 'seven are in'],
+    ['stays when he has put the quote away since', 'things are open', null, null],
+    ['stays with the sentence he has picked since, where it had none', null, 'seven are in', 'seven are in'],
+  ])('returns with a message no page saw answered, and when the instance had it after all it %s', async (_, sent, since, shown) => {
     vi.useFakeTimers();
     const sentence = (text: string) => ({ message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok' as const, text, selection: text });
     serve();
@@ -746,16 +750,17 @@ describe('the message he quotes', () => {
       path.includes('/messages?') ? Response.json({ messages: had, next_after_id: null, next_before_id: null }) : real(path, init)));
     window.localStorage.setItem(`${UNACKNOWLEDGED_SEND_PREFIX}${SESSION}:lost`, JSON.stringify({
       version: 1, sessionId: SESSION, clientId: 'lost', principal: 'remote:user-a', text: 'Which ones?', attachments: [], sentAt: Date.now(),
-      quote: sentence('things are open'),
+      ...(sent ? { quote: sentence(sent) } : {}),
     }));
     await mountChat();
     await settle(2_000);
-    expect(above()).toBe('things are open');
-    if (another) act(() => sessionDraftQuotes.set(SESSION, sentence('seven are in')));
+    expect(above()).toBe(sent);
+    if (since !== undefined) act(() => sessionDraftQuotes.set(SESSION, since === null ? null : sentence(since)));
     had = [REPORT, { ...REPORT, id: 'mine', author: 'user', type: 'user', source: 'user', text: 'Which ones?', metadata: { client_message_id: 'lost' }, created_at: '2026-12-03T01:00:00Z' }];
     act(() => void window.dispatchEvent(new Event('online')));
     await settle(60_000);
     expect(document.querySelector('[data-message-id="mine"]')).not.toBeNull();
-    expect(above()).toBe(another ? 'seven are in' : null);
+    expect(above()).toBe(shown);
+    expect(mocks.withdrawUnsent).toHaveBeenCalledTimes(since === undefined ? 1 : 0);
   });
 });
