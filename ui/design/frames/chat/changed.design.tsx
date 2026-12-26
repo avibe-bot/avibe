@@ -1,7 +1,8 @@
 // The line under a bubble says what is true of that message: that a partner rewrote it (改过), or that a
 // person edited it in the context page (已编辑), then when it was sent. The head says who speaks. While a
 // change is news to the reader the mark is mint with the unread's dot. Variant A of the owner's choice
-// (2026-12-26). Every sentence is made up.
+// (2026-12-26). 改过, in ink, opens the earlier versions (chat/versions); 已编辑 keeps none, so it is a
+// statement in the time's grey. Every sentence is made up.
 import { frames } from '../../frame';
 import { demoBots, demoProjects } from '../../shell/fixtures';
 import { agentsApi } from '../../shell/teamFixtures';

@@ -50,6 +50,13 @@ export function formatLocalClockTime(iso: string | null | undefined): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// Local ``HH:mm:ss`` on the same local calendar day as ``now``, the full
+// ``formatLocalDateTime`` on any other day: for moments a second apart.
+export function formatLocalDayOrSeconds(iso: string | null | undefined, now: Date = new Date()): string {
+  const full = formatLocalDateTime(iso);
+  return full.startsWith(`${formatLocalDateTime(now.toISOString()).slice(0, 10)} `) ? full.slice(11) : full;
+}
+
 // Local wall-clock ``HH:mm`` on the same local calendar day as ``now``, or
 // ``MM-DD HH:mm`` on any other day — used by rewrite and withdrawal head stamps.
 export function formatLocalDayOrClockTime(

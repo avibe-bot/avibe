@@ -7220,6 +7220,12 @@
     "contextEditedShortBadge": "Edited",
     "messageEditedTag": "Edited",
     "rewrittenMark": "Rewritten",
+    "versions": {
+      "place": "Version {{at}} of {{total}}",
+      "anew": "Rewritten in full",
+      "older": "Older version",
+      "newer": "Newer version"
+    },
     "withdrawnStamp": "Withdrawn {{time}}",
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",

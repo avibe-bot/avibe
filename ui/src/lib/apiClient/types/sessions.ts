@@ -1,3 +1,4 @@
+import type { MentionReference } from '../../mentions';
 import type { InboxCategory } from '../../notificationPreferences';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
@@ -404,6 +405,15 @@ export type MessageSearchSession = {
   archived: boolean;
   matches: MessageSearchMatch[];
 };
+
+/** The wordings a partner gave one message, oldest first; `total` counts also those before the first sent. */
+export type MessageVersion = {
+  revision: number;
+  at: string;
+  text: string;
+  content: { quick_replies?: string[]; references?: MentionReference[] };
+};
+export type MessageVersions = { message_id: string; total: number; versions: MessageVersion[] };
 
 export type MessageSearchResult = {
   sessions: MessageSearchSession[];

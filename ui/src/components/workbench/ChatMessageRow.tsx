@@ -49,7 +49,7 @@ import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { QuickReplies } from './QuickReplies';
-import { BubbleRevisionFooter, ChangedMark, HeadStamp } from './RewrittenParts';
+import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -1105,7 +1105,15 @@ const MessageRowInner = memo(function MessageRowInner({
       {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
       <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
         {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
-          <ChangedMark kind="rewritten" news={showSinceLine} title={changedAt} className="pl-1" />
+          <RewrittenMark
+            sessionId={message.session_id ?? ''}
+            messageId={message.id}
+            revision={message.revision}
+            news={showSinceLine}
+            title={changedAt}
+            fontSize={messageFontStyle.fontSize}
+            belowButtons={Boolean(quickRepliesNode || vaultRequestsNode)}
+          />
         )}
         {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
         {time}

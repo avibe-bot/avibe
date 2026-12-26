@@ -24,6 +24,7 @@ import type {
   ArchivedChatsPage,
   InboxFeedResult,
   MessageSearchResult,
+  MessageVersions,
   SessionRuntimeState,
   WorkbenchEventHandlers,
   WorkbenchMessage,
@@ -368,6 +369,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (opts?.includeArchived) search.set('include_archived', '1');
       return getJson(`/api/search/messages?${search.toString()}`);
     },
+    getMessageVersions: (sessionId: string, messageId: string): Promise<MessageVersions> =>
+      getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/versions`,
+        { handleError: false },
+      ),
     findSessionMessages: (
       sessionId: string,
       q: string,
