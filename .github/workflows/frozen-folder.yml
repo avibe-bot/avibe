@@ -1,7 +1,7 @@
 name: frozen folder scheduler acceptance
 on:
   push:
-    branches: [ci/rc28-folder-s]
+    branches: [ci/rc29-folder-s]
 permissions:
   contents: read
 jobs:
@@ -14,13 +14,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 706c32ee3d56189cbbc232213e58ec45760e6168
+          ref: 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2
           path: frozen-product
           persist-credentials: false
       - name: Prepare synthetic offline test
         working-directory: frozen-product
         run: |
-          test "$(git rev-parse HEAD)" = 706c32ee3d56189cbbc232213e58ec45760e6168
+          test "$(git rev-parse HEAD)" = 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2
           git rev-parse HEAD
           git diff --exit-code HEAD
           test -c /dev/fuse
