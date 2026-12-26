@@ -110,6 +110,12 @@ def _antigravity(source: ModelHubSourceConfig) -> bool:
     return source.vendor == "gemini" and source.kind == "subscription"
 
 
+def _search_eligible(source: ModelHubSourceConfig) -> bool:
+    # The xAI subscription executor hides X search traces. Keep both search functions on their
+    # existing proxy paths; switching the wire must not make the plan a search executor either.
+    return credential_eligible(source) and not (source.kind == "subscription" and source.vendor == "xai")
+
+
 def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
     """The declaration a search ``tool`` runs with natively on this (Source, model), or None where it cannot.
 
@@ -119,9 +125,9 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
     and the overlay declares the tool for it.
     """
 
-    if not credential_eligible(source):
+    if not _search_eligible(source):
         return None
-    # A subscription supports Google Search alone, never alongside the agent's functions.
+    # A Gemini subscription supports Google Search alone, never alongside the agent's functions.
     if _antigravity(source) or not _serves(source, model_id):
         return None
     return spec_for(source.vendor, source.protocol, model_id, tool)
@@ -130,7 +136,7 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
 def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
     """Both callers already require an active listed row; do not rescan the inventory."""
 
-    if not credential_eligible(source) or (_antigravity(source) and not antigravity_search_model(model_id)):
+    if not _search_eligible(source) or (_antigravity(source) and not antigravity_search_model(model_id)):
         return None
     return spec_for(source.vendor, source.protocol, model_id, tool)
 

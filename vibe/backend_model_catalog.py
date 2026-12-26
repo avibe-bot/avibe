@@ -716,7 +716,7 @@ IMAGE_CALL_FIELDS: frozenset[str] = frozenset({"model", "prompt", "size", "aspec
 # API keys use an image-only OpenAI-compatible registration. OAuth instead relies on
 # the engine's native, credential-specific inventory (CPA d2eeed23, openai_images_handlers.go).
 IMAGE_PROTOCOLS: frozenset[str] = frozenset({"openai_responses", "openai_chat", "google"})
-_SUBSCRIPTION_IMAGES = {"openai": "openai_responses", "gemini": "google", "xai": "openai_chat"}
+_SUBSCRIPTION_IMAGES = {"openai": "openai_responses", "gemini": "google", "xai": "openai_responses"}
 IMAGE_MODEL_PARAMS: tuple[str, ...] = ("images", "n", "size")
 IMAGE_SIZE_FORMS: tuple[str, ...] = ("pixels", "ratio")
 # One line in every request's tool block: bounded so a catalog line cannot grow every prompt prefix.
