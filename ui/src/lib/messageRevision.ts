@@ -118,21 +118,49 @@ export function shouldAcceptIncomingRevision(
   return incomingRev >= heldRev;
 }
 
+/** Words that were taken back go from every message that quotes them, also where their own row is not loaded. */
+function withoutWithdrawnQuotes(current: WorkbenchMessage[], source: WorkbenchMessage): WorkbenchMessage[] {
+  if (source.withdrawn !== true && !source.removed) return current;
+  const quotes = (row: WorkbenchMessage) => row.quote?.message_id === source.id && row.quote.state === 'ok';
+  if (!current.some(quotes)) return current;
+  return current.map((row) => (
+    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, kind: undefined, name: undefined } } : row
+  ));
+}
+
+/** The quote a newer copy of a row leaves standing. Words that were taken back do not return with a copy made before. */
+const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
+  held.quote?.state === 'withdrawn' && next.quote?.state === 'ok' && next.quote.message_id === held.quote.message_id
+    ? held.quote
+    : next.quote
+);
+/** `next` in the place of `held`, by any road: an event, a read, a window swapped in. */
+export const withoutReturnedWords = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => (
+  quoteAfter(held, next) === next.quote ? next : { ...next, quote: held.quote }
+);
+const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
+);
+
 /**
  * Replace an existing message in `current` by id if it passes the revision fence.
- * Returns the SAME array reference when the id is not present or the update is fenced out.
+ * Returns the SAME array reference when nothing in it changes or the update is fenced out.
  */
 export function applyMessageUpdateById(
   current: WorkbenchMessage[],
   incoming: WorkbenchMessage,
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
+  if (index >= 0 && !incoming.removed && !shouldAcceptIncomingRevision(current[index], incoming)) return current;
+  return replaceById(withoutWithdrawnQuotes(current, incoming), index, incoming);
+}
+
+function replaceById(current: WorkbenchMessage[], index: number, incoming: WorkbenchMessage): WorkbenchMessage[] {
   if (index < 0) return current;
   // A line about the partner that is no longer true.
   if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
-  if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
-  next[index] = incoming;
+  next[index] = withoutReturnedWords(current[index], incoming);
   return next;
 }
 
@@ -171,6 +199,7 @@ export function patchReadProvenance(
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
     (existing.seen_at == null && incoming.seen_at != null) ||
+    quoteChanged(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -192,6 +221,8 @@ export function patchReadProvenance(
         ? { author_id: incoming.author_id }
         : {}),
       ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
+      // Also when the read has none any more: the message it quoted left the chat.
+      ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }
@@ -201,8 +232,9 @@ export function patchReadProvenance(
 /** Preserve already-resolved read-side provenance when a newer revision row replaces an existing row. */
 export function preserveProvenanceOnReplacement(
   existing: WorkbenchMessage,
-  replacement: WorkbenchMessage,
+  incoming: WorkbenchMessage,
 ): WorkbenchMessage {
+  const replacement = withoutReturnedWords(existing, incoming);
   const existingMetadata = existing.metadata ?? {};
   const replacementMetadata = replacement.metadata ?? {};
   let metadata = replacementMetadata;
@@ -318,18 +350,18 @@ export function fenceWindowAgainstHeld(
   incoming: WorkbenchMessage[],
 ): WorkbenchMessage[] {
   if (held.length === 0 || incoming.length === 0) return incoming;
-  let heldWithRevision: Map<string, WorkbenchMessage> | null = null;
+  let guarded: Map<string, WorkbenchMessage> | null = null;
   for (const row of held) {
-    if (revisionOf(row) !== null) {
-      heldWithRevision ??= new Map();
-      heldWithRevision.set(row.id, row);
+    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn') {
+      guarded ??= new Map();
+      guarded.set(row.id, row);
     }
   }
-  if (!heldWithRevision) return incoming;
+  if (!guarded) return incoming;
 
   let changed = false;
   const fenced = incoming.map((row) => {
-    const heldRow = heldWithRevision!.get(row.id);
+    const heldRow = guarded!.get(row.id);
     if (!heldRow) return row;
     const merged = mergeReadRow(heldRow, row, {
       patchProvenance: patchReadProvenance,

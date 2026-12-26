@@ -137,6 +137,12 @@ def _render(conn, sid, ref, row, subject, editable):
     return result
 
 
+def _answered(author, metadata):
+    """The message a partner's word answers: it named it by its number. A client cannot claim one for a person's."""
+    mid = metadata.get('answer_to') if author == 'agent' and isinstance(metadata, dict) else None
+    return mid if isinstance(mid, str) else None
+
+
 def project(conn, rows, context=None, *, editable=False):
     """Remove private fields before fallible reads. Resolve only within the parent chat."""
     pending = []
@@ -149,6 +155,8 @@ def project(conn, rows, context=None, *, editable=False):
                 row['quote_dropped'] = True
             elif isinstance(ref, dict) and isinstance(ref.get('message_id'), str):
                 pending.append((row, ref, (row.get('session_id'), ref['message_id'])))
+        elif mid := _answered(row.get('author'), row.get('metadata')):
+            pending.append((row, None, (row.get('session_id'), mid)))
     if pending and conn is not None:
         with _optional(conn):
             sources = _sources(conn, {key for _, _, key in pending})
@@ -157,7 +165,15 @@ def project(conn, rows, context=None, *, editable=False):
                 attach_sender_labels(conn, list(sources.values()))
             for row, ref, key in pending:
                 with _optional(conn):
-                    row['quote'] = _render(conn, key[0], ref, sources.get(key), getattr(context, 'subject', None), editable)
+                    source = sources.get(key)
+                    answers = ref is None
+                    if answers:
+                        if not source:
+                            continue  # Nobody chose to show it, so its absence is not told either.
+                        ref = dict(message_id=key[1], author=source['author'], at=source['created_at'], version=None, span=None)
+                    row['quote'] = _render(conn, key[0], ref, source, getattr(context, 'subject', None), editable)
+                    if answers:
+                        row['quote']['answers'] = True
     return rows
 
 
@@ -169,9 +185,16 @@ def saved(conn, pairs, context=None):
     if hits:
         with _optional(conn):
             m = _history_by_id().columns(*messages.c).subquery().c
-            sources = conn.execute(select(m.session_id, m.id, m.content_json), {'ids': [mid for _, mid in hits]})
-            refs = [{'session_id': sid, 'id': mid, 'content': {KEY: ref}} for sid, mid, raw in sources
-                    if (sid, mid) in hits and raw and KEY in raw and (ref := _parse_json_dict(raw).get(KEY))]
+            sources = conn.execute(select(m.session_id, m.id, m.author, m.content_json, m.metadata_json),
+                                   {'ids': [mid for _, mid in hits]})
+            refs = []
+            for sid, mid, author, raw, meta in sources:
+                if (sid, mid) not in hits:
+                    continue
+                if raw and KEY in raw and (ref := _parse_json_dict(raw).get(KEY)):
+                    refs.append({'session_id': sid, 'id': mid, 'content': {KEY: ref}})
+                elif meta and 'answer_to' in meta:
+                    refs.append({'session_id': sid, 'id': mid, 'author': author, 'metadata': _parse_json_dict(meta)})
             for entry in project(conn, refs, context):
                 if 'quote' in entry:
                     hits[entry['session_id'], entry['id']]['quote'] = entry['quote']
