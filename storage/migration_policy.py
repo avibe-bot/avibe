@@ -84,7 +84,7 @@ _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 _STARTUP_FTS_TABLES = frozenset({"message_search_fts", "messages_fts"})
 _STARTUP_FTS_PREFIXES = tuple(name + "_" for name in _STARTUP_FTS_TABLES)
 STARTUP_MIGRATION_HEAVY_TABLES = frozenset({
-    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "message_words", "payload_blobs",
     *_STARTUP_FTS_TABLES,
 })
 # Shallow shards see only selected old tags. Freeze the exact gh-v3.2.15rc7
