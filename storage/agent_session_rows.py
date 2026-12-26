@@ -351,7 +351,7 @@ MAIN_SESSION_METADATA_VALUE = "main"
 BOT_SESSION_METADATA_VALUE = "bot"
 
 
-def _visible_bot_sessions():
+def _visible_bot_sessions(*, include_other_backends=False):
     """The canonical public Bot: an enabled Bot Agent and its active foreground conversation."""
     from storage.models import agents
 
@@ -368,8 +368,8 @@ def _visible_bot_sessions():
             agent_sessions.c.scope_id.is_(None),
             agent_sessions.c.status == "active",
             agent_sessions.c.visibility == "foreground",
-            agent_sessions.c.agent_backend == "vibey",
-            agents.c.backend == "vibey",
+            include_other_backends or agent_sessions.c.agent_backend == "vibey",
+            include_other_backends or agents.c.backend == "vibey",
             agents.c.enabled.is_(True),
             agents.c.archived_at.is_(None),
             func.json_extract(agents.c.metadata_json, "$.bot.removed_at").is_(None),

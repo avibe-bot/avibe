@@ -58,6 +58,22 @@ from vibe.trace_retention_policy import validate_retention_days
 logger = logging.getLogger(__name__)
 
 CONFIG_LOCK = threading.RLock()
+_CONFIG_OWNER = threading.local()
+
+
+def config_file_locked() -> bool:
+    return getattr(_CONFIG_OWNER, 'held', False)
+
+
+@contextmanager
+def _mark_config_locked():
+    previous = config_file_locked()
+    _CONFIG_OWNER.held = True
+    try:
+        yield
+    finally:
+        _CONFIG_OWNER.held = previous
+
 
 #: How long a config write waits for a peer process before giving up. Config
 #: writes are small and bounded, so a wait this long says the holder is stuck
@@ -1536,7 +1552,7 @@ def try_config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
         raise TimeoutError('config is busy')
     try:
         path = config_path or paths.get_config_path()
-        with _config_file_lock(path, timeout_seconds=0):
+        with _config_file_lock(path, timeout_seconds=0), _mark_config_locked():
             yield
     finally:
         CONFIG_LOCK.release()
@@ -1560,7 +1576,7 @@ def config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
     # Match load/migration and callers already holding the process-local lock.
     # Both locks are re-entrant; never acquire them in the opposite order.
     with CONFIG_LOCK:
-        with _config_file_lock(path):
+        with _config_file_lock(path), _mark_config_locked():
             yield
 
 
@@ -1569,6 +1585,8 @@ def _write_config_payload(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with config_file_lock(path):
         write_atomic(path, content)
+        from vibe.system_secrets import invalidate_remote_access_cache
+        invalidate_remote_access_cache()
 
 
 def _write_config_payload_if_unchanged(
@@ -2601,6 +2619,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
+        if vendor == "gemini" and kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = "google"
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -4069,6 +4089,11 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
+            # Older builds mix Google Search with functions on a native subscription. Keep their
+            # Chat spelling on disk and in exports; from_payload selects the runtime wire.
+            if (item.vendor == "gemini" and item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == "google"):
+                source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
             if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest
@@ -4206,6 +4231,8 @@ class VibeCloudRemoteAccessConfig:
         return changed
 
     def persisted_fields(self) -> dict:
+        if getattr(self, '_runtime_only', False):
+            raise ValueError('Resolved remote credentials must not be saved')
         data = self.__dict__.copy()
         for key, marker, default in (("direct", "direct_choice", True), ("public_relay_trial", "public_relay_choice", False)):
             enabled = data[key]
@@ -4247,7 +4274,28 @@ class VibeCloudRemoteAccessConfig:
             if getattr(self, key) not in {"default", "on", "off"}:
                 raise ValueError(f"Config 'remote_access.vibe_cloud.{key}' must be default, on or off")
 
+    def has_credential(self, field: str) -> bool:
+        from config.credential_fields import has_credential
+        return has_credential(self, field, 'remote.vibe_cloud')
+
+    def has_sealed_credentials(self) -> bool:
+        # Include damaged sidecars: never mistake them for an unbound host.
+        return any(getattr(self, name + suffix, None) is not None
+                   for name in ('tunnel_token', 'instance_secret', 'session_secret')
+                   for suffix in ('_ref', '_generation'))
+
+    def has_any_credential(self) -> bool:
+        return self.has_sealed_credentials() or bool(self.instance_secret or self.session_secret or self.tunnel_token)
+
     def runtime_credentials(self) -> tuple[str, str, str] | None:
+        """Active consumer, unlike is_runtime_paired or network snapshot construction."""
+        if self.enabled and self.has_sealed_credentials():
+            from vibe.system_secrets import resolve_remote_access
+            resolved, status = resolve_remote_access(self)
+            return resolved._plaintext_credentials() if status.state == 'ok' else None
+        return self._plaintext_credentials()
+
+    def _plaintext_credentials(self) -> tuple[str, str, str] | None:
         """Return ``(backend_url, instance_id, instance_secret)``, or ``None``.
 
         The single definition of "this pairing can actually reach Avibe
@@ -4362,7 +4410,16 @@ class _NetworkCloud(NamedTuple):
     session_secret_ref: str | None = None
 
     def runtime_credentials(self) -> tuple[str, str, str] | None:
-        return self.credentials
+        return VibeCloudRemoteAccessConfig.runtime_credentials(self)
+
+    instance_secret_generation: str | None = None
+    tunnel_token_generation: str | None = None
+    session_secret_generation: str | None = None
+    has_credential = VibeCloudRemoteAccessConfig.has_credential
+    has_any_credential = VibeCloudRemoteAccessConfig.has_any_credential
+    has_sealed_credentials = VibeCloudRemoteAccessConfig.has_sealed_credentials
+    is_runtime_paired = VibeCloudRemoteAccessConfig.is_runtime_paired
+    _plaintext_credentials = VibeCloudRemoteAccessConfig._plaintext_credentials
 
 
 class _NetworkRemoteAccess(NamedTuple):
@@ -4413,7 +4470,8 @@ class NetworkConfigSnapshot(NamedTuple):
             _NetworkRemoteAccess(_NetworkCloud(
                 cloud.enabled, cloud.backend_url, cloud.public_url, cloud.instance_id, cloud.instance_kind,
                 cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
-                cloud.runtime_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
+                cloud._plaintext_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
+                cloud.instance_secret_generation, cloud.tunnel_token_generation, cloud.session_secret_generation,
             )),
             config.load_warnings, config._recovery_guard,
         )

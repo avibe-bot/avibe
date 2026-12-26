@@ -1,6 +1,6 @@
 """Pin PR 1 vibe send protocol, CLI registration, and numbered Harness headers."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import io
 import sys
@@ -26,6 +26,7 @@ def invoke(monkeypatch, capsys):
     parser = cli.build_parser()
     submit = Mock()
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
 
     def run(*argv, stdin="brief\n"):
         monkeypatch.setattr(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin)
@@ -40,7 +41,7 @@ def invoke(monkeypatch, capsys):
 def test_stdin_materialized_with_only_send_fields(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"id": "other", "number": 50415}})
-    assert run("product/50414", "--when", "next", "--no-reply") == (0, "Sent to product as 50415, answering 50414.\n")
+    assert run("product/50414", "--when", "next", "--no-reply") == (0, "Sent as product/50415, answering 50414.\n")
     submit.assert_called_once()
     request = submit.call_args.args[0]
     assert request["operation"] == "message.send"
@@ -52,7 +53,7 @@ def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
     path = tmp_path / "brief"
     path.write_text("  café\n", encoding="utf-8")
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
-    assert run("product", "--text-file", str(path)) == (0, "Sent to product as 50415.\n")
+    assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
 
@@ -61,7 +62,7 @@ def test_dash_reads_stdin_as_utf8_verbatim(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
     raw = io.TextIOWrapper(io.BytesIO("  café\n".encode("utf-8")), encoding="ascii")
-    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent to product as 50415.\n")
+    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
 
@@ -183,7 +184,7 @@ def test_timeout_reports_uncertainty_without_retry(invoke, address):
     submit.side_effect = internal_client.InternalServerTimeout
     assert run(address) == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
     )
     submit.assert_called_once()
 
@@ -200,16 +201,135 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
     submit.return_value = response
     assert run("product") == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
     )
     submit.assert_called_once()
+
+
+def _hhmm(iso: str) -> str:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+
+
+def test_send_when_later_kept_and_waiting_snapshot(invoke):
+    run, submit = invoke
+    now = datetime.now().astimezone()
+    older = now - timedelta(days=1)
+    t_old = older.isoformat()
+    t_today = now.isoformat()
+    submit.return_value = result({
+        "ok": True, "number": 50417, "kept": True,
+        "waiting": [{"number": 50415, "at": t_old}, {"number": 50416, "at": t_today}],
+        "waiting_remaining": 4,
+    })
+    assert run("product", "--when", "later") == (
+        0,
+        "Kept for product as 50417, until it reads its inbox.\n"
+        f"Still waiting there: 50415 ({older.strftime('%m-%d %H:%M')}), 50416 ({now.strftime('%H:%M')}) and 4 older. "
+        "To take one back: vibe send --withdraw product/NUMBER\n",
+    )
+    submit.assert_called_once()
+    args = submit.call_args.args[0]["arguments"]
+    assert args == dict(address="product", message="brief\n", no_reply=False, later=True)
+    assert "queue" not in args
+
+
+def test_send_when_later_kept_as_answer(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "number": 50415, "kept": True})
+    assert run("product/50414", "--when", "later") == (
+        0,
+        "Kept for product as 50415, answering 50414, until it reads its inbox.\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=False, later=True)
+
+
+def test_send_push_prints_waiting_snapshot_when_present(invoke):
+    run, submit = invoke
+    now = datetime.now().astimezone()
+    t1 = now.isoformat()
+    submit.return_value = result({
+        "ok": True,
+        "run": {"number": 50416},
+        "when": "now if something is broken, else later",
+        "waiting": [{"number": 50415, "at": t1}],
+    })
+    assert run("product", "--when", "next") == (
+        0,
+        "Sent as product/50416.\n"
+        "product's when: now if something is broken, else later\n"
+        f"Still waiting there: 50415 ({now.strftime('%H:%M')}). To take one back: vibe send --withdraw product/NUMBER\n",
+    )
+    submit.assert_called_once()
+
+
+def test_send_later_prints_when_card(invoke):
+    run, submit = invoke
+    submit.return_value = result({
+        "ok": True, "number": 50417, "kept": True, "when": "now if something is broken, else later",
+    })
+    assert run("product", "--when", "later") == (
+        0,
+        "Kept for product as 50417, until it reads its inbox.\n"
+        "product's when: now if something is broken, else later\n",
+    )
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("address, payload, expected", [
+    ("product", {"ok": False, "code": "waiting_for_answer"},
+     "product is waiting for your answer, and later wakes nobody. Send it without --when later."),
+    ("product/50414", {"ok": False, "code": "unread_answer", "number": 50414},
+     "you have not read 50414 yet. `vibe inbox read product/50414` shows it."),
+    ("product", {"ok": False, "code": "needs_session"},
+     "--when later needs a Session, run it from inside one."),
+    ("product", {"ok": False, "code": "invalid_control_request", "error": "Invalid Agent Run arguments"},
+     "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."),
+    ("product", {"ok": False, "code": "unsupported_operation", "error": "This service does not support the requested operation"},
+     "the running Avibe service does not know --when later yet. Until Avibe has restarted, send it without."),
+    ("product", {"ok": False, "code": "future_limit", "error": "Too many waiting."},
+     "Too many waiting."),
+])
+def test_send_later_refusals_and_unknown_code_fallback(invoke, address, payload, expected):
+    run, submit = invoke
+    submit.return_value = result(payload)
+    assert run(address, "--when", "later") == (1, f"Not sent: {expected}\n")
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["timeout", "execution_unknown", "missing_kept"])
+def test_send_later_uncertain_points_to_outbox(invoke, monkeypatch, mode):
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
+    run, submit = invoke
+    if mode == "timeout":
+        submit.side_effect = internal_client.InternalServerTimeout
+    elif mode == "execution_unknown":
+        submit.return_value = failure("timeout", "lost", execution="execution_unknown")
+    else:
+        submit.return_value = result({"ok": True, "number": 50415})
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.\n",
+    )
+    submit.assert_called_once()
+
+
+def test_send_uncertain_without_caller_omits_outbox_hint(invoke, monkeypatch):
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerTimeout
+    assert run("product") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept.\n",
+    )
 
 
 def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -217,12 +337,16 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n"
+        "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-        "  --text-file FILE   read the text from a UTF-8 file instead\n"
-        "  --no-reply         no answer and no read receipt wanted\n"
-        "  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended\n"
+        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody\n"
+        "  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet\n"
+        "  --text-file FILE  read the text from a UTF-8 file instead\n"
+        "  --no-reply        no answer and no read receipt wanted\n"
+        "  --when now        joins the running Turn, or starts one (default)\n"
+        "  --when next       waits until the running Turn has ended\n"
+        "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -230,7 +354,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     )
     for bad_argv in (
         ["send"],
-        ["send", "product", "--when", "later"],
+        ["send", "product", "--when", "soon"],
         ["send", "product", "--text-file"],
         ["send", "--bot", "product"],
         ["send", "product", "--message-file", "-"],
@@ -364,12 +488,12 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
         "message 50416 from the CLI]"
     )
     assert rendered.splitlines()[1] == (
-        "[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        "not for progress. Report to @<bot:product> with `vibe agent run --bot product --message-file - <<'MSG_END'`.]"
+        "[Write back with `vibe send product/50414 <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress.]"
     )
 
 
-def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
+def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     """Real command and header output for PR 1 copy review (run with pytest -s to print)."""
     run, submit = invoke
     captured: list[tuple[str, str]] = []
@@ -421,8 +545,12 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     _, err = run("product")
     captured.append(("service_away", err.rstrip("\n")))
     submit.side_effect = internal_client.InternalServerTimeout
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
     _, err = run("product")
     captured.append(("uncertain", err.rstrip("\n")))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    _, err = run("product")
+    captured.append(("uncertain_no_caller", err.rstrip("\n")))
 
     for label, spec in [
         ("header_bot", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414}),
@@ -452,7 +580,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     for label, bad_argv in [
         ("parse_missing_address", ["send"]),
         ("parse_unknown_flag", ["send", "--bot", "product"]),
-        ("parse_bad_when", ["send", "product", "--when", "later"]),
+        ("parse_bad_when", ["send", "product", "--when", "soon"]),
     ]:
         with pytest.raises(SystemExit) as parse_err:
             parser.parse_args(bad_argv)
@@ -463,8 +591,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     captured.append(("help", capsys.readouterr().out.rstrip("\n")))
 
     expected = dict(captured)
-    assert expected["sent"] == "Sent to product as 50415."
-    assert expected["answering"] == "Sent to product as 50415, answering 50414."
+    assert expected["sent"] == "Sent as product/50415."
+    assert expected["answering"] == "Sent as product/50415, answering 50414."
     assert expected["unknown_with_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. The Bots are main, money, product, woodpecker; a Session goes by its id.'
     assert expected["unknown_no_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. A Session goes by its id.'
     assert expected["archived"] == "Not sent: sesr3l8q5w2n7 is archived."
@@ -479,7 +607,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
     assert expected["service_away"] == "Not sent: the Avibe service is not running."
-    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent."
+    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
+    assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"
     assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
     assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"
@@ -492,8 +621,59 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     )
     assert expected["parse_missing_address"] == "Not sent: the following arguments are required: address. See `vibe send --help`."
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
-    assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'later'")
+    assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n")
+    assert expected["help"].startswith("usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
+
+
+@pytest.mark.parametrize("code, sentence, anew", [
+    ("not_partner", "only a Bot can change what it said to the user.", False),
+    ("not_owner", "this Turn runs for somebody else than the owner of this Avibe.", False),
+    ("not_running", "it can be done only while a Turn of yours is running.", False),
+    ("stopped", "this Turn was stopped.", False),
+    ("not_yours", "topk7m2x9qf4c/7 is not a message of yours to the user.", False),
+    ("frozen", "the user has written below it.", True),
+    ("superseded", "it is not your latest message there any more.", True),
+    ("disabled", "topics are turned off in this Avibe, and changing a message with them.", False),
+    ("im_not_editable", "this Turn has input from a chat app, and what you said in the main chat may stand there too.", True),
+    ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", True),
+    ("invalid_text", "the new text has 30001 characters; the limit is 30000.", False),
+    ("invalid_request", "say which message, as in product/50434.", False),
+    ("service_unavailable", "the Avibe service did not accept the request.", False),
+    ("a_later_code", "a_later_code", False),
+])
+def test_why_a_sent_message_stays_as_it_is(invoke, code, sentence, anew):
+    run, submit = invoke
+    submit.return_value = result({"ok": False, "code": code, "reason": "too_long", "count": 30001, "limit": 30000})
+    ref = "topk7m2x9qf4c/7"
+    assert run("--edit", ref) == (1, f"Not changed: {sentence}{' Say it in a new message.' if anew else ''}\n")
+    assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="rewrite", ref=ref, text="brief")
+    assert run("--withdraw", ref) == (1, f"Not withdrawn: {sentence}\n")
+    assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="withdraw", ref=ref)
+
+
+def test_a_change_that_got_no_answer_may_be_asked_again(invoke):
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerTimeout
+    assert run("--edit", "topk7m2x9qf4c/7") == (
+        1, "Not certain: no clear answer came from the service. Whether topk7m2x9qf4c/7 was changed is unknown; "
+           "the same command again is safe.\n")
+    submit.side_effect = internal_client.InternalServerUnavailable
+    assert run("--withdraw", "topk7m2x9qf4c/7") == (1, "Not withdrawn: the Avibe service is not running.\n")
+
+
+@pytest.mark.parametrize("argv, stdin, answer", [
+    (("--edit", "product"), "x", "Not changed: say which message, as in product/50434."),
+    (("--edit", "topk7m2x9qf4c/7"), " ", "Not changed: there is no text. Give it on standard input or with --text-file."),
+    (("--edit", "sesr3l8q5w2n7/7"), "x", "Not changed: a message to a Bot or a Session cannot be changed. "
+                                         "While it is unread, vibe send --withdraw sesr3l8q5w2n7/7 takes it back."),
+    (("--withdraw", "topk7m2x9qf4c/7", "--no-reply"), "", "Not withdrawn: give the message alone, as ADDRESS/NUMBER."),
+    (("--withdraw", "50415"), "", "Not withdrawn: say which message, as in ADDRESS/50415."),
+    (("--withdraw", "sesr3l8q5w2n7/x"), "", "Not withdrawn: invalid message number: 'sesr3l8q5w2n7/x'."),
+])
+def test_a_change_refused_before_anybody_is_asked(invoke, argv, stdin, answer):
+    run, submit = invoke
+    assert run(*argv, stdin=stdin) == (1, answer + "\n")
+    submit.assert_not_called()

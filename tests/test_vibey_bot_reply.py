@@ -198,7 +198,8 @@ def test_authorization_uses_exact_live_scope(engine, bot):
                  "slack::channel::A", "slack::channel::A::thread::T", "slack::user::B", "slack::user::C"):
         with pytest.raises(Refused, match="not_bound"):
             resolve(room)
-    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A"):
+    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A",
+                 "avibe::channel::top_" + "0" * 26):  # A room of the first topics, still in a partner's memory.
         with pytest.raises(Refused, match="invalid_room"):
             resolve(room)
     with engine.begin() as conn:
@@ -831,3 +832,12 @@ async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
     with pytest.raises(RoomNotBound, match="recipient"):
         await client.send_message(context, "hello")
     target.send.assert_not_awaited()
+
+
+def test_reply_tool_description_keeps_safety_rules():
+    desc = ReplyTool.spec.description
+    assert desc.startswith(
+        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included),"
+    )
+    assert "After `uncertain`, or `failed` with `parts_sent`, some text may have arrived: do not resend." in desc
+    assert "After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do not guess another address." in desc

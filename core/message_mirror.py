@@ -48,8 +48,8 @@ from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
 from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
-from storage import message_revisions
-from storage.agent_session_rows import reserve_write_lock
+from storage import message_revisions, rooms
+from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
@@ -247,6 +247,26 @@ def publish_inbox_answer(appended_row, inbox_row, presentation=None):
             logger.debug("web push notification scheduling failed", exc_info=True)
 
 
+#: How the live stream types a Turn's steps: its interim words and its tool calls.
+_STEP_ROW_TYPES = frozenset({"assistant", "tool_call"})
+
+
+def _in_its_rooms(row: dict) -> list[dict]:
+    """A partner's step, addressed to each room whose words its Turn took. Any other row stands where it is.
+
+    A Turn that has heard only topics marks its steps private, so they never reach the main chat's readers.
+    """
+    sid = row["session_id"]
+    if row.get("type") not in _STEP_ROW_TYPES or not is_bot_session_id(sid):
+        return [row]
+    metadata = row.get("metadata") or {}
+    source = metadata.get(SOURCE_KEY) or {}
+    with get_cached_sqlite_engine().connect() as conn:
+        topics = rooms.topics_of_turn(conn, metadata.get("turn_id")) if metadata.get("turn_id") else []
+    private = any(str(mid or "").startswith(rooms.TOPIC_INPUT) for mid in (row.get("id"), source.get("response_id")))
+    return [*([] if private else [row]), *({**row, "session_id": topic} for topic in topics)]
+
+
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -262,7 +282,8 @@ def _publish_session_message(row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        bus.publish("message.new", row)
+        for copy in _in_its_rooms(row):
+            bus.publish("message.new", copy)
     except Exception:
         logger.debug("message_mirror: message.new publish failed", exc_info=True)
 
@@ -337,7 +358,8 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        bus.publish("message.new", payload)
+        for copy in _in_its_rooms(payload):
+            bus.publish("message.new", copy)
     except Exception:
         logger.debug("message_mirror: activity tool_call publish failed", exc_info=True)
 
@@ -1199,6 +1221,10 @@ def _write_committed_row(
         else:
             logger.warning("persist_agent_message: native id %s already belongs to row %s", native_message_id, holder["id"])
     conn.execute(update(messages).where(messages.c.id == row_id).values(**values))
+    if not suppress_delivery and (old_metadata.get('delivery_suppressed') or row['type'] != message_type):
+        from storage import room_numbers
+
+        room_numbers.promoted(conn, row_id)
     return messages_service.get_message(conn, row_id, include_local_error_detail=True)
 
 

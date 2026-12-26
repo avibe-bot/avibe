@@ -583,7 +583,7 @@ def test_desktop_bundle_layout_env_and_command_lines(tmp_path):
         "--no-open-browser",
         "--desktop-receipt",
         "--desktop-receipt-version",
-        "3",
+        "4",
         "--desktop-ready-timeout",
         "120",
         "--hand-over",

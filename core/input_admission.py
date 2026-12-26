@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 
 InputSource = Literal[
     "web_composer",
-    "owner_topic",
     "im",
     "harness",
     "show_annotation",
@@ -122,6 +121,10 @@ class InputEnvelope:
     subagent: str | None = None
     #: The Session is a Bot's permanent conversation (``docs/plans/bots.md`` D4).
     to_bot: bool = False
+    #: The topic the words were said in; None is the Session's own chat (``storage.rooms``).
+    room_id: str | None = None
+    #: The Turn at work cannot answer this input, so it waits for the next one.
+    next_turn: bool = False
     #: The instance setting that gives a person's Web message to an ordinary
     #: Session the same delivery as to a Bot (``ui.steer_session_messages``).
     steer_user_input: bool = False
@@ -148,6 +151,7 @@ class InputEnvelope:
             native_message_id=self.provenance.native_message_id,
             parent_native_message_id=self.provenance.parent_native_message_id,
             message_kind=self.message_kind,
+            room_id=self.room_id,
         )
 
 
@@ -180,9 +184,6 @@ class DefaultAdmissionPolicy:
         source = envelope.provenance.source
         if source == "harness":
             return self._decide_harness(envelope)
-        if source == "owner_topic":
-            # Same priority as Web to a Bot, despite the room's Harness presentation.
-            return self._decision("steer", message_deliveries.OWNER_TOPIC_REASON)
         if source == "im":
             if envelope.backend == "opencode" and envelope.subagent:
                 # OpenCode subagents share the main Session anchor. They need a
@@ -196,6 +197,8 @@ class DefaultAdmissionPolicy:
                 "source:show_annotation",
             )
         if source == "web_composer" and envelope.sender.kind == "user":
+            if envelope.next_turn:
+                return self._decision("queue", f"source:{source}")
             if envelope.to_bot:
                 # The user talks to a Bot as to a person: their message reaches it at
                 # once, steering the Turn it is working on (docs/plans/bots.md D4).
@@ -316,8 +319,13 @@ def reserve_input(
                 event["input_device_id"] = here
         else:
             logger.warning("Ignoring invalid device input origin at admission")
+    from storage.agent_session_rows import is_bot_session_id
+
+    # Order a waiting person's input against words written in the same second.
+    room_input = is_bot_session_id(envelope.session_id) and envelope.provenance.source in ('web_composer', 'show_annotation')
     return message_deliveries.insert_delivery(
         conn,
+        now=message_deliveries.turn_now_iso() if room_input else None,
         delivery_id=delivery_id,
         session_id=envelope.session_id,
         priority=decision.priority,

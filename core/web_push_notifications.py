@@ -20,7 +20,8 @@ from storage.device_push_registry import linked_push_device
 from storage.web_push_cutover import may_dispatch
 from storage import messages_service, web_push_service
 from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, WORKSPACE_NOTICE_UNREAD_METADATA_KEY
-from storage.models import agent_sessions, messages, runtime_records
+from storage.models import agent_sessions, message_deliveries, messages, runtime_records
+from storage.rooms import TOPIC_INPUT
 from vibe.message_types import spec_for, types_with
 from vibe.authorization import AuthorizationContext, context_from_session_payload
 
@@ -972,7 +973,7 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     cloud = config.remote_access.vibe_cloud
     if not cloud.enabled:
         raise _WorkspaceSkip("workspace_remote_disabled")
-    if not cloud.session_secret:
+    if not cloud.has_credential('session_secret'):
         raise _WorkspaceSkip("workspace_missing_binding")
     try:
         subject = live_owner(config)["owner_subject"]
@@ -1062,6 +1063,19 @@ def _web_push_owner_metadata_for_message(
     ):
         return None, {}
     session_id, result_insertion_order = agent_row[0], agent_row[1]
+    from storage.quota_episode import UNREAD
+
+    meta = _parse_metadata(agent_row[3])
+    if meta.get(UNREAD) and '_web_push_topic_input' in meta:
+        # Only the original sender, never an earlier main-chat author, even if the input is gone.
+        asked = meta['_web_push_topic_input']
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == asked,
+                          messages.c.author == 'user', messages.c.platform == 'avibe'))
+        if raw is None and asked:  # It never reached the partner, so its topic does not show it yet.
+            waiting = conn.scalar(select(message_deliveries.c.snapshot_json).where(
+                message_deliveries.c.id == TOPIC_INPUT + asked))
+            raw = _parse_metadata(waiting).get('metadata_json')
+        return session_id, _parse_metadata(raw)
     if session_id == WORKSPACE_NOTICE_SESSION_ID:
         # The last-resort routes supply a creator field even when its value is
         # empty. The general failure ladder also ends here but has no marker.
@@ -1076,6 +1090,7 @@ def _web_push_owner_metadata_for_message(
         .where(messages.c.platform == "avibe")
         .where(messages.c.author == "user")
         .where(messages.c.type == "user")
+        .where(messages.c.id.not_like(TOPIC_INPUT + "%"))
         .where(messages.c.metadata_json.is_not(None))
         .where(
             or_(
@@ -1940,12 +1955,13 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff):
                     if not isinstance(raw_body, str) or not raw_body.strip():
                         raw_body = str(payload.get("body") or "")
                     from core.mention_resolution import render_plain_mentions_in_conn
+                    from vibe.authorization import instance_owner_context
 
                     resolved_body = render_plain_mentions_in_conn(
                         conn,
                         raw_body.strip(),
                         include_bare_sessions=True,
-                        authorization_context=contexts.get(delivery_owner),
+                        authorization_context=instance_owner_context() if delivery_owner == "local" else contexts.get(delivery_owner),
                     ).strip()[:240]
                 if workspace:
                     # Like ordinary and badge sends, take the lock before checkout:

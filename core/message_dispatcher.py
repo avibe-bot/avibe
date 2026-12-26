@@ -15,12 +15,12 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin
-from sqlalchemy import literal_column, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.engine import Engine
 
 from modules.agents.catalog import AGENT_BACKENDS
@@ -89,7 +89,7 @@ from storage.background import (
 )
 from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
-from vibe.message_types import TRANSCRIPT_COPY_KEY
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,7 @@ logger = logging.getLogger(__name__)
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
     """Has this Turn accepted a direct human message without already replying?"""
     from storage import message_deliveries as deliveries
+    from storage.agent_session_rows import is_bot_session
     from storage.models import MESSAGE_TURN_ID_SQL, messages
 
     if context.platform != "avibe" and (context.platform_specific or {}).get("is_dm") is not True:
@@ -106,16 +107,15 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
         with engine.connect() as conn:
             if not turn_took_person_input(conn, turn_id):
                 return False
-            # A reply superseded by a steer is already committed before its emit
-            # runs. Check that row too, so delivery timing cannot cause a retry.
-            if deliveries.turn_last_reply(conn, turn_id) or conn.execute(
-                select(messages.c.id).where(
+            # A superseded reply is committed before emit. The delivered Run copy
+            # has no transcript position, so it cannot answer a later steer.
+            last = conn.scalar(
+                select(func.max(messages.c.context_seq)).where(
                     literal_column(f"({MESSAGE_TURN_ID_SQL})") == turn_id,
                     messages.c.type.in_(("result", "output")),
                     messages.c.context_seq.is_not(None),
-                ).limit(1)
-            ).first():
-                return False
+                )
+            )
             # Like privacy, ownership is existential: a Harness start or steer
             # does not cancel a reply owed to a person who joined the Turn.
             for delivery in deliveries.deliveries_for_turn(conn, turn_id):
@@ -127,7 +127,13 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                     and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
                     and payload["text"].strip()
                 ):
-                    return True
+                    if is_bot_session(conn, delivery["session_id"]):
+                        return last is None and not deliveries.turn_last_reply(conn, turn_id)
+                    if last is None:
+                        return True
+                    heard = conn.scalar(select(messages.c.context_seq).where(messages.c.id == delivery["message_id"]))
+                    if heard is None or last <= heard:
+                        return True
             return False
 
     return await asyncio.to_thread(requires_reply)
@@ -136,6 +142,8 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
 # The types the presentation policy decides by name; any other is shown as narration.
 _PRESENTED_TYPES = frozenset({"result", "output", "notify", "system", "assistant", "toolcall"})
 
+#: What a Turn does on the way to its end, shown under 「steps」 and never sent anywhere.
+_STEP_TYPES = frozenset({"assistant", "toolcall"})
 # Harness prompt echo (``emit_harness_prompt``). The echo is context for the reply
 # that follows, not the payload, so a long generated prompt is cut rather than split
 # across messages the way a result is.
@@ -3069,12 +3077,22 @@ class ConsolidatedMessageDispatcher:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
     def _topic_private(self, context, output):
+        """Whether this Turn has heard only topics, so that nothing of it belongs in the main chat."""
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
         spec = context.platform_specific or {}
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
+        if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
+            # Before acceptance only the Turn owner can distinguish an exhausted
+            # start from a retry, Stop or rejection of just this input.
+            tid = spec.get('turn_token')
+            if not tid:
+                return True
+            with get_cached_sqlite_engine().connect() as conn:
+                turn = deliveries.get_turn(conn, tid)
+            return not turn or turn['start_receipt_outcome'] != 'accepted'
         # The committed response is already classified in its writer. Otherwise
         # use one indexed Turn probe, invalidated by any accepted steer.
         from core.tool_activity import SOURCE_KEY
@@ -3133,6 +3151,8 @@ class ConsolidatedMessageDispatcher:
         - ``"normal"`` (default): delivered / persisted / streamed as usual.
         - ``"process"``: an intermediate ``assistant`` row that stays in the
           process log only and is never promoted to a Web ``interim`` bubble.
+        - ``"unfinished"``: an answer that broke off as its Turn ended; its Web
+          ``interim`` bubble is kept however short it is.
         - ``"silent"``: settles the dot + releases the SSE waiter for a terminal
           ``result``, then returns WITHOUT delivering, persisting, or streaming.
           Used when lifecycle settlement must not add another visible bubble,
@@ -3192,9 +3212,13 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        topic_private = self._topic_private(context, output_semantics)
-        if topic_private and not mutates_turn_lifecycle:
-            return None
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        speech_end = marked and mutates_turn_lifecycle
+        topic_private = not speech_end and self._topic_private(context, output_semantics)
+        if speech_end:
+            text, citations, result_footer = '', None, None
+        if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
+            return None  # A step goes on: the mirror addresses it to the Turn's topics alone.
 
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It
@@ -3274,16 +3298,20 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    if registry is not None:
-                        cut = registry.quota_cut_facts(turn_id, backend=backend)
-                        if cut is not None and cut.cause == "quota_exhausted":
-                            from core.backend_failure import _controller_language
+                    from modules.agents.native_quota import quota_cut, sign_in_for_cut
 
-                            quota_evidence["quota_cut"] = {
-                                **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
-                                "notice_language": _controller_language(self.controller),
-                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
-                            }
+                    cut = quota_cut(context, registry, turn_id, backend)
+                    if cut:
+                        from core.backend_failure import _controller_language
+
+                        if cut.get("native_channel"):
+                            cut["native_sign_in"] = await asyncio.to_thread(
+                                sign_in_for_cut, self.controller.session_turns._sqlite_engine(), turn_id, context,
+                            )
+                        quota_evidence["quota_cut"] = {
+                            **cut, "notice_language": _controller_language(self.controller),
+                            **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
+                        }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
@@ -3299,7 +3327,7 @@ class ConsolidatedMessageDispatcher:
                 has_visible_result=level != "silent" and bool(text and text.strip()),
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
-            if not quota_evidence:
+            if 'quota_cut' not in quota_evidence:
                 output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
             else:
                 # The terminal writer alone decides whether these inputs transfer.
@@ -3311,7 +3339,7 @@ class ConsolidatedMessageDispatcher:
         # (docs/plans/reply-and-turn-end.md, rule 5).
         ends_without_reply = mutates_turn_lifecycle and not (text and text.strip())
         turn_reply: Optional[str] = None
-        if ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
+        if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run
@@ -3328,14 +3356,6 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
-            if enhanced and enhanced.files and context.platform == 'avibe':
-                from storage.agent_session_rows import is_bot_session_id
-
-                # A topic may also have joined a direct Bot Turn by steer.
-                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
-                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
-            if enhanced and enhanced.buttons:
-                quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 manager.on_terminal_result(
@@ -3824,9 +3844,10 @@ class ConsolidatedMessageDispatcher:
                 spec = context.platform_specific or {}
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
                 try:
-                    if registry and spec.get("turn_token"):
-                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
-                        stage = cut is not None and cut.cause == "quota_exhausted"
+                    if spec.get("turn_token"):
+                        from modules.agents.native_quota import quota_cut
+
+                        stage = bool(quota_cut(context, registry, spec["turn_token"], spec.get("agent_backend")))
                 except Exception:
                     logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
             if stage and not persists_without_delivery:
@@ -4448,6 +4469,7 @@ class ConsolidatedMessageDispatcher:
                 narration.text,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
+                metadata={UNFINISHED_KEY: existing_row_id or True} if level == "unfinished" else None,
                 presentation=decision,
             )
         # Persist the intermediate log row BEFORE the mute filter so muted

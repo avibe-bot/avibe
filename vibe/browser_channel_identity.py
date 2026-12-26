@@ -19,7 +19,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config.atomic_io import open_snapshot, write_atomic
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import browser_publication, device_channel_registry
@@ -268,7 +269,7 @@ def _register_browser_identity(
     loopback_port: int | None, lan_candidates: list[LanCandidate] | None, *, decision, generation,
     controller_generation: int | None, publish_sequence: int | None,
 ) -> RegisteredBrowserIdentity:
-    from vibe.remote_access import BackendRequestError, _device_json_request
+    from vibe.remote_access import BackendRequestError, _device_json_request, device_binding
 
     scope = decision.scope if decision is not None else None
 
@@ -292,15 +293,14 @@ def _register_browser_identity(
         # during a temporary pause, but cannot clear a different generation or
         # a retired pairing. The current file and the decision must both match.
         from storage import browser_channel_lifecycle as lifecycle
-        from vibe.remote_access import device_binding
 
         device_channel_release.check_browser_writer(db, decision, scope=scope, live=False)
         current = V2Config.load(recover=False)
         cloud = current.remote_access.vibe_cloud
         pinned = (pairing_epoch(current), cloud.public_url, cloud.issuer, cloud.jwks_uri, cloud.instance_kind)
-        if (current.load_warnings or pinned != expected or device_binding(current) != device_binding(config)
+        if (current.load_warnings or pinned != expected or device_binding(current) != expected_binding
                 or lifecycle.read(db) != getattr(decision, "decision", decision)
-                or _pairing_retired(binding=device_binding(current), epoch=pinned[0], db=db)):
+                or _pairing_retired(binding=expected_binding, epoch=pinned[0], db=db)):
             return
         if _read_key() == snapshot and "receipt_id" in active:
             _write_key({name: active[name] for name in ("pairing_epoch", "public_key", "sealed_key")})
@@ -314,6 +314,8 @@ def _register_browser_identity(
                 loopback_port = lan_candidates = None
         config = V2Config.load(recover=False)
         expected = _scope(config, db=db)
+        # A session rotation during the PUT can leave only the new generation pinned.
+        expected_binding = device_binding(config)
         epoch = expected[0]
         state = _read_key()
         active = state["active"] if state else None

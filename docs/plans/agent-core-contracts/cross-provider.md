@@ -43,7 +43,10 @@ Invariants:
   thinking is left out of the request, as an aborted one is, never sent empty; the messages around it keep their
   order (consecutive user-role messages are already valid on every protocol).
 - Same-origin unsigned thinking stays plain assistant text: a protocol that cannot take that reasoning back gets the
-  model's own words, attributed to the model that wrote them.
+  model's own words, attributed to the model that wrote them. On an official Responses route declaring
+  `responses_reasoning`, typed `reasoning_text` carries a local format marker in the signature slot, like Chat's
+  `reasoning_content`. Only that origin and Source may receive it as a reasoning item, not a summary or assistant
+  message. A changed hop drops it; ciphertext wins over the marker. No inference from old unsigned transcripts.
 - "Opaque provider payload" means any `signature` field on any block, and any redacted thinking. Every rule here
   about signatures applies to all of them. A signature is never synthesized and never sent to a different origin.
 - Opaque payloads are also bound to the account that issued them, the identity of the Source that served the message

@@ -5270,10 +5270,14 @@ class ScheduledTaskService:
                 source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
                 metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
             )
+        if failure_only and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
+            return None  # The sender already got the withdrawal result.
         if failure_only and status not in {"failed", "canceled"}:
             return None
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)
-        private_message = private_turn_result_message(status) if privacy is not TurnResultPrivacy.SHAREABLE else None
+        if privacy is TurnResultPrivacy.QUIET:
+            return None
+        private_message = private_turn_result_message(status, privacy) if privacy is not TurnResultPrivacy.SHAREABLE else None
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
@@ -5292,7 +5296,8 @@ class ScheduledTaskService:
                 session_id=callback_session_id,
                 message=terminal_message,
                 source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
-                source_session_id=str(run.get("session_id") or "").strip() or None,
+                # Withdrawal is the author's own action, not an answer from the receiver.
+                source_session_id=None if (run_metadata or {}).get('withdrawn') else str(run.get("session_id") or "").strip() or None,
                 parent_run_id=run_id or None,
                 metadata=callback_metadata,
             )

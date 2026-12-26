@@ -45,7 +45,8 @@ scenarios:
     layer: contract
     test:
       - tests/test_computer_script_interactions.py::test_script_words_carry_the_event_the_web_draws_as_an_agent_message
-      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
+      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [ordinary] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
+      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [topic] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
   - id: MESSAGE-DELIVERY-001
     name: Scheduled result finalizes its delivery anchor
     status: covered
@@ -173,13 +174,15 @@ scenarios:
     layer: contract
     test: tests/test_agent_steering.py::test_message_delivery_021_opencode_preserves_native_order_and_recovers_exact_part
   - id: MESSAGE-DELIVERY-022
-    name: Stop ends a starting Turn and immediately continues a person's definitively unwritten input with the same id
+    name: A person's Stop retires the starting Turn's unwritten input without delaying the next message
     status: covered
     kind: lifecycle
     layer: contract
     test:
       - tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
-      - tests/test_session_delivery_fsm.py::test_stop_without_runtime_starts_the_same_unwritten_person_input_next
+      - tests/test_session_delivery_fsm.py::test_cancel_without_runtime_resumes_only_eligible_input
+      - tests/test_ui_session_stream.py::test_person_stop_before_write_preserves_one_resend_per_delivery
+      - tests/test_rooms.py::test_a_stopped_start_leaves_the_message_to_send_again
   - id: MESSAGE-DELIVERY-023
     name: Prewrite Stop releases its runtime gate before a same-runtime successor enters
     status: covered
@@ -193,7 +196,7 @@ scenarios:
     layer: contract
     test: tests/test_ui_session_stream.py::test_message_delivery_024_claimed_active_input_survives_transcript_reload
   - id: MESSAGE-DELIVERY-025
-    name: The send gesture cannot activate the newly rendered Stop control
+    name: The send gesture cannot stop a Turn, since the composer holds no Stop control
     status: covered
     kind: regression
     layer: contract
@@ -609,5 +612,19 @@ scenarios:
       - tests/test_session_delivery_fsm.py::test_busy_run_refusal_keeps_unlaunched_sibling
       - tests/test_session_delivery_fsm.py::test_restart_with_proven_batch_after_busy_bind
       - tests/test_session_delivery_fsm.py::test_terminal_agent_run_wins_after_start_claim_before_native_dispatch
+  - id: MESSAGE-DELIVERY-345
+    name: What a person says to a partner takes one road, in its main chat and in any topic; the partner's Turn, queue, model and memory are one, the words and their readers belong to the room
+    status: covered
+    kind: contract
+    layer: contract
+    test:
+      - tests/test_rooms.py::test_a_message_waits_is_heard_and_answered_where_it_was_said
+      - tests/test_rooms.py::test_one_turn_takes_words_from_two_topics
+      - tests/test_rooms.py::test_other_readers_of_a_project_see_the_words_not_the_steps
+      - tests/test_rooms.py::test_a_reset_draws_one_line_in_every_room
+      - tests/test_rooms.py::test_a_reset_puts_back_unread_words_in_their_room
+      - tests/test_rooms.py::test_words_in_a_topic_are_not_words_in_the_main_chat
+      - tests/test_rooms_shape.py::test_no_new_file_asks_whether_a_chat_is_a_topic
+      - tests/test_ui_session_stream.py::test_chat_bootstrap_returns_first_screen_payload
 next_priority:
   - MESSAGE-DELIVERY-342

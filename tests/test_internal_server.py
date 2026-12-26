@@ -5919,6 +5919,37 @@ def test_scheduled_gate_busy_duplicate_native_id_is_skipped(monkeypatch, tmp_pat
     assert [row["text"] for row in queued] == ["first"]
 
 
+def test_scheduled_gate_withdrawal_fences_a_claimants_stale_copy(monkeypatch, tmp_path):
+    """A scheduler can retain a Run's input in memory after its unbound withdrawal."""
+    from config.json_time import utc_now
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.agent_mailbox import withdraw
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background_turn_runs import run_update_event_transaction
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine, session = _create_test_session(tmp_path, native_id='proj_withdraw_race')
+    sid = session['id']
+    requests = TaskExecutionStore()
+    run = requests.enqueue_agent_run(session_id=sid, message='unpublished', agent_name='worker',
+                                     source_kind='agent', source_actor=sid)
+    assert requests.claim(run.id) is not None
+    with run_update_event_transaction(engine) as conn:
+        reserve_write_lock(conn)
+        assert withdraw(conn, sid, number=run.metadata['message_number'], now=utc_now())['ok']
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    ctx = MessageContext(user_id='workbench', channel_id=sid, platform='avibe', message_id=f'agent_run:{run.id}',
+                         platform_specific={'agent_session_id': sid, 'agent_session_target': {'agent_backend': 'claude'},
+                                            'task_execution_id': run.id, 'task_trigger_kind': 'agent_run'})
+    result = asyncio.run(controller.session_turn_gate.submit_scheduled(sid, ctx, run.prompt))
+    assert result.delivery_status == 'canceled'
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT id FROM session_turns').first()
+        assert conn.exec_driver_sql('SELECT state,snapshot_json,dispatch_text FROM message_deliveries').one() == (
+            'retired', None, None)
+
+
 def test_scheduled_gate_retry_resumes_matching_reserved_delivery(monkeypatch, tmp_path):
     """A retry resumes a pre-claim reservation instead of completing as duplicate."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -8575,15 +8606,14 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01"},
             "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
             # Where the result goes, once per distinct target (docs/plans/bots.md D4).
-            ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-             "not for progress. Report to #<sescaller01> with "
-             "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`.]"],
+            ["[Write back with `vibe send sescaller01 <<'MSG_END'` when the work is done, when you need a decision, "
+             "or when a problem changes the plan; not for progress.]"],
             id="agent-runs-from-one-caller",
         ),
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01", "no_reply": True},
             "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
-            ["[No reply needed.]"],
+            ["[No reply needed. If you do not do it, tell the sender.]"],
             id="informational-runs-from-one-caller",
         ),
         pytest.param(

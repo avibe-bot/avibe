@@ -38,7 +38,7 @@ from tests.fixtures.released_desktop_device_seed import (
 # Mirrors desktop/runtime-host/src/receipt.rs and desktop/runtime-host/src/launcher.rs.
 DESKTOP_MARKER_NAME = ".avibe-runtime.json"
 START_RECEIPT_PREFIX = "@avibe-desktop-start:"
-MAX_RECEIPT_SCHEMA_VERSION = "3"
+MAX_RECEIPT_SCHEMA_VERSION = "4"
 DEFAULT_READY_TIMEOUT_SECONDS = "120"
 DETACHED_PROCESS = 0x0000_0008
 CREATE_NEW_PROCESS_GROUP = 0x0000_0200

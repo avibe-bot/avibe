@@ -135,6 +135,11 @@ Agent routing model:
 
 - Avibe owns model selection for every backend. Never read or delegate to a
   backend-native default model; see `docs/plans/avibe-owned-model-selection.md`.
+- Which models exist is their source's to say; what one can do, the source's, the
+  engine's or models.dev's. A list, prefix or version rule in our code may guess
+  until one of them answers, never refuse, hide or drop a name its vendor has not
+  retired.
+  `tests/test_new_model_names.py` holds this for every kind of source.
 
 - global default: the enabled Vibe Agent recorded in SQLite `state_meta.default_agent_name`
 - backend availability and CLI path: `agents.<backend>.enabled` and `agents.<backend>.cli_path`
@@ -142,6 +147,14 @@ Agent routing model:
 - deprecated fields: `agents.default_backend` and scope-level `routing.agent_backend` /
   `scope_settings.agent_backend` are not route selectors; new routing must follow
   the selected Vibe Agent and its backend
+
+Partners and rooms:
+
+- a partner is one Session with many rooms (`storage/rooms.py`): its main chat and
+  its topics are the same chat by the same code. Resolve the room once, at the door:
+  the person owns Turns, queue, model and memory; the room owns the shown words,
+  title, draft and readers. A chat feature works in both, and its tests run in both
+  (`in_every_room` in `tests/two_rooms.py`)
 
 Persisted-shape rule:
 

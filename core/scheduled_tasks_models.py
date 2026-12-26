@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -497,14 +498,17 @@ class TurnInputsPending(RuntimeError):
 
 
 class TurnResultPrivacy(Enum):
+    QUIET = "quiet"
     SHAREABLE = "shareable"
     PERSON_INPUT = "person_input"
     UNKNOWN = "unknown"
 
 
-def private_turn_result_message(status: str) -> str:
-    outcome = status if status in {"failed", "canceled"} else "ended"
-    return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+def private_turn_result_message(status: str, privacy: TurnResultPrivacy = TurnResultPrivacy.PERSON_INPUT) -> str:
+    """The outcome without the text, and why: a person's message is claimed only where one is on record."""
+    outcome = i18n_t(f"harness.run.privateCallback.{status if status in {'failed', 'canceled'} else 'ended'}", "en")
+    reason = "personInput" if privacy is TurnResultPrivacy.PERSON_INPUT else "unknown"
+    return f"{outcome} {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
 
 
 def classify_turn_result(
@@ -539,18 +543,22 @@ def classify_turn_result(
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
+        if run.get('status') == 'succeeded' and json.loads(turn['terminal_evidence_json']).get('speaks_by_send'):
+            return TurnResultPrivacy.QUIET
         # Check unresolved steers before accepted inputs, so a late acceptance
         # cannot slip between those reads. A snapshot does not wait, but it
         # cannot quote text while a native steer might already have been written.
         if not require_settled or turn["state"] == "terminal":
             unresolved_steer = turn_has_unresolved_steer(conn, turn_id)
             if not require_settled or not unresolved_steer:
-                if turn_took_person_input(conn, turn_id):
+                if turn_took_person_input(conn, turn_id, own=True):
                     return TurnResultPrivacy.PERSON_INPUT
-                return TurnResultPrivacy.UNKNOWN if unresolved_steer else TurnResultPrivacy.SHAREABLE
+                if unresolved_steer or turn_took_person_input(conn, turn_id):
+                    return TurnResultPrivacy.UNKNOWN
+                return TurnResultPrivacy.SHAREABLE
         if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
-        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
+        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id, own=True) else TurnResultPrivacy.UNKNOWN
 
 
 def _within_turn_input_wait(completed_at: object) -> bool:
@@ -1204,8 +1212,12 @@ class TaskExecutionRequest:
         compare=False,
     )
 
+    # Admission response only; never serialize the recipient's current card with the Run.
+    message_when: str | None = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(replace(self, observed_activation_identity=None))
+        payload.pop('message_when', None)
         payload.pop("observed_activation_identity", None)
         return payload
 

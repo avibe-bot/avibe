@@ -18,13 +18,14 @@ from core.caller_context import (
     environment_without_caller_context,
 )
 from core.managed_skills import managed_skill_environment, managed_skill_project_base
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
     prewrite_user_stop_requested,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
 from core.system_prompt_injection import build_system_prompt_injection, get_enabled_agents_for_prompt
 from modules.agents.base import AgentRequest
@@ -300,8 +301,8 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         request, terminal_emoji=STOPPED_REACTION_EMOJI if outcome == TurnOutcome.STOPPED else None
                     )
                 elif failure:
-                    if turn.reply_chunks:
-                        await emit_output(self.controller, request.context, Narration(text="".join(turn.reply_chunks)))
+                    if half := strip_cut_controls("".join(turn.reply_chunks)).strip():
+                        await emit_output(self.controller, request.context, Narration(text=half, unfinished=True))
                     # Peer-supplied RPC messages and transport exceptions can contain argv or credentials.
                     detail = (
                         "needs_sign_in"
@@ -321,10 +322,13 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         display = t("errors.assistantRecoveryPending", language)
                     elif isinstance(failure, SelectionError) and str(failure) == "model_selection_missing":
                         display = t("errors.agentModelRequired", language, backend=self.name)
+                    output = terminal_output_for(request)
                     if s and not s.client.is_alive:
                         s.exit_failure = (detail, display)
+                        output = process_ended(output) if s.client.exited else output
                     await emit_backend_failure(
-                        self.controller, request.context, self.name, detail, display_text=display, request=request
+                        self.controller, request.context, self.name, detail, display_text=display, request=request,
+                        output=output,
                     )
                     await self._remove_ack_reaction(request)
                 elif reason == "end_turn":

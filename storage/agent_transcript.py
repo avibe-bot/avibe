@@ -88,6 +88,7 @@ from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
+from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
     HostedRecord,
@@ -118,6 +119,7 @@ from storage.models import (
 )
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
@@ -403,30 +405,100 @@ class SQLiteTranscriptStore:
                     "header": rendered.header,
                     "body_text_block": rendered.body_text_block,
                     "files": [list(item) for item in rendered.files],
+                    **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
+                    **({"quoted_body": True} if rendered.quoted_body else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the
                 # switch marker, so its host context cannot be rebuilt on retry.
                 render["handoff_chars"] = rendered.handoff_chars
+            active_message = message
+            active_model = model
+            alt_models = [model]
+            if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
+                from core.agent_input import stamp_room_number
+                from core.bots import bot_handle_for_session_id
+                from storage import room_numbers
+                from storage.rooms import room_of, shown_id
+
+                try:
+                    room = room_of(delivery_store.get_delivery(conn, message_id) or {"session_id": session_id})
+                    number = room_numbers.number_for(conn, room, shown_id(message_id))
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).warning("Could not read room number for %s", message_id, exc_info=True)
+                else:
+                    active_message = stamp_room_number(message, bot_handle_for_session_id(room) or room, number)
+                    if active_message is not message:
+                        active_model = _canonical(
+                            {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                        )
+                        alt_models.append(active_model)
+            from storage.agent_session_rows import is_bot_session_id
+
+            if is_bot_session_id(session_id):
+                is_first = False
+                try:
+                    from storage import turn_speech
+
+                    first_fn = getattr(turn_speech, "first_input", None)
+                    is_first = bool(callable(first_fn) and first_fn(conn, message_id))
+                except ImportError:
+                    is_first = False
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "Could not read first_input for %s", message_id, exc_info=True
+                    )
+                if is_first:
+                    from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
+
+                    if (
+                        render
+                        and isinstance(render.get("header"), str)
+                        and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
+                    ):
+                        render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
+                    if render.get("handoff_chars"):
+                        render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
+                    base_with_transition = stamp_speaking_transition(message)
+                    active_message = stamp_speaking_transition(active_message)
+                    active_model = _canonical(
+                        {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                    )
+                    alt_models.append(
+                        _canonical(
+                            {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
+                        )
+                    )
+                    alt_models.append(active_model)
             if seq is not None:
                 # A replay may supply the decoded canonical message, without transient render bookkeeping.
                 if render and render != meta.get("carry_render"):
                     raise TranscriptError(f"input {message_id} has different rendering facts")
-                # A retried commit of the same input is the committed entry; anything
-                # else would rewrite a context row after commit.
-                if content.get("model") != model:
+                # A retried commit of the same input is the committed entry (including when
+                # the first commit stored the unstamped line after a transient room-number error).
+                stored_model = content.get("model")
+                if stored_model not in alt_models:
                     raise TranscriptError(f"input {message_id} is already in the context")
-            else:
-                seq = _next_context_seq(conn, session_id)
-                conn.execute(
-                    messages.update()
-                    .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
-                    .values(context_seq=seq, content_json=json.dumps({**content, "model": model}), updated_at=utc_now_iso_z(timespec="microseconds"),
-                            **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+                stored_msg = message_from_dict(stored_model["message"]) if stored_model != active_model else active_message
+                return ContextEntry(
+                    session_id, seq, "input", message_id, message=stored_msg,
+                    payload={**stored_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
+                    created_at=_epoch(row["created_at"]),
                 )
+            seq = _next_context_seq(conn, session_id)
+            conn.execute(
+                messages.update()
+                .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
+                .values(context_seq=seq, content_json=json.dumps({**content, "model": active_model}), updated_at=utc_now_iso_z(timespec="microseconds"),
+                        **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+            )
             return ContextEntry(
-                session_id, seq, "input", message_id, message=message,
-                payload={**model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
+                session_id, seq, "input", message_id, message=active_message,
+                payload={**active_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
             )
 
         return await self._write(session_id, work)
@@ -509,12 +581,6 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
-        earlier_media = None
-        if superseded and 'file://' in display_text.casefold():
-            from core.workbench_media import prepare_reply_media
-
-            earlier_media = await asyncio.to_thread(prepare_reply_media, display_text)
-
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
@@ -528,11 +594,10 @@ class SQLiteTranscriptStore:
             # Keep the model's response for recall and crash recovery, never
             # commit a visible (even briefly unread) copy in the shared chat.
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
-            kind = 'assistant' if private else resolved_type
-            if private and superseded and kind != resolved_type:
-                if earlier_media is not None:
-                    row_metadata_for_write['topic_media'] = earlier_media
-                row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
+            from storage import turn_speech
+
+            hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
+            kind = 'assistant' if private or hidden else resolved_type
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,
@@ -546,7 +611,7 @@ class SQLiteTranscriptStore:
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
                 read_on_insert=kind == "assistant",
-                text=display_text,
+                text='' if hidden else display_text,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
@@ -710,7 +775,7 @@ class SQLiteTranscriptStore:
             if view.reset is not None and reset_seq == seq - 1:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
-                    return {"ok": True, "changed": False, "message": existing}
+                    return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
             from storage import message_revisions, person_stop, quota_continuations, quota_episode
@@ -730,10 +795,7 @@ class SQLiteTranscriptStore:
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
                 summarizer=None, usage=None, reset_seq=seq,
             )
-            message = messages_service.append(
-                conn, scope_id=None, session_id=session_id, platform="avibe", author="system",
-                message_type="notify", text=notice, metadata={"event": "conversation_reset"},
-            )
+            message = _divider(conn, session_id, notice)
             self._append_event(
                 conn, session_id, "compaction", _payload("compaction", payload), None,
                 created_at=message["created_at"],
@@ -741,7 +803,7 @@ class SQLiteTranscriptStore:
             )
             from storage.session_digest import invalidate
             invalidate(conn, session_id)
-            return {"ok": True, "changed": True, "message": message}
+            return {"ok": True, "changed": True, "message": message, "topics": _divide_topics(conn, session_id, notice)}
 
         return await self._write(session_id, work)
 
@@ -932,6 +994,52 @@ _STOP_TOOLS = text(
     "(SELECT count(*) FROM agent_events INDEXED BY ix_agent_events_turn_sequence_id "
     "WHERE turn_id = :tid AND event_type = 'tool_result' AND context_seq IS NOT NULL)"
 )
+
+
+_LAST_BUBBLE = text(
+    f"SELECT content_text, json_extract(metadata_json, '$.{UNFINISHED_KEY}') AS half FROM messages "
+    "WHERE session_id = :sid AND type = 'interim' ORDER BY created_at DESC, id DESC LIMIT 1"
+)
+#: A Turn tries at most six times in a row; the answer before them says whether a search is still open.
+_LAST_RESPONSES = text(
+    f"SELECT id, {MESSAGE_TURN_ID_SQL} AS turn_id, json_extract(content_json, '$.model.message') AS message "
+    "FROM messages INDEXED BY uq_messages_session_context_seq "
+    "WHERE session_id = :sid AND context_seq IS NOT NULL AND author = 'agent' ORDER BY context_seq DESC LIMIT 8"
+)
+
+
+def append_shown_half(conn: Connection, turn: Mapping[str, Any]) -> bool:
+    """The half answer a Turn ended on enters the context as the model's own, in the words the person was shown.
+
+    The response that broke off stays out of every request, as before: it can end inside a tool call or a
+    signature. This is a row of its own behind it, so nothing already sent changes. An input always follows it.
+    """
+    shown = conn.execute(_LAST_BUBBLE, {"sid": turn["session_id"]}).first()
+    if shown is None or not isinstance(shown.half, str) or not (shown.content_text or "").strip():
+        return False
+    origin = None
+    rows = conn.execute(_LAST_RESPONSES, {"sid": turn["session_id"]}).all()
+    for row in rows:
+        if row.turn_id != turn["id"]:
+            break
+        message = message_from_dict(json.loads(row.message))
+        origin = message.origin if row.id == shown.half else origin
+        if message.stop_reason not in _UNFINISHED_STOP_REASONS:
+            if pending_hosted(message):
+                return False  # A server search still open would take this row for its answer.
+            break
+    if origin is None:
+        return False  # The bubble is an earlier Turn's.
+    half = AssistantMessage((TextBlock(text=shown.content_text),), origin, "stop")
+    conn.execute(messages.insert().values(
+        id=f"half:{turn['id']}", session_id=turn["session_id"], platform="avibe", author="agent", source="agent",
+        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
+        # The chat already shows these words. Not the Turn's ``turn_id``: this is no work of the Turn.
+        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn["id"]}),
+        created_at=turn["terminal_at"], updated_at=turn["terminal_at"], read_at=turn["terminal_at"],
+        context_seq=_next_context_seq(conn, turn["session_id"]),
+    ))
+    return True
 
 
 def append_stop_fact(conn: Connection, turn: Mapping[str, Any], model_text: str, *, tools_settled: bool = False) -> bool:
@@ -1181,6 +1289,33 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     return _event_entry(first["session_id"], first)
 
 
+def _divider(conn: Connection, room: str, notice: str, **facts: Any) -> dict[str, Any]:
+    return messages_service.append(
+        conn, scope_id=None, session_id=room, platform="avibe", author="system",
+        message_type="notify", text=notice, metadata={"event": "conversation_reset", **facts},
+    )
+
+
+def last_line(conn: Connection, topic: str) -> dict[str, Any] | None:
+    """What stands last in a topic."""
+    last = conn.scalar(select(messages.c.id).where(messages.c.session_id == topic, messages_service._in_chat(messages)).order_by(
+        messages_service.transcript_order_value(messages).desc(), messages.c.id.desc()).limit(1))
+    return messages_service.get_message(conn, last, session_id=topic) if last else None
+
+
+def _divide_topics(conn: Connection, session_id: str, notice: str) -> list[tuple[dict[str, Any], bool]]:
+    """The dividing line of each of the partner's topics, and whether it is new: nothing said since needs no second."""
+    from storage import message_revisions, rooms
+
+    lines = []
+    for topic in rooms.topics_of(conn, session_id):
+        message_revisions.clear_head(conn, topic)  # Forgotten words are not the partner's to change any more.
+        line = last_line(conn, topic)
+        known = line is not None and line["metadata"].get("event") == "conversation_reset"
+        lines.append((line if known else _divider(conn, topic, notice), not known))
+    return lines
+
+
 def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: str) -> dict[str, Any] | None:
     """Return the divider for a still-empty cut, including cuts written by older clients."""
     # Reset writes the divider and checkpoint with exactly the same timestamp.
@@ -1253,7 +1388,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
         {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
     ).scalar() or after
     rows = conn.execute(
-        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, messages)
+        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, message_deliveries.c.room_id, messages)
         .join(messages, messages.c.id == message_deliveries.c.message_id)
         .where(
             message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "steer",
@@ -1279,6 +1414,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
             author="user", source="user", message_type="agent_initiated", text=row["content_text"],
             message_kind=delivery_store.message_kind_from_metadata(metadata),
             content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
+            room_id=row["room_id"],
         )
         delivery_store.insert_delivery(
             conn, delivery_id=f"{original_id}~reset", session_id=session_id, priority="p3", state="queued",

@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -18,6 +18,8 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
+    forkSession: vi.fn(),
+    removeQueuedMessage: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
     getSession: vi.fn(),
@@ -41,6 +43,10 @@ const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
+  canManageBots: true,
+  partnerStatus: {} as Record<string, 'running' | 'idle'>,
+  vaultRequests: {} as Record<string, unknown[]>,
+  askInNew: null as null | ((text: string) => void),
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -63,7 +69,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
@@ -104,6 +110,8 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       enabled: true,
       loaded: true,
       listed: true,
+      canManage: mocks.canManageBots,
+      statusBySession: mocks.partnerStatus,
       bots: mocks.bot ? [mocks.bot] : [],
       displayName: (one: Bot) => one.display_name,
       botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
@@ -126,7 +134,7 @@ vi.mock('../../lib/useFileDrop', () => ({
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
-  usePendingVaultRequests: () => ({ requests: [], refresh: vi.fn() }),
+  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: vi.fn() }),
 }));
 
 // The session actions menu lists what the page says is writable.
@@ -138,6 +146,14 @@ vi.mock('./useSessionActions', () => ({
     canArchive: false,
   }),
 }));
+
+vi.mock('./SelectionQuoteToolbar', () => ({
+  SelectionQuoteToolbar: ({ onAskInNew, newTopic }: { onAskInNew?: (text: string) => void; newTopic?: boolean }) => {
+    mocks.askInNew = onAskInNew ?? null;
+    return onAskInNew ? <span>{newTopic ? 'ask in a new topic' : 'ask in a new session'}</span> : null;
+  },
+}));
+vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => true }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
   ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
@@ -202,6 +218,7 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -223,6 +240,11 @@ const message = (id: string, session: string, fields: Partial<WorkbenchMessage>)
   text: '', content: {}, metadata: {}, created_at: '2026-12-25T01:00:00Z', updated_at: '2026-12-25T01:00:00Z',
   delivered_at: '2026-12-25T01:00:00Z', read_at: null, ...fields,
 } as WorkbenchMessage);
+
+const Address = () => {
+  const { pathname, search } = useLocation();
+  return <output data-testid="address">{pathname + search}</output>;
+};
 
 const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle') => {
   const row = {
@@ -246,11 +268,12 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
       <Routes>
         <Route path="/chat/:sessionId" element={<ChatPage />} />
+        <Route path="*" element={<Address />} />
       </Routes>
     </MemoryRouter>,
   );
 };
-const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso' };
+const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
 beforeEach(() => {
   for (const name of ['ResizeObserver', 'IntersectionObserver']) {
@@ -285,23 +308,61 @@ afterEach(async () => {
   cleanup();
   vi.unstubAllGlobals();
   mocks.bot = null;
+  mocks.canManageBots = true;
+  mocks.partnerStatus = {};
+  mocks.vaultRequests = {};
+  mocks.capabilities.can_use_vault_secrets = false;
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
 });
 
+const openMenu = () => fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+
 describe('a topic with a partner', () => {
-  it('names the partner, and offers no Stop and no Agent to choose, also while it works', async () => {
+  it('stops the partner from its menu while it works, here or in another room', async () => {
+    mocks.api.cancelSession.mockResolvedValue({ ok: true });
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+    await screen.findByText('I looked.');
+    openMenu();
+    const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
+    expect(entries.map((entry) => entry.textContent)).toEqual([
+      expect.stringContaining('chat.find.menuAction'),
+      'bots.conversation.editProfile', 'bots.conversation.hideDetails', 'bots.conversation.reset', 'chat.stopNow',
+    ]);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    // The server knows who works for this room.
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
+    // The menu closes: there was no question to answer.
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+    cleanup();
+
+    mocks.canManageBots = false;
+    for (const listed of [cso, null]) {  // Also while the list of partners is still being read.
+      mocks.bot = listed;
+      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+      await screen.findByText('I looked.');
+      openMenu();
+      expect(screen.queryByText('chat.stopNow')).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('names the partner and offers its model to who manages it, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
     expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
-    expect(mocks.composer!.onStop).toBeUndefined();
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
-    expect(screen.queryByTestId('route-picker')).toBeNull();
-    expect(screen.queryByTestId('show-page-launch')).toBeNull();
-    // Nothing asks this chat for the browser it does not drive.
-    expect(mocks.apiFetch.mock.calls.filter(([url]) => String(url).includes('browser-handovers'))).toEqual([]);
+    expect(screen.getByTestId('route-picker')).toBeTruthy();
+    expect(screen.getByTestId('show-page-launch')).toBeTruthy();
   });
 
   it('shows what he sends in the transcript at once while the partner works, never in a queue', async () => {
@@ -316,17 +377,16 @@ describe('a topic with a partner', () => {
     expect(JSON.parse((init as { body: string }).body).text).toBe('And the old tokens?');
   });
 
-  it('takes a file dropped anywhere on the page, and is no place for a reference to another chat', async () => {
+  it('takes a file dropped anywhere on the page, and a reference to another chat', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     await waitFor(() => expect(mocks.dropDisabled).toBe(false));
-    expect(mocks.insertTarget).toBeNull();
+    expect(mocks.insertTarget).toMatchObject({ sessionId: TOPIC });
   });
 
   it.each([
     ['bot_unavailable', 'topics.partnerGoneUnsent'],
-    ['unknown_bot', 'topics.partnerGoneUnsent'],
-    ['unsupported_content', 'chat.compose.sendFailed'],
+    ['unsupported_content', 'errors.unsupported_content'],
   ])('says in words, not in the code %s, that nothing was sent', async (code, sentence) => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
@@ -336,11 +396,11 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText(code)).toBeNull();
   });
 
-  it('stands under its title and the name of the partner, and has no menu: the title renames it', async () => {
+  it('stands under its title and the name of the partner, the title renames it and the menu stands behind it', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     const header = document.querySelector('[data-chat-header]')!;
-    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity']);
+    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity', '', 'show page', '']);
     fireEvent.click(screen.getByRole('button', { name: /Audit/ }));
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });
@@ -350,61 +410,95 @@ describe('a topic with a partner', () => {
     expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
   });
 
-  describe('a message the partner has not received', () => {
-    const mine = (fields: Partial<WorkbenchMessage> = {}) => message('u1', TOPIC, {
-      author: 'user', type: 'user', source: 'user', text: 'Can you hear me?', created_at: new Date().toISOString(), ...fields,
-    });
-    const mark = () => document.querySelector('[data-undelivered]');
-
-    it('says so only when that lasts, and no longer once it is received', async () => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        mount(topic, [mine({ delivery_pending: true })], 'running');
-        await screen.findByText('Can you hear me?');
-        // The row's own effect starts the wait, a moment after the row stands there.
-        await act(async () => undefined);
-        expect(mark()).toBeNull();
-        act(() => { vi.advanceTimersByTime(5_000); });
-        expect(mark()?.textContent).toBe('bots.conversation.undelivered');
-
-        act(() => mocks.events!.onMessageUpdated(mine()));
-        expect(mark()).toBeNull();
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it('is not said when the partner had it before this page held the row', async () => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
-        await screen.findByText('I looked.');
-        act(() => mocks.events!.onMessageUpdated(mine()));
-        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
-        await screen.findByText('Can you hear me?');
-        await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
-        expect(mark()).toBeNull();
-      } finally {
-        vi.useRealTimers();
-      }
-    });
+  it.each([
+    ['a topic', topic, `/topics/new?with=cso`],
+    ['a topic in a Project', { ...topic, project_id: 'p1' }, '/topics/new?with=cso&project=p1'],
+  ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, address) => {
+    mount(session, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.getByText('ask in a new topic')).toBeTruthy();
+    await act(async () => { mocks.askInNew!('the old tokens'); });
+    expect(screen.getByTestId('address').textContent).toBe(address);
+    const who = 'project_id' in session ? 'cso@p1' : 'cso';
+    expect(readNewTopicDraft(who).trim()).toBe('"the old tokens"');
+    expect(mocks.api.forkSession).not.toHaveBeenCalled();
+    writeNewTopicDraft(who, '');
   });
 
-  it('follows the status of the topic, which has no Turn of its own', async () => {
+  it('resets the partner from a topic, and says that it forgets all its topics', async () => {
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      ok: true, session_id: TOPIC, message_id: 'line', reset_at: '2026-12-25T02:00:00Z',
+    }), { status: 200 }));
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.reset' }));
+    expect(await screen.findByText('bots.conversation.resetConfirmBodyTopics')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'bots.conversation.resetConfirmAction' })); });
+    expect(mocks.apiFetch.mock.calls.some(([url]) => url === `/api/sessions/${TOPIC}/reset`)).toBe(true);
+    await waitFor(() => expect(document.querySelector('[data-conversation-reset]')).toBeTruthy());
+  });
+
+  it('shows what the partner asked for here: an approval, and a browser tab it holds', async () => {
+    mocks.capabilities.can_use_vault_secrets = true;
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    mocks.vaultRequests = { [TOPIC]: [{
+      id: 'vreq_1', request_type: 'access', secret_name: 'GITHUB_TOKEN', status: 'pending', requester: { session_id: 'ses_cso' },
+      card: { request_type: 'access', secret_names: ['GITHUB_TOKEN'] }, session: { id: TOPIC },
+    }] };
+    mocks.apiFetch.mockImplementation((url: string) => (url === `/api/sessions/${TOPIC}/browser-handovers`
+      ? Promise.resolve(new Response(JSON.stringify({ handovers: [{ hold_id: 'h1', online: true, waiting_for_user: false }] }), { status: 200 }))
+      : new Promise(() => {})));
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(await screen.findByText('chat.browserHandover.online')).toBeTruthy();
+    await waitFor(() => expect(document.querySelector('[data-request-id="vreq_1"]')).toBeTruthy());
+  });
+
+  it('says in one quiet line that the partner went back and forgot what follows a restore point', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), message('r1', TOPIC, {
+      author: 'system', source: 'system', type: 'notify', text: 'server words',
+      metadata: { event: 'context_returned', point_at: '2026-12-25T00:30:00Z' },
+    })]);
+    await screen.findByText('I looked.');
+    const line = document.querySelector('[data-context-returned]')!;
+    expect(line.textContent).toBe('bots.conversation.returnedDivider');
+    expect(line.getAttribute('role')).toBe('separator');
+    // It goes when a later return makes it untrue.
+    mocks.api.listSessionMessages.mockClear();
+    act(() => mocks.events!.onMessageUpdated({ id: 'r1', session_id: TOPIC, removed: true } as never));
+    expect(document.querySelector('[data-context-returned]')).toBeNull();
+    // A read that began before may still bring it: one that begins now lands after it.
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('I looked.')).toBeTruthy();
+  });
+
+  it('follows the Turn, the queue and the model of the partner, told under the id of its Session', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(mocks.composer!.busy).toBe(false);
     mocks.api.getTurnState.mockResolvedValue(state('running'));
-    act(() => mocks.events!.onSessionStatus({ session_id: 'ses_cso', agent_status: 'running' }));
-    act(() => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
+    act(() => mocks.events!.onTurnStart({ session_id: 'ses_other' }));
+    expect(mocks.composer!.busy).toBe(false);
+    act(() => mocks.events!.onTurnStart({ session_id: 'ses_cso' }));
     await waitFor(() => expect(mocks.composer!.busy).toBe(true));
+    mocks.api.listSessionQueue.mockClear();
+    act(() => mocks.events!.onQueueUpdated({ session_id: 'ses_cso' }));
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledWith(TOPIC, { cache: false });
+    mocks.api.getSession.mockClear();
+    act(() => mocks.events!.onSessionActivity({ session_id: 'ses_cso', event: 'updated', title: 'Not this room' } as never));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalled());
+    expect(screen.queryByText('Not this room')).toBeNull();
+    mocks.api.getTurnState.mockResolvedValue(state('idle'));
+    act(() => mocks.events!.onTurnEnd({ session_id: 'ses_cso' } as never));
+    await waitFor(() => expect(mocks.composer!.busy).toBe(false));
   });
 
-  it('offers no mention, which a partner could not be sent', async () => {
+  it('offers people, partners and chats to mention', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
-    expect(mocks.composer!.onSearchAgents).toBeUndefined();
-    expect(mocks.composer!.onSearchSessions).toBeUndefined();
+    expect(mocks.composer!.onSearchAgents).toBeTypeOf('function');
+    expect(mocks.composer!.onSearchSessions).toBeTypeOf('function');
   });
 
   it('keeps the answer buttons', async () => {
@@ -417,7 +511,9 @@ describe('a topic with a partner', () => {
       message('m1', 'sesplain00000', { text: 'Done.' }),
     ], 'running');
     await screen.findByText('Done.');
-    expect(mocks.composer!.onStop).toBeTypeOf('function');
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
 });

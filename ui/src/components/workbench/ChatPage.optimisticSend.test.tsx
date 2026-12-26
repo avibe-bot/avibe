@@ -757,7 +757,7 @@ describe('ChatPage optimistic send', () => {
     await waitFor(() => expect(sendingRows()).toHaveLength(0));
   });
 
-  it('withdraws the row and shows the archived error when the chat was archived', async () => {
+  it('withdraws the row, drops the draft when held back, and shows the archived error when the chat was archived', async () => {
     await openChat();
     const { post, result } = send('one more thing');
 
@@ -769,6 +769,7 @@ describe('ChatPage optimistic send', () => {
     await expect(result).resolves.toBeUndefined();
     expect(rowsOf('one more thing')).toHaveLength(0);
     expect(screen.getByText('chat.archived.sendBlocked')).toBeTruthy();
+    expect(mocks.api.cacheSessionDraft).not.toHaveBeenCalled();
     expect(mocks.api.convergeSessionArchived).toHaveBeenCalledWith(SESSION);
   });
 

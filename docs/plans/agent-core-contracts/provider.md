@@ -125,7 +125,7 @@ defined effect, including when it is unknown:
 | `max_output_tokens` | upper bound for `max_tokens` | — | the configured default (8,192) |
 | `supports_tools` | tools sent | the route is refused before the run with a clear error: the agent needs tools | tools sent; a provider rejection surfaces as an error |
 | `supports_images` | images sent | placeholders | placeholders |
-| `supports_reasoning` | `reasoning_effort` sent if it is one of `reasoning_efforts` | `reasoning_effort = None` | `reasoning_effort = None` | Adapters are constructed with a
+| `supports_reasoning` | `reasoning_effort` sent if it is one of `reasoning_efforts`; if that list is empty, nobody states the levels: the chosen one is sent, and after an `invalid_request` or `overflow` before any output the same request goes out once without it | `reasoning_effort = None` | as when it is true | Adapters are constructed with a
 `MediaLoader` and resolve each `ImageBlock`'s bytes at request time; the canonical message never carries bytes. The
 token names an immutable snapshot (`message.schema.json`), so the bytes never change for a committed block.
 

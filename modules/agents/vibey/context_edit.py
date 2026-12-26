@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 import json
+import re
 
 from core.agent_core.ai.provider import HostedToolRoute
 from core.agent_core.harness.context import messages_tokens, request_tokens, text_tokens
@@ -18,6 +19,9 @@ from core.agent_core.messages import (
 )
 from modules.agents.vibey.system_blocks import SystemBlock, SystemBlocks
 from storage.context_versions import PointError
+
+
+ATTACHMENT_SUFFIX_RE = re.compile(r"\[User Attachments\]\n- (?:File|Image): ")
 
 
 @dataclass(frozen=True, repr=False)
@@ -36,12 +40,12 @@ class Block:
                     editable = self.kind != "memo" or slot == 0
                     body = piece.text
                     if self.kind == "user":
-                        # Vibey appends non-image attachment descriptors to the
-                        # same text block. Conservatively keep even a lookalike
-                        # suffix immutable. Never infer a file path to read.
-                        marker = body.find("[User Attachments]\n- File: ")
-                        if marker >= 0:
-                            body = body[:marker].rstrip("\n")
+                        # Vibey appends attachment descriptors to the same text
+                        # block. Conservatively keep even a lookalike suffix
+                        # immutable. Never infer a file path to read.
+                        match = ATTACHMENT_SUFFIX_RE.search(body)
+                        if match is not None:
+                            body = body[:match.start()].rstrip("\n")
                             editable = bool(body)
                     part = {"type": "text", "role": message.role, "text": piece.text, "editable": editable}
                     if editable and body != piece.text:

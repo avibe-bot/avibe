@@ -35,8 +35,9 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
-from storage import revision_replies
+from storage import message_quotes, revision_replies, turn_speech
 from storage.optional_step import StepFailed, optional_step
+from storage.rooms import TOPIC_INPUT, shown_id
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
     FENCE_STATES,
@@ -75,8 +76,6 @@ WEB_BOT_CONVERSATION = "web_bot_conversation"
 # The admission reason of a person's Web message steered into an ordinary Session by
 # ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
 STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
-OWNER_TOPIC_REASON = "owner_topic"
-TOPIC_INPUT = "topic:"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -262,6 +261,7 @@ def message_snapshot(
     parent_native_message_id: str | None = None,
     message_kind: str | None = None,
     read_at: str | None = None,
+    room_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the immutable Message candidate held before native acceptance."""
 
@@ -297,6 +297,8 @@ def message_snapshot(
         "content_json": _canonical_json(body),
         "metadata_json": _canonical_json(filtered_metadata),
         "read_at": read_at,
+        # Absent in the main chat, so every released snapshot keeps its hash.
+        **({"room_id": room_id} if room_id else {}),
     }
 
 
@@ -334,7 +336,7 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
 
 def composer_delivery_key(
     session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
-    answer_to: str | None, message_kind: str, voice: bool,
+    answer_to: str | None, message_kind: str, voice: bool, quote=None,
 ) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
@@ -343,6 +345,8 @@ def composer_delivery_key(
     # its presentation URL or thumbnail dimensions, identifies an upload.
     body = dict(content or {})
     body["text"] = text
+    if quote is not None:
+        body[message_quotes.KEY] = message_quotes.request_key(quote)
     if isinstance(body.get("attachments"), list):
         attachments = body.pop("attachments")
         if attachments:
@@ -611,6 +615,8 @@ def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     )
 
 
+#: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.
+OWNER_TOPIC_REASON = "owner_topic"
 _FIFO_INDEX = "ix_message_deliveries_session_order"
 
 
@@ -670,7 +676,7 @@ def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool
     return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
-def _owner_topic(row: dict[str, Any]) -> bool:
+def _owner_topic(row: Mapping[str, Any]) -> bool:
     # Skip decoding unrelated Harness histories on the existing queue paths.
     return OWNER_TOPIC_REASON in (row.get("delivery_history_json") or "") and admitted_by_policy_reason(
         row, OWNER_TOPIC_REASON
@@ -681,12 +687,8 @@ def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # Some older run-owned submissions have user-shaped snapshots. Canceling
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
-    # A topic uses a Harness header to address replies, but the owner's word
-    # keeps its P1 slot after refusal and survives Stop before native write.
-    # Trust the admission record, never a sender label or Message metadata.
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
-    topic = snapshot.get("source") == "harness" and _owner_topic(row)
-    return (human or topic) and not agent_run_ids_for_delivery(conn, row)
+    return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
 def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
@@ -870,6 +872,7 @@ def _delivery_payload_from_snapshot(
         "turn_role": row.get("turn_role"),
         "turn_position": row.get("turn_position"),
         "session_id": row.get("session_id"),
+        **({"room_id": row["room_id"]} if row.get("room_id") else {}),
         "scope_id": snapshot.get("scope_id"),
         "platform": snapshot.get("platform"),
         "author": snapshot.get("author"),
@@ -960,7 +963,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'quota_notice', 'carry_render', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -971,14 +974,26 @@ def public_message_metadata(
     return without_private_fields(metadata if isinstance(metadata, dict) else {})
 
 
-def public_delivery_payload(row: dict[str, Any]) -> dict[str, Any]:
-    """Return a Delivery payload without server-owned identity metadata."""
+def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dict[str, Any]:
+    return public_delivery_payloads([row], conn, context)[0]
+
+
+def public_delivery_payloads(rows, conn, context):
+    return message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+
+
+def _public_delivery(row):
+    """Return a Delivery payload without server-owned identity metadata, addressed to its room."""
 
     payload = (
         dict(row)
         if "content" in row and "metadata" in row
         else delivery_payload(row)
     )
+    if room := payload.pop("room_id", None):
+        payload["session_id"] = room
+        for key in ("id", "delivery_id", "message_id"):
+            payload[key] = payload.get(key) and shown_id(payload[key])
     metadata = payload.get("metadata")
     if isinstance(metadata, dict):
         payload["metadata"] = public_message_metadata(metadata)
@@ -1034,10 +1049,6 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     metadata = value.get("metadata")
     if not isinstance(metadata, dict):
         metadata = _json_object(value.get("metadata_json"))
-    from storage.agent_session_rows import is_partner_topic
-    provenance = scheduled_delivery_provenance({'metadata': metadata, 'source': value.get('source')}) or {}
-    spec = provenance.get('platform_specific')
-    origin = spec.get('im_origin') if isinstance(spec, dict) else None
     kind = (
         normalize_message_kind(value.get("message_kind"))
         if "message_kind" in value
@@ -1054,11 +1065,14 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         legacy_admitted_user_id(metadata)
         if value.get("platform") == "avibe" and not value.get("author_id") else None,
         _delegated_authority_merge_identity(metadata),
-        # A private topic and a public Harness input cannot share one display row.
-        isinstance(origin, dict) and is_partner_topic(origin.get('channel_id')),
+        # One Message stands in one room. rc20 marked a wake for a topic by its id alone: it stays on its own too.
+        value.get("room_id"),
+        str(value.get("id") or "").startswith(TOPIC_INPUT),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
+        # One materialized Message has room for exactly one quote.
+        _canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(message_quotes.KEY)),
         # A single frozen reference cannot describe unrelated queued inputs.
         metadata.get('answers_message') if isinstance(metadata.get('answers_message'), str) else None,
         # A batch carries one terminal label, just as it carries one input mode.
@@ -1153,7 +1167,8 @@ def insert_turn(
         "terminal_outcome": None,
         "settled_by": None,
         "terminal_evidence_kind": None,
-        "terminal_evidence_json": "{}",
+        "terminal_evidence_json": turn_speech.snapshot(
+            conn, session_id, backend, topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1224,6 +1239,7 @@ def insert_delivery(
         "turn_id": turn_id,
         "turn_role": None,
         "turn_position": None,
+        **({"room_id": snapshot["room_id"]} if snapshot.get("room_id") else {}),
         "current_attempt_id": current_attempt_id,
         "current_attempt_kind": current_attempt_kind,
         "current_target_turn_id": current_target_turn_id,
@@ -1382,6 +1398,7 @@ def cas_delivery(
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
     stopped_by: str | None = None,
+    unsent: bool = False,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1401,7 +1418,8 @@ def cas_delivery(
         next_values["priority"] = "p1"
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
-            # Only a proven no-write, never a Stop, archive, removal or old refusal.
+            # A person's Stop of a proven unwritten start leaves an unsent input, and so does
+            # a topic's that cannot start; archive, removal and old refusals do not.
             # The original POST handles its own refusal unless another request
             # already acknowledged this same reservation while the wake ran.
             refused = history_event.get("reason") in {
@@ -1410,7 +1428,7 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
-            if (refused or replayed) and is_web_composer_input(current):
+            if (unsent or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -1427,9 +1445,6 @@ def cas_delivery(
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})
-    if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
-        from core import partner_topics
-        partner_topics.retire(conn, current)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -1580,6 +1595,8 @@ def activate_waiting_successor(
             "start_attempt_id": attempt_id,
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
+            "terminal_evidence_json": turn_speech.snapshot(
+                conn, turn['session_id'], turn['backend'], topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },
@@ -2025,6 +2042,15 @@ def _insert_message(
             values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
+        from storage import room_numbers
+
+        # The person remembers this row. In a topic, what is shown there is its own row, written with it.
+        # What a reset puts back is read again, not said again.
+        room = snapshot.get("room_id") if values["type"] != "agent_initiated" else None
+        shown = {**values, "id": shown_id(message_id), "session_id": room, "native_message_id": None} if room else values
+        if room:
+            conn.execute(messages.insert().values(**shown))
+        room_numbers.record(conn, shown)
         stamp_message(conn, snapshot["session_id"], message_id)
         if snapshot.get("source") == "harness":
             _record_run_route(conn, turn, members)
@@ -2032,7 +2058,7 @@ def _insert_message(
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
         if facts:
-            return revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
+            return revision_replies.materialize(conn, shown["session_id"], facts, shown["id"], normalized_accepted_at)
         return
     # Older materialized Messages did not store the kind. Do not rewrite them
     # or treat a retried materialization as an identity collision for that alone.
@@ -2224,9 +2250,10 @@ def materialize_start_acceptance(
             },
             history_event={
                 "kind": "start",
+                **(turn_speech.take_transition(conn, turn) if row['id'] == message_id else {}),
                 "attempt_id": turn.get("start_attempt_id"),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "turn_id": turn_id,
                 "outcome": "accepted",
                 "evidence": evidence,
@@ -2239,7 +2266,7 @@ def materialize_start_acceptance(
             update(show_session_events)
             .where(show_session_events.c.delivery_id == str(row["id"]))
             .where(show_session_events.c.message_id.is_(None))
-            .values(message_id=message_id)
+            .values(message_id=shown_id(message_id))
         )
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
@@ -2324,7 +2351,7 @@ def materialize_acceptance(
         update(show_session_events)
         .where(show_session_events.c.delivery_id == delivery_id)
         .where(show_session_events.c.message_id.is_(None))
-        .values(message_id=delivery_id)
+        .values(message_id=shown_id(delivery_id))
     )
     _materialize_browser_custody(conn, target_turn, [accepted])
     if target_turn.get("state") == "terminal":
@@ -2401,8 +2428,9 @@ def materialize_steer_acceptance(
             },
             history_event={
                 "kind": "steer",
+                **(turn_speech.take_transition(conn, target_turn) if row['id'] == message_id else {}),
                 **_carry_envelope(row),
-                **_batch_member(row, rows),
+                **_batch_member(conn, row, rows, turn_id=turn_id),
                 "attempt_id": expected_attempt_id,
                 "turn_id": turn_id,
                 "outcome": "accepted",
@@ -2416,7 +2444,7 @@ def materialize_steer_acceptance(
             update(show_session_events)
             .where(show_session_events.c.delivery_id == str(row["id"]))
             .where(show_session_events.c.message_id.is_(None))
-            .values(message_id=message_id)
+            .values(message_id=shown_id(message_id))
         )
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
@@ -2535,6 +2563,7 @@ def record_definitive_attempt(
     next_priority: str | None = None,
     next_turn_id: str | None = None,
     receipt: dict[str, Any] | None = None,
+    unsent: bool = False,
 ) -> dict[str, Any] | None:
     delivery = get_delivery(conn, delivery_id)
     if delivery is None:
@@ -2569,6 +2598,7 @@ def record_definitive_attempt(
         expected_version=expected_version,
         expected_states=expected_states,
         values=values,
+        unsent=unsent,
         history_event={
             "kind": history_kind,
             "attempt_id": delivery.get("current_attempt_id"),
@@ -2610,6 +2640,11 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
     return {}
 
 
+def quiet_end(turn: dict, evidence: dict) -> None:
+    if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
+        evidence.update(speaks_by_send=True, result_text='', delegation_receipt_eligible=False)
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2626,20 +2661,15 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    quiet_end(turn, evidence)
     facts = evidence.pop("quota_cut", None)
-    if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
-        from storage.agent_session_rows import is_bot_session_id
-
-        # A topic can also join a direct Bot Turn by steer. Never retain a
-        # second copy of an ordinary answer, or rely on dispatcher routing.
-        if not is_bot_session_id(turn['session_id']) or not any(
-            row['id'].startswith(TOPIC_INPUT) for row in deliveries_for_turn(conn, turn_id)
-        ):
-            del evidence['topic_media_text']
-            evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
-        outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
+        outcome == "canceled" and turn["start_receipt_outcome"] == "accepted"
+        and (settled_by == "stopped" or (
+            settled_by == "adapter_not_active" and evidence_kind == "stop_not_active"
+            and turn["control_receipt_outcome"] == "not_active"
+        ))
         and (
             (turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling") and person_stop_origin(turn))
             # With no runtime there is no interrupt receipt. A direct Stop may
@@ -2650,6 +2680,12 @@ def terminalize_turn(
     )
     if stopped:
         evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
+    broke_off = outcome == "failed" and turn["start_receipt_outcome"] == "accepted"
+    if broke_off and not facts:
+        from storage.person_stop import cut_cause
+
+        if cause := cut_cause(evidence):
+            evidence["cut"] = {"cause": cause, "at": terminal_at, "turn_id": turn_id}
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
@@ -2681,7 +2717,7 @@ def terminalize_turn(
     quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
-        if stopped:
+        if stopped or broke_off and (turn["backend"] == "vibey" or "cut" in evidence):
             try:
                 with optional_step(conn):
                     from storage.person_stop import record
@@ -2690,12 +2726,13 @@ def terminalize_turn(
             except StepFailed:
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
-                logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
+                logging.getLogger(__name__).warning("%s projection failed for Turn=%s", "Stop" if stopped else "Ending", turn_id)
+        if stopped:
             try:
                 with optional_step(conn):
                     from storage.person_stop import mark
 
-                    mark(conn, settled, accepted_inputs)
+                    mark(conn, settled)
             except StepFailed:
                 logging.getLogger(__name__).warning("Stop mark failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
@@ -2743,11 +2780,18 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
+    "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
+    # An Agent canceled its Run, or nothing recorded who stopped it.
+    "stopped_unattributed": (
+        "The previous Turn was stopped. The messages below arrived during it. "
+        "Do not resume the stopped work unless one of them asks for it."
+    ),
     "failed": "An earlier Turn ended with an error. The messages below may already have been handled.",
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
-_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
+# A Stop can find that the adapter has already lost the Turn.
+_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled", "adapter_not_active"})
 #: ``Connection.info`` key: notices a late acceptance owes, by Turn, for the Turn owner.
 LATE_CARRY_NOTICES_KEY = "avibe.late_turn_carry_notices"
 #: ``Connection.info`` key: a late acceptance queued a carried input.
@@ -2772,13 +2816,17 @@ TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
 )
 
 
-def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _batch_member(
+    conn: Connection, row: dict[str, Any], rows: list[dict[str, Any]], *, turn_id: str | None = None,
+) -> dict[str, Any]:
     if len(rows) > 1 and not continues_context(row):
         payload = delivery_payload(row)
         if payload['source'] == 'harness':
+            from storage import turn_speech
             from storage.carry_members import member_record
 
-            return {'carry_member': member_record(payload)}
+            marked = bool(turn_id and turn_speech.marked(conn, turn_id))
+            return {'carry_member': member_record(payload, speaks_by_send=marked)}
     return {}
 
 
@@ -2830,7 +2878,11 @@ def turn_carry_line(rows: Iterable[Mapping[str, Any]]) -> str | None:
 
 def _carry_reason(turn: dict[str, Any]) -> str | None:
     if turn.get("settled_by") in _STOP_SETTLEMENTS:
-        return "stopped"
+        ending = _json_object(turn.get("terminal_evidence_json")).get("ending")
+        by_person = {"cause": "person_stop", "at": turn.get("terminal_at"), "turn_id": turn["id"]}
+        return "stopped" if ending == by_person else "stopped_unattributed"
+    if turn.get("settled_by") == "backend_refresh":
+        return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
     # terminal result, a restart that found no runtime, a native terminal (#4010 review).
     if turn.get("terminal_outcome") == "failed":
@@ -3406,7 +3458,7 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
             or not isinstance(spec, dict) or spec.get('im_origin') or spec.get('source_kind') == 'harness_failure_report'
             or metadata.get('im_origin') or metadata.get('delegated_memory_owner')
             or spec.get('task_trigger_kind') not in ('agent_run', 'scheduled', 'watch')
-            or row['id'].startswith(TOPIC_INPUT) or admitted_authority(snapshot) is not None):
+            or admitted_authority(snapshot) is not None):
         return None
     mid = row['message_id']
     c = messages.c
@@ -3415,6 +3467,17 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
         proof.append(func.json_type(c.metadata_json, '$.carry_render') == 'object')
     seq = conn.scalar(select(c.context_seq).where(*proof))
     return [mid, seq] if seq else None
+
+
+def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
+    # A tool call is part of its assistant response. Its result alone may
+    # follow a later steer that the model never saw. Seek the Turn once;
+    # unary + keeps Session-wide indexes out of the max() query.
+    return conn.scalar(text(
+        'SELECT max(context_seq) FROM messages '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND +session_id = :session '
+        "AND +type IN ('assistant','output','result','error')"
+    ), {'turn': turn['id'], 'session': turn['session_id']}) or 0
 
 
 def carry_accepted_inputs(
@@ -3431,10 +3494,6 @@ def carry_accepted_inputs(
     to write in the same transaction (``SessionTurnManager._record_turn_carry_notices``).
     """
     turn_id = str(turn["id"])
-    # Both the terminal writer and a steer receipt arriving after it meet here.
-    if any(row['id'].startswith(TOPIC_INPUT) for row in rows):
-        from core import partner_topics
-        partner_topics.settle(conn, turn, rows)
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
@@ -3481,6 +3540,7 @@ def carry_accepted_inputs(
     ordinary = (provider_failed and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
+    last_response = None
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3512,7 +3572,8 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
+            (not owns_outage_failure or reason in {"stopped", "stopped_unattributed", "refreshed"})
+            and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing
         # terminal result must not dispatch its other members a second time.
@@ -3550,6 +3611,18 @@ def carry_accepted_inputs(
             metadata = _json_object(snapshot.get("metadata_json"))
             retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
                         if ordinary and run_ids and depth <= 3 else None)
+            # Keep the request with the response it preceded, even on a real
+            # replay. A shared continuation fact is never the original request.
+            keep_request = False
+            if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
+                    and row['message_id'] and not continues_context(row)):
+                if last_response is None:
+                    last_response = _last_carry_response(conn, turn)
+                if last_response:
+                    seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
+                        messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
+                    ))
+                    keep_request = seq is not None and seq < last_response
             metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -3581,6 +3654,7 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
+                    **({'keep_request': True} if keep_request else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
@@ -4198,7 +4272,7 @@ def retire_reserved(
 
 def retire_not_written(
     conn: Connection, session_id: str, delivery_id: str, *, reason: str, inline_return: str | None = None,
-    stopped_by: str | None = None,
+    stopped_by: str | None = None, withdrawn: bool = False,
 ) -> bool:
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -4225,6 +4299,7 @@ def retire_not_written(
             "current_receipt_outcome": None,
             "current_receipt_json": "{}",
             "current_attempt_opened_at": None,
+            **({"snapshot_json": None, "dispatch_text": None} if withdrawn else {}),
         },
         history_event={"kind": "retire", "reason": reason},
         inline_return=inline_return,
@@ -4340,20 +4415,21 @@ def retire_for_run_cancellation(
     return True
 
 
-def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
-    """Retire only states proven not written; ambiguity remains reconcilable."""
+def retire_for_archive(conn: Connection, session_id: str, *, room_id: str | None = None) -> dict[str, Any]:
+    """Retire only states proven not written; ambiguity remains reconcilable.
 
-    rows = [
-        dict(row)
-        for row in conn.execute(
-            select(message_deliveries)
-            .where(message_deliveries.c.session_id == session_id)
-            .where(message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
-        ).mappings()
-    ]
-    from storage import quota_episode
+    With ``room_id`` a topic is archived, not the Session that answers in it: only what waits there goes.
+    """
 
-    quota_episode.clear(conn, session_id)
+    query = select(message_deliveries).where(
+        message_deliveries.c.session_id == session_id, message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
+    if room_id:
+        query = query.where(message_deliveries.c.room_id == room_id)
+    rows = [dict(row) for row in conn.execute(query).mappings()]
+    if not room_id:
+        from storage import quota_episode
+
+        quota_episode.clear(conn, session_id)
     retired = 0
     retired_delivery_ids: list[str] = []
     # The leader retires its own members; do not let SQLite's scan order
@@ -4390,7 +4466,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4404,10 +4480,21 @@ def set_draft(conn: Connection, session_id: str, text: str | None) -> bool:
             updated_at=now,
         )
     )
+    if result.rowcount == 1:
+        message_quotes.save_draft(conn, session_id, now, quote, previous)
     return result.rowcount == 1
 
 
-def get_draft_state(conn: Connection, session_id: str) -> dict[str, Any] | None:
+def owns_draft(context) -> bool:
+    """A Session stores one unsent text: its Owner's. No context is the Owner at this machine."""
+    from storage.project_access_service import partner_topic_owner
+
+    return context is None or partner_topic_owner(context)
+
+
+def get_draft_state(conn: Connection, session_id: str, context=None) -> dict[str, Any] | None:
+    if not owns_draft(context):
+        return {"text": "", "updated_at": None}
     row = conn.execute(
         select(
             agent_sessions.c.composer_draft_text,
@@ -4416,12 +4503,12 @@ def get_draft_state(conn: Connection, session_id: str) -> dict[str, Any] | None:
     ).first()
     if row is None:
         return None
-    return {"text": str(row[0] or ""), "updated_at": row[1]}
+    return {"text": str(row[0] or ""), "updated_at": row[1], **message_quotes.draft(conn, session_id, row[1], context)}
 
 
 def get_draft(conn: Connection, session_id: str) -> dict[str, Any] | None:
     state = get_draft_state(conn, session_id)
-    if state is None or not state["text"]:
+    if state is None or not (state['text'] or state.get('quote')):
         return None
     return state
 

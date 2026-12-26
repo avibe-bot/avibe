@@ -11,7 +11,7 @@
 // annotation) sits between members in this list and so ends the run.
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { chatRowKind } from './chatRowKind';
-import { isRetryInput } from './chatTrigger';
+import { isUnshownInput } from './chatTrigger';
 
 type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>
   & Partial<Pick<WorkbenchMessage, 'author_name'>>;
@@ -50,7 +50,7 @@ export function groupHarnessRuns<M extends Message>(
     const harness = chatRowKind(message).kind === 'harness';
     if (harness && hideHarness) return;
     const opening = index === 0 && !hasOlder;
-    if (!opening && harness && !isRetryInput(message)) {
+    if (!opening && harness && !isUnshownInput(message)) {
       run.push({ message, index });
       return;
     }

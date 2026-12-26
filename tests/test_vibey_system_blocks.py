@@ -65,16 +65,16 @@ def _shape(monkeypatch, case):
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
-# #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
+# #6192, #6196, #6279, #6416, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "1f99bdc4f725a57f853d3cee84ceca6d38a96b52ff6d7143a8f89ab20034992c",
-     "f9fd570d4087e99c1496e813c6ef3b096dc6378566540eb93608be2bff6a39ad"),
-    ("main", "a0873e4b9b6ea230fe7d05956a690f8412eff2123d1489aafe6ba94bd1f651e3",
-     "f19a6c7b6489c2194c7c57aaebdf20ad48c472decffdb1c6e300847c8c209f40"),
-    ("gpt", "6080249fadba30fe3b766320688045ee1f77ad29db1f08f7eb4f68259f69cbb1",
-     "feea4a1c2f320eaf9cfe833b49cc6adebfb8e01fcc4ef89db0bdc0f9daa57278"),
-    ("truncated", "4c6b4d7e9db753345da06e800b4c6b15bfc3cd7b7fb4ec76fa2d7c77df77bf75",
-     "faf846d7e8eb62b0c966e9ab199e94e0aaac7b9494814ab6b695607f733f8c74"),
+    ("web", "29e64457e70ae09553956db8c02b03c3f70ac3fe4cab612f290c34d717878efb",
+     "34a1c68aae3bfdd4a8bfd1da9a72167162c693278906b7909ffb84618a2f0261"),
+    ("main", "0c8e0d69fab1dbf3aa3e4769fc6743fc0c32b3ff02844766f071f3d664e535c1",
+     "a86024fe8da68618ab9e10cbd9d150a8c929fcc54e0a14d1adda37edd6d51dd4"),
+    ("gpt", "52f6da5607b37dbdb979fb495673d9407af0f1445f49ccae07db786bc7c7a563",
+     "ca960715b05180d8ce1a9daadaa9b469c4090b41c6a735267fd73d8f9fd5ace2"),
+    ("truncated", "dc371851bc9a2dd95cd486e9720fc3e26de7aafbb2e369fa9eb190223fb9be35",
+     "78d8ac5851263312d2549de5ea2e376cac1b45f997461be6ae8115da7304a0bf"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -119,7 +119,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "687cd1c6ab1577b6e24d542ddee208493114410b17581d3517a904224ed09f56"
+            "06d94ff9e9a17d3b26be21478899f08ea6fba9e237d4d2803ea0798bb4f4ffb2"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -138,12 +138,13 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
-# #5962, #5981, #6192, #6196, #6279, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
+# #5962, #5981, #6192, #6196, #6279, #6416, for live disk-precedence wording in PRECEDENCE and bot-memory.md,
+# and for partner-topic media/quick-reply support in ReplyTool.spec.description.
 @pytest.mark.parametrize("case,digest", [
-    ("web", "ae1e3c286e7b182da6ff16990d46b05fee9d73cb2b4117ba2e884d7895a14930"),
+    ("web", "3cbbadeb6c111f151c7e6728005168a09d9abf69cf39155126c4d62a00bf4243"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "33c1d14c7d8517eff57651613ff7de43252894fdbf617176328f6a2397adb6f0"),
-    ("truncated", "52471d638117f579f2dd285fad88b9bda808d6464acf8d786fe1677bb42b76c7"),
+    ("main", "29bac4ed914ce4a888a5c492276f35c61073d05cb348931a714540b18706a3bb"),
+    ("truncated", "6e788462a7558b0626330c45f8c33d4d94ec887aa204cfa9e0546a71e07912ca"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)

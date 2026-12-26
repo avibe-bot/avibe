@@ -6,7 +6,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -31,53 +31,44 @@ def _key(row_id: str) -> str:
 
 
 def has_unseen(conn: Connection, bot: str) -> bool:
-    return bool(conn.scalar(select(records.c.id).filter_by(record_type=_unseen(bot)).limit(1)))
+    return bool(pending(conn, bot, first=True))
 
 
 def count(conn: Connection, bot: str) -> int:
-    return conn.scalar(select(func.count()).select_from(records).filter_by(record_type=_unseen(bot)))
+    return len(pending(conn, bot))
 
 
-def pending(conn: Connection, bot: str, limit: int) -> tuple[list[str], list[str]]:
-    """Oldest unseen first. Seek the private sent index only at dates in the notice set."""
-    ids, stale = [], []
-    if limit <= 0:
-        return ids, stale
-    query = select(records.c.id, records.c.created_at).filter_by(record_type=_unseen(bot)).order_by(records.c.record_key)
-    # A pre-notice binary may have purged some letters. Never tell the caller
-    # their identifiers; keep walking until the page is full or the set ends.
-    for page in conn.execute(query).partitions(min(limit, 500)):
-        candidates = select(letters.c.id).join(mail_outbox, mail_outbox.c.row_id == letters.c.id).where(
-            letters.c.from_bot == bot, letters.c.date.in_({m.created_at for m in page}),
-            letters.c.route == "outgoing", mail_outbox.c.state == "failed")
-        by_key = {_key(uid): uid for uid in conn.scalars(candidates)}
-        for member in page:
-            if member.id in by_key:
-                ids.append(by_key[member.id])
-                if len(ids) == limit:
-                    return ids, stale
-            else:
-                stale.append(member.id)
-    return ids, stale
+def pending(conn: Connection, bot: str, *, first=False) -> list[str]:
+    """Resolve only the dates in the private notice set, never the full sent history."""
+    from core.mail import numbered
+
+    ids = []
+    query = select(records.c.id, records.c.created_at).filter_by(record_type=_unseen(bot))
+    with conn.execute(query) as notices:
+        for page in notices.partitions(500):
+            # Earlier versions could leave debt for unnumbered or purged letters.
+            keys = {m.id for m in page}
+            candidates = numbered(bot, False).where(letters.c.date.in_({m.created_at for m in page}),
+                                                     mail_outbox.c.state == "failed")
+            ids.extend(uid for uid in conn.scalars(candidates) if _key(uid) in keys)
+            if first and ids:
+                break
+    return ids
 
 
-def forget(conn: Connection, bot: str, row_ids: Iterable[str], *, listed: bool = False, stale=()) -> None:
-    def remove(keys) -> bool:
-        changed = False
-        for start in range(0, len(keys), 500):
-            result = conn.execute(records.delete().filter_by(record_type=_unseen(bot)).where(
-                records.c.id.in_(keys[start:start + 500])))
-            changed |= bool(result.rowcount)
-        return changed
-
-    changed = remove([_key(row_id) for row_id in row_ids])
-    cleaned = remove(stale)
-    if not changed and not cleaned:
+def forget(conn: Connection, bot: str, row_ids: Iterable[str], *, listed: bool = False) -> None:
+    keys = [_key(row_id) for row_id in row_ids]
+    changed = False
+    for start in range(0, len(keys), 500):
+        result = conn.execute(records.delete().filter_by(record_type=_unseen(bot)).where(
+            records.c.id.in_(keys[start:start + 500])))
+        changed |= bool(result.rowcount)
+    if not changed:
         return
     marker = records.delete().filter_by(id=marker_id(bot))
     if not has_unseen(conn, bot):
         conn.execute(marker)
-    elif listed and changed:
+    elif listed:
         # A real look, not a stale page or delivery, permits one more notice.
         rearmed = conn.execute(records.update().filter_by(id=marker_id(bot), record_type=DELIVERED).values(
             record_type=WAITING, payload_json="{}"))
@@ -95,6 +86,10 @@ def reconcile(conn: Connection, query, *, failed_at: str | None = None) -> None:
             if failed_at is None:
                 forget(conn, bot, (row_id for row_id, _ in rows))
                 continue
+            # The receipt crosses into failed after this reconciliation. A delivered
+            # marker owed only to historical rows must not suppress the first new one.
+            if not has_unseen(conn, bot):
+                conn.execute(records.delete().filter_by(id=marker_id(bot)))
             # Use the letter's creation time for the sent-index seek and order.
             # The opaque key disambiguates letters written at the same instant.
             conn.execute(insert(records).on_conflict_do_nothing(index_elements=["id"]), [

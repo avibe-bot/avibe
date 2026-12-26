@@ -780,7 +780,14 @@ class EngineClient:
         # cancels the upstream request. A buffered response sends nothing until
         # it is complete, so it has none.
         # A body can carry megabytes of images: encoded off the controller loop.
-        encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
+        def encode_body() -> bytes:
+            try:
+                return json.dumps(body, ensure_ascii=False).encode("utf-8")
+            except UnicodeEncodeError:
+                # A lone surrogate needs the previous ASCII-escaped representation.
+                return json.dumps(body).encode("utf-8")
+
+        encoded = await run_owned_in_thread(encode_body)
         active_request_sent = on_request_sent
 
         def consume_request_sent() -> None:
@@ -1141,7 +1148,8 @@ class EngineClient:
             if (
                 silence_bound_s is not None
                 and source.vendor == "gemini"
-                and request_protocol == source.protocol == "openai_chat"
+                and request_protocol == source.protocol
+                and (source.protocol == "openai_chat" or source.protocol == "google" and source.base_url is None)
             ):
                 manual_read_bound = min(silence_bound_s, _VIBEY_GEMINI_OUTPUT_IDLE_SECONDS)
 
@@ -1556,16 +1564,40 @@ async def probe_models(
     return tuple(fallback_models)
 
 
+#: Where ``/v1/models`` listings state a model's context length: OpenRouter, Groq, Mistral, vLLM, Anthropic.
+_LISTED_CONTEXT_FIELDS = ("context_length", "context_window", "max_context_length", "max_model_len", "max_input_tokens")
+
+
+_StatedContext = dict[tuple[JSONScope, str], int]
+
+
+def _keep_context(stated: _StatedContext, scope: JSONScope, field: str, event: JSONEvent, value: object) -> None:
+    if event == "replace":
+        stated.pop((scope, field), None)
+    elif event == "scalar" and type(value) is int and value > 0:
+        stated[scope, field] = value
+
+
+def _context_by_model(names: Mapping[JSONScope, str], stated: _StatedContext) -> dict[str, int]:
+    """The length stated for each model; of several, the smallest."""
+    lengths: dict[str, int] = {}
+    for (scope, _field), length in stated.items():
+        if (name := names.get(scope)) is not None:
+            lengths[name] = min(length, lengths.get(name, length))
+    return lengths
+
+
 def _project_google_inventory(
     reader: BinaryIO,
 ) -> tuple[tuple[DiscoveredModel, ...], str | None]:
-    """Project routing identities, each model's ``thinking`` flag and the continuation token, never model limits.
+    """Project routing identities, each model's ``thinking`` flag and input limit, and the continuation token.
 
     The ``models/`` collection is required on the wire, never part of the routing identity. Google's ``thinking:
     true`` ("Whether the model supports thinking") is its reasoning signal, carried as the ``reasoning`` parameter
     the tier ladder reads from every other listing; a model without it states nothing.
     """
     names: dict[JSONScope, str] = {}
+    context: _StatedContext = {}
     thinking: set[JSONScope] = set()
     objects: set[JSONScope] = set()
     valid_root = False
@@ -1580,6 +1612,7 @@ def _project_google_inventory(
         elif path == ("models",):
             if event == "replace":
                 names.clear()
+                context.clear()
                 thinking.clear()
                 objects.clear()
                 valid_models = False
@@ -1601,6 +1634,8 @@ def _project_google_inventory(
                 thinking.add(scope)
             else:
                 thinking.discard(scope)
+        elif path == ("models", "*", "inputTokenLimit"):
+            _keep_context(context, scope, path[2], event, value)
         elif path == ("nextPageToken",):
             if event == "replace":
                 page_token, valid_token = None, True
@@ -1610,15 +1645,21 @@ def _project_google_inventory(
 
     parsed = project_json_reader(
         reader,
-        {(), ("models",), ("models", "*"), ("models", "*", "name"), ("models", "*", "thinking"), ("nextPageToken",)},
+        {(), ("models",), ("models", "*"), ("models", "*", "name"), ("models", "*", "thinking"),
+         ("models", "*", "inputTokenLimit"), ("nextPageToken",)},
         visit,
         lossless_string_paths={("models", "*", "name"), ("nextPageToken",)},
     )
     if not parsed or not valid_root or not valid_models or not valid_token or objects != names.keys():
         raise EngineClientError("model discovery returned an invalid Google payload")
     thinking_names = {names[scope] for scope in thinking if scope in names}
+    lengths = _context_by_model(names, context)
     return tuple(
-        DiscoveredModel(id=name, supported_parameters=("reasoning",) if name in thinking_names else None)
+        DiscoveredModel(
+            id=name,
+            supported_parameters=("reasoning",) if name in thinking_names else None,
+            context_window=lengths.get(name),
+        )
         for name in dict.fromkeys(names.values())
     ), page_token
 
@@ -1693,6 +1734,7 @@ def _project_model_inventory(
         ("models", "*", "id"),
         ("models", "*", "supported_parameters"),
         ("models", "*", "supported_parameters", "*"),
+        *((member, "*", field) for member in ("data", "models") for field in _LISTED_CONTEXT_FIELDS),
     }
     root_is_map = False
     data_seen = False
@@ -1711,6 +1753,8 @@ def _project_model_inventory(
     fallback_supported: dict[JSONScope, dict[int, str]] = {}
     invalid_data_supported: set[JSONScope] = set()
     invalid_fallback_supported: set[JSONScope] = set()
+    data_context: _StatedContext = {}
+    fallback_context: _StatedContext = {}
 
     def visit(
         path: JSONPath,
@@ -1724,6 +1768,7 @@ def _project_model_inventory(
         elif path == ("data",):
             if event == "replace":
                 data_models.clear()
+                data_context.clear()
                 invalid_data_models.clear()
                 data_supported_seen.clear()
                 data_supported_arrays.clear()
@@ -1735,6 +1780,7 @@ def _project_model_inventory(
         elif path == ("models",):
             if event == "replace":
                 fallback_models.clear()
+                fallback_context.clear()
                 invalid_fallback_models.clear()
                 fallback_supported_seen.clear()
                 fallback_supported_arrays.clear()
@@ -1743,6 +1789,8 @@ def _project_model_inventory(
             fallback_seen = True
             if event != "nonempty":
                 fallback_is_array = event == "start_array"
+        elif path[2:] and path[2] in _LISTED_CONTEXT_FIELDS:
+            _keep_context(data_context if path[0] == "data" else fallback_context, scope, path[2], event, value)
         elif path in {("data", "*"), ("data", "*", "id")}:
             if event == "replace":
                 data_models.pop(scope, None)
@@ -1795,7 +1843,9 @@ def _project_model_inventory(
         supported_arrays: set[JSONScope],
         supported: Mapping[JSONScope, Mapping[int, str]],
         invalid_supported: set[JSONScope],
+        stated_context: _StatedContext,
     ) -> list[DiscoveredModel]:
+        context = _context_by_model(values, stated_context)
         result: list[DiscoveredModel] = []
         seen: set[str] = set()
         for scope in sorted(values):
@@ -1818,6 +1868,7 @@ def _project_model_inventory(
                 DiscoveredModel(
                     id=value,
                     supported_parameters=parameters,
+                    context_window=context.get(value),
                 )
             )
         return result
@@ -1846,6 +1897,7 @@ def _project_model_inventory(
             data_supported_arrays,
             data_supported,
             invalid_data_supported,
+            data_context,
         ),
         fallback_seen,
         fallback_is_array,
@@ -1855,6 +1907,7 @@ def _project_model_inventory(
             fallback_supported_arrays,
             fallback_supported,
             invalid_fallback_supported,
+            fallback_context,
         ),
     )
 

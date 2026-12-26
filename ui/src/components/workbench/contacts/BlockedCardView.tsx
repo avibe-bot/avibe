@@ -1,41 +1,65 @@
-// Blocked request entry card (`spec-contacts.md` scene 拉黑 #1 and #3 only;
-// #2 and #4 do not exist in the first version because letters of a blocked stranger do not arrive).
-// Always displays the verified address (`deals@bulk`), never a stranger's self-claimed name.
-import { useState } from 'react';
+// Blocked entry card (`spec-contacts.md` scene 拉黑 #1–4):
+// - Blocked stranger (`was !== "friend"`): displays verified address (`deals@bulk`), never self-claimed name,
+//   the row of its letters in 「垃圾箱」 where there are any, and no reply note.
+// - Blocked friend (`was === "friend"`): displays its name/address, optional row 「它的信，在垃圾箱里 · N」
+//   when quiet letters are kept, reply-also-quiet sentence, and 「取消拉黑」 (restoring friend + kept letters).
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, ChevronLeft } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
+import { cn } from '@/lib/utils';
 
-import { ContactsGroup, PartnerCardBodySkeleton } from './contactsPrimitives';
-import { formatFriendsRefusal, formatShortLocalDate } from './friendsModel';
+import { ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { formatFriendsRefusal, formatShortLocalDate, sanitizeStrangerName } from './friendsModel';
 
 export interface BlockedCardViewProps {
   entry: LetterBlockedEntry | null;
+  /** Live quiet letter count for this blocked friend (overrides stale `entry.quiet` when available). */
+  quietCount?: number;
   pending?: boolean;
+  /** True while a blocked friend is being restored and waiting for the refreshed list. */
+  restoring?: boolean;
+  /** True when the follow-up friends refresh failed while restoring a blocked friend. */
+  refreshError?: boolean;
   /** True while the first friends read is still in flight. */
   loading?: boolean;
   /** True when the friends list has never loaded and failed to read (never claim "not found"). */
   unreadError?: boolean;
   now: number;
+  onOpenQuietBox?: (senderId: string) => void;
   onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
+  onRetryRefresh?: () => void;
   onBack?: () => void;
 }
 
 export function BlockedCardView({
   entry,
+  quietCount,
   pending = false,
+  restoring = false,
+  refreshError = false,
   loading = false,
   unreadError = false,
   now,
+  onOpenQuietBox,
   onUnblock,
+  onRetryRefresh,
   onBack,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   if (!entry) {
     return (
@@ -54,13 +78,19 @@ export function BlockedCardView({
     );
   }
 
+  const isBlockedFriend = entry.was === 'friend';
+  const friendName = isBlockedFriend && entry.name ? sanitizeStrangerName(entry.name).trim() : '';
+  const headingTitle = friendName || entry.address;
+  const monoHeading = !friendName;
+  const effectiveQuietCount = quietCount ?? entry.quiet ?? 0;
+
   const date = formatShortLocalDate(entry.at, i18n.language, now);
   const subtitle = date
     ? t('contacts.mailFriends.blocked.subtitle', { date })
     : t('contacts.mailFriends.blocked.subtitlePlain');
 
   const actionError = actionErrorState?.id === entry.id ? actionErrorState.message : null;
-  const isUnblocking = unblockingId === entry.id;
+  const isUnblocking = unblockingId === entry.id || restoring;
   const busy = pending || isUnblocking;
 
   const handleUnblock = async () => {
@@ -70,6 +100,7 @@ export function BlockedCardView({
     setUnblockingId(targetId);
     try {
       const res = await onUnblock(targetId);
+      if (!mountedRef.current) return;
       if (!res.ok) {
         setActionErrorState({
           id: targetId,
@@ -80,7 +111,7 @@ export function BlockedCardView({
         });
       }
     } finally {
-      setUnblockingId((cur) => (cur === targetId ? null : cur));
+      if (mountedRef.current) setUnblockingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -96,9 +127,19 @@ export function BlockedCardView({
           <Ban className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2 className="truncate font-mono text-lg font-bold leading-tight text-muted">
-            {entry.address}
-          </h2>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h2
+              className={cn(
+                'min-w-0 shrink truncate font-bold leading-tight text-muted',
+                monoHeading ? 'font-mono text-lg' : 'text-xl',
+              )}
+            >
+              {headingTitle}
+            </h2>
+            {friendName ? (
+              <span className="max-w-[45%] shrink truncate text-xs text-muted">{entry.avibe}</span>
+            ) : null}
+          </div>
           <span className="truncate text-sm text-muted">{subtitle}</span>
         </div>
       </div>
@@ -114,6 +155,22 @@ export function BlockedCardView({
         </div>
       </ContactsGroup>
 
+      {effectiveQuietCount > 0 && onOpenQuietBox ? (
+        <ContactsGroup>
+          <ContactsValueRow
+            label={t('contacts.mailFriends.blocked.quietRow')}
+            value={String(effectiveQuietCount)}
+            onClick={() => onOpenQuietBox(entry.id)}
+          />
+        </ContactsGroup>
+      ) : null}
+
+      {isBlockedFriend ? (
+        <p className="px-1 text-xs leading-relaxed text-muted">
+          {t('contacts.mailFriends.blocked.repliesQuiet')}
+        </p>
+      ) : null}
+
       {onUnblock ? (
         <div className="flex flex-wrap gap-2">
           <Button
@@ -127,6 +184,20 @@ export function BlockedCardView({
               ? t('contacts.mailFriends.blocked.unblocking')
               : t('contacts.mailFriends.blocked.unblock')}
           </Button>
+        </div>
+      ) : null}
+
+      {restoring && refreshError ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3 py-2 text-xs text-muted"
+        >
+          <span>{t('waits.loadError')}</span>
+          {onRetryRefresh ? (
+            <Button type="button" variant="ghost" size="xs" onClick={onRetryRefresh}>
+              {t('contacts.mailFriends.quiet.retry')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 

@@ -385,6 +385,14 @@ mail_friend_work = Table(
     Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -406,12 +414,17 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),
     Column("peer_message_id", String),
     Column("claimed_date", String),
     Column("quiet", String),
+    # Why nobody is woken for it: written by somebody this Bot does not know. Null for everybody else.
+    Column("stranger", String),
+    # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
+    Column("outside", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -491,11 +504,24 @@ mail_outbox = Table(
     Column("wire_thread", String),
     Column("request", String),
     Column("receipt", String),
+    # To an Avibe that is no friend. Its end is that the relay has it.
+    Column("stranger", Boolean),
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
+mail_known = Table(
+    "mail_known", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("bot", String, primary_key=True),
+    Column("who", String, primary_key=True),
+    Column("key_id", String, nullable=False),
+    Column("since", String, nullable=False),
 )
 
 mail_held = Table(
@@ -779,6 +805,14 @@ agent_messages = Table(
     Column("reply_wanted", Integer, nullable=False),
     Column("answers", Integer),
     Column("created_at", String, nullable=False),
+    Column("room_message_id", String),
+    Column("sender_turn_id", String),
+    Column("call_seq", Integer),
+    Column("operation_key", String),
+    Column("fingerprint", String),
+    Index("ix_agent_messages_room", "room_message_id", "receiver_session_id", unique=True, sqlite_where=text("room_message_id IS NOT NULL")),
+    Index("ix_agent_messages_turn", "sender_turn_id", "number", sqlite_where=text("sender_turn_id IS NOT NULL")),
+    Index("ix_agent_messages_operation", "operation_key", "sender_session_id", sqlite_where=text("operation_key IS NOT NULL")),
     Index("ix_agent_messages_in", "receiver_session_id", "held_state", "created_at"),
     Index("ix_agent_messages_out", "sender_session_id", "created_at"),
     Index("ix_agent_messages_pair", "sender_session_id", "receiver_session_id", "created_at"),
@@ -1720,6 +1754,9 @@ message_deliveries = Table(
     Column("turn_id", String, nullable=True),
     Column("turn_role", String, nullable=True),
     Column("turn_position", Integer, nullable=True),
+    # Where the words were said, when that is a partner's topic. ``session_id`` is
+    # always whose Turn takes them; NULL means they were said in its main chat.
+    Column("room_id", String, nullable=True),
     Column("current_attempt_id", String, nullable=True),
     Column("current_attempt_kind", String, nullable=True),
     Column("current_target_turn_id", String, nullable=True),
@@ -2009,6 +2046,8 @@ browser_handover_grants = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
+    # Where its card stands, when the partner named a topic of its own. Never an authority.
+    Column("topic_id", String),
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
     Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),

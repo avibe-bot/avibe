@@ -108,6 +108,8 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
         display = json.loads(raw)
         assert plain == 'held' and 'text' not in display and display['quick_replies'] == ['then']
         assert display['revision'] == 4 and 'frozen_from' not in display
+        restored = messages_service.get_message(conn, mid)
+        assert restored['revision_restored'] is True and restored['revised_at'] == display['revised_at']
         assert conn.exec_driver_sql("SELECT json_extract(display_json,'$.frozen_from') FROM message_revisions "
                                     'WHERE message_id=? AND revision=4', (mid,)).scalar_one() == f'{mid}@2'
         assert display.get('quick_reply_chosen') == ('then' if tap else None)
@@ -134,6 +136,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
             FROM message_deliveries d JOIN message_revision_splits s ON s.delivery_id=d.id
             WHERE d.message_id=? AND d.id=?''', (user[0], did)).one() == (mid, 2, 3)
         assert successor[1:3] == ('agent', 'output') and successor[4] and successor[6] is None
+        assert messages_service.get_message(conn, successor[0])['number'] > messages_service.get_message(conn, user[0])['number']
         assert conn.exec_driver_sql('SELECT successor_id,state FROM message_revision_splits WHERE delivery_id=?',
                                     (did,)).one() == (successor[0], 'materialized')
     recovered, lines = await _input(engine, queue)
@@ -502,7 +505,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
     engine.dispose()
     recovered, lines = await _input(engine, queue[:1])
-    assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
+    assert any(line.startswith('[Reply 2 of 2 sent ') for line in lines) and recovered.replies[0].slots['split']
 
 
 @pytest.mark.parametrize('topic_between', [False, True])
@@ -528,13 +531,13 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
                                         (SID,)).scalar_one() == 1
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
+        assert 'revision_restored' not in messages_service.get_message(conn, mid)
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
     if topic_between:
-        from core.topics import admit_owner_input
+        from tests.two_rooms import said_before_the_one_road
         with engine.begin() as conn:
-            did_topic = admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
-                                           'private', 'external', 'words')['id']
+            did_topic = said_before_the_one_road(conn, SID, 'top23456789ab', 'words')['id']
             turn = _accept(conn, [did_topic])
             assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                                evidence_kind='terminal_result')['changed']
@@ -543,6 +546,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
     assert _head(engine)['reason'] is None  # Nor is reclaiming the original Delivery.
     with engine.begin() as conn:
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'held'
+        assert messages_service.get_message(conn, mid)['revision_restored'] is True
         _accept(conn, queue)
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
 

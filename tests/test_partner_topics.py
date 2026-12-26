@@ -22,7 +22,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import agent_runs, agent_sessions, message_deliveries as deliveries, session_turns
 from storage.sessions_service import SQLiteSessionsService
 from tests.test_member_management_parity import management_http  # noqa: F401
-from vibe.authorization import instance_owner_context
+from vibe.authorization import AuthorizationContext, instance_owner_context
 
 
 @pytest.fixture
@@ -55,20 +55,15 @@ def _assert_inert(conn, sid):
         assert not conn.scalar(select(table.c.id).where(table.c.session_id == sid))
 
 
-def test_page_cannot_start_retry_continue_steer_or_fork(topic, management_http, monkeypatch):
-    from vibe import internal_client
-
-    async def unexpected(*args, **kwargs):
-        pytest.fail("contacted controller for a partner topic")
-
-    monkeypatch.setattr(internal_client, "send_now", unexpected)
+def test_no_copy_of_a_partner_and_nothing_to_retry_in_a_topic(topic, management_http):
+    """What became of a Turn, and its Retry, stand in the main chat alone."""
     sid, _ = topic
     owner = management_http("owner")
-    for action, payload in [("messages", {"retry_for": "notice"}),
-                            ("messages", {"retry_for": "notice", "continue_on_backend": "vibey"}),
-                            ("queue/delivery/send-now", {}), ("fork", {})]:
-        response = owner("POST", f"/api/sessions/{sid}/{action}", payload=payload)
-        assert (response.status_code, response.get_json().get("code")) == (409, "topic_not_runnable")
+    refused = owner("POST", f"/api/sessions/{sid}/fork", payload={})
+    assert (refused.status_code, refused.get_json()["code"]) == (409, "topic_not_runnable")
+    refused = owner("POST", f"/api/sessions/{sid}/messages", payload={"retry_for": "notice"})
+    assert (refused.status_code, refused.get_json()["code"]) == (409, "retry_not_available")
+    assert owner("POST", f"/api/sessions/{sid}/messages", payload={"retry_for": "notice", "continue_on_backend": "vibey"}).status_code == 403
     with get_cached_sqlite_engine().connect() as conn:
         _assert_inert(conn, sid)
 
@@ -90,7 +85,7 @@ def test_agent_run_task_watch_and_callback_cannot_resolve_a_pin(topic):
         _assert_inert(conn, sid)
 
 
-def test_no_fork_restore_mention(topic):
+def test_no_fork_and_no_restore(topic):
     sid, _ = topic
     owner = instance_owner_context()
     with pytest.raises(session_fork.SessionForkError) as refused:
@@ -101,7 +96,23 @@ def test_no_fork_restore_mention(topic):
         restore_points.set_enabled(conn, True)
         with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
             restore_points.target(conn, sid, writable=True)
-        assert sid not in resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=owner).sessions
+
+
+def test_a_mention_shows_a_topic_to_whom_may_read_it(topic):
+    sid, project = topic
+    owner = instance_owner_context()
+
+    def titles(context):
+        with get_cached_sqlite_engine().connect() as conn:
+            found = resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=context).sessions
+        return [item.title for item in found.values()]
+
+    viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="v")
+    # In a Project its readers read it. Without a known reader, as for a chat app, the marker stays a marker.
+    assert (titles(owner), titles(viewer), titles(None)) == (["Private research"], ["Private research"], [])
+    with get_cached_sqlite_engine().begin() as conn:
+        sessions.update_session(conn, sid, scope_id=None, authorization_context=owner)
+    assert (titles(owner), titles(viewer)) == (["Private research"], [])
 
 
 def test_no_binding_even_from_an_im_target_cache(topic):
@@ -122,23 +133,34 @@ def test_no_binding_even_from_an_im_target_cache(topic):
             agent_run_target.resolve_agent_run_target(SimpleNamespace(platform_specific=raw), controller=None)
 
 
-def test_no_show_page_or_rewrite_even_for_owner(topic, management_http):
-    from core.show_pages import ShowPageError, ShowPageStore
+def test_a_topic_has_no_context_of_its_own_to_rewrite(topic):
     from storage import context_rewrite
 
-    sid, _ = topic
-    pages = ShowPageStore()
-    try:
-        with pytest.raises(ShowPageError, match="topic_not_runnable"):
-            pages.ensure_active(sid, user_context=instance_owner_context())
-    finally:
-        pages.close()
     with get_cached_sqlite_engine().connect() as conn:
         with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
-            context_rewrite.head(conn, sid)
-    response = management_http("owner")("POST", f"/api/show-pages/{sid}/ensure", payload={})
-    assert (response.status_code, response.get_json()["code"]) == (409, "topic_not_runnable")
-    assert management_http("member")("POST", f"/api/show-pages/{sid}/ensure", payload={}).status_code == 404
+            context_rewrite.head(conn, topic[0])
+
+
+@pytest.mark.parametrize("role", ["viewer", "member"])
+def test_who_reads_a_topic_in_a_project_does_not_reach_its_show_page(topic, management_http, monkeypatch, role):
+    monkeypatch.setattr("vibe.permissions.resolve_current_instance_ownership", lambda **_: {"instance_id": None, "status": "unbound"})
+    sid, _ = topic
+    owner, reader = management_http("owner"), management_http(role)
+    page = f"/api/show-pages/{sid}"
+    assert reader("GET", f"/api/sessions/{sid}/messages").status_code == 200  # The words are shared with the Project.
+
+    def answers():
+        asked = [("GET", page), ("POST", f"{page}/ensure"), ("POST", f"{page}/availability"), ("GET", f"{page}/access"),
+                 ("GET", f"{page}/icon"), ("GET", f"/show/{sid}/"), ("GET", f"/show/{sid}/__show/events")]
+        given = [reader(method, path, **({"payload": {"offline": True}} if method == "POST" else {})) for method, path in asked]
+        assert {answer.status_code for answer in given} <= {403, 404}
+        return [answer.text for answer in given]
+
+    without = answers()
+    assert owner("POST", f"{page}/ensure", payload={}).get_json()["session_id"] == sid
+    assert answers() == without  # Not even that there is one.
+    assert sid in owner("GET", "/api/show-pages").text and sid not in reader("GET", "/api/show-pages").text
+    assert owner("GET", page).get_json()["visibility"] == "private"
 
 
 def test_cli_move_emits_placement_not_a_message(topic, monkeypatch):
@@ -271,7 +293,9 @@ def _event(sid, *, context=None, kind="session.activity", **fields):
     return json.loads(projected)["data"] if projected else None
 
 
-def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner):
+def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, management_http, partner, monkeypatch):
+    from vibe.sse_broker import broker
+
     sid, pid = topic
     db = get_cached_sqlite_engine()
     owner = management_http("owner")
@@ -282,7 +306,9 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
         message_deliveries.set_draft(conn, sid, "keep me")
     frame = owner("GET", f"{url}?open={pid}:8").get_json()
     row, = frame["open"][pid]["rows"]
-    assert row["partner"] == "research" and row["agent_name"] is row["agent_display_name"] is None
+    main = owner("GET", "/api/sessions/ses_research").get_json()
+    assert row["partner"] == "research" and row["person_id"] == main["id"]
+    assert all(row[key] == main[key] for key in ("agent_name", "agent_display_name", "agent_backend", "model", "speed"))
     assert row["sentence"]["text"] == "Independent answer" and row["sentence"]["message_id"] == answer
     assert row["sorted_at"] == row["last_active_at"]
     assert row["capabilities"] == {"can_chat": True, "can_edit": True, "can_move": True}
@@ -300,7 +326,16 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert moved["project_id"] is None and moved["pinned"]
     assert owner("DELETE", session).get_json()["status"] == "archived"
     assert owner("GET", f"{url}/row/{sid}").status_code == 404
-    assert owner("PATCH", session, payload={"status": "active"}).get_json()["status"] == "active"
+    with monkeypatch.context() as patch:
+        events = []
+        patch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+        restored = owner("PATCH", session, payload={"status": "active"}).get_json()
+        assert restored["status"] == "active" and restored["project_id"] is None
+        assert owner("POST", session + "/restore").get_json()["session"] == restored
+        [(kind, event)] = events
+        assert (kind, event["event"], event["session_id"]) == ("session.activity", "restored", sid)
+    assert restored["last_active_at"] == moved["sorted_at"]
+    moved["updated_at"] = restored["updated_at"]
     with db.connect() as conn:
         assert message_deliveries.get_draft(conn, sid)["text"] == "keep me"
         assert conn.scalar(select(agent_sessions.c.session_anchor).where(agent_sessions.c.id == sid)) == sid
@@ -312,7 +347,10 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert owner("PUT", switch, payload={"enabled": True}).status_code == 200
     assert owner("GET", url).get_json()["root"]["rows"] == [moved]
     partner[1].remove_bot(partner[0].handle)
-    assert owner("GET", f"{url}/row/{sid}").get_json()["row"] == moved
+    # Its place, name and words stay. What was the partner's own (model, status) went with it.
+    left = owner("GET", f"{url}/row/{sid}").get_json()["row"]
+    assert left["person_id"] is None and left["partner"] == "research"
+    assert all(left[key] == moved[key] for key in ("title", "pinned", "project_id", "sentence", "sorted_at", "capabilities"))
     assert answer in owner("GET", session + "/messages").text
     assert owner("POST", session + "/messages", payload={"text": "no"}).status_code == 409
 

@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from core import control_ipc
+from core.handlers.topic_directory import OPERATIONS as TOPIC_OPERATIONS
 from core.control_requests import (
     ADMISSION_SECONDS,
     EXECUTION_SECONDS,
@@ -40,19 +41,6 @@ from core.handlers.cli_requests import _command_arguments, handle_control_reques
 from vibe import cli, internal_client
 
 _ARGV = {
-    "topic.new": ["topic", "new", "--bot", "main", "--text", "hi", "--json"],
-    "topic.list": ["topic", "list", "--json"],
-    "topic.show": ["topic", "show", "top_1", "--before", "3", "--json"],
-    "topic.send": ["topic", "send", "top_1", "--text", "hi", "--json"],
-    "topic.rename": ["topic", "rename", "top_1", "--title", "Title", "--json"],
-    "topic.archive": ["topic", "archive", "top_1", "--json"],
-    "topic.unarchive": ["topic", "unarchive", "top_1", "--json"],
-    "topic.read": ["topic", "read", "top_1", "--seq", "2", "--json"],
-    "mail.send": ["mail", "send", "--to", "bob", "--subject", "hello", "--body", "hi", "--json"],
-    "mail.reply": ["mail", "reply", "letter", "--body", "hi", "--json"],
-    "mail.addresses": ["mail", "addresses", "--json"],
-    "mail.list": ["mail", "list", "--json"],
-    "mail.read": ["mail", "read", "a", "b", "--json"],
     "mail.log": ["mail", "log", "--json"],
     "mail.purge": ["mail", "purge", "--older-than", "5", "--yes", "--json"],
     "task.add": ["task", "add", "--cron", "0 * * * *", "--message", "hi"],
@@ -102,9 +90,64 @@ def _request(operation: str, argv: list[str], *, env=None, cwd: str | None = Non
 
 def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
-    # test_cli_control_requests, test_cli_send and test_room_cli; test_room_revisions exercises
-    # the latter two through the real controller, including their closed schema.
-    assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw"} == set(OPERATIONS)
+    # test_cli_control_requests and test_cli_send; test_room_revisions and test_topic_commands go
+    # through the real controller, including its closed schema.
+    assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
+                         "inbox.read", "inbox.wait", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
+                         "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
+
+
+def _spoken_setting(args, response, capsys):
+    from vibe.cli import _print_bot_speaking
+
+    rc = _print_bot_speaking(args, response)
+    out, err = capsys.readouterr()
+    payload = response["payload"]
+    handle = args.handle
+    uncertain = f"Not certain: no clear answer came from the service. `vibe bot speaking {handle}` shows how it stands."
+    if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
+        assert rc == 1 and out == ""
+        expected_by_code = {
+            "owner_only": "Refused: only the instance owner can see or change this setting.",
+            "partner_caller": "Refused: a partner cannot change this setting.",
+            "not_found": f'Refused: there is no partner "{handle}".',
+            "wrong_backend": (
+                f"Refused: {handle} runs on {payload.get('backend') or 'another backend'}, "
+                "not Vibey; this setting only works on Vibey."
+            ),
+            "not_ready": "Refused: this Avibe cannot do it yet.",
+            "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
+            "service_unavailable": "Refused: the Avibe service is not running.",
+        }
+        expected = (
+            uncertain
+            if response["execution"] == "execution_unknown"
+            else expected_by_code.get(payload.get("code", ""), uncertain)
+        )
+        assert err == expected + "\n"
+        return payload
+
+    assert rc == 0 and err == ""
+    word = "on" if payload["enabled"] else "off"
+    state = "" if args.value is None else ("already " if not payload["changed"] else "now ")
+    note = "; takes effect from the next Turn (a Turn is running now)" if payload["running"] else ""
+    assert out == f"{handle}: speaking by vibe send is {state}{word}{note}.\n"
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_speaking_requires_room_owner_even_for_queries(controller, capsys):
+    from tests.scenarios.permissions.test_cli_invocation_authority import _caller_env, _pair_instance
+
+    _pair_instance()
+    for role in ('member', 'owner'):  # A delegated owner with email access is not the room owner.
+        env = {**_caller_env(role), 'AVIBE_SESSION_ID': 'ses1234567890'}
+        assert cli._cli_invocation_authority(env).instance_role == role
+        for suffix in ([], ['on']):
+            request = _request('bot.speaking', ['bot', 'speaking', 'main', *suffix], env=env)
+            response = await handle_control_request(controller, request.to_payload())
+            payload = _spoken_setting(SimpleNamespace(**request.arguments), response, capsys)
+            assert payload == dict(ok=False, code='owner_only')
 
 
 @pytest.mark.parametrize("operation", sorted(_ARGV))

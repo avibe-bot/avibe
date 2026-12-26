@@ -30,7 +30,7 @@ def queue(conn, *, binding, epoch, subject, device, email, now):
 def run_once(load_config, *, open_source=None):
     from storage.device_legacy_provider import serving_resolver
     open_source = serving_resolver(open_source)
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
     from storage.mobile_store import MobileStore
     from vibe import permissions
     from vibe.account_session_revoke import pairing_epoch
@@ -49,12 +49,15 @@ def run_once(load_config, *, open_source=None):
             return True
         conn.execute(checks.update().where(exact).values(next_at=now + 30))
     cfg = load_config()
-    if cfg is None:
+    if cfg is None or resolve_remote_access(cfg)[1].error:
         return False
-    epoch = pairing_epoch(cfg)
+    try:
+        epoch, binding = pairing_epoch(cfg), device_binding(cfg)
+    except RemoteCredentialUnavailable:
+        return False
     owner = None
     owner_subject = None
-    if epoch == row['epoch'] and device_binding(cfg) == row['binding']:
+    if epoch == row['epoch'] and binding == row['binding']:
         # Do not hold a config, registry or private-store lock across external I/O.
         try:
             response = permissions.get_current_permissions(cfg)
@@ -72,7 +75,7 @@ def run_once(load_config, *, open_source=None):
             owner = (record.get('email') or '').casefold()
     with config_file_lock():
         current = load_config()
-        if current is None:
+        if current is None or resolve_remote_access(current)[1].error:
             return False
         with engine.begin() as conn:
             conn.exec_driver_sql('BEGIN IMMEDIATE')

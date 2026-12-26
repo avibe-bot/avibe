@@ -15,7 +15,6 @@ afterEach(cleanup);
 describe('domainNameProblem', () => {
   it.each<[string, DomainNameProblem | null]>([
     ['max', null],
-    ['ab', null],
     ['a'.repeat(46), null],
     ['max-well', null],
     ['m4x', null],
@@ -25,14 +24,31 @@ describe('domainNameProblem', () => {
     ['max.app', 'characters'],
     ['小明', 'characters'],
     ['m', 'short'],
+    ['ab', 'short'],
+    ['a-b', 'short'],
+    ['x-1', 'short'],
+    ['1-2', 'short'],
     ['a'.repeat(47), 'long'],
     ['-max', 'hyphenEnds'],
     ['max-', 'hyphenEnds'],
+    ['ab-', 'hyphenEnds'],
     ['ab--cd', 'doubleHyphen'],
     ['xn--max', 'doubleHyphen'],
   ])('%s → %s', (name, problem) => {
     expect(domainNameProblem(name)).toBe(problem);
     expect(validDomainName(name)).toBe(problem === null);
+  });
+
+  it('allows a held short name (ab, a-b) only when allowHeld is true, without relaxing other rules', () => {
+    for (const held of ['ab', 'a-b']) {
+      expect(domainNameProblem(held)).toBe('short');
+      expect(validDomainName(held)).toBe(false);
+      expect(domainNameProblem(held, true)).toBeNull();
+      expect(validDomainName(held, true)).toBe(true);
+    }
+    expect(domainNameProblem('a', true)).toBe('short');
+    expect(domainNameProblem('-a', true)).toBe('hyphenEnds');
+    expect(domainNameProblem('ab--cd', true)).toBe('doubleHyphen');
   });
 
   it('says one reason at a time: characters, then length, then where the hyphens are', () => {
@@ -63,6 +79,8 @@ describe('DomainField', () => {
   it.each<[string, keyof typeof en.domainField]>([
     ['max well', 'invalid'],
     ['m', 'short'],
+    ['ab', 'short'],
+    ['a-b', 'short'],
     ['a'.repeat(47), 'long'],
     ['max-', 'hyphenEnds'],
     ['ab--cd', 'doubleHyphen'],
@@ -72,6 +90,21 @@ describe('DomainField', () => {
     cleanup();
     field('zh', name);
     expect(screen.getByRole('status').textContent).toBe(zh.domainField[key]);
+  });
+
+  it('pins the registered and minimum-3 strings byte for byte in both languages', () => {
+    expect(en.domainField.taken).toBe('This name is already registered.');
+    expect(zh.domainField.taken).toBe('这个名字已被注册。');
+    expect(en.domainField.short).toBe('At least 3 characters');
+    expect(zh.domainField.short).toBe('至少 3 个字符');
+    expect(en.devices.claim.taken).toBe('This name is already registered.');
+    expect(zh.devices.claim.taken).toBe('这个名字已被注册。');
+    expect(en.devices.claim.problem.nameTaken).toBe(
+      'This name is already registered. Nothing was bound. Turn it on again and choose another name.',
+    );
+    expect(zh.devices.claim.problem.nameTaken).toBe(
+      '这个名字已被注册。什么都没有绑定。请再开启一次并换一个名字。',
+    );
   });
 
   it('says nothing while the field is empty', () => {

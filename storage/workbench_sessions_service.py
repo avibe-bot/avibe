@@ -154,6 +154,24 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
         agents.c.id.in_(ids))).all())
 
 
+def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
+    """What a topic says about the partner who answers in it, read from its permanent Session."""
+    sid = f"ses_{handle}"
+    c = agent_sessions.c
+    row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if handle else None
+    if not row or visible_bot_session_agent_id(conn, sid) != agent_id:
+        return {"person_id": None, "agent_status": "idle"}
+    metadata = _load_metadata(row["metadata_json"])
+    facts = {key: row[key] for key in ("agent_id", "agent_name", "agent_backend", "agent_variant", "model",
+                                       "reasoning_effort", "agent_status", "native_session_id")}
+    facts.update(assistant_history.session_label(row, metadata, assistant_history.binding_names(conn, [row])))
+    speed = session_speed(metadata)
+    if metadata.get("context_edited") is True:
+        facts["context_edited"] = True
+    # What became of its last Turn is told in the main chat alone. Here it is at work, or it is not.
+    return {**facts, "speed": speed, "agent_status": "running" if facts["agent_status"] == "running" else "idle", "person_id": sid}
+
+
 def _session_payloads(conn, rows, *, include_local_details, context):
     from storage import quota_waits
 
@@ -162,10 +180,18 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     topics = [(p, p["metadata"] or _load_metadata(row.get("metadata_json")))
               for p, row in zip(payloads, rows) if p["visibility"] == "topic"]
     handles = partner_handles(conn, {metadata.get("partner_agent_id") for _, metadata in topics})
+    people = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
-        if not project_access_service.partner_topic_owner(context):
-            topic.update(metadata={}, workdir=None)
+        # A topic is a room: model, work and status are those of the partner who answers in it.
+        agent_id = metadata.get("partner_agent_id")
+        if agent_id not in people:
+            people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
+        facts = people[agent_id]
+        if project_access_service.partner_topic_owner(context):
+            topic.update(facts)
+        else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
+            topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):
@@ -187,7 +213,7 @@ def _row_to_payload(
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
     metadata.pop("archive_anchor", None)
-    metadata.pop("pending_inputs", None)
+    metadata.pop("pending_inputs", None)  # Written by versions before the topic took the main chat's road.
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
@@ -311,6 +337,7 @@ def list_sessions(
     limit: int = 50,
     before_id: Optional[str] = None,
     title_query: Optional[str] = None,
+    unscoped: bool = False,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return sessions for the workbench list. Cursor pagination via ``before_id``.
@@ -319,6 +346,9 @@ def list_sessions(
     lists put pinned sessions first, then preserve the existing activity order
     inside each group. The cursor is the row id and resolves the complete sort
     tuple so a page can cross the pinned/unpinned boundary without skipping.
+
+    ``unscoped`` selects only active, standalone chats while the topic list is off.
+    Like a Project page, it includes pins in the cursor; unread is limited to this page.
 
     ``title_query`` powers the chat composer ``#``-mention global search: a
     case-insensitive title LIKE match (LIKE metacharacters escaped).
@@ -331,11 +361,21 @@ def list_sessions(
     """
 
     context = require_instance_role(authorization_context, "viewer")
+    if unscoped:
+        from storage import topic_list_setting
+
+        # Match topic_list._places for the root, without widening a Project query.
+        if (not context.can_manage_instance or scope_id is not None or status not in (None, "active", "all")
+                or topic_list_setting.enabled(conn)):
+            return {"sessions": [], "next_before_id": None}
+        status = "active"
     query = select(agent_sessions).where(
         agent_sessions.c.visibility == "foreground",
         # A Bot's Session is reached through its Bot, never a session list or the ``#`` search (``bots.md`` D3).
         _not_bot_session(conn),
     )
+    if unscoped:
+        query = query.where(agent_sessions.c.scope_id.is_(None), agent_sessions.c.id != WORKSPACE_NOTICE_SESSION_ID)
     if not _has_runtime_management_access(context):
         accessible_scope_ids = {
             project_access_service.project_scope_id(project_id)
@@ -356,7 +396,7 @@ def list_sessions(
         like = escape_sql_like(title_query.strip())
         if like:
             query = query.where(agent_sessions.c.title.ilike(f"%{like}%", escape="\\"))
-    order_by_pinned = scope_id is not None
+    order_by_pinned = scope_id is not None or unscoped
     if before_id is not None and not is_partner_topic(before_id):
         cursor_row = conn.execute(
             select(
@@ -371,18 +411,13 @@ def list_sessions(
             # ISO strings, so multiple sessions can share the same pair and
             # become unreachable on later pages without an ``id`` tie-breaker
             # that matches the ORDER BY shape.
-            activity_after_cursor = (
-                (agent_sessions.c.last_active_at < cursor_active)
-                | (
-                    (agent_sessions.c.last_active_at == cursor_active)
-                    & (agent_sessions.c.created_at < cursor_created)
-                )
-                | (
-                    (agent_sessions.c.last_active_at == cursor_active)
-                    & (agent_sessions.c.created_at == cursor_created)
-                    & (agent_sessions.c.id < before_id)
-                )
+            active, created = agent_sessions.c.last_active_at, agent_sessions.c.created_at
+            activity_after_cursor = (active == cursor_active) & (
+                (created < cursor_created) | ((created == cursor_created) & (agent_sessions.c.id < before_id))
             )
+            # SQLite sorts NULL activity last in DESC order. Never compare a timestamp with < NULL.
+            if cursor_active is not None:
+                activity_after_cursor |= (active < cursor_active) | active.is_(None)
             if order_by_pinned:
                 pinned_value = int(cursor_pinned or 0)
                 query = query.where(
@@ -426,6 +461,12 @@ def list_sessions(
     else:
         rows = conn.execute(query.order_by(*order_columns).limit(effective_limit)).mappings().all()
     sessions = _session_payloads(conn, [dict(row) for row in rows], include_local_details=_include_local_details(context), context=context)
+    if unscoped and sessions:
+        from storage import messages_service
+
+        counts = messages_service.unread_counts_by_session(conn, platform="avibe", session_ids=[s["id"] for s in sessions])
+        for session in sessions:
+            session["unread"] = counts.get(session["id"], 0)
     # Use the clamped page size for the cursor check — comparing against
     # the raw ``limit`` would emit ``next_before_id=null`` for callers who
     # requested > 200 and force them to stop paginating mid-history.
@@ -464,6 +505,22 @@ def list_project_sessions_for_cli(
     return _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
 
 
+def can_read_session(
+    conn: Connection, context: AuthorizationContext, session_id: str, *, bot_conversation: bool = False, bot: bool | None = None,
+) -> bool:
+    """Whether this person may read a chat. The page asks here, and so does SQL in a Turn that runs for him."""
+    if bot is None:
+        bot = is_bot_session(conn, session_id)
+    if bot and not context.is_instance_owner and not bot_conversation:
+        return False
+    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
+        return project_access_service.role_allows(
+            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
+            "viewer",
+        )
+    return True
+
+
 def get_session(
     conn: Connection,
     session_id: str,
@@ -480,14 +537,8 @@ def get_session(
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
-    if bot and not context.is_instance_owner and not bot_conversation:
+    if not can_read_session(conn, context, session_id, bot_conversation=bot_conversation, bot=bot):
         raise LookupError(f"Session not found: {session_id}")
-    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
-        if not project_access_service.role_allows(
-            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
-            "viewer",
-        ):
-            raise LookupError(f"Session not found: {session_id}")
     if reply_admission is not None:
         row = dict(row)
         reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))
@@ -772,7 +823,7 @@ TOPIC_AGENT_NAME = "/"
 
 
 def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project_id: str | None,
-                         opened_from: dict | None) -> str:
+                         opened_from: dict | None, title_source: str | None = None) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
     from storage import topic_list
 
@@ -786,7 +837,8 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     scope = project_access_service.project_scope_id(project_id) if project_id is not None else None
     sid = "top" + "".join(secrets.choice(TOPIC_ALPHABET) for _ in range(10))
     now = _utc_now_iso()
-    metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from}
+    metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
+                **({"title_source": title_source} if title_source else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",
@@ -795,13 +847,39 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     return sid
 
 
-def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context) -> dict:
+def _take_show_page_offline(conn: Connection, session_id: str) -> None:
+    now = _utc_now_iso()
+    conn.execute(update(show_pages).where(show_pages.c.session_id == session_id).values(offline_at=now, updated_at=now))
+
+
+def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context, by_partner=False) -> dict:
+    """``by_partner``: its partner puts it away, not the user. A partner that names it later is told which."""
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
         raise LookupError("not_found")
-    conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid, agent_sessions.c.visibility == "topic").values(
-        status="archived" if archived else "active"))
-    return get_session(conn, sid, authorization_context=authorization_context)
+    if not archived:
+        current = get_session(conn, sid, authorization_context=authorization_context)
+        if current["status"] == "active":
+            return current
+        if current["project_id"] and not project_access_service.is_active_project(conn, current["project_id"]):
+            raise RestoreError("project_archived")
+    now, c = _utc_now_iso(), agent_sessions.c
+    values = dict(status="archived" if archived else "active", updated_at=now)
+    if archived:  # Put away twice, it keeps the first time.
+        fact = func.json(json.dumps({"by": "partner" if by_partner else "user", "at": now}))
+        values["metadata_json"] = case((c.status == "active", func.json_set(c.metadata_json, "$.archived", fact)), else_=c.metadata_json)
+    else:
+        values["metadata_json"] = func.json_remove(c.metadata_json, "$.archived")
+    conn.execute(update(agent_sessions).where(c.id == sid, c.visibility == "topic").values(values))
+    if archived:
+        from storage import message_deliveries
+        from storage.rooms import person_of
+
+        _take_show_page_offline(conn, sid)
+        if person := person_of(conn, sid):
+            message_deliveries.retire_for_archive(conn, person, room_id=sid)
+    session = get_session(conn, sid, authorization_context=authorization_context)
+    return session if archived else dict(session, restored=True)
 
 
 def create_session(
@@ -2594,6 +2672,10 @@ def restore_session(
     conn: Connection, session_id: str, *, authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reopen a chat, never its old work. Serialize with archive and other restores."""
+    if is_partner_topic(session_id):
+        if not project_access_service.partner_topic_owner(authorization_context):
+            raise LookupError("not_found")
+        return set_partner_topic_archived(conn, session_id, False, authorization_context=authorization_context)
     context = require_instance_role(authorization_context, "member")
     reserve_write_lock(conn)
     if session_id == WORKSPACE_NOTICE_SESSION_ID or is_bot_session(conn, session_id):
@@ -2803,11 +2885,7 @@ def archive_session(
 
     # 4) Take the Show Page offline so a shared link can't keep serving the
     #    archived session (no-op when the session never had one).
-    conn.execute(
-        update(show_pages)
-        .where(show_pages.c.session_id == session_id)
-        .values(offline_at=now, updated_at=now)
-    )
+    _take_show_page_offline(conn, session_id)
 
     payload = get_session(conn, session_id, authorization_context=context)
     # A delayed Stop must not hit a successor after the conversation returns.

@@ -12,7 +12,7 @@ from core.mail import MailError
 from core.mail_holds import MailOwner
 from core.mail_peer import Decision, PeerMailStore, Wait
 from storage import models
-from tests.test_mail import NOW, _at
+from tests.test_mail import NOW, _at, _history
 from tests.test_mail_peer import (
     BINDING, BOB, HEADER, HOME, OTHER, ROTATED, _frame, _opened, _owner, _friend,
     _from_friend as _receive, _legacy_hold, client as client, clients as clients,
@@ -58,7 +58,7 @@ def test_block_fails_queued_work_survives_rotation_and_undo_releases_only_matchi
     assert _receive(client, NEXT, hops=True).reason == "unreadable"
     opened = _opened(NEXT)
     second = _legacy_hold(client, NEXT, opened=opened)
-    assert first.reason is second.reason is None and not client.store.list_for("alice")
+    assert first.reason is second.reason is None and not _history(client.store, "alice")
     assert owner.questions() == [replace(question, blocked=True, held_count=2)]
     assert client.has_held(HOME.key_id) and not client.has_held("different")
     _at(monkeypatch, days=3)
@@ -208,7 +208,7 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
         conn.execute(models.agents.update().where(models.agents.c.id == "bob").values(enabled=False))
     outcome = restarted.release(second, _frame(HEADER | {"to": "bob"}), sealed=ready[second.letter_id].sealed)
     assert outcome == Decision("discarded") and not restarted.has_held(HOME.key_id)
-    assert _receive(restarted, ROTATED, opened=second) == outcome and not client.store.list_for("bob")
+    assert _receive(restarted, ROTATED, opened=second) == outcome and not _history(client.store, "bob")
 
 
 def test_accepted_send_in_flight_outlives_block_and_foreign_binding_work_is_retired(client):
@@ -546,7 +546,7 @@ def test_missing_predecessor_rows_do_not_wedge_outbox_or_hide_live_references(cl
     assert client.prepare(missing.letter_id, BOB) is None
     client.finish(lost.letter_id)
     assert all(client.status(q.letter_id).reason == "missing_letter" for q in (missing, lost))
-    assert client.pending() == [(live.letter_id, BOB)]
+    assert client.pending() == [(live.letter_id, BOB, False)]
     assert _receive(client, in_reply_to=live.envelope.message_id).arrival.in_reply_to == live.envelope.message_id
     assert client.prepare(live.letter_id, ROTATED) is None
     assert client.status(live.letter_id).reason == "key_changed" and not _owner(client).questions()
