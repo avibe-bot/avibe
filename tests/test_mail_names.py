@@ -452,7 +452,7 @@ def test_quiet_columns_are_additive_do_not_scan_history_and_preserve_deadlines(t
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         for table in (models.mail_friends, models.mail_letters):
-            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - {"stranger"}
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - {"stranger", "outside"}
         assert db.execute("PRAGMA index_list(mail_letters)").fetchall() == indexes
         assert db.execute("SELECT blocked_at FROM mail_friends").fetchall() == [("then",)]
         assert db.execute("SELECT due_at FROM mail_friend_work").fetchall() == [("later",)]

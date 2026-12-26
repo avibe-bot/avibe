@@ -577,7 +577,8 @@ def test_the_migration_only_adds_and_nobody_queries_the_new_table(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT stranger, state FROM mail_outbox").fetchall() == [(None, "waiting")]
         for table in (models.mail_letters, models.mail_outbox, models.mail_known):
-            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+            later = {"outside"} if table is models.mail_letters else set()  # 0151 adds it.
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later
     with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
         run_read_only_query("SELECT * FROM mail_known", db_path=path, page_request=None)
 

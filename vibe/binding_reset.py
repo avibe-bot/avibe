@@ -334,7 +334,7 @@ def _advance(record, *, open_source=None):
             # After the first write: an optional step needs the transaction it must not lose.
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
-            conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD))))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,

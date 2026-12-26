@@ -1,6 +1,8 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
 import { useTranslation } from 'react-i18next';
+import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -243,6 +245,71 @@ function buildStrangers(en: boolean): QuietSender[] {
     row('st_2', 'harbor', 'wang', 'pm', en ? 'Product manager' : '产品经理', 2, '2026-12-24T14:00:00Z', 'avibe'),
     row('st_3', 'acme', 'li', 'release', en ? 'Release lead' : '发布负责人', 1, '2026-12-24T13:00:00Z', 'new_key'),
   ];
+}
+
+type Draft = (zh: string, en: string) => string;
+const outsideTo = (d: Draft, who: 'main' | 'release' | 'pm') => ({
+  bot: who,
+  name: who === 'main' ? '' : who === 'release' ? d('发布负责人', 'Release lead') : d('产品经理', 'Product manager'),
+});
+
+/** Ordinary mail beside a stranger from another Avibe, and what was judged junk. */
+function buildOutsideSenders(box: 'quiet' | 'strangers', d: Draft): QuietSender[] {
+  const row = (address: string, name: string | null, who: 'main' | 'release' | 'pm', letters: number, last: string,
+    reason: QuietSender['reason'], outside?: QuietSender['outside']): QuietSender => ({
+    id: address, newest: address, avibe: address.split('@')[1], address, name, to: [outsideTo(d, who)], letters, last, reason, outside,
+  });
+  const proven = { proven: true, known: false };
+  if (box === 'strangers') {
+    return [
+      row('no-reply@atlas.example', 'Atlas', 'release', 1, '2026-12-24T15:00:00Z', 'outside', proven),
+      row('outreach@nimbus', null, 'main', 1, '2026-12-24T14:30:00Z', 'avibe'),
+      row('wang@harbor.example', null, 'pm', 2, '2026-12-24T14:00:00Z', 'outside', proven),
+      row('li@acme.example', d('李工', 'Lee'), 'release', 1, '2026-12-24T13:00:00Z', 'outside_posing', { proven: false, known: true }),
+    ];
+  }
+  return [
+    row('deals@bulk.example', 'Mega Deals', 'main', 6, '2026-12-24T12:00:00Z', 'advertising', proven),
+    row('help@avibe-login.example', d('Avibe 安全中心', 'Avibe Security'), 'release', 1, '2026-12-24T10:00:00Z', 'scam', proven),
+    { ...row('zhao@nimbus.example', null, 'main', 1, '2026-12-23T15:00:00Z', 'no_name', proven), to: [{ bot: '', name: 'hr@studio' }] },
+    { ...row('ops@cedar', d('Cedar 运维', 'Cedar Ops'), 'release', 2, '2026-12-22T14:40:00Z', 'blocked') },
+  ];
+}
+
+export type OutsideLetterKind = 'stranger' | 'unproven' | 'junk' | 'long';
+
+function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
+  const none = { cut: false, files: [], missing: [], moreMissing: 0 };
+  const base = {
+    name: null, friend: false, verified: true, first: false, more: 0, older: null, gone_at: '2027-01-23T14:00:00Z', gone_on: '2027-01-23',
+    to: outsideTo(d, 'release'), outside: { proven: true, known: false, ...none },
+  };
+  if (kind === 'unproven') {
+    return {
+      ...base, id: 'ol_li', address: 'li@acme.example', name: d('李工', 'Lee'), at: '2026-12-24T13:00:00Z', reason: 'outside_posing',
+      outside: { proven: false, known: true, ...none }, subject: d('付款账号换了', 'Our bank account has changed'),
+      text: d('这个月起请打到新账号，明细见：\n账号说明 (https://acme-pay.example/new)',
+        'From this month please pay into the new account. Details:\nAccount notice (https://acme-pay.example/new)'),
+    };
+  }
+  if (kind === 'junk') {
+    return {
+      ...base, id: 'ol_login', address: 'help@avibe-login.example', at: '2026-12-24T10:00:00Z', reason: 'scam',
+      subject: d('你的账号将在今天停用', 'Your account will be closed today'),
+      text: d('请立即登录确认：\navibe.bot/login (≠ https://avibe-login.example/a7)', 'Sign in now to confirm:\navibe.bot/login (≠ https://avibe-login.example/a7)'),
+    };
+  }
+  const long = kind === 'long';
+  return {
+    ...base, id: 'ol_wang', address: 'wang@harbor.example', to: outsideTo(d, 'pm'), at: '2026-12-24T14:00:00Z', reason: 'outside',
+    more: 1, older: 'ol_older', subject: d('想对一下周五的验收', 'About Friday\u2019s sign-off'),
+    outside: {
+      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416 }],
+      missing: long ? [{ name: d('现场照片.zip', 'site-photos.zip'), size: 9437184 }] : [], moreMissing: 0,
+    },
+    text: d('你好，我是 Harbor 的王工。周五的验收我来对接，清单在这里：\n验收清单 (https://harbor.example/list/12)\n\n看完回我一声就行。',
+      'Hello, I am Wang from Harbor. I will handle Friday\u2019s sign-off. The list is here:\nSign-off list (https://harbor.example/list/12)\n\nA short answer is enough.'),
+  };
 }
 
 function buildStrangerLetter(en: boolean, reason: 'avibe' | 'new_key'): QuietLetter {
@@ -498,6 +565,102 @@ export function StrangerLetterScene({ reason }: { reason: 'avibe' | 'new_key' })
         onBack={() => {}}
       />
     </div>
+  );
+}
+
+const useDraftWords = () => {
+  const { t, i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const bots = buildPublicBots(en);
+  return {
+    d: ((zh, english) => (en ? english : zh)) as Draft,
+    called: (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : ''),
+    botFor: (h: string) => bots.find((b) => b.handle === h),
+  };
+};
+
+export function OutsideBoxScene({ box }: { box: 'quiet' | 'strangers' }) {
+  const { d, called } = useDraftWords();
+  return (
+    <div className="px-4 py-3">
+      <QuietBoxView
+        box={box}
+        senders={buildOutsideSenders(box, d)}
+        loaded
+        now={NOW}
+        resolveBotName={called}
+        onSelectLetter={() => {}}
+        onUnblockSender={noopAsync}
+        onAddFriend={() => {}}
+        onAddPerson={noopAsync}
+        onNotJunk={noopAsync}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+export function OutsideLetterScene({ kind }: { kind: OutsideLetterKind }) {
+  const { d, called } = useDraftWords();
+  const letter = buildOutsideLetter(kind, d);
+  return (
+    <div className="px-4 py-3">
+      <QuietLetterView
+        box={kind === 'junk' ? 'quiet' : 'strangers'}
+        letterId={letter.id}
+        initialLetter={letter}
+        now={NOW}
+        botsListed
+        isPartnerActive={() => true}
+        resolveBotName={called}
+        onHandOver={noopAsync}
+        onAddPerson={noopAsync}
+        onBlockStranger={noopAsync}
+        onOpenOlderLetter={() => {}}
+        onOpenQuietBox={() => {}}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+export function OutsidePersonScene({ proof = 'domain' }: { proof?: 'domain' | 'no_rule' }) {
+  const { d, called, botFor } = useDraftWords();
+  const person: LetterFriend = {
+    id: 'pe_li', avibe: 'acme.example', address: 'li@acme.example', name: d('李工', 'Lee'), named: true,
+    remark: d('Acme 那边对接发版的人', 'Handles releases at Acme'), since: '2026-12-20T09:00:00Z', added_by: { kind: 'owner', bot: null },
+    state: 'friend', key_changed: null, same_owner: null, same_owner_claim: false, outside: { proof },
+    with: [{ bot: 'release', name: d('发布负责人', 'Release lead'), letters: 3, last: '2026-12-23T11:00:00Z' }], last: '2026-12-23T11:00:00Z',
+  };
+  return (
+    <div className="px-4 py-3">
+      <FriendCardView
+        friend={person}
+        now={NOW}
+        resolveBotName={called}
+        botForHandle={botFor}
+        onOpenLetters={() => {}}
+        onEditFriend={noopAsync}
+        onRemoveFriend={noopAsync}
+        onBlockFriend={noopAsync}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+/** The one dialog for addresses, with an ordinary one typed in. What the look-up says comes from `fixtures.api`. */
+export function AddOutsideScene() {
+  const { findFriend, addFriend, addPerson } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="li@acme.example"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+      onAddPerson={addPerson}
+    />
   );
 }
 

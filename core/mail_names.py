@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import re
 from uuid import uuid4
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from core import mail_lines
@@ -61,6 +63,29 @@ def strangers_released(conn: Connection) -> bool:
     """Letters from and to Avibes that are no friends. Only ever together with letters."""
     return letters_released(conn) and (STRANGERS_RELEASED or bool(conn.scalar(select(
         select(state_meta.c.key).filter_by(key="letters.strangers", value_json="true").exists()))))
+
+
+OUTSIDE_RELEASED = False
+
+
+def outside_released(conn: Connection) -> bool:
+    """Ordinary mail. Only ever together with strangers' letters."""
+    return strangers_released(conn) and (OUTSIDE_RELEASED or bool(conn.scalar(select(
+        select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
+
+
+OUTSIDE_WORD = "letters.outside_word"
+
+
+def outside_word(conn: Connection) -> str | None:
+    """What avibe.bot said last about ordinary mail under this name: open, closed or taken."""
+    word = conn.scalar(select(state_meta.c.value_json).filter_by(key=OUTSIDE_WORD))
+    return json.loads(word) if word else None
+
+
+def remember_outside(conn: Connection, word: str) -> None:
+    values = dict(value_json=json.dumps(word), updated_at=datetime.now(timezone.utc).isoformat())
+    conn.execute(insert(state_meta).values(key=OUTSIDE_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
 def advertises_mail(conn: Connection, bot: str) -> bool:

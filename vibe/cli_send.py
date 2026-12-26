@@ -413,6 +413,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         bad = _quote_subject(raw_address)
         return _error(f"Not sent: {bad} is not an address. One on another Avibe looks like qa@harbor.")
     fixed = {
+        "outside_address": "ordinary mail comes in here, but none can be sent yet.",
         "not_a_bot": "only a Bot can have a mailbox.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
         "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',

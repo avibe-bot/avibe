@@ -20,6 +20,8 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
                  and (args.q is None or isinstance(args.q, str) and len(args.q) <= 4096))
     elif operation == 'inbox.read':
         valid = vars(args).keys() == {'address'}
+    elif operation == 'inbox.wait':
+        valid = vars(args).keys() == {'address', 'after'} and (args.after is None or type(args.after) is int and 0 <= args.after < 2**63)
     else:
         valid = (operation == 'outbox.withdraw' and vars(args).keys() in ({'number'}, {'number', 'address'})
                  and type(args.number) is int and 0 < args.number < 2**63)
@@ -31,7 +33,7 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
     sid = caller.session_id
     owed = []
     with run_update_event_transaction(invocation.stores.session_engine) as conn:
-        if listing:
+        if listing or operation == 'inbox.wait':
             conn.exec_driver_sql('BEGIN')  # pin authorization, address and rows to one snapshot
         else:
             reserve_write_lock(conn)
@@ -40,6 +42,8 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
         bot = mail_box.caller(conn, sid)
         address, number = getattr(args, 'address', None), None
         letters_only = bot and isinstance(address, str) and '@' in address
+        if operation == 'inbox.wait' and (not bot or address is not None and not letters_only):
+            return dict(ok=False, code='invalid_address' if bot else 'no_letters')
         if letters_only:
             try:
                 name, label, number = mail_box.parse(address, pattern=operation != 'outbox.withdraw')
@@ -61,6 +65,10 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
                 return dict(ok=False, code='invalid_address')
             if number and operation != 'inbox.read':
                 return dict(ok=False, code='invalid_address')
+        if operation == 'inbox.wait':
+            if number:
+                return dict(ok=False, code='invalid_address')
+            return mail_box.arrived(conn, bot, address=address, after=args.after, now=now)
         include_letters = bot and (letters_only or address is None)
         if operation == 'outbox.withdraw':
             if number:

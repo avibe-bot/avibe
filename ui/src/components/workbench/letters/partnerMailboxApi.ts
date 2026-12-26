@@ -69,6 +69,8 @@ export interface PartnerMailboxesSnapshot {
   avibe: string | null;
   /** This Avibe takes letters of others that are no friends. */
   strangers?: boolean;
+  /** Ordinary mail: it comes in; or the name was somebody else's before, and it stays with him; absent where it is not offered. */
+  outside?: 'open' | 'taken';
   registering?: boolean;
   bots: PartnerMailboxBot[];
 }
@@ -147,6 +149,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     ...(reason !== undefined ? { reason } : {}),
     avibe: nonEmptyStr(raw.avibe),
     ...(raw.strangers === true ? { strangers: true } : {}),
+    ...(raw.outside === 'open' || raw.outside === 'taken' ? { outside: raw.outside } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };

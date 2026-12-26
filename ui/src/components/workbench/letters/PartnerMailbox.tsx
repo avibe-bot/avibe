@@ -347,7 +347,20 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       </div>
 
       {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}
-      <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">{t(mailbox.snapshot?.strangers ? 'letters.mailbox.card.anyoneNote' : 'letters.mailbox.card.friendsOnlyNote')}</p>
+      <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">
+        {t(
+          mailbox.snapshot?.outside === 'open'
+            ? 'letters.mailbox.card.outsideNote'
+            : mailbox.snapshot?.strangers
+              ? 'letters.mailbox.card.anyoneNote'
+              : 'letters.mailbox.card.friendsOnlyNote',
+        )}
+      </p>
+      {mailbox.snapshot?.outside === 'taken' ? (
+        <p className="px-1 text-xs leading-relaxed text-muted">
+          {t('letters.mailbox.card.takenNote', { avibe: mailbox.snapshot.avibe ?? '' })}
+        </p>
+      ) : null}
       <p role="status" aria-live="polite" className={copyFeedback.selectFallback ? 'px-1 text-xs text-muted' : 'sr-only'}>
         {liveText}
       </p>
@@ -382,6 +395,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         avibe={avibe}
         item={selectedNameItem}
         activeCount={activeNames.length}
+        outside={mailbox.snapshot?.outside === 'open'}
         uncertainPending={mailbox.uncertainPending}
         writesFromUncertain={mailbox.writesFromUncertain}
         onChangeName={mailbox.changeName}
@@ -395,6 +409,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         partnerName={partnerName}
         sentOpen={mailbox.entry?.sent_open}
         last={mailbox.isLastMailbox}
+        outside={mailbox.snapshot?.outside === 'open'}
         uncertainPending={mailbox.uncertainPending}
         onConfirm={mailbox.closeMailbox}
         onCompleted={focusSectionHeading}

@@ -16,7 +16,7 @@ from core.agent_input import mail_failure_notice_text, mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _notice_id, _telling, _unread_count, mailbox_enabled, numbered
+from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _notice_id, _telling, _unread_count, _unread_outside, mailbox_enabled, numbered
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
@@ -193,7 +193,11 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
             _NOTICE_CYCLE_LAST_LETTER: latest,
         }),
     ))
-    text = mail_failure_notice_text(count) if failed else mail_notice_text(count)
+    if failed:
+        text = mail_failure_notice_text(count)
+    else:
+        outside, unproven = _unread_outside(conn, bot)
+        text = mail_notice_text(count, outside=outside, unproven=unproven)
     return _admit(conn, bot, text, delivery_id)
 
 
