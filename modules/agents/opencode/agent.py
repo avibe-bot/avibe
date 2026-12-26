@@ -1243,6 +1243,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 if not bound:
                     return
+            except FolderTimeout:
+                # The poll already exists. Keep renewing without a traceback on every retry.
+                bound = False
             except Exception:
                 logger.warning(
                     "Failed to republish OpenCode caller context for session %s",
@@ -2117,6 +2120,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     message=request.context,
                     fallback_platform=platform,
                 )
+            except FolderTimeout:
+                # Do not dispatch a fresh Turn without its caller or Skill boundary.
+                raise
             except Exception:
                 logger.warning(
                     "Starting OpenCode turn without caller context for session %s",
