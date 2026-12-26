@@ -787,7 +787,7 @@ authentication failure.
 | `:path` | `/3/device/<protected device token>` |
 | `apns-push-type` | `alert` |
 | `apns-topic` | Allowlisted installation topic |
-| `apns-priority` | `10` for absent, `normal`, or `high` urgency; `5` for `low` or `very-low` |
+| `apns-priority` | `5` for `low` urgency, `10` for every other. `very-low` is quiet by its body, not by coming late: it is tried once, so held back it would be lost |
 | `apns-expiration` | `0` for `TTL: 0`; otherwise current Unix time plus TTL |
 | `apns-collapse-id` | If Web Push `Topic` exists, `base64url_no_pad(SHA-256(registration_id_bytes || 0x00 || UTF-8(Topic)))`; otherwise omitted. The result is 43 ASCII bytes, below APNs's 64-byte limit. |
 
