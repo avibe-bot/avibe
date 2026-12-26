@@ -339,28 +339,23 @@ async def test_an_opening_without_an_answer_is_never_called_refused(vibe, monkey
 
 
 @pytest.mark.asyncio
-async def test_a_turn_for_somebody_else_than_the_owner_gets_nothing(talk, vibe, speaking, monkeypatch):  # noqa: F811
+async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monkeypatch):  # noqa: F811
     _pair_instance()
-    for role, source in (('member', 'invitation'), ('owner', 'organization_group')):
+    for role, source in (('viewer', 'email'), ('member', 'invitation'), ('owner', 'organization_group')):
         snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
         for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
             monkeypatch.setenv(key, value)
-        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', 'T'], ['topic', 'archive', speaking]):
-            assert (await vibe(*argv, words='x')).endswith(
-                'opics belong to the owner of this Avibe, and this Turn runs for somebody else.')
+        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'archive', speaking]):
+            said = await vibe(*argv, words='x')
+            assert said.endswith('and this Turn runs for somebody else.') == (role == 'viewer'), (role, argv, said)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('why', ['somebody else', 'topics off', 'no answer'])
+@pytest.mark.parametrize('why', ['topics off', 'no answer'])
 async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch, why):  # noqa: F811
     engine, owner, _ = talk
     assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
-    if why == 'somebody else':
-        _pair_instance()
-        snapshot = {**_snapshot('owner'), 'vibe_instance_access_source': 'organization_group'}
-        for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
-            monkeypatch.setenv(key, value)
-    elif why == 'topics off':
+    if why == 'topics off':
         with engine.begin() as conn:
             topic_list_setting.update_settings(conn, {'enabled': False})
     else:  # The words are sent before anybody looks; what goes wrong then never calls them unsent.

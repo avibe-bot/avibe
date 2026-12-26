@@ -67,12 +67,13 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
     found = owner('GET', '/api/search/messages?q=Zebrafink').get_json()['sessions']
     assert [(group['session_id'], len(group['matches'])) for group in found] == [(here, 2)]
     if here != PERSON:
-        # Who may talk to the partner in its main chat learns nothing of a topic outside a Project.
-        member = management_http('member')
+        # Who only reads the instance learns nothing of a topic outside a Project. Who manages it finds it.
+        assert 'Zebrafink' in management_http('member')('GET', f'/api/sessions/{here}/messages').text
+        reader = management_http('viewer')
         for path in ('/messages', '/bootstrap', '/activity', '/messages/find?q=Zebrafink', '/queue'):
-            assert 'Zebrafink' not in member('GET', f'/api/sessions/{PERSON}{path}').text
-        assert 'Zebrafink' not in member('GET', '/api/search/messages?q=Zebrafink').text
-        assert member('GET', f'/api/sessions/{here}/messages').status_code == 404
+            assert 'Zebrafink' not in reader('GET', f'/api/sessions/{PERSON}{path}').text
+        assert 'Zebrafink' not in reader('GET', '/api/search/messages?q=Zebrafink').text
+        assert reader('GET', f'/api/sessions/{here}/messages').status_code == 404
         assert not [data for _, data in published if data.get('session_id') == PERSON and 'Zebrafink' in str(data)]
 
 
@@ -139,7 +140,7 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
     elsewhere = create(owner, 'main')
     assert owner('DELETE', route.replace(here, elsewhere)).get_json() == {'removed': False}
     if here != PERSON:
-        assert management_http('member')('DELETE', route).status_code == 404
+        assert management_http('viewer')('DELETE', route).status_code in (403, 404)
         assert owner('DELETE', route.replace(here, PERSON)).get_json() == {'removed': False}
     owner = management_http('owner')
     assert owner('DELETE', route).get_json() == {'removed': True}

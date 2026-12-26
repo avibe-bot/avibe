@@ -41,10 +41,9 @@ def test_a_request_is_shown_in_the_topic_its_partner_named(talk, ask, management
         assert single(conn, row['id'])['session']['id'] == here
         assert vault_service.expire_session_requests(conn, here) == 0
 
-    # Who may decide it but not read the topic finds it in the main chat, and learns nothing of the topic.
-    member = management_http('member')
-    assert set(cards(member, PERSON)) == {'HERE_KEY', 'MAIN_KEY'} and not cards(member, here)
-    assert here not in json.dumps(cards(member))
+    # Who manages the instance finds it where the Owner does.
+    manager = management_http('member')
+    assert set(cards(manager, here)) == {'HERE_KEY'} and set(cards(manager, PERSON)) == {'MAIN_KEY'}
 
     # A topic that is put away, or topics switched off, never takes the card out of sight.
     assert owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
@@ -68,7 +67,7 @@ def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, 
 
 
 @pytest.mark.asyncio
-async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk, ask, management_http, monkeypatch):  # noqa: F811
+async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk, ask, monkeypatch):  # noqa: F811
     """The page hangs a card on the message that began it. One that began in another room has none here to hang on."""
     from tests.two_rooms import begin
 
@@ -82,17 +81,14 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
     assert ask('HERE_TOO_KEY', '--topic', here) == 0 and ask('OTHER_TOO_KEY', '--topic', other) == 0
     found = cards(owner)
 
-    def elsewhere(rows):  # Said only when it is so. A "no" would tell whoever may not know it that a topic was named.
+    def elsewhere(rows):  # Said only when it is so.
         assert not [row for row in rows.values() if row.get('from_elsewhere', True) is not True]
         return {name for name, row in rows.items() if 'from_elsewhere' in row}
 
     # The partner named no topic for UNNAMED_KEY: it stands where he spoke.
     assert elsewhere(found) == {'OTHER_KEY', 'OTHER_TOO_KEY'} and set(cards(owner, here)) == {'HERE_KEY', 'HERE_TOO_KEY', 'UNNAMED_KEY'}
     assert found['HERE_KEY']['requester']['message_id'] == said['id'] and found['HERE_TOO_KEY']['requester']['turn_id'] == tid
-    # For who may not read the topic, and once it is put away, the card stands in the main chat, and nothing there began it.
-    # He is told the same of each card, whether a topic was named for it or not.
-    theirs = cards(management_http('member'), PERSON)
-    assert elsewhere(theirs) == set(found) == set(theirs)
+    # Once the topic is put away, the card stands in the main chat, and nothing there began it.
     assert end(engine, tid) and owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
     assert elsewhere(cards(owner, PERSON)) == set(cards(owner, PERSON)) == {'HERE_KEY', 'HERE_TOO_KEY', 'UNNAMED_KEY'}
 
@@ -176,7 +172,7 @@ async def test_neither_somebody_else_nor_a_later_turn_moves_his_card(talk, ask, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('role', ['owner', 'member'])
-async def test_a_waiting_fetch_says_where_the_card_stands_only_to_the_owners_turn(talk, monkeypatch, capsys, role):  # noqa: F811
+async def test_a_waiting_fetch_says_where_the_card_stands(talk, monkeypatch, capsys, role):  # noqa: F811
     """The waiting client runs outside its caller's authority and opens no database, so the service has to say it."""
     from core.caller_context import CallerContext
     from core.control_requests import new_request, validate_vault_result
@@ -204,14 +200,15 @@ async def test_a_waiting_fetch_says_where_the_card_stands_only_to_the_owners_tur
         monkeypatch.setenv(key, value)
     request = new_request('vault.fetch', {'auth': 'A_KEY', 'url': 'https://api.example.com', 'caller_pid': 1, 'approval_wait': 5})
     answer = validate_vault_result(await handle_control_request(SimpleNamespace(), request.to_payload()), 'vault.fetch')
-    stands = f'The card stands in {here}.' if role == 'owner' else None
+    # The Owner spoke in the topic. For who else manages the instance it stands in the main chat.
+    stands = f"The card stands in {here if role == 'owner' else 'main'}."
     assert answer['payload'].get('hint') == stands  # What it reads that does not wait.
     answers = iter([answer, {'execution': 'completed', 'payload': {'kind': 'error', 'ok': False}, 'exit_code': 1}])
     monkeypatch.setattr(cli, '_vault_control_request', lambda *_a, **_k: next(answers))
     monkeypatch.setattr(cli, '_open_vault_engine', lambda **_: pytest.fail('the client opened the database'))
     cli.cmd_vault_fetch(cli.build_parser().parse_args(['vault', 'fetch', '--auth', 'A_KEY', '--url', 'https://api.example.com']))
     line = capsys.readouterr().err.splitlines()[0]
-    assert line.startswith('Waiting for Vault approval') and line.endswith(f'... {stands}' if stands else ')...')
+    assert line.startswith('Waiting for Vault approval') and line.endswith(f'... {stands}')
 
 
 @pytest.mark.asyncio
@@ -252,7 +249,7 @@ async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(ta
     with invocation_authority(who):
         assert ask('A_KEY') == 0
     said = json.loads(capsys.readouterr().out)['message']
-    assert ('The card stands in main.' in said) == (why == 'nobody spoke') and here not in said
+    assert ('The card stands in main.' in said) == (why in ('nobody spoke', 'a member')) and here not in said
     assert 'A_KEY' in cards(owner) and not cards(owner, here)
 
 
@@ -287,8 +284,8 @@ def test_a_request_written_by_hand_neither_breaks_the_list_nor_stands_where_it_m
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])
-def test_a_card_is_put_into_a_topic_only_for_who_may_read_it(talk, ask, management_http, capsys, role):  # noqa: F811
-    """The partner works for whoever spoke to it. A topic he may not see is answered like one that is not there."""
+def test_a_card_is_put_into_an_open_topic_of_its_partner_alone(talk, ask, management_http, capsys, role):  # noqa: F811
+    """For whoever manages the instance. A topic of another partner is answered like one that is not there."""
     from storage.vault_crypto import Sealed
     from tests.vault_record_helpers import create_fixture_secret
     from vibe.authorization import AuthorizationContext, invocation_authority
@@ -297,15 +294,14 @@ def test_a_card_is_put_into_a_topic_only_for_who_may_read_it(talk, ask, manageme
     here, foreign = create(owner, 'main'), create(owner)
     who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
                                instance_access_source='owner' if role == 'owner' else 'email')
-    refused = ['top0000000000', foreign, *([here] if role == 'member' else [])]
+    refused = ['top0000000000', foreign]
     answers = set()
     with invocation_authority(who):  # As ``main`` runs a command of a Turn that he began.
         for topic in refused:
             assert ask('A_KEY', '--topic', topic) != 0
             answers.add(capsys.readouterr().err.replace(topic, 'TOPIC'))
         assert len(answers) == 1 and 'room_not_found' in answers.pop()
-        if role == 'owner':
-            assert ask('A_KEY', '--topic', here) == 0 and set(cards(owner, here)) == {'A_KEY'}
+        assert ask('A_KEY', '--topic', here) == 0 and set(cards(owner, here)) == {'A_KEY'}
 
     # Nor by a request written by hand.
     with engine.begin() as conn:
@@ -319,8 +315,7 @@ def test_a_card_is_put_into_a_topic_only_for_who_may_read_it(talk, ask, manageme
     said = {(answer.status_code, answer.text) for answer in map(post, refused)}
     assert len(said) == 1 and said.pop()[0] in (403, 409)
     assert 'HAND_KEY' not in cards(owner)
-    if role == 'owner':
-        assert post(here).status_code == 200 and set(cards(owner, here)) == {'A_KEY', 'HAND_KEY'}
+    assert post(here).status_code == 200 and set(cards(owner, here)) == {'A_KEY', 'HAND_KEY'}
 
 
 def test_the_topics_of_a_project_put_away_keep_no_card(talk, ask, tmp_path):  # noqa: F811
@@ -387,10 +382,12 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
     assert owner('GET', '/api/sessions/' + here + '/bootstrap').status_code == 200
     for command in ('path', 'status', 'marks'):
         assert cli.build_parser().parse_args(['show', command, '--topic', here]).topic == here
-    # Nobody else learns of it.
-    member = management_http('member')
-    assert member('GET', f'/api/show-pages/{here}').status_code == 404 and member('GET', f'/show/{here}/').status_code == 404
-    assert here not in member('GET', '/api/show-pages').text and here in owner('GET', '/api/show-pages').text
+    # Who only reads the instance learns nothing of it.
+    viewer = management_http('viewer')
+    assert viewer('GET', f'/api/show-pages/{here}').status_code == 404 and viewer('GET', f'/show/{here}/').status_code == 404
+    assert here not in viewer('GET', '/api/show-pages').text
+    for manager in (management_http('member'), management_http('owner')):
+        assert here in manager('GET', '/api/show-pages').text
 
     # The same event in a partner's main chat and in its topic.
     for room in (PERSON, here):
@@ -424,7 +421,7 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
     assert shown(owner, PERSON) == shown(owner, here) == [('annotation', 'Why this part?'), ('annotation', 'Because')]
 
 
-@pytest.mark.parametrize('role', ['owner', 'member'])
+@pytest.mark.parametrize('role', ['owner', 'member', 'viewer'])
 def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, monkeypatch, capsys, role):  # noqa: F811
     from core.show_pages import ShowPageError, ShowPageStore
     from vibe.authorization import AuthorizationContext, invocation_authority
@@ -438,16 +435,17 @@ def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, m
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
     who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
                                instance_access_source='owner' if role == 'owner' else 'email')
+    may = role != 'viewer'
     with invocation_authority(who):
         for command in (['path'], ['status'], ['marks'], ['mark', 'intro', '--message', 'Look'],
                         ['annotate', '--on'], ['update', '--visibility', 'public']):
             args = cli.build_parser().parse_args(['show', *command, '--topic', here])
             code = getattr(cli, f'cmd_show_{command[0]}')(args)
             said = capsys.readouterr()
-            assert (code == 0) == (role == 'owner') and ('room_not_found' in said.err) == (role == 'member'), (command, said)
+            assert (code == 0) == may and ('room_not_found' in said.err) == (not may), (command, said)
             if command[0] in ('path', 'status'):  # It tells the page of one topic from that of another, and from its main one.
-                assert ('"topic": "Trip to Kyoto"' in said.out) == (role == 'owner') and 'Kyoto' not in said.err
-        if role == 'owner':
+                assert ('"topic": "Trip to Kyoto"' in said.out) == may and 'Kyoto' not in said.err
+        if may:
             assert cli.cmd_show_path(cli.build_parser().parse_args(['show', 'path'])) == 0 and '"topic"' not in capsys.readouterr().out
     # Its own open topics only: no page appears for another partner's, an unknown or an archived one.
     away = create(owner, 'main')
@@ -460,20 +458,20 @@ def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, m
                 assert 'room_not_found' in capsys.readouterr().err
     store = ShowPageStore()
     try:
-        assert store.get(here).visibility == ('public' if role == 'owner' else 'private')
+        assert store.get(here).visibility == ('public' if may else 'private')
         assert not any(store.get(topic) for topic in others)
-        if role == 'member':  # Nor past the door of the commands.
+        if not may:  # Nor past the door of the commands.
             with pytest.raises(ShowPageError):
                 store.update_visibility(here, 'public', user_context=who)
     finally:
         store.close()
 
 
-#: Who is in the Workbench without being the Owner of its rooms: also an administrator the organization put there.
-OTHERS = (('viewer', None), ('member', None), ('owner', 'organization_group'))
+#: Who manages the instance beside its Owner, and who only reads it.
+MANAGERS = (('member', 'email'), ('owner', 'organization_group'))
 
 
-def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, monkeypatch):  # noqa: F811
+def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, management_http, monkeypatch):  # noqa: F811
     from core.show_pages import ShowPageStore
     from storage.db import get_cached_sqlite_engine
     from vibe.show_live_authority import ShowFence
@@ -491,28 +489,27 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
         link = f'/p/{share}/'
         me = owner('GET', f'{link}__show/me').get_json()
         assert me['canAnnotate'] and me['writeToken']
-        others = [management_http(role, access_source=source) for role, source in OTHERS]
-        for reader in others:
-            # A public page is read by everybody. A mark on it would be said in the topic.
-            me = reader('GET', f'{link}__show/me').get_json()
-            assert not me['canAnnotate'] and not me.get('writeToken')
+        reader = management_http('viewer')
+        # A public page is read by everybody. A mark on it would be said in the topic.
+        me = reader('GET', f'{link}__show/me').get_json()
+        assert not me['canAnnotate'] and not me.get('writeToken')
         for visibility in ('limited', 'private'):
             with engine.begin() as conn:
                 conn.exec_driver_sql('UPDATE show_pages SET access_mode=? WHERE session_id=?', (visibility, here))
-            for reader in others:
-                for path in (link, '/api/dock', '/api/show-pages', f'/show/{here}/', f'/api/show-pages/{here}/access'):
-                    answer = reader('GET', path)
-                    told = answer.text + str(answer.headers.get('Location'))
-                    assert here not in told.replace(path, '') and 'Private matter' not in told, (visibility, path)
-                    assert path in ('/api/dock', '/api/show-pages') or answer.status_code in (401, 403, 404), (path, answer.status_code)
-                # Whether there is a page, or a pin, is answered alike: for this topic, and one that has neither.
-                for ask in (lambda topic: reader('POST', '/api/dock/pins', payload={'session_id': topic}),
-                            lambda topic: reader('DELETE', f'/api/dock/pins/{topic}')):
-                    told = [ask(topic) for topic in (here, bare)]
-                    assert told[0].status_code == told[1].status_code and told[0].text == told[1].text, told
-                # The pin is still there for the Owner, below.
-        owner = management_http('owner')  # The administrator above signed in under the same name.
-        assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
+            for path in (link, '/api/dock', '/api/show-pages', f'/show/{here}/', f'/api/show-pages/{here}/access'):
+                answer = reader('GET', path)
+                told = answer.text + str(answer.headers.get('Location'))
+                assert here not in told.replace(path, '') and 'Private matter' not in told, (visibility, path)
+                assert path in ('/api/dock', '/api/show-pages') or answer.status_code in (401, 403, 404), (path, answer.status_code)
+            # Whether there is a page, or a pin, is answered alike: for this topic, and one that has neither.
+            for ask in (lambda topic: reader('POST', '/api/dock/pins', payload={'session_id': topic}),
+                        lambda topic: reader('DELETE', f'/api/dock/pins/{topic}')):
+                told = [ask(topic) for topic in (here, bare)]
+                assert told[0].status_code == told[1].status_code and told[0].text == told[1].text, told
+            # The pin is still there for the Owner, below.
+        for role, source in (*MANAGERS, ('owner', None)):
+            owner = management_http(role, access_source=source)
+            assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
 
         # Topics off: nobody finds the topic to take the page back, so it is offline until they are on again.
         store.update_visibility(here, 'public')
@@ -532,7 +529,7 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
         store.update_visibility(here, 'private')
 
         def answers():
-            stranger = management_http('member')
+            stranger = management_http('viewer')
             return [[(answer.status_code, answer.text.replace(one, 'LINK')) for answer in (
                 stranger('GET', f'/p/{one}'), stranger('GET', f'/p/{one}/'))] for one in (share, 'no-such-link')]
 
@@ -544,9 +541,9 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
         store.close()
 
 
-@pytest.mark.parametrize('role,source', [('owner', 'owner'), *((role, source or 'email') for role, source in OTHERS)])
-def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monkeypatch, tmp_path, role, source):  # noqa: F811
-    """In a shared Project everybody reads the topic. Its page stays the Owner's, also as an event and as a place in the Dock."""
+@pytest.mark.parametrize('role,source', [('owner', 'owner'), *MANAGERS, ('viewer', 'email')])
+def test_the_live_stream_and_the_dock_keep_a_topics_page_from_who_only_reads(talk, monkeypatch, tmp_path, role, source):  # noqa: F811
+    """In a shared Project everybody reads the topic. Its page is for who manages the instance, also as an event and as a place in the Dock."""
     from core import dock_store
     from storage import projects_service
     from vibe.authorization import AuthorizationContext, instance_owner_context
@@ -560,7 +557,7 @@ def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monk
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
     assert owner('POST', '/api/dock/pins', payload={'session_id': here}).status_code == 200
     who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True, instance_access_source=source)
-    his = source == 'owner'
+    his = role != 'viewer'
 
     def hears(kind, **data):
         event = json.dumps({'type': kind, 'data': {'session_id': here, 'scope_id': None, **data}})
@@ -573,7 +570,7 @@ def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monk
     whole = dock_store.load_dock(user_context=instance_owner_context())
     seen = dock_store.load_dock(user_context=who)
     assert (f'show:{here}' in seen['order']) == his
-    if role == 'owner':  # He may order his Dock as he sees it. What he does not see keeps its place.
+    if role == 'owner':  # He may order his Dock as he sees it.
         known = [*dock_store._visible_builtin_ids(who), *(f"show:{pin['session_id']}" for pin in seen['pins'])]  # As the page sends it.
         dock_store.set_dock_order(list(reversed(seen['order'])), known=known, user_context=who)
         after = dock_store.load_dock(user_context=instance_owner_context())
@@ -586,7 +583,7 @@ def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monk
 
 
 @pytest.mark.parametrize('dispatch', [True, False])
-def test_nobody_else_writes_into_a_topic_through_its_public_page(talk, monkeypatch, dispatch):  # noqa: F811
+def test_a_reader_writes_nothing_into_a_topic_through_its_public_page(talk, monkeypatch, dispatch):  # noqa: F811
     from core.show_session_events import ShowSessionEventError, ShowSessionEventStore
     from tests.test_rooms import shown
     from vibe.authorization import AuthorizationContext
@@ -597,15 +594,14 @@ def test_nobody_else_writes_into_a_topic_through_its_public_page(talk, monkeypat
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
     store = ShowSessionEventStore()
     try:
-        for role, source in OTHERS:
-            who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
-                                       instance_access_source=source or 'email')
-            with pytest.raises(ShowSessionEventError) as refused:
-                store.append(here, {'type': 'human.annotation.created', 'annotation': {
-                    'intent': 'question', 'comment': 'From outside', 'dispatch': dispatch,
-                    'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}},
-                    reserve_dispatch=dispatch, authorization_context=who)
-            assert refused.value.code == 'session_not_found'
+        who = AuthorizationContext(instance_role='viewer', subject='remote-user', instance_id='inst', is_remote=True,
+                                   instance_access_source='email')
+        with pytest.raises(ShowSessionEventError) as refused:
+            store.append(here, {'type': 'human.annotation.created', 'annotation': {
+                'intent': 'question', 'comment': 'From outside', 'dispatch': dispatch,
+                'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}},
+                reserve_dispatch=dispatch, authorization_context=who)
+        assert refused.value.code == 'session_not_found'
         assert store.list(here)['events'] == [] and shown(owner, here) == [] and not wakes
     finally:
         store.close()
