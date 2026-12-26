@@ -109,8 +109,11 @@ async function checkPlainHtml(browser, engine, surface, url) {
   await openAndCheck(browser, `${engine}:3-plain-html:${surface}`, url, async (page) => {
     await waitForText(page, "#heading", "Plain HTML Heading")
     await waitForText(page, "#status", "Plain HTML script ran")
+    await waitForText(page, "#versioned", "Versioned HTML script ran")
     const color = await page.evaluate(() => getComputedStyle(document.querySelector("#heading")).color)
     assert.equal(color, "rgb(17, 68, 119)", `plain.css did not apply (got ${color})`)
+    const versionedColor = await page.evaluate(() => getComputedStyle(document.querySelector("#versioned")).color)
+    assert.equal(versionedColor, "rgb(134, 25, 143)", `style.css?v=1.2.3 did not apply (got ${versionedColor})`)
   })
 }
 
@@ -119,6 +122,8 @@ async function checkPictures(browser, engine, surface, url) {
     await waitForText(page, "h1", "Pictures Show Page")
     await waitForImageLoaded(page, "#ascii-img")
     await waitForImageLoaded(page, "#unicode-img")
+    await waitForImageLoaded(page, "#versioned-img")
+    await waitForText(page, "#json-cache-text", "json:json-cache-bust-ok")
   })
 }
 
@@ -126,6 +131,7 @@ async function checkImportsAndWorker(browser, engine, surface, url) {
   await openAndCheck(browser, `${engine}:5-imports-worker:${surface}`, url, async (page) => {
     await waitForText(page, "h1", "Imports And Worker")
     await waitForImageLoaded(page, "#imported-img")
+    await waitForImageLoaded(page, "#query-imported-img")
     await waitForText(page, "#raw-text", "raw:raw-and-url-asset-ok")
     await waitForText(page, "#url-text", "url:raw-and-url-asset-ok")
     await waitForText(page, "#worker-text", "worker:42")

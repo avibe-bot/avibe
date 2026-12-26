@@ -186,12 +186,17 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
-    # 3. Plain HTML page with its own script and stylesheet.
+    # 3. Plain HTML page with its own script and stylesheet (plain and ?v=1.2.3).
     html_dir, _ = record("plain_html", "seshtml03")
     shutil.rmtree(html_dir / "src", ignore_errors=True)
     (html_dir / "plain.css").write_text("#heading { color: rgb(17, 68, 119); }\n", encoding="utf-8")
     (html_dir / "plain.js").write_text(
         'document.getElementById("status").textContent = "Plain HTML script ran";\n',
+        encoding="utf-8",
+    )
+    (html_dir / "style.css").write_text("#versioned { color: rgb(134, 25, 143); }\n", encoding="utf-8")
+    (html_dir / "versioned.js").write_text(
+        'document.getElementById("versioned").textContent = "Versioned HTML script ran";\n',
         encoding="utf-8",
     )
     (html_dir / "index.html").write_text(
@@ -203,12 +208,15 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
                 <meta charset="utf-8" />
                 <title>Plain HTML Show Page</title>
                 <link rel="stylesheet" href="./plain.css" />
+                <link rel="stylesheet" href="./style.css?v=1.2.3" />
                 <script src="./plain.js" defer></script>
+                <script src="./versioned.js?v=1.2.3" defer></script>
               </head>
               <body>
                 <main>
                   <h1 id="heading">Plain HTML Heading</h1>
                   <p id="status">waiting</p>
+                  <p id="versioned">waiting</p>
                 </main>
               </body>
             </html>
@@ -217,22 +225,35 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
-    # 4. Pictures, including one with Chinese characters and spaces in its name.
+    # 4. Pictures (ASCII, Chinese with spaces, ?v=3-zh) and cache-busted JSON fetch.
     img_dir, _ = record("pictures", "sesimg04")
     public_dir = img_dir / "public"
     public_dir.mkdir(exist_ok=True)
     png = _png_bytes(4, 4)
     (public_dir / "sample.png").write_bytes(png)
     (public_dir / "中文 图片 名称.png").write_bytes(png)
+    (public_dir / "data.json").write_text(json.dumps({"label": "json-cache-bust-ok"}), encoding="utf-8")
     (img_dir / "src/pages/index.tsx").write_text(
         textwrap.dedent(
             """\
+            import { useEffect, useState } from "react"
+
             export default function PicturesPage() {
+              const [jsonLabel, setJsonLabel] = useState("")
+              useEffect(() => {
+                let cancelled = false
+                fetch(`./data.json?_=${Date.now()}`)
+                  .then((r) => r.json())
+                  .then((data: { label: string }) => { if (!cancelled) setJsonLabel(data.label) })
+                return () => { cancelled = true }
+              }, [])
               return (
                 <main>
                   <h1>Pictures Show Page</h1>
                   <img id="ascii-img" src="./sample.png" alt="ascii" width={4} height={4} />
                   <img id="unicode-img" src="./中文 图片 名称.png" alt="unicode" width={4} height={4} />
+                  <img id="versioned-img" src="./sample.png?v=3-zh" alt="versioned" width={4} height={4} />
+                  <p id="json-cache-text">json:{jsonLabel}</p>
                 </main>
               )
             }
@@ -241,10 +262,11 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
-    # 5. Styles by import, picture by import, ?raw, ?url, and a module worker.
+    # 5. Styles by import, pictures by import (plain and ./a.png?x), ?raw, ?url, and a worker.
     asset_dir, _ = record("imports_and_worker", "sesasset05")
     (asset_dir / "src/extra.css").write_text(".imported-box { color: rgb(22, 101, 52); }\n", encoding="utf-8")
     (asset_dir / "src/badge.png").write_bytes(png)
+    (asset_dir / "src/pages/a.png").write_bytes(png)
     (asset_dir / "src/note.txt").write_text("raw-and-url-asset-ok", encoding="utf-8")
     (asset_dir / "src/double.worker.ts").write_text(
         "self.onmessage = (event: MessageEvent<{ value: number }>) => {\n"
@@ -258,6 +280,7 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
             import { useEffect, useState } from "react"
             import "../extra.css"
             import badgeUrl from "../badge.png"
+            import queryImgUrl from "./a.png?x"
             import noteRaw from "../note.txt?raw"
             import noteUrl from "../note.txt?url"
 
@@ -285,6 +308,7 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
                 <main>
                   <h1 className="imported-box">Imports And Worker</h1>
                   <img id="imported-img" src={badgeUrl} alt="badge" width={4} height={4} />
+                  <img id="query-imported-img" src={queryImgUrl} alt="query-imported" width={4} height={4} />
                   <p id="raw-text">raw:{noteRaw.trim()}</p>
                   <p id="url-text">url:{fetched}</p>
                   <p id="worker-text">worker:{workerReply}</p>
