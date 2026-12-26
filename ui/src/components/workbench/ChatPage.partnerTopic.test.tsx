@@ -247,7 +247,7 @@ const Address = () => {
   return <><output data-testid="address">{pathname + search}</output><Link to="/elsewhere">on</Link></>;
 };
 
-const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}) => {
+const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}, page: object = {}) => {
   const row = {
     title: 'Audit', status: 'active', project_id: null, agent_name: null, agent_backend: null, pinned: false, metadata: {}, ...session,
   } as WorkbenchSession;
@@ -263,16 +263,19 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     turn_state: state(foreground, jobs),
     queued: [],
     draft: { text: '', updated_at: null },
+    ...page,
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
-  return render(
+  const tree = () => (
     <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
       <Routes>
         <Route path="/chat/:sessionId" element={<ChatPage />} />
         <Route path="*" element={<Address />} />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(tree());
+  return { ...view, again: () => view.rerender(tree()) };
 };
 const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
@@ -452,6 +455,40 @@ describe('a topic with a partner', () => {
     openMenu();
     expect(screen.queryByText('bots.conversation.hideDetails') !== null).toBe(told);
     expect(screen.getByText('chat.stopNow')).toBeTruthy();
+  });
+
+  it.each([
+    ['its main chat', { id: 'ses_cso', visibility: 'foreground' as const }],
+    ['a topic', topic],
+  ])('reads %s again, counted the other way, when "Hide details" is turned', async (_name, session) => {
+    const report = message('r1', session.id, { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const said = message('m1', session.id, { text: 'I looked.' });
+    const page = (hidden: boolean) => ({
+      messages: hidden ? [said] : [said, report], details_hidden: hidden, next_after_id: null, next_before_id: null,
+    });
+    mocks.bot = { ...cso, hide_details: true };
+    const view = mount(session, [said], 'idle', [], {}, { details_hidden: true });
+    await screen.findByText('I looked.');
+    const drawn = () => view.container.querySelector('[data-harness-members~="r1"], [data-message-id="r1"]');
+    // What comes live is not held where it is not drawn, so it pushes nothing out of the window.
+    act(() => mocks.events!.onMessageNew!(report));
+    await act(async () => {});
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
+
+    let answer!: (page: object) => void;
+    mocks.api.listSessionMessages.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(drawn()).toBeNull();
+    await act(async () => answer(page(false)));
+    expect(drawn()).toBeTruthy();
+
+    mocks.api.listSessionMessages.mockResolvedValue(page(true));
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    expect(drawn()).toBeNull();
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('I looked.')).toBeTruthy();
   });
 
   it('shows the steps in its main chat also before a word was said there', async () => {

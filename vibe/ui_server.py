@@ -13234,9 +13234,9 @@ def _active_unmaterialized_input(conn, session_id: str, authorization_context=No
     )
     if not _queue_item_for_context(conn, session_id, payload, authorization_context):
         return None
-    from storage.messages_service import shown_types
+    from storage.messages_service import DETAIL_TYPES, details_hidden
 
-    if payload["type"] not in shown_types(conn, session_id, authorization_context):
+    if payload["type"] in DETAIL_TYPES and details_hidden(conn, session_id, authorization_context):
         return None
     payload = message_deliveries.public_delivery_payload(payload, conn, authorization_context)
     payload.update(
@@ -13409,11 +13409,12 @@ def _read_session_bootstrap(session_id, authorization_context, session):
             )
         else:
             unread_summary = {"unread_count": 0, "first_unread_message_id": None}
+        details_hidden = messages_service.details_hidden(conn, session_id, authorization_context)
         messages_result = messages_service.list_session_messages(
             conn,
             session_id=session_id,
             limit=50,
-            types=messages_service.shown_types(conn, session_id, authorization_context),
+            types=messages_service.shown_types(details_hidden),
             authorization_context=authorization_context,
             tail=True,
         )
@@ -13483,6 +13484,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         "default_agent_name": agents_payload.get("default_agent_name"),
         "config": config_payload,
         "messages": messages_result["messages"],
+        "details_hidden": details_hidden,
         "next_after_id": messages_result.get("next_after_id"),
         "next_before_id": messages_result.get("next_before_id"),
         "queued": queued,
@@ -14413,6 +14415,7 @@ def sessions_messages_list(session_id: str):
         # keep OUT of the conversation view, but ``notify`` rows are kept: a
         # terminal notify (e.g. an agent run that failed and stopped without a
         # result) marks the end of that turn and must stay visible.
+        details_hidden = messages_service.details_hidden(conn, session_id, authorization_context)
         result = messages_service.list_session_messages(
             conn,
             session_id=session_id,
@@ -14424,10 +14427,11 @@ def sessions_messages_list(session_id: str):
             around_turn_id=around_turn_id,
             around_run_id=around_run_id,
             limit=limit,
-            types=messages_service.shown_types(conn, session_id, authorization_context),
+            types=messages_service.shown_types(details_hidden),
             authorization_context=authorization_context,
             tail=tail,
         )
+        result["details_hidden"] = details_hidden
         if tail and not any(
             (after_id, before_id, around_id, around_native_id, around_turn_id, around_run_id)
         ):

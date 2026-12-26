@@ -17,6 +17,7 @@ import {
   noteLocalStoreStreamState,
   readLocalStoreMediaMeta,
   readLocalStoreAround,
+  readLocalStoreChat,
   readLocalStoreOlder,
   readLocalStoreWindow,
   recordLocalStoreMediaMeta,
@@ -60,6 +61,7 @@ const session = (id = 'ses_a', extra: Partial<WorkbenchSession> = {}) =>
 
 const ids = async (sessionId = 'ses_a') =>
   ((await readLocalStoreWindow(sessionId, { limit: 500 }))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+const chrome = (details_hidden: boolean) => ({ agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null, details_hidden });
 const texts = async (sessionId = 'ses_a') =>
   ((await readLocalStoreWindow(sessionId, { limit: 500 }))?.messages ?? []).map((message) => message.text);
 const tail = (messages: WorkbenchMessage[], next_before_id: string | null = 'cursor', observedAt = Date.now(), sessionId = 'ses_a') =>
@@ -775,5 +777,28 @@ describe('revision fence in local store', () => {
     const afterEqual = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
     expect(afterEqual?.revision).toBe(3);
     expect((afterEqual?.content as { quick_reply_chosen?: string })?.quick_reply_chosen).toBe('Light');
+  });
+
+  it('counts a chat that leaves out what woke the partner in the rows it draws', async () => {
+    // Forty words, then sixty reports, stored while the chat still drew them.
+    const reports = rows(41, 100).map((one) => ({ ...one, author: 'harness', source: 'harness', type: 'harness' }) as WorkbenchMessage);
+    const held = [...rows(1, 40), ...reports];
+    const record = (hidden: boolean) =>
+      recordLocalStorePage(beginLocalStoreRead('ses_a'), { kind: 'tail' }, { messages: held, next_before_id: null }, session(), chrome(hidden));
+    const painted = async () => ((await readLocalStoreChat('ses_a'))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+
+    await record(false);
+    expect(await painted()).toEqual(Array.from({ length: 50 }, (_, i) => 51 + i));
+
+    await record(true);
+    const words = Array.from({ length: 40 }, (_, i) => 1 + i);
+    expect(await painted()).toEqual(words);
+    expect((await readLocalStoreChat('ses_a'))?.next_before_id).toBeNull();
+    // One that comes over the stream takes no place either.
+    await recordLocalStoreStreamRow({ ...reports[0], id: 'msg_101', created_at: at(101), updated_at: at(101) });
+    await recordLocalStoreStreamRow(row(102));
+    expect(await painted()).toEqual([...words, 102]);
+    expect((await readLocalStoreOlder('ses_a', row(102), 5))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([36, 37, 38, 39, 40]);
+    expect((await readLocalStoreAround('ses_a', 'msg_040', 3))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([37, 38, 39, 40, 102]);
   });
 });

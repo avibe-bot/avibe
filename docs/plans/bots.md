@@ -337,6 +337,9 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   on. The Bot's own replies always
   show, including its answers to hidden Harness input: a Bot reporting a Watch
   result to the user reads as the Bot speaking first.
+  A page of history is counted in what its reader sees (`details_hidden`,
+  `shown_types` in `storage/messages_service.py`), or a busy Bot's chat opens
+  with next to nothing in it.
 - **Desktop pet.** It keeps the Vibey mascot art; its bubble uses the main
   Bot's display name.
 

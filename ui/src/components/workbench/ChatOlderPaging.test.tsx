@@ -143,6 +143,10 @@ const renderTranscript = (over: Partial<Props> = {}) => {
   return { ...view, scroller, geometry, props, rerender, scrollTo };
 };
 
+// What woke an Agent folds into one line however many there are, so a page of it fills nothing.
+const reports = (first: number, count: number) =>
+  messages(first, count).map((message) => ({ ...message, author: 'harness', source: 'harness', type: 'harness' }) as WorkbenchMessage);
+
 describe('transcript older-page loading', () => {
   beforeEach(() => {
     vi.stubGlobal('CSS', { escape: (value: string) => value });
@@ -250,7 +254,8 @@ describe('transcript older-page loading', () => {
   };
   it.each(Object.entries(upwardInputs))('accepts %s input at the hard top without a scroll event', async (_name, upward) => {
     const onLoadOlder = vi.fn().mockResolvedValue(true);
-    const { scroller, rerender, props } = renderTranscript({ messages: messages(1, 1), onLoadOlder });
+    // The most rows a page holds, folded into one line: it has stopped loading by itself, and cannot scroll.
+    const { scroller, rerender, props } = renderTranscript({ messages: reports(1, 280), onLoadOlder });
     act(TestResizeObserver.resize);
     rerender({ agentDisplayName: 'Renamed agent' });
     expect(scroller.scrollTop).toBe(0);
@@ -779,6 +784,40 @@ describe('transcript older-page loading', () => {
     expect(onLoadOlder).toHaveBeenCalledTimes(1);
     await act(async () => first.land(true));
     expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads on by itself until the screen is full, and the reader stays at the tail', async () => {
+    const onLoadOlder = vi.fn().mockResolvedValue(true);
+    const { rerender, scroller } = renderTranscript({ messages: messages(301, 2), onLoadOlder });
+    await act(async () => TestResizeObserver.resize());
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+    // A page that draws one line leaves the screen as empty, so the next one follows.
+    await act(async () => rerender({ messages: [...reports(251, 50), ...messages(301, 2)] }));
+    expect(onLoadOlder).toHaveBeenCalledTimes(2);
+
+    await act(async () => rerender({ messages: [...messages(201, 50), ...reports(251, 50), ...messages(301, 2)] }));
+    await act(async () => TestResizeObserver.resize());
+    expect(onLoadOlder).toHaveBeenCalledTimes(2);
+    expect(scroller.scrollTop).toBe(scroller.scrollHeight - scroller.clientHeight);
+  });
+
+  it.each([
+    ['the beginning of the chat', { messages: messages(301, 2), hasOlder: false }],
+    ['the most rows a page holds', { messages: reports(1, 280) }],
+    ['a screen that is full', { messages: messages(301, 50) }],
+    ['a message it is led to', { messages: messages(301, 2), jumpTarget: 'msg-1' }],
+  ] as const)('does not load on by itself at %s', async (_at, over) => {
+    const { props } = renderTranscript(over as Partial<Props>);
+    await act(async () => TestResizeObserver.resize());
+    expect(props.onLoadOlder).not.toHaveBeenCalled();
+  });
+
+  it('does not repeat by itself a page that failed', async () => {
+    const { props } = renderTranscript({ messages: messages(301, 2), onLoadOlder: vi.fn().mockResolvedValue(false) });
+    await act(async () => TestResizeObserver.resize());
+    await act(async () => TestResizeObserver.resize());
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
   });
 
   it('stops when history is exhausted', async () => {

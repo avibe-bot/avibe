@@ -25,7 +25,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
-import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isDetailMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -83,6 +83,7 @@ import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions } from './useChatFind';
+import { useConversationBot } from './useConversationBot';
 import { bindFrameChord } from '../apps/windowChords';
 import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
@@ -440,6 +441,8 @@ export const ChatPage: React.FC = () => {
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
+  const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
+  const { detailsHidden, served: servedHidden, noteServed } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
   const sessionStatusRef = useLatestRef(session?.status ?? null);
   // The shared Messaging settings use this same capability boundary: Editors
@@ -2130,6 +2133,7 @@ export const ChatPage: React.FC = () => {
         setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
+        noteServed(sessionId, restored.detailsHidden);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
         // Returning to the live tail from a historical window: activity ingestion was
         // suppressed while scrolled away, so resync groups from storage — a turn that
@@ -2144,6 +2148,13 @@ export const ChatPage: React.FC = () => {
     },
     [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, cancelPendingUnreadJump],
   );
+
+  // "Hide details" was turned, here or on another device: the window is read again, counted the other way. Asked before
+  // the switch is saved, the server still answers as before; the partners it then sends anew ask once more.
+  useEffect(() => {
+    if (servedHidden === null || servedHidden === detailsHidden || historicalWindowRef.current) return;
+    void reloadLatestMessages();
+  }, [answers.bot, detailsHidden, reloadLatestMessages, servedHidden]);
 
   const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
     if (draftPendingRef.current?.sessionId !== targetSessionId) return;
@@ -2594,6 +2605,7 @@ export const ChatPage: React.FC = () => {
         ));
         setOlderCursor(bootstrap.next_before_id ?? null);
         setHistoricalWindow(false);
+        noteServed(sessionId, bootstrap.details_hidden);
       }
       if (visitUnreadCapturedSessionRef.current !== sessionId) {
         visitUnreadCapturedSessionRef.current = sessionId;
@@ -2853,6 +2865,7 @@ export const ChatPage: React.FC = () => {
   const hasSessionId = Boolean(sessionId);
   const workbenchEventsCallbacksRef = useLatestRef({
     appendMessage,
+    detailsHidden,
     reconcile,
     refresh,
     refreshQueue,
@@ -2966,6 +2979,8 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!isTranscriptMessage(msg)) return;
+        // Not drawn here, so not held either: the window is counted in what he sees, like the server's pages.
+        if (cb.detailsHidden && isDetailMessage(msg)) return;
         // A send this page gave back as a draft is recognised wherever the reader
         // is in the transcript, so the draft can be taken back.
         const streamedClientId = clientMessageIdOf(msg);
@@ -4747,7 +4762,7 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const conversationBot = topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined;
+  const conversationBot = answers.bot;
   // A removed partner leaves its topics to read, under the handle it had.
   const topicPartnerName = topicPartner ? (conversationBot ? botDisplayName(conversationBot) : topicPartner) : null;
   const agentDisplayName = topicPartnerName
@@ -4758,11 +4773,8 @@ export const ChatPage: React.FC = () => {
       && !session?.project_id
       && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
   );
-  // A Bot's conversation reads like talking to a person while its "Hide details"
-  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
-  // before the Bot list has answered. Anything else shows what it always has.
   const details = botConversation
-    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
+    ? conversationDetails(detailsHidden, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
   const shownWorking = working && !partnerTopic;
   const handleLoadFindAroundWindow = useCallback(

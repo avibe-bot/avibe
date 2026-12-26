@@ -1,4 +1,4 @@
-"""CHAT-HISTORY-018: a page of a partner's main chat is counted in what its reader sees.
+"""A page of a partner's main chat is counted in what its reader sees.
 
 With "Hide details" on, the reports of Watches and Tasks and the letters of other Agents are not drawn. They are most of
 what a busy partner's main chat holds, and a page of them showed nothing.
@@ -7,7 +7,7 @@ what a busy partner's main chat holds, and a page of them showed nothing.
 import pytest
 
 from storage import messages_service
-from tests.test_partner_topic_talk import talk  # noqa: F401
+from tests.test_partner_topic_talk import create, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 
 PERSON = 'ses_main'
@@ -68,3 +68,18 @@ def test_who_sees_the_details_gets_them_and_who_only_reads_never_does(busy, mana
     assert texts(reader('GET', PATH + '/bootstrap').get_json()) == words(50, 100)
     assert owner('PATCH', '/api/bots/main', payload={'hide_details': True}).status_code == 200
     assert texts(owner('GET', PATH + '/bootstrap').get_json()) == words(50, 100)
+
+
+def test_a_topic_is_counted_the_same_also_when_its_partner_is_gone(talk):  # noqa: F811
+    engine, owner, _ = talk
+    topic = create(owner)
+    with engine.begin() as conn:
+        for n in range(60):
+            author = 'user' if n < 2 else 'harness'
+            messages_service.append(conn, scope_id=None, session_id=topic, platform='avibe', author=author, source=author,
+                                    message_type=author, text=f'{"word" if n < 2 else "report"} {n}')
+    assert texts(owner('GET', f'/api/sessions/{topic}/bootstrap').get_json()) == words(0, 2)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_set(metadata_json,'$.partner_agent_id','gone') WHERE id=?", (topic,))
+    page = owner('GET', f'/api/sessions/{topic}/bootstrap').get_json()
+    assert texts(page) == words(0, 2) and page['details_hidden']

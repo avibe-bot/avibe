@@ -24,6 +24,8 @@ interface WindowSliceSnapshot {
   messages: WorkbenchMessage[];
   nextBeforeId: string | null;
   historicalWindow: boolean;
+  /** How the server counted this window (``details_hidden``). */
+  detailsHidden?: boolean;
 }
 
 export interface PreserveLatestWindowOptions {
@@ -52,6 +54,7 @@ interface SessionMessagesPageFetcher {
     params?: { aroundId?: string; limit?: number; tail?: boolean; cache?: boolean },
   ) => Promise<{
     messages: WorkbenchMessage[];
+    details_hidden?: boolean;
     next_after_id: string | null;
     next_before_id?: string | null;
   }>;
@@ -111,6 +114,7 @@ export async function loadRestoredLatestWindow(
     messages: nextMessages,
     nextBeforeId,
     historicalWindow: nextHistorical,
+    detailsHidden: res.details_hidden,
   };
 }
 

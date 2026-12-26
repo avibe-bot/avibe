@@ -475,6 +475,8 @@ export type WorkbenchSessionBootstrap = {
     [key: string]: unknown;
   } | null;
   messages: WorkbenchMessage[];
+  /** ``messages`` leaves out what woke the partner (``isDetailMessage``). */
+  details_hidden?: boolean;
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];

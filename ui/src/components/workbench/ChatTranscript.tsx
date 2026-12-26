@@ -480,8 +480,8 @@ export const Transcript = memo(function Transcript({
   const unreadChipEvaluatedForRef = useRef<string | null>(null);
   // Whether the transcript is actually scrollable. Measured by the same
   // ResizeObserver that owns the anchor restore, so it needs no observer of its
-  // own and is fresh in the commit that changes either side of the comparison.
-  const [historyOverflows, setHistoryOverflows] = useState(false);
+  // own and is fresh in the commit that changes either side of the comparison. Null: not measured yet.
+  const [historyOverflows, setHistoryOverflows] = useState<boolean | null>(null);
   // Surfaces a failed older-page fetch. Without it the spinner simply vanishes,
   // which is indistinguishable from reaching the start of history — and a failure
   // adds no content, so nothing moves and the trigger below has no change to react
@@ -1038,7 +1038,7 @@ export const Transcript = memo(function Transcript({
   // The end-of-history line answers "why did paging stop?" — a question only a
   // reader who actually scrolled can have asked. A chat that fits the viewport
   // never paged, so there the same line is noise rather than an answer.
-  const atHistoryStart = !hasOlder && historyOverflows;
+  const atHistoryStart = !hasOlder && historyOverflows === true;
 
   // Capture the topmost (partly) visible row as the restore anchor. Viewport-
   // relative rects keep this correct regardless of the scroll container's padding;
@@ -1434,7 +1434,23 @@ export const Transcript = memo(function Transcript({
     });
   }, [captureAnchor, hasOlder, jumpTarget, loadingOlder, pinnedRef, restoreScrollPosition, session.id, setFollowingTail, whenSettled]);
 
-  // Only upward input asks for another page. Settling a request or changing
+  // A screen that is not full has nothing to scroll, so it asks for the pages before it by itself, up to the window's
+  // cap: a page may draw as little as one folded line. The reader stays at the tail.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0 || historyOverflows || el.scrollHeight > el.clientHeight + 1) return;
+    if (skeleton || !hasOlder || loadingOlder || loadInFlightRef.current || olderLoadFailed || jumpTarget) return;
+    if (messages.length + OLDER_PAGE_SIZE > MAX_RETAINED_MESSAGES) return;
+    const requestingSession = session.id;
+    loadInFlightRef.current = true;
+    void Promise.resolve(loadOlderRef.current(whenSettled)).then((ok) => {
+      if (lastSessionRef.current !== requestingSession) return;
+      loadInFlightRef.current = false;
+      if (ok === false) setOlderLoadFailed(true);
+    });
+  }, [hasOlder, historyOverflows, jumpTarget, loadingOlder, messages, olderLoadFailed, session.id, skeleton, whenSettled]);
+
+  // Beyond that, only upward input asks for another page. Settling a request or changing
   // layout is not a new request, even if the viewport remains near the top.
   // At the retained-window cap, a page that lands drops the newest rows (see
   // ``loadOlderMessages``). Ahead of the top, a page is asked for only while

@@ -26,7 +26,7 @@
 import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
 import { isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
-import { isTranscriptMessage } from '../chatMessageTypes';
+import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
   getLocalSnapshotPrincipal,
@@ -1433,6 +1433,14 @@ export function readLocalStoreWindow(
   });
 }
 
+const drawnIn = (chrome: LocalStoreChatChrome | undefined) => (row: WorkbenchMessage): boolean => (
+  !(chrome?.details_hidden && isDetailMessage(row))
+);
+
+async function drawnInSession(tx: IDBTransaction, sessionId: string) {
+  return drawnIn((await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>))?.chrome);
+}
+
 async function windowIn(
   tx: IDBTransaction,
   sessionId: string,
@@ -1441,6 +1449,7 @@ async function windowIn(
 ): Promise<Omit<LocalStoreWindow, 'session'> & { session: StoredSession | undefined; ranges: StoredRanges['ranges'] }> {
   const session = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
   const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
+  const drawn = drawnIn(session?.chrome);
   const rows: StoredMessage[] = [];
   const upper = before ? IDBKeyRange.bound([sessionId], [sessionId, before.at, before.id], false, true) : sessionKeyRange(sessionId, null, null);
   await new Promise<void>((resolve, reject) => {
@@ -1452,7 +1461,7 @@ async function windowIn(
         resolve();
         return;
       }
-      rows.push(current.value as StoredMessage);
+      if (drawn((current.value as StoredMessage).row)) rows.push(current.value as StoredMessage);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1479,6 +1488,8 @@ export type LocalStoreChatChrome = {
   default_agent_name: string | null;
   can_chat: boolean;
   chat_message_font_size: number | null;
+  /** This chat does not draw what woke the partner, so it is painted and counted without it. */
+  details_hidden?: boolean;
 };
 
 /** A conversation as its chat paints it: its row, its bootstrap's chrome, its
@@ -1579,7 +1590,7 @@ function patchHotWithRows(
   }
   const nextMessages = [...entry.messages];
   let hadOlder = entry.messages.length > 0 && entry.next_before_id !== null;
-  for (const row of rows) {
+  for (const row of rows.filter(drawnIn(entry.chrome))) {
     const newKey = orderKeyOf(row);
     const existingIndex = nextMessages.findIndex((item) => item.id === row.id);
     if (existingIndex !== -1) {
@@ -1799,12 +1810,13 @@ function rangeAt(ranges: readonly CoverageRange[], key: OrderKey): CoverageRange
 function rowsBetween(
   tx: IDBTransaction,
   sessionId: string,
-  { low, high, highExclusive = false, newestFirst, limit }: {
+  { low, high, highExclusive = false, newestFirst, limit, drawn }: {
     low: OrderKey | null;
     high: OrderKey | null;
     highExclusive?: boolean;
     newestFirst: boolean;
     limit: number;
+    drawn: (row: WorkbenchMessage) => boolean;
   },
 ): Promise<{ rows: WorkbenchMessage[]; more: boolean }> {
   // An empty stretch (the row is the first one the stretch holds) has no keys,
@@ -1826,7 +1838,8 @@ function rowsBetween(
         resolve({ rows: newestFirst ? rows.reverse() : rows, more });
         return;
       }
-      rows.push((current.value as StoredMessage).row);
+      const { row } = current.value as StoredMessage;
+      if (drawn(row)) rows.push(row);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1837,12 +1850,13 @@ function rowsBetween(
  *  chat can show at once when the reader scrolls past ``row``, before the
  *  server's page for the same stretch answers. */
 export function readLocalStoreOlder(sessionId: string, row: WorkbenchMessage, limit = 50): Promise<LocalStoreHistory | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const range = rangeAt(ranges, orderKeyOf(row));
     if (!range) return { messages: [], moreStored: false, startReached: false };
     const { rows, more } = await rowsBetween(tx, sessionId, {
-      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit,
+      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit, drawn,
     });
     return { messages: rows, moreStored: more, startReached: !more && range.from === null };
   });
@@ -1857,17 +1871,18 @@ export function readLocalStoreAround(
   anchorId: string,
   limit = 50,
 ): Promise<(LocalStoreHistory & { reachesTail: boolean }) | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const anchor = await settle(tx.objectStore(MESSAGES).get(anchorId) as IDBRequest<StoredMessage | undefined>);
     if (!anchor || anchor.sessionId !== sessionId) return null;
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const key = orderKeyOf(anchor.row);
     const range = rangeAt(ranges, key);
     if (!range) return null;
-    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit });
+    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit, drawn });
     const toTail = tailHolds(range, currentStreamToken());
     // From the anchor itself (``low`` is inclusive), so one more than ``limit``.
-    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1 });
+    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1, drawn });
     return {
       messages: [...older.rows, ...newer.rows],
       moreStored: older.more,

@@ -1095,24 +1095,27 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any], *, render_l
 
 
 def details_hidden(conn: Connection, session_id: str, context) -> bool:
-    """Whether this reader sees a partner's main chat as a talk between two, without what woke the partner in between.
+    """Whether this reader sees a partner's chat, main or topic, as a talk between two, without what woke the partner in between.
 
     That is "Hide details" (docs/plans/bots.md D5): on unless who manages the instance turned it off, and always on for
     who only reads. Any other chat shows everything.
     """
-    from storage.agent_session_rows import visible_bot_session_agent_id
+    from storage import rooms
+    from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
     from storage.models import agents
 
-    if (agent_id := visible_bot_session_agent_id(conn, session_id)) is None:
-        return False
+    topic = is_partner_topic(session_id)
+    person = rooms.person_of(conn, session_id) if topic else session_id
+    if (agent_id := visible_bot_session_agent_id(conn, person)) is None:
+        return topic  # Its partner was removed, and what was said there stays to read.
     if context is None or not context.can_manage_instance:
         return True
     return conn.scalar(select(func.json_extract(agents.c.metadata_json, '$.bot.hide_details')).where(agents.c.id == agent_id)) != 0
 
 
-def shown_types(conn: Connection, session_id: str, context) -> tuple[str, ...]:
-    """What the transcript of this chat draws for this reader. A page is counted in these, or it shows less than a page."""
-    return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden(conn, session_id, context) else TRANSCRIPT_TYPES
+def shown_types(details_hidden: bool) -> tuple[str, ...]:
+    """What a transcript draws. A page is counted in these, or it shows less than a page."""
+    return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden else TRANSCRIPT_TYPES
 
 
 def _is_searchable_transcript_row(
