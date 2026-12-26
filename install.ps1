@@ -1426,11 +1426,18 @@ function Get-BlockingProcesses {
         if (-not $text.Trim()) {
             # Protected system processes routinely omit both fields. Check
             # ownership only for names that could be running the installation.
-            if ($row.Name -match '^(pythonw?[0-9.]*|vibe|avibe(-desktop)?|uvx?|node|opencode|cloudflared|cmd|powershell|pwsh)\.exe$') {
+            if ($row.Name -notmatch '^(pythonw?[0-9.]*|vibe|avibe(-desktop)?|uvx?|node|opencode|cloudflared|cmd|powershell|pwsh)\.exe$') {
+                continue
+            }
+            try {
                 $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
-                if ($owner.ReturnValue -ne 0 -or !$owner.Sid -or $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                    $process.Id
-                }
+            } catch {
+                $owner = $null
+            }
+            # Only a known different owner rules the worker out.
+            if ($owner.ReturnValue -ne 0 -or !$owner.Sid -or
+                $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                $process.Id
             }
             continue
         }
@@ -1799,8 +1806,8 @@ function Uninstall-Avibe {
         try {
             $running = @(Get-BlockingProcesses -Paths $doomed)
         } catch {
-            Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
-            return 1
+            $running = $null
+            break
         }
         if ($running.Count -eq 0) {
             if ($clear) { break }
@@ -1812,7 +1819,7 @@ function Uninstall-Avibe {
         Start-Sleep -Seconds 1
     }
     $unreadable = @($running | Where-Object { $_ -is [int] })
-    if ($unreadable.Count) {
+    if ($null -eq $running -or $unreadable.Count) {
         Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
         foreach ($id in $unreadable) { Write-Host "  pid $id" }
         return 1

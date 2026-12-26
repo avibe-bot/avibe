@@ -1317,7 +1317,9 @@ def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_ove
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
-@pytest.mark.parametrize("case", ["gap", "late-gap", "reused-ancestor", "reused-parent", "unreadable", "clear"])
+@pytest.mark.parametrize(
+    "case", ["gap", "late-gap", "reused-ancestor", "reused-parent", "unreadable", "unknown-owner", "recovers", "clear"]
+)
 def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, case):
     command = r"""
     $Purge = $Yes = $true
@@ -1325,6 +1327,7 @@ def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, ca
     function Start-Sleep {}
     function Invoke-CimMethod {
         param($InputObject, $MethodName)
+        if ($env:CASE -eq 'unknown-owner' -and $InputObject.ProcessId -eq 4242) { throw 'access denied' }
         $sid = if ($InputObject.ProcessId -eq 4242) { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
                else { 'S-1-5-18' }
         [pscustomobject]@{ ReturnValue = 0; Sid = $sid }
@@ -1342,19 +1345,26 @@ def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, ca
             ExecutablePath = $null; CommandLine = $null
         }
         if ($env:CASE -eq 'reused-parent') { $worker.ParentProcessId = $PID; $worker.CreationDate = 1 }
-        if ($env:CASE -ne 'unreadable') { $worker.CommandLine = "python $env:AVIBE_HOME\logs" }
+        if ($env:CASE -eq 'recovers') {
+            if ($script:looks -gt 1) { $worker.CommandLine = 'python other.py' }
+        } elseif ($env:CASE -notin 'unreadable', 'unknown-owner') {
+            $worker.CommandLine = "python $env:AVIBE_HOME\logs"
+        }
         $worker
     }
     "status=$(Uninstall-Avibe | Select-Object -Last 1) looks=$script:looks"
     """
     output = _powershell(layout, shell, command, CASE=case)
     text = "\n".join(output)
-    if case == "clear":
-        assert output[-1] == "status=0 looks=2", text
+    if case in ("clear", "recovers"):
+        assert output[-1] == f"status=0 looks={2 if case == 'clear' else 3}", text
         assert not layout.avibe_home.exists()
         return
     assert output[-1].startswith("status=1 ") and "pid 4242" in text, text
-    assert ("No process list is available here" if case == "unreadable" else STOP_THEM.strip()) in text
+    if case in ("unreadable", "unknown-owner"):
+        assert "No process list is available here" in text
+    else:
+        assert STOP_THEM.strip() in text
     assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
     assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
 
