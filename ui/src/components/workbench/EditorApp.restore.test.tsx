@@ -43,14 +43,15 @@ vi.mock('./MonacoEditor', () => ({
   MonacoDiffEditor: () => null,
 }));
 
-const previewMounts = vi.hoisted(() => ({ count: 0 }));
+const previewState = vi.hoisted(() => ({ mounts: 0, shouldLoad: false }));
 vi.mock('../ui/file-preview', async () => {
   const React = await import('react');
   return {
-    FilePreview: ({ source }: { source: { name: string } }) => {
+    FilePreview: ({ source, onLoadState }: { source: { name: string }; onLoadState?: (loaded: boolean) => void }) => {
       React.useEffect(() => {
-        previewMounts.count += 1;
-      }, []);
+        previewState.mounts += 1;
+        onLoadState?.(previewState.shouldLoad);
+      }, [onLoadState]);
       return <div data-testid="file-preview">{source.name}</div>;
     },
   };
@@ -82,7 +83,8 @@ function renderRestored(restore: { root: string; tabs: { path: string; name: str
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.stateProvider = null;
-  previewMounts.count = 0;
+  previewState.mounts = 0;
+  previewState.shouldLoad = false;
   mocks.listDir.mockResolvedValue({ ok: true, path: '/Users/demo/Docs', parent: '/Users/demo', entries: [] });
 });
 
@@ -253,12 +255,8 @@ describe('EditorApp session restore across silent folders', () => {
     expect(mocks.stateProvider?.()).toMatchObject({ activePath: '/Users/demo/Docs/a.txt' });
   });
 
-  it('retries a kept silent preview tab on tab click and remounts FilePreview once the folder answers', async () => {
-    let allowPhoto = false;
-    mocks.fileMeta.mockImplementation(async () => {
-      if (!allowPhoto) throw new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false);
-      return { ok: true, name: 'photo.png', ext: 'png', kind: 'file', size: 100, mtime: 400, mime: 'image/png', text: false };
-    });
+  it('keeps a silent preview tab retryable across failed content loads until content actually loads', async () => {
+    mocks.fileMeta.mockRejectedValue(new FilesApiError('folder_silent', "Avibe can't read this folder right now.", false));
 
     renderRestored({
       root: '/Users/demo/Docs',
@@ -267,17 +265,21 @@ describe('EditorApp session restore across silent folders', () => {
     });
 
     await screen.findByTestId('file-preview');
-    expect(previewMounts.count).toBe(1);
+    expect(previewState.mounts).toBe(1);
 
-    // Folder wakes up; clicking the preview tab retries and remounts FilePreview.
-    allowPhoto = true;
+    // First retry still fails to load content: tab must remain retryable.
     fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));
-    await waitFor(() => expect(previewMounts.count).toBe(2));
+    await waitFor(() => expect(previewState.mounts).toBe(2));
 
-    // Once loaded, clicking the tab again does not remount FilePreview.
+    // Content now loads on the second retry: clears the retry marker.
+    previewState.shouldLoad = true;
+    fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));
+    await waitFor(() => expect(previewState.mounts).toBe(3));
+
+    // Once content loaded, clicking the tab again does not remount FilePreview.
     fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));
     await act(async () => { await Promise.resolve(); });
-    expect(previewMounts.count).toBe(2);
+    expect(previewState.mounts).toBe(3);
   });
 
   it('retries an unloaded text tab from the explorer even when mtime is unchanged', async () => {

@@ -222,17 +222,6 @@ export const EditorApp: React.FC<{
     [],
   );
 
-  const retryPreviewTab = useCallback((id: string, path: string) => {
-    void fileMeta(path)
-      .then((m) => {
-        unloadedTabsRef.current.delete(id);
-        setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, mtime: m.mtime, reload: (x.reload ?? 0) + 1 } : x)));
-      })
-      .catch(() => {
-        setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
-      });
-  }, []);
-
   // Open (or focus) a rich file (raster image / PDF / Office doc) as a read-only preview tab (no
   // Monaco). Dedups by path inside the updater so a fast double-open can't append two tabs.
   const openPreview = useCallback((path: string, name: string) => {
@@ -243,12 +232,14 @@ export const EditorApp: React.FC<{
       const id = existing ? existing.id : `t${++tabSeq.current}`;
       setActive(id);
       if (existing) {
-        if (unloadedTabsRef.current.has(existing.id)) retryPreviewTab(existing.id, path);
+        if (unloadedTabsRef.current.has(existing.id)) {
+          return ts.map((x) => (x.id === id ? { ...x, reload: (x.reload ?? 0) + 1 } : x));
+        }
         return ts;
       }
       return [...ts, { id, path, name, mtime: null, kind: 'preview' }];
     });
-  }, [retryPreviewTab]);
+  }, []);
 
   // Open (or focus) a file at a search match and select the range in Monaco. Fetch fresh metadata
   // for the save baseline + re-validation, mirroring the explorer's open path.
@@ -818,8 +809,7 @@ export const EditorApp: React.FC<{
                         onClick={() => {
                           setActive(tab.id);
                           if (unloadedTabsRef.current.has(tab.id) && !dirtyRef.current[tab.id]) {
-                            if (tab.kind === 'preview' && tab.path) retryPreviewTab(tab.id, tab.path);
-                            else setTabs((ts) => ts.map((x) => (x.id === tab.id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
+                            setTabs((ts) => ts.map((x) => (x.id === tab.id ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
                           }
                         }}
                         className="flex items-center gap-1.5"
@@ -855,7 +845,15 @@ export const EditorApp: React.FC<{
                         // Preview tabs have no chrome of their own (unlike the chat modal / Files
                         // Preview window / mobile overlay), so hand the kernel a download action for
                         // its image control cluster — the one image shell that would otherwise lack it.
-                        <FilePreview key={tab.reload ?? 0} source={{ url: contentUrl(tab.path), name: tab.name }} onDownload={() => downloadFile(tab.path!)} />
+                        <FilePreview
+                          key={tab.reload ?? 0}
+                          source={{ url: contentUrl(tab.path), name: tab.name }}
+                          onDownload={() => downloadFile(tab.path!)}
+                          onLoadState={(loaded) => {
+                            if (loaded) unloadedTabsRef.current.delete(tab.id);
+                            else unloadedTabsRef.current.add(tab.id);
+                          }}
+                        />
                       ) : (
                         <Suspense fallback={<div className="grid h-full place-items-center text-[12px] text-muted">{t('common.loading')}</div>}>
                           <FileEditorPane
