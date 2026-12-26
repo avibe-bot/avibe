@@ -113,11 +113,19 @@ function createLab() {
   const markSeen = (ids: string[]) => {
     const fresh = ids.filter((id) => !state.seen[id]);
     if (fresh.length === 0) return;
+    const say = () => {
+      window.setTimeout(() => state.said && set({ said: '' }), 900);
+      afterSeen();
+    };
+    // Several at once: a mark that stands once goes straight to the last; ticks and bubbles turn one by one.
+    if (state.variant !== 'tick' && state.variant !== 'bubble') {
+      set({ seen: { ...state.seen, ...Object.fromEntries(fresh.map((id) => [id, true as const])) }, said: SEEN_WORD });
+      return say();
+    }
     fresh.forEach((id, index) => {
       window.setTimeout(() => {
         set({ seen: { ...state.seen, [id]: true }, said: SEEN_WORD });
-        window.setTimeout(() => state.said && set({ said: '' }), 900);
-        if (index === fresh.length - 1) afterSeen();
+        if (index === fresh.length - 1) say();
       }, index * 110);
     });
   };
@@ -278,43 +286,53 @@ const shrinkAway = (el: HTMLElement, move: boolean) => {
   after(play(el, [{ transform: 'none', opacity: 1 }, { transform: 'scale(0.5)', opacity: 0 }], 160, { fill: 'forwards' }), () => el.remove());
 };
 
-// 5 · Two small dots beside his bubble: they open, blink once, and look at it.
+// 5 · Two small eyes beside his bubble: they open, blink once, and look at his words. Drawn, not an emoji:
+// they take the theme's own colours and can move.
+const EYE = 10;
+const PUPIL = 4;
+const LOOK = 'translateX(1.5px)';
 function eyesMark(parts: Parts, move: boolean) {
-  const el = make('pointer-events-none absolute flex items-center gap-1', 'eyes');
+  const el = make('pointer-events-none absolute flex items-center gap-0.5', 'eyes');
   for (let index = 0; index < 2; index += 1) {
-    const dot = document.createElement('span');
-    dot.className = 'relative block size-1 rounded-full bg-muted/70';
-    // The partner's colour while it looks; then the dots rest in grey.
-    const lit = document.createElement('span');
-    lit.className = 'absolute inset-0 rounded-full bg-mint opacity-0';
-    dot.appendChild(lit);
-    el.appendChild(dot);
+    const eye = document.createElement('span');
+    eye.className = 'relative block shrink-0 rounded-full border border-edge bg-surface';
+    eye.style.width = `${EYE}px`;
+    eye.style.height = `${EYE}px`;
+    const pupil = document.createElement('span');
+    pupil.className = 'absolute block rounded-full bg-foreground';
+    pupil.style.width = `${PUPIL}px`;
+    pupil.style.height = `${PUPIL}px`;
+    pupil.style.left = `${(EYE - 2 - PUPIL) / 2}px`;
+    pupil.style.top = `${(EYE - 2 - PUPIL) / 2}px`;
+    // At rest they look at his words.
+    pupil.style.transform = LOOK;
+    eye.appendChild(pupil);
+    el.appendChild(eye);
     if (move) {
       play(
-        dot,
+        eye,
         [
           { transform: 'scaleY(0)', opacity: 0 },
-          { transform: 'scaleY(1)', opacity: 1, offset: 0.3 },
-          { transform: 'scaleY(1)', offset: 0.46 },
-          { transform: 'scaleY(0.1)', offset: 0.58 },
-          { transform: 'scaleY(1)', offset: 0.72 },
+          { transform: 'scaleY(1)', opacity: 1, offset: 0.28 },
+          { transform: 'scaleY(1)', offset: 0.44 },
+          { transform: 'scaleY(0.1)', offset: 0.54 },
+          { transform: 'scaleY(1)', offset: 0.66 },
           { transform: 'scaleY(1)' },
         ],
         380,
       );
-      play(lit, [{ opacity: 1 }, { opacity: 1, offset: 0.7 }, { opacity: 0 }], 1500, { easing: 'ease-out' });
+      play(pupil, [{ transform: 'translateX(-1.5px)' }, { transform: 'translateX(-1.5px)', offset: 0.66 }, { transform: LOOK }], 380);
     }
   }
   parts.column.appendChild(el);
   placeEyes(el, parts);
-  if (move) play(el, [{ transform: 'translateX(-3px)' }, { transform: 'translateX(-3px)', offset: 0.72 }, { transform: 'none' }], 380);
   return el;
 }
 function placeEyes(el: HTMLElement, parts: Parts) {
   parts.column.style.position = 'relative';
-  el.style.right = `${parts.column.offsetWidth - parts.bubble.offsetLeft + 8}px`;
+  el.style.right = `${parts.column.offsetWidth - parts.bubble.offsetLeft + 6}px`;
   // Level with the last line of his words.
-  el.style.top = `${parts.bubble.offsetTop + parts.bubble.offsetHeight - 23}px`;
+  el.style.top = `${parts.bubble.offsetTop + parts.bubble.offsetHeight - 26}px`;
 }
 const closeEyes = (el: HTMLElement, move: boolean) => {
   if (!move) return el.remove();
@@ -535,6 +553,10 @@ function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { na
   const to = centre(face.getBoundingClientRect());
   const grow = face.getBoundingClientRect().width / 16 || 1.5;
   play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.9 }, { opacity: 1 }], 340, { easing: 'linear' });
+  // The name waits for what travels across its place.
+  for (const beside of Array.from(face.parentElement?.children ?? [])) {
+    if (beside !== face) play(beside, [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }], 420, { easing: 'linear' });
+  }
   after(
     play(old, [{ transform: 'none' }, { transform: `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${grow})` }], 340, { fill: 'forwards' }),
     done,
@@ -573,7 +595,7 @@ function useSigns(page: RefObject<HTMLDivElement | null>, partner: { name: strin
 // ----- The strip above the page -----
 
 const chip = (on: boolean) =>
-  `shrink-0 rounded-full border px-2.5 py-1 text-xs leading-none ${on ? 'border-foreground bg-foreground text-background' : 'border-edge bg-field text-muted'}`;
+  `shrink-0 rounded-full border px-3 py-2 text-xs leading-none ${on ? 'border-foreground bg-foreground text-background' : 'border-edge bg-field text-muted'}`;
 
 export interface ReadyMessage {
   label: string;
@@ -652,11 +674,13 @@ function Strip({ state, ready }: { state: LabState; ready: ReadyMessage[] }) {
  * The page with the sign on it. `film`: no strip; the last message of his is seen as soon as the page
  * stands, and the motion is held at `at` ms (null: it runs, and the picture is taken at rest).
  */
-export function SeenLab({ children, partner, ready = [], film }: {
+export function SeenLab({ children, partner, ready = [], film, asTouch }: {
   children: ReactNode;
   partner: { name: string; avatar: BotAvatarSpec | null };
   ready?: ReadyMessage[];
   film?: { at: number | null; answer?: string };
+  /** Drawn as a phone draws it (the time under a bubble always stands on touch), where the browser is none. */
+  asTouch?: boolean;
 }) {
   const state = useSyncExternalStore(lab.subscribe, lab.get);
   const page = useRef<HTMLDivElement>(null);
@@ -690,11 +714,11 @@ export function SeenLab({ children, partner, ready = [], film }: {
       if (!root || stand.length === 0 || !stand.every((each) => partsOf(root, each.id))) return;
       window.clearInterval(timer);
       void document.fonts.ready.then(() =>
-        requestAnimationFrame(() => {
+        window.setTimeout(() => {
           hold = film.at;
           if (film.answer) lab.answerNow(film.answer);
           else lab.markSeen(waiting.map((each) => each.id));
-        }),
+        }, 450),
       );
     }, 50);
     return () => window.clearInterval(timer);
@@ -703,7 +727,7 @@ export function SeenLab({ children, partner, ready = [], film }: {
     <div className="fixed inset-0 flex flex-col bg-background text-foreground">
       {film ? null : <Strip state={state} ready={ready} />}
       {/* What the page fixes to the window (its phone surface) is fixed to this room instead. */}
-      <style>{'[data-seen-room] .fixed { max-height: 100%; }'}</style>
+      <style>{`[data-seen-room] .fixed { max-height: 100%; }${asTouch ? ' [data-seen-room] .pointer-coarse\\:opacity-100 { opacity: 1; }' : ''}`}</style>
       <div ref={page} data-seen-room="" className="relative min-h-0 flex-1 overflow-hidden" style={{ contain: 'layout' }}>
         {children}
       </div>

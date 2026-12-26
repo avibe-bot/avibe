@@ -218,10 +218,10 @@ const film = (variant: SeenVariant, at: number | null): FrameSpec => ({
   ...phone,
   name: `film-${variant}-${at ?? 'rest'}`,
   title: `${NAME[variant]} · 看到的那一刻${at === null ? '之后，停下来的样子' : `，第 ${at} 毫秒`}`,
-  wait: at === null ? 2400 : 700,
+  wait: at === null ? 2800 : 1200,
   render: () => {
     begin({ variant, tail: [{ text: '等一下，先别发', seen: true }, { text: '标题我再想想', seen: false }] });
-    return <SeenLab partner={who} film={{ at }}><Page /></SeenLab>;
+    return <SeenLab partner={who} film={{ at }} asTouch><Page /></SeenLab>;
   },
 });
 const faceAnswer = (at: number | null): FrameSpec => ({
@@ -229,10 +229,10 @@ const faceAnswer = (at: number | null): FrameSpec => ({
   ...phone,
   name: `film-face-answer-${at ?? 'rest'}`,
   title: `头像 · 它回答了：小头像变成回答的头像${at === null ? '，停下来的样子' : `，第 ${at} 毫秒`}`,
-  wait: at === null ? 2400 : 900,
+  wait: at === null ? 2800 : 1400,
   render: () => {
     begin({ variant: 'face', tail: [{ text: '等一下，先别发', seen: true }] });
-    return <SeenLab partner={who} film={{ at, answer: ANSWERS[0] }}><Page /></SeenLab>;
+    return <SeenLab partner={who} film={{ at, answer: ANSWERS[0] }} asTouch><Page /></SeenLab>;
   },
 });
 /** Never answered, and at rest: three messages of his at the end, a spoken one and a picture among them. */
@@ -251,7 +251,7 @@ const rest = (variant: SeenVariant, size: { width: number; height: number }, nam
         { text: '还是按第一版来', seen: true },
       ],
     });
-    return <SeenLab partner={who} film={{ at: null }}><Page /></SeenLab>;
+    return <SeenLab partner={who} film={{ at: null }} asTouch={size.width < 768}><Page /></SeenLab>;
   },
 });
 
@@ -265,7 +265,7 @@ const designFrames = frames([
     render: () => {
       const variant = asked.get('v');
       begin({ variant: isVariant(variant) ? variant : 'emoji', busy: asked.get('busy') === '1', answers: ANSWERS });
-      return <SeenLab partner={who} ready={READY}><Page /></SeenLab>;
+      return <SeenLab partner={who} ready={READY} asTouch={asked.get('touch') === '1'}><Page /></SeenLab>;
     },
   },
   ...SEEN_VARIANTS.flatMap((each) => MOMENTS.map((at) => film(each.id, at))),

@@ -192,7 +192,7 @@ async function seenWalk() {
     const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
     const seen = {};
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/try')}&theme=${walkTheme}&lang=zh&v=${variant}`);
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/try')}&theme=${walkTheme}&lang=zh&v=${variant}&touch=1`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
     await step('open', async () => { await snap('00-open'); });
     await step('short', async () => {
@@ -202,10 +202,11 @@ async function seenWalk() {
       await page.waitForTimeout(2700); await snap('03-answered'); seen.answered = await marks();
     });
     await step('typed', async () => {
-      await page.fill('[data-composer-root] textarea', '标题再短一点', { timeout: 3000 });
-      await page.keyboard.press('Enter');
+      const field = page.locator('textarea:visible').first();
+      await field.fill('标题再短一点', { timeout: 3000 });
+      await field.press('Enter');
       await page.waitForTimeout(250);
-      if ((await page.inputValue('[data-composer-root] textarea')) !== '') await page.click('role=button[name="发送"]', { timeout: 3000 });
+      if ((await field.inputValue()) !== '') await page.click('role=button[name="发送"]', { timeout: 3000 });
       await page.waitForTimeout(120); await snap('04-typed-pending');
       await page.waitForTimeout(600); await snap('05-typed-sent');
       await page.waitForTimeout(1500); await snap('06-typed-seen'); seen.typed = await marks();
