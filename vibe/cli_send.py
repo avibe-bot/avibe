@@ -15,8 +15,8 @@ _HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [-
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
   --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
-  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)
-  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet
+  --edit            replace message N of yours to the user, until they write below it; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
+  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
   --no-reply        no answer and no read receipt wanted
   --when now        joins the running Turn, or starts one (default)
@@ -666,7 +666,7 @@ _UNCHANGED = {
     "room_archived": "{archived}.{back}",
     "frozen": "the user has written below it.",
     "reacted": "the user has put {emoji} on it.",
-    "superseded": "it is not your latest message there any more.",
+    "superseded": "it can no longer be changed.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
     "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
@@ -779,7 +779,8 @@ def _change(args: argparse.Namespace) -> int:
             print(f"{ref} is withdrawn already." if args.withdraw else f"{ref} says that already.")
         else:
             print(f"Withdrawn: {ref}. A notification already shown keeps the old words." if args.withdraw
-                  else f"Changed {ref}. The number stays; nobody was notified.")
+                  else f"Changed {ref}. The user had read it, so it notifies again." if payload.get("unread")
+                  else f"Changed {ref}. The user has not read it yet.")
         print_put_away(payload)
         return 0
     unsent = text if code in (_UNSENT_CODES | {"not_running"}) else None

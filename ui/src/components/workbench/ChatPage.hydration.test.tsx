@@ -474,9 +474,15 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       });
       expect(calls()).toEqual(['read', ['while-away']]);
 
+      // One he had read says something else: unread again, and the same question.
+      await act(async () => {
+        for (const events of handlers) events.onMessageUpdated?.({ ...projectedMessage('while-there', 'other words'), author: 'agent', source: 'agent', type: 'result', revision: 2, created_at: new Date().toISOString() });
+      });
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there']]));
+
       // He is back at the mouse.
       act(() => { window.dispatchEvent(new Event('pointerdown')); });
-      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there'], 'read']));
     } finally {
       vi.useRealTimers();
     }

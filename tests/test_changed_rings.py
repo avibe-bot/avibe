@@ -1,0 +1,142 @@
+"""A message he had read says something else: it is a new message again. One he had not read only changes its words."""
+import asyncio
+from unittest.mock import Mock
+
+import pytest
+
+from core import revision_events, web_push_notifications as push
+from storage import message_quotes  # noqa: F401
+from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_quotes_both_ways import _read, _say
+from tests.test_room_revisions import _call
+from tests.test_rooms import PERSON, here, page  # noqa: F401
+from tests.two_rooms import begin, step
+
+WORDS = ("One", "Two", "Three")
+
+
+@pytest.fixture
+def rung(monkeypatch):
+    """The wait is over when a test says so; what then goes to the phones."""
+    waiting, sent = [], Mock()
+    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
+    monkeypatch.setattr(push, "ring_again", lambda *what: waiting.append(what))
+    monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
+
+    def over():
+        while waiting:
+            push._ring_again(*waiting.pop(0))
+        calls = [(call.args[0]["message_id"], call.args[0]["body"]) for call in sent.call_args_list]
+        sent.reset_mock()
+        return calls
+
+    over.waiting, over.sent, over.told = waiting, sent, []
+    monkeypatch.setattr(revision_events, "_emit", lambda name, data: over.told.append((name, data)))
+    return over
+
+
+async def _said(talk, room, rung, *, read=True):
+    """He asks, the partner says three things and its Turn goes on. Their rows, as the page has them."""
+    engine, owner, wakes = talk
+    _say(owner, room, "How far are you?", "ask")
+    turn = await begin(engine, wakes[-1], "turn_said")
+    for words in WORDS:
+        await step(engine, turn, words, address=room, words=words)
+    if read:
+        _open(owner, room)
+    rung.sent.reset_mock()
+    return [row for row in page(owner, room)["messages"] if row["author"] == "agent"]
+
+
+def _open(owner, room):
+    assert owner("POST", f"/api/sessions/{room}/mark-read", payload={}).status_code == 200
+
+
+def _ref(row, room):
+    return f"{'main' if room == PERSON else room}/{row['number']}"
+
+
+def _texts(owner, room):
+    return [row["text"] for row in page(owner, room)["messages"] if row["author"] == "agent"]
+
+
+def _row(owner, room, mid):
+    return next(row for row in page(owner, room)["messages"] if row["id"] == mid)
+
+
+async def test_a_read_one_becomes_unread_then_goes_to_the_end_and_rings(talk, here, rung):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, rung)
+    changed = _call(engine, _ref(first, here), "One, corrected")
+    assert changed["ok"] and changed["unread"]
+    assert _texts(owner, here) == ["One, corrected", "Two", "Three"] and not _row(owner, here, first["id"])["read_at"]
+    assert ("inbox.unread.changed", {"session_id": here, "scope_id": None, "delta": 1}) in rung.told
+    assert rung() == [(first["id"], "One, corrected")]
+
+    moved = _row(owner, here, first["id"])
+    assert _texts(owner, here) == ["Two", "Three", "One, corrected"]
+    assert moved["number"] == first["number"] and moved["revision"] == 2 and moved["delivered_at"] > first["created_at"]
+    assert [data["delivered_at"] for name, data in rung.told if name == "message.updated"] == [None, moved["delivered_at"]]
+    versions = owner("GET", f"/api/sessions/{here}/messages/{first['id']}/versions").get_json()
+    assert "One" in [version["text"] for version in versions["versions"]]
+    # It is unread now, so the next change is only new words.
+    assert "unread" not in _call(engine, _ref(first, here), "One, corrected twice") and not rung.waiting
+    assert _texts(owner, here) == ["Two", "Three", "One, corrected twice"]
+
+
+async def test_an_unread_one_changes_where_it_stands_and_is_silent(talk, here, rung):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, rung, read=False)
+    assert "unread" not in _call(engine, _ref(first, here), "One, corrected")
+    assert not rung.waiting and _texts(owner, here) == ["One, corrected", "Two", "Three"]
+
+
+@pytest.mark.parametrize("meanwhile", ["reads", "writes", "emoji", "withdrawn"])
+async def test_what_happens_in_the_wait_leaves_it_where_it_stood(talk, here, rung, meanwhile):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, rung)
+    assert _call(engine, _ref(first, here), "One, corrected")["unread"]
+    if meanwhile == "reads":
+        _open(owner, here)
+    elif meanwhile == "writes":
+        _say(owner, here, "And now?", "next")
+    elif meanwhile == "emoji":
+        assert owner("PUT", f"/api/sessions/{here}/messages/{first['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    else:
+        assert _call(engine, _ref(first, here))["withdrawn"]
+    assert rung() == []
+    assert _row(owner, here, first["id"])["id"] == next(row["id"] for row in page(owner, here)["messages"] if row["author"] == "agent")
+
+
+async def test_taking_a_read_one_back_rings_nobody(talk, here, rung):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, rung)
+    assert _call(engine, _ref(first, here))["withdrawn"] and not rung.waiting
+    assert _row(owner, here, first["id"])["withdrawn"]
+
+
+async def test_every_word_since_his_last_may_be_changed_and_none_before(talk, here, rung):  # noqa: F811
+    engine, owner, _ = talk
+    rows = await _said(talk, here, rung)
+    for row, words in zip(rows, ("1", "2", "3")):
+        assert _call(engine, _ref(row, here), words)["ok"]
+    assert _call(engine, _ref(rows[1], here), "2 again")["ok"]
+    assert _texts(owner, here) == ["1", "2 again", "3"]
+    _say(owner, here, "Thanks", "thanks")
+    assert [_call(engine, _ref(row, here), "late")["code"] for row in rows] == ["frozen"] * 3
+
+
+@pytest.mark.parametrize("newest", [True, False])
+async def test_the_partner_hears_which_of_them_he_had_seen_older(talk, here, rung, newest):  # noqa: F811
+    engine, owner, wakes = talk
+    rows = await _said(talk, here, rung)
+    held = [{"message_id": row["id"], "revision": 1} for row in rows]
+    assert _call(engine, _ref(rows[0], here), "One, corrected")["ok"]
+    assert end(engine, "turn_said")
+    response = owner("POST", f"/api/sessions/{here}/messages", payload={
+        "text": "All right", "metadata": {"client_message_id": "all", "held_revisions": [*held[:2], {"message_id": 7}, None],
+                                          **({"held_revision": held[-1]} if newest else {})}})
+    assert response.status_code in (200, 202), response.text
+    told = [line for line in await asyncio.to_thread(_read, engine, [wakes[-1]]) if "revision" in line]
+    assert len(told) == 1 and f"revision 1 of your message {rows[0]['number']}. Revision 2 is newer." in told[0]

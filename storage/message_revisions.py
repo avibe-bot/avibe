@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import logging
+from types import SimpleNamespace
 
 from sqlalchemy.engine import Connection
 
@@ -133,22 +134,22 @@ _WALK = f'''SELECT * FROM ({_LATER}=? AND m.id>? ORDER BY m.id)
     LIMIT 501'''
 
 
-def unanswered(conn: Connection, sid: str, target, cut) -> bool:
-    """Inspect at most 500 raw rows. Row 501 only signals overflow."""
+def closed_by(conn: Connection, sid: str, target, cut) -> str | None:
+    """A person's word below it, or more rows than are looked at: 500, and row 501 only signals overflow."""
     from storage.message_deliveries import TOPIC_INPUT
     from storage.messages_service import TRANSCRIPT_TYPES
 
     with conn.exec_driver_sql(_WALK, (sid, target.displayed_at, target.id, sid, target.displayed_at)) as rows:
         for n, (kind, author, name, metadata, seq, epoch, mid) in enumerate(rows):
             if n == 500:
-                return False
+                return 'superseded'
             if mid.startswith(TOPIC_INPUT):
                 continue
             if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
                 continue
             if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):
-                return False
-    return True
+                return 'frozen'
+    return None
 
 
 def pending_person(conn: Connection, sid: str, topic: str | None, after: str) -> bool:
@@ -382,8 +383,28 @@ def visible_revision(row, author, cut, *, pending=False):
     return None
 
 
-def change_receipt(mid: str, revision: int, withdrawn: bool) -> dict:
-    return dict(ok=True, changed=True, ref=f'{mid}@{revision}', withdrawn=withdrawn)
+def standing(conn: Connection, sid: str, mid: str, author: str, generation: str, root: str | None, number: int | None):
+    """What stands in the way of changing this message, as its head would say it. None: nothing gives the right to.
+
+    Every word of the partner's since the person's last one may be changed. The chat keeps a head for the latest of
+    them; the others tell the same facts by their own row, under the freeze of that head.
+    """
+    head = conn.exec_driver_sql('''SELECT message_id, state, revision, freeze_delivery_id, reason FROM message_revision_heads
+        WHERE session_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
+        (sid, author, generation, root)).first()
+    if not head or head.message_id == mid:
+        return head
+    row = conn.exec_driver_sql('SELECT content_text, content_json, metadata_json FROM messages WHERE id=?', (mid,)).one()
+    content = json.loads(row.content_json or '{}')
+    reason = None if number else _unsupported(
+        dict(text=row.content_text or '', content=content, metadata=json.loads(row.metadata_json or '{}')), files=False, secrets=False)
+    return SimpleNamespace(
+        message_id=mid, state='unsupported' if not number else 'withdrawn' if content.get('withdrawn') else 'live',
+        revision=number, freeze_delivery_id=head.freeze_delivery_id, reason=reason)
+
+
+def change_receipt(mid: str, revision: int, withdrawn: bool, unread: bool = False) -> dict:
+    return dict(ok=True, changed=True, ref=f'{mid}@{revision}', withdrawn=withdrawn, **({'unread': True} if unread else {}))
 
 
 def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze: str | None = None,
@@ -409,7 +430,9 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     display = {**source, 'revision': n, 'revised_at': now, 'withdrawn': withdrawn}
     for key in ('model', 'seen_revision'):
         display.pop(key, None)
-    receipt = change_receipt(mid, n, withdrawn) if op_key else None
+    # New words in place of read ones are unread, as a new message is. ``move_down`` does the rest.
+    unread = bool(op_key and not withdrawn and row[2] is not None)
+    receipt = change_receipt(mid, n, withdrawn, unread) if op_key else None
     checked(conn.exec_driver_sql('''INSERT INTO message_revisions
         (message_id,revision,author_session_id,author_agent_id,at,display_json,op_key,receipt_json)
         VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1], now, json.dumps(display), op_key,
@@ -419,11 +442,35 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     text = body.pop('text', '') or ''
     consumed = withdrawn and row[2] is None
     checked(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=?,
-            read_at=CASE WHEN ? THEN ? ELSE read_at END
+            read_at=CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE read_at END
         WHERE id=? AND session_id=? AND json_extract(content_json,'$.revision')=?''',
-        (text, json.dumps(body), now, consumed, now, mid, sid, current)))
-    checked(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
-        WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
-        (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
-    revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed)
+        (text, json.dumps(body), now, consumed, now, unread, mid, sid, current)))
+    if freeze is not None or conn.exec_driver_sql(
+            'SELECT 1 FROM message_revision_heads WHERE session_id=? AND message_id=?', (sid, mid)).first():
+        checked(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
+            WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
+            (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
+    revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed, unread=unread)
     return n
+
+
+def move_down(conn: Connection, sid: str, mid: str) -> bool:
+    """A changed message nobody has read again goes to the end, as a new one stands there. Never over a person's word."""
+    from storage.message_deliveries import turn_now_iso
+    from storage.message_reactions import of_a_person
+
+    author, cut = revision_author(conn, sid), latest(conn, [(sid, None)])
+    target = display_target(conn, sid, mid)
+    if (not author or visible_revision(target, author, cut) is None or of_a_person(conn, mid)
+            or pending_person(conn, *_whose(conn, sid), target.displayed_at) or closed_by(conn, sid, target, cut)):
+        return False
+    now = turn_now_iso()
+    return conn.exec_driver_sql('''UPDATE messages SET delivered_at=?, updated_at=? WHERE id=? AND session_id=?
+        AND read_at IS NULL AND json_extract(content_json,'$.withdrawn') IS NOT 1''', (now, now, mid, sid)).rowcount == 1
+
+
+def _whose(conn: Connection, sid: str) -> tuple[str, str | None]:
+    """The Session that takes a person's words in this room, and the room where it is not its main chat."""
+    from storage.rooms import person_of
+
+    return (person_of(conn, sid) or sid, sid) if is_partner_topic(sid) else (sid, None)

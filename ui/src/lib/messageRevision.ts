@@ -78,6 +78,21 @@ export function latestHeldBotRevision(
   return null;
 }
 
+/**
+ * The versions this surface held of the other Bot messages since the person's last word: the partner may have changed
+ * each of them. `answered` is the one `held_revision` names.
+ */
+export function otherHeldRevisions(messages: readonly WorkbenchMessage[], answered: HeldRevision | null): HeldRevision[] {
+  const held: HeldRevision[] = [];
+  for (let i = messages.length - 1; i >= 0 && held.length < MAX_SEEN_REVISIONS_PER_REQUEST; i -= 1) {
+    const row = messages[i];
+    if (row.author === 'user') break;
+    const one = chatRowKind(row).kind === 'agent' && row.id !== answered?.message_id ? heldRevisionForMessage(row, true) : null;
+    if (one) held.push(one);
+  }
+  return held;
+}
+
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {
