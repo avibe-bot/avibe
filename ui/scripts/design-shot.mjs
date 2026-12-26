@@ -218,6 +218,10 @@ async function seenWalk() {
       await page.waitForTimeout(400); await snap('05-closed');
     });
     await step('own', async () => { await chip('我发一条'); await page.waitForTimeout(2000); await snap('06-his-own-seen'); seen.own = await marks(); });
+    await step('his edited', async () => {
+      await page.locator('[data-transcript-side="end"] [data-message-edited], [data-message-edited]').first().scrollIntoViewIfNeeded({ timeout: 3000 });
+      await page.waitForTimeout(500); await snap('07-his-own-edited');
+    });
     await writeFile(join(dir, `changed-${changed}.json`), JSON.stringify({ notes, seen }, null, 1));
     await page.close();
   }

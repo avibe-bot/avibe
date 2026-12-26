@@ -165,7 +165,7 @@ function apply(root: HTMLElement, state: LabState) {
         mark.type = 'button';
         mark.dataset.changedMark = '';
         // A target of 44 px that makes the line no taller: it lies over the line, centred on it.
-        mark.className = 'absolute left-0 z-10 flex h-11 items-center gap-1 whitespace-nowrap px-1 text-[11px] font-medium leading-none';
+        mark.className = 'absolute left-0 z-10 flex h-11 min-w-11 items-center whitespace-nowrap px-1 text-[11px] font-medium leading-none';
         const id = fact.id;
         mark.addEventListener('click', () => lab.toggleOpen(id));
         column.appendChild(mark);
@@ -184,12 +184,14 @@ function apply(root: HTMLElement, state: LabState) {
         mark.setAttribute('aria-expanded', String(open));
         mark.classList.toggle('text-mint-ink', fresh);
         mark.classList.toggle('text-foreground/80', !fresh);
-        mark.innerHTML = `${fresh ? '<span class="size-1.5 shrink-0 rounded-full bg-mint" aria-hidden="true"></span>' : ''}${PENCIL}${text ? `<span>${text}</span>` : ''}`;
+        mark.innerHTML = `<span class="flex items-center gap-1">${fresh ? '<span class="size-1.5 shrink-0 rounded-full bg-mint" aria-hidden="true"></span>' : ''}${PENCIL}${text ? `<span>${text}</span>` : ''}</span>`;
       }
     }
     if (time) {
       // The time follows the mark; while the words stand open the line says when they were changed instead.
-      const room = mark ? `${mark.offsetWidth + 2}px` : '';
+      // The target may be wider than what is drawn in it: the time stands after the drawing.
+      const drawn = mark?.firstElementChild as HTMLElement | null | undefined;
+      const room = drawn ? `${drawn.offsetWidth + 10}px` : '';
       if (time.style.paddingLeft !== room) time.style.paddingLeft = room;
       time.style.visibility = open ? 'hidden' : '';
       // Under a page's edge the line stands a little lower.
