@@ -801,4 +801,32 @@ describe('revision fence in local store', () => {
     expect((await readLocalStoreOlder('ses_a', row(102), 5))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([36, 37, 38, 39, 40]);
     expect((await readLocalStoreAround('ses_a', 'msg_040', 3))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([37, 38, 39, 40, 102]);
   });
+
+  it('paints as the last page was counted when "Hide details" was turned', async () => {
+    const report = (n: number) => row(n, { author: 'harness', source: 'harness', type: 'harness' });
+    const painted = async () => ((await readLocalStoreChat('ses_a'))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+    const page = (ticket: ReturnType<typeof beginLocalStoreRead>, messages: WorkbenchMessage[], details_hidden: boolean, next: string | null = null) =>
+      recordLocalStorePage(ticket, { kind: 'tail' }, { messages, next_before_id: next, details_hidden });
+    const said = rows(1, 40);
+    const numbers = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const reports = numbers(51, 100).map(report);
+    const start = Date.now() - 1000;
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a', start), { kind: 'tail' }, { messages: said, next_before_id: null, details_hidden: true }, session(), chrome(true),
+    );
+    expect(await painted()).toEqual(numbers(1, 40));
+
+    // Shown: the page read again brings the reports, and what is older has to be asked of the server.
+    const late = beginLocalStoreRead('ses_a', start + 1);
+    await page(beginLocalStoreRead('ses_a', start + 2), reports, false, 'msg_051');
+    expect(await painted()).toEqual(numbers(51, 100));
+    expect((await readLocalStoreChat('ses_a'))?.next_before_id).toBe('msg_051');
+    expect(await readLocalStoreOlder('ses_a', reports[0])).toEqual({ messages: [], moreStored: false, startReached: false });
+    // An answer from before it was turned changes nothing any more.
+    await page(late, said, true);
+    expect(await painted()).toEqual(numbers(51, 100));
+
+    await page(beginLocalStoreRead('ses_a', start + 3), said, true);
+    expect(await painted()).toEqual(numbers(1, 40));
+  });
 });

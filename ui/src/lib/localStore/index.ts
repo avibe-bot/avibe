@@ -597,6 +597,8 @@ export type LocalStorePageAnswer = {
   next_before_id?: string | null;
   next_after_id?: string | null;
   anchor_id?: string | null;
+  /** ``messages`` leaves out what this chat does not draw. */
+  details_hidden?: boolean;
 };
 
 /** What ``answer`` proves, or null when it proves nothing it may be applied
@@ -643,7 +645,19 @@ export async function recordLocalStorePage(
     const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
     // Forgotten, in this tab or another, after this answer was read.
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
     if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
+    // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
+    // drawn, and what the older one covered was counted the other way.
+    const turned = held?.chrome !== undefined && answer.details_hidden !== undefined
+      && Boolean(held.chrome.details_hidden) !== answer.details_hidden;
+    if (turned && (held.chromeObservedAt ?? Number.NEGATIVE_INFINITY) > observedAt) return;
+    if (turned && !session) {
+      sessions.put({
+        ...held, chrome: { ...held.chrome!, details_hidden: answer.details_hidden }, chromeObservedAt: observedAt,
+      } satisfies StoredSession);
+    }
     if (!reach) return;
     const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
     const uniqueStored = new Map<string, WorkbenchMessage>();
@@ -696,7 +710,8 @@ export async function recordLocalStorePage(
     const streamToken = currentStreamToken();
     const tailClaim = streamLive && ticket.streamToken === streamToken;
     // A forget emptied the ranges, so what is here was written since.
-    let ranges = mergePageCoverage(current?.ranges ?? [], reach, { streamToken, now, tailClaim });
+    // Where details show again, no stretch read without them is held in full.
+    let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
     rangesStore.put({
       sessionId,
