@@ -19,13 +19,12 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
 import { inForegroundSurface, isFindInChatKeydown } from './chatShortcuts';
+import type { Counted } from './useConversationBot';
 
-export interface WindowSliceSnapshot {
+export interface WindowSliceSnapshot extends Counted {
   messages: WorkbenchMessage[];
   nextBeforeId: string | null;
   historicalWindow: boolean;
-  /** How the server counted this window. */
-  counted?: { details_hidden?: boolean; last_detail_at?: string | null };
 }
 
 export interface PreserveLatestWindowOptions {
@@ -115,7 +114,8 @@ export async function loadRestoredLatestWindow(
     messages: nextMessages,
     nextBeforeId,
     historicalWindow: nextHistorical,
-    counted: res,
+    details_hidden: res.details_hidden,
+    last_detail_at: res.last_detail_at,
   };
 }
 
@@ -788,7 +788,8 @@ export function useChatFind({
             messages: windowMessages,
             nextBeforeId: res.next_before_id ?? null,
             historicalWindow: Boolean(res.next_after_id),
-            counted: res,
+            details_hidden: res.details_hidden,
+            last_detail_at: res.last_detail_at,
           });
           setScrollNonce((n) => n + 1);
         }

@@ -3,7 +3,7 @@ import type { useBots } from '../../context/BotsContext';
 import { isDetailMessage } from '../../lib/chatMessageTypes';
 
 /** What a page of history says of the rows it leaves out. */
-type Counted = { details_hidden?: boolean; last_detail_at?: string | null };
+export type Counted = { details_hidden?: boolean; last_detail_at?: string | null };
 
 /** Who answers here: the partner whose main chat this is, or whom this topic is with, and whether its "Hide details"
  *  (docs/plans/bots.md D5) lets the conversation read like talking to a person: on, unless it was turned off. Until the

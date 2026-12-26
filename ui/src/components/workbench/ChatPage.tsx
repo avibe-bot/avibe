@@ -2137,7 +2137,7 @@ export const ChatPage: React.FC = () => {
         setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
-        if (restored.counted) noteServed(sessionId, restored.counted);
+        noteServed(sessionId, restored);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
         // Returning to the live tail from a historical window: activity ingestion was
         // suppressed while scrolled away, so resync groups from storage — a turn that
@@ -4814,7 +4814,7 @@ export const ChatPage: React.FC = () => {
       // cannot overwrite a newly loaded Find window if Find was reopened before it settled.
       if (sessionIdRef.current) {
         beginTranscriptSnapshotRead(sessionIdRef.current)();
-        if (windowSlice.counted) noteServed(sessionIdRef.current, windowSlice.counted);
+        noteServed(sessionIdRef.current, windowSlice);
       }
       setMessages((prev) => fenceWindowAgainstHeld(prev, windowSlice.messages));
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
