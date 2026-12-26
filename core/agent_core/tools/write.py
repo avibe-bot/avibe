@@ -13,10 +13,9 @@ import os
 import secrets
 import stat
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Generator, Mapping, Optional
 
 from core.folder_health import FolderTimeout
-from core.read_attribution import track_read_op
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -26,7 +25,6 @@ from core.agent_core.tools.paths import (
     NotRegularFile,
     database_refusal,
     Mutation,
-    folder_root,
     os_reason,
     resolve_to_cwd,
     target_kind,
@@ -64,18 +62,18 @@ class WriteTool:
             absolute = resolve_to_cwd(path, ctx.cwd)
         except ToolInputError as exc:
             return error_result(str(exc))
-        mutation = Mutation(folder_root(absolute, ctx.cwd))
+        mutation = Mutation(os.path.dirname(absolute))
 
-        def write() -> ToolResult:
+        def write():
             if ctx.cancel.cancelled:
                 return error_result("Operation aborted")
             try:
-                refusal = _prepare_target(absolute)
+                refusal = _prepare_target(absolute, mutation)
                 if refusal:
                     return error_result(f"Cannot write {path}: {refusal}.")
                 if ctx.cancel.cancelled:
                     return error_result("Operation aborted")
-                write_text(absolute, content, mutation)
+                yield from mutation.chunks("tool_write_io", write_bytes(absolute, content.encode("utf-8"), mutation=mutation))
             except LiveDatabaseRead as exc:
                 return error_result(database_refusal(exc, 'edit', path))
             except NotReplaceable:
@@ -100,7 +98,7 @@ def write_receipt(path: str, data: bytes | str) -> dict[str, str]:
     return {"path": path, "revision": hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()}
 
 
-def _prepare_target(absolute: str) -> Optional[str]:
+def _prepare_target(absolute: str, mutation: Mutation) -> Optional[str]:
     """Why ``write`` will not replace what ``absolute`` names, or ``None`` once it may.
 
     The target is what the path names after symlinks: only a writable regular file is replaced; a
@@ -112,6 +110,7 @@ def _prepare_target(absolute: str) -> Optional[str]:
     try:
         kind = target_kind(target)
     except FileNotFoundError:
+        mutation.check()
         os.makedirs(os.path.dirname(target), exist_ok=True)
         return None
     if kind != "regular":
@@ -126,11 +125,6 @@ def may_write(path: str) -> bool:
     """Whether this user may write the existing file ``path``: by its mode on POSIX, and on Windows by its
     ACL, which ``os.access`` does not consult there (it sees only the read-only bit)."""
     return windows_files.may_write(path) if _WINDOWS else os.access(path, os.W_OK)
-
-
-def write_text(path: str, content: str, mutation: Mutation) -> None:
-    """UTF-8 without newline translation; ``content`` came through the one sanitizer for model text."""
-    write_bytes(path, content.encode("utf-8"), mutation=mutation)
 
 
 class FileChanged(Exception):
@@ -201,8 +195,7 @@ def _check_publishable(path: str, target: str, expected: Optional[FileIdentity])
     return st
 
 
-@track_read_op("tool_write_io")
-def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None, *, mutation: Mutation) -> None:
+def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None, *, mutation: Mutation) -> Generator[None, None, None]:
     """Create or replace ``path`` only once ``data`` is completely on disk (C-7 tools.md section 3).
 
     The temp file sits beside the real target (through symlinks). Replacing a file, it is private while it
@@ -246,8 +239,13 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None,
         raise NotReplaceable() from None
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            view = memoryview(data)
+            while view:
+                view = view[handle.write(view[:1024 * 1024]):]
+                if view:
+                    yield
             handle.flush()
+            yield
             os.fsync(handle.fileno())
             if mode is not None and not _WINDOWS:
                 os.fchmod(handle.fileno(), mode)

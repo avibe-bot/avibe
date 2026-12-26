@@ -279,38 +279,31 @@ class TerminalService:
             if replaced is not None:
                 await self._teardown_client(replaced, kill_session=False)
 
-            # A validated, enterable start directory for a brand-new session ("Open Terminal
-            # Here"); None (unset, invalid, or inaccessible) falls back to home. An unusable cwd
-            # must never fail the connection. See _resolve_initial_cwd.
+            tmux_binary = resolve_tmux_binary()
+            persistent = bool(tmux_binary)
+            if tmux_binary:
+                cmd = _tmux_launch_command(tmux_binary, session_id)
+                # Reattachment never uses the original cwd. Do not even probe it.
+                if initial_cwd and await _tmux_has_session(session_id):
+                    initial_cwd = None
+            else:
+                cmd = [os.environ.get("SHELL") or "/bin/bash", "-l"]
+
             try:
                 start_dir = await read_folder(initial_cwd, lambda: _resolve_initial_cwd(initial_cwd)) if initial_cwd else None
             except FolderTimeout as exc:
                 # A hung directory is not an invalid directory. Never open somewhere else.
                 raise TerminalServiceError('folder_timeout') from exc
 
-            persistent = False
-            tmux_binary = resolve_tmux_binary()
-            if tmux_binary:
-                cmd = _tmux_launch_command(tmux_binary, session_id)
-                persistent = True
-                if start_dir is not None and await _tmux_has_session(session_id):
-                    # A brand-new tmux session (launched with -f /dev/null, so no default-path)
-                    # takes its start directory from the client process cwd set below; an existing
-                    # session ignores the client cwd on reattach. Clear start_dir when the session
-                    # already exists so a reconnect never re-steers a live/detached session —
-                    # reattach semantics stay exactly as before. (Passing the directory as the
-                    # client cwd, rather than as a tmux `-c` argument, also keeps it out of tmux's
-                    # command-sequence parsing, where a trailing ';' would be a separator.)
-                    start_dir = None
-            else:
-                cmd = [os.environ.get("SHELL") or "/bin/bash", "-l"]
-
             # Popen waits for the first exec, including any pre-exec chdir. Enter a selected
             # folder only in the new process, as data, never as shell or tmux command text.
             spawn_cwd = None if start_dir else str(Path.home())
             if start_dir:
                 cmd = [sys.executable, '-I', '-S', '-B', '-c',
-                       'import os,sys; os.chdir(sys.argv[1]); os.execvp(sys.argv[2], sys.argv[2:])',
+                       'import os,signal,sys; os.chdir(sys.argv[1]); '
+                       'signal.signal(signal.SIGPIPE, signal.SIG_DFL); '
+                       'signal.signal(signal.SIGXFSZ, signal.SIG_DFL); '
+                       'os.execvp(sys.argv[2], sys.argv[2:])',
                        start_dir, *cmd]
 
             master_fd, slave_fd = os.openpty()

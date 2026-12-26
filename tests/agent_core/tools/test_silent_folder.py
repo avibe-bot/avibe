@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -26,9 +27,9 @@ async def _until(predicate):
 
 
 async def test_twenty_readers_share_one_hang_not_the_default_executor(tmp_path, make_ctx, monkeypatch):
-    bad, good = tmp_path / 'bad', tmp_path / 'good'
+    good, bad = tmp_path, tmp_path / 'bad'
+    bad.mkdir()
     for root in (bad, good):
-        root.mkdir()
         (root / 'f').write_text('answer')
     entered, release = [], threading.Event()
     load = read._load
@@ -43,8 +44,8 @@ async def test_twenty_readers_share_one_hang_not_the_default_executor(tmp_path, 
     tool = read.ReadTool()
 
     async def ask(root, i):
-        ctx = replace(make_ctx(cwd=str(root)), session_id=f'session{i}')
-        return await tool.execute({'path': 'f'}, ctx)
+        ctx = replace(make_ctx(cwd=str(good)), session_id=f'session{i}')
+        return await tool.execute({'path': str((root / 'f').relative_to(good))}, ctx)
 
     # A tiny default pool proves isolation without tying up a machine's worth of threads.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -67,10 +68,47 @@ async def test_twenty_readers_share_one_hang_not_the_default_executor(tmp_path, 
     assert result_text(await ask(bad, 22)) == 'answer'
 
 
+async def test_long_healthy_scan_yields_the_folder_between_chunks(tmp_path, make_ctx, monkeypatch):
+    # The scan must count to EOF but it must not close the folder for the duration.
+    (tmp_path / 'log').write_bytes(b'line\n' * 80)
+    (tmp_path / 'other').write_text('answer')
+    entered = threading.Event()
+    fdopen = os.fdopen
+
+    def slow_file(*args):
+        handle = fdopen(*args)
+        original = handle.read
+
+        def slow(size):
+            if size == 20:
+                entered.set()
+                time.sleep(0.2)
+            return original(size)
+
+        handle.read = slow
+        return handle
+
+    monkeypatch.setattr(read, '_READ_CHUNK_BYTES', 20)
+    monkeypatch.setattr(os, 'fdopen', slow_file)
+    tool = read.ReadTool()
+    task = asyncio.create_task(tool.execute({'path': 'log', 'limit': 1}, make_ctx()))
+    try:
+        await _until(entered.is_set)
+        neighbor = await asyncio.wait_for(tool.execute({'path': 'other'}, make_ctx()), 2)
+        assert result_text(neighbor) == 'answer' and not task.done()
+        assert '80 more lines' in result_text(await asyncio.wait_for(task, 6))
+    finally:
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize('op', ['write', 'edit', 'publish'])
 async def test_timed_out_mutation_keeps_ownership_until_cleanup(tmp_path, make_ctx, monkeypatch, op):
-    target = tmp_path / 'f'
+    root = tmp_path / 'real'
+    root.mkdir()
+    target = root / 'f'
     target.write_text('original')
+    if os.name != 'nt':
+        (tmp_path / 'alias').symlink_to(root, target_is_directory=True)
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
     function = 'replace' if op == 'publish' else 'fsync'
     if os.name == 'nt' and op == 'publish':
@@ -85,7 +123,7 @@ async def test_timed_out_mutation_keeps_ownership_until_cleanup(tmp_path, make_c
         return original(*args)
 
     monkeypatch.setattr(os, function, block)
-    ctx = make_ctx()
+    ctx = make_ctx(cwd=str(root))
     tool, args = write.WriteTool(), {'path': 'f', 'content': 'older'}
     if op == 'edit':
         tool, args = EditTool(), {'path': 'f', 'edits': [{'oldText': 'original', 'newText': 'older', 'replaceAll': False}]}
@@ -98,15 +136,19 @@ async def test_timed_out_mutation_keeps_ownership_until_cleanup(tmp_path, make_c
         second = await asyncio.wait_for(write.WriteTool().execute(
             {'path': 'f', 'content': 'second'}, replace(ctx, session_id='second')), 0.5)
         assert second.is_error and 'Nothing was written' in result_text(second)
+        if os.name != 'nt':
+            alias = await asyncio.wait_for(write.WriteTool().execute(
+                {'path': '../alias/f', 'content': 'second'}, replace(ctx, session_id='alias')), 0.5)
+            assert alias.is_error and 'Nothing was written' in result_text(alias)
         if op != 'publish':
             target.write_text('external')
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
     from core.folder_health import folder_silence
-    await _until(lambda: returned.is_set() and folder_silence(tmp_path) is None)
+    await _until(lambda: returned.is_set() and folder_silence(root) is None)
     assert target.read_text() == ('older' if op == 'publish' else 'external')
-    assert not list(tmp_path.glob('.avibe-*.tmp'))
+    assert not list(root.glob('.avibe-*.tmp'))
     assert not (await write.WriteTool().execute({'path': 'f', 'content': 'latest'}, ctx)).is_error
     assert target.read_text() == 'latest'
 

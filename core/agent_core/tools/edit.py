@@ -14,9 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Any, Mapping
+from typing import Any, Generator, Mapping
 
-from core.read_attribution import track_read_op
 from core.agent_core.tools.shell import SHELL_ADVICE
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -34,7 +33,6 @@ from core.agent_core.tools.paths import (
     NotRegularFile,
     errno_name,
     Mutation,
-    folder_root,
     database_refusal,
     open_regular,
     read_at_most,
@@ -185,10 +183,9 @@ def _line_count(text: str) -> int:
     return text.count("\n") + text.count("\r") - text.count("\r\n") + 1
 
 
-@track_read_op("tool_edit_io")
 def _plan_edits(
     absolute: str, edits: list[Edit], path: str
-) -> tuple[int, bytes, str, str, FileIdentity, tuple[int, ...], tuple[tuple[int, int], ...]]:
+) -> Generator[None, None, tuple[int, bytes, str, str, FileIdentity, tuple[int, ...], tuple[tuple[int, int], ...]]]:
     """Read the file and compute its new bytes: ``(size, data, view_before, view_after, identity, counts, changed)``.
 
     One descriptor gives the size and the contents, read up to the limit, so a file that grew after an
@@ -203,7 +200,7 @@ def _plan_edits(
         size = identity.size
         if size > MAX_EDIT_BYTES:
             raise _TooLarge(size)
-        raw = read_at_most(fd, MAX_EDIT_BYTES)
+        raw = yield from read_at_most(fd, MAX_EDIT_BYTES)
     finally:
         os.close(fd)
     if len(raw) > MAX_EDIT_BYTES:
@@ -233,7 +230,7 @@ class EditTool:
         except ToolInputError as exc:
             return error_result(str(exc))
 
-        mutation = Mutation(folder_root(absolute, ctx.cwd))
+        mutation = Mutation(os.path.dirname(absolute))
 
         def edit():
             if ctx.cancel.cancelled:
@@ -253,12 +250,14 @@ class EditTool:
             if not (os.access(absolute, os.R_OK) and may_write(absolute)):
                 return error_result(f"Could not edit file: {path}. Error code: EACCES.")
             try:
-                size, data, base, new_content, identity, counts, changed = _plan_edits(absolute, edits, path)
+                size, data, base, new_content, identity, counts, changed = yield from mutation.chunks(
+                    "tool_edit_io", _plan_edits(absolute, edits, path)
+                )
                 if len(data) > MAX_EDIT_BYTES:
                     raise ResultTooLarge()
                 if ctx.cancel.cancelled:
                     return error_result("Operation aborted")
-                write_bytes(absolute, data, identity, mutation=mutation)
+                yield from mutation.chunks("tool_write_io", write_bytes(absolute, data, identity, mutation=mutation))
             except FolderTimeout:
                 raise
             except _TooLarge as exc:

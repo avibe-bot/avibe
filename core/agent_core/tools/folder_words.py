@@ -7,6 +7,7 @@ WRITE_UNKNOWN = (
     "Read the file before you write it again."
 )
 NOT_STARTED = "The command was not started: the folder {folder} did not answer within {n} seconds."
+# Reserved: the undecided wrapper currently prevents this outcome.
 START_UNKNOWN = (
     "It is not known whether the command started: the folder {folder} stopped answering. "
     "Check before you start it again."

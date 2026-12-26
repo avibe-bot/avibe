@@ -17,9 +17,9 @@ import inspect
 import os
 import struct
 from dataclasses import dataclass
-from typing import Any, Awaitable, BinaryIO, Callable, Mapping, Optional, Union
+from typing import Any, Awaitable, BinaryIO, Callable, Generator, Mapping, Optional, Union
 
-from core.folder_health import FolderTimeout, read_folder
+from core.folder_health import FolderTimeout
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock, TextBlock
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.args import (
@@ -39,7 +39,7 @@ from core.agent_core.tools.paths import (
     open_regular,
     os_reason,
     folder_error,
-    folder_root,
+    folder_steps,
     resolve_read_path,
     resolve_to_cwd,
     target_kind,
@@ -98,16 +98,16 @@ class ReadTool:
             return error_result(str(exc))
 
         try:
-            root = folder_root(resolve_to_cwd(path, ctx.cwd), ctx.cwd)
+            root = os.path.dirname(resolve_to_cwd(path, ctx.cwd))
 
             def read():
                 absolute = resolve_read_path(path, ctx.cwd)
                 refusal = _refusal(absolute)
                 if refusal:
                     return absolute, error_result(f"Cannot read {path}: {refusal}.")
-                return absolute, _load(absolute, path, offset, limit, lambda: ctx.cancel.cancelled)
+                return absolute, (yield from _load(absolute, path, offset, limit, lambda: ctx.cancel.cancelled))
 
-            absolute, loaded = await read_folder(root, read)
+            absolute, loaded = await folder_steps(root, read())
             if isinstance(loaded, _Image):
                 return await self._attach(absolute, loaded)
             if isinstance(loaded, _Scanned):
@@ -182,7 +182,7 @@ def _refusal(absolute: str) -> Optional[str]:
 
 def _load(
     absolute: str, path: str, offset: Optional[int], limit: Optional[int], cancelled: Callable[[], bool]
-) -> Union[ToolResult, _Image, _Scanned]:
+) -> Generator[None, None, Union[ToolResult, _Image, _Scanned]]:
     """Everything read takes from the file, through one descriptor: the kind, the image type, the size,
     and the bytes. A file swapped or grown after an earlier check by path cannot get past its limits,
     and image work never looks past the bytes the cap allows."""
@@ -192,7 +192,7 @@ def _load(
         try:
             if mime_type is None:
                 start = (offset or 1) - 1
-                return _scan_lines(handle, start, start + limit if limit is not None else None, cancelled, span)
+                return (yield from _scan_lines(handle, start, start + limit if limit is not None else None, cancelled, span))
             image = _load_image(handle, head, mime_type)
         finally:
             # Logical file extent consumed, not re-reading the sniffed prefix.
@@ -343,7 +343,7 @@ def _render_text(scan: _Scanned, absolute: str, offset: Optional[int], limit: Op
 
 def _scan_lines(
     handle: BinaryIO, start: int, stop: Optional[int], cancelled: Callable[[], bool] = lambda: False, span=None,
-) -> _Scanned:
+) -> Generator[None, None, _Scanned]:
     """Lines ``[start, stop)`` as Pi's ``text.split("\\n")`` gives them, without the ``\\r`` of a CRLF break,
     the file's line count, and the size of line ``start`` as it is shown.
 
@@ -425,6 +425,8 @@ def _scan_lines(
             pos = newline + 1
         else:
             count_rest(chunk, pos)
+        if len(chunk) == _READ_CHUNK_BYTES:
+            yield
     if index == start:
         # Line ``start`` is the last line and has no "\n": what the decoder still holds is shown too.
         first_line_bytes += utf8_len(shown(first_decoder.decode(b"", final=True)))
