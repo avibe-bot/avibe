@@ -188,6 +188,8 @@ def test_who_writes_in_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path
     assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active' and waiting(owner, here) == [said['id']]
     assert ('session.activity', 'restored') in told
     assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert send(owner, here, 'One thing more', 'one')['id'] == said['id']  # The page asks again whether it arrived: no new word.
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'archived'
     with engine.begin() as conn:
         projects_service.archive_project(conn, project['id'])
     assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code in (404, 409)

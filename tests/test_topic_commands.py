@@ -161,8 +161,8 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         fact, by = rf'{speaking} was archived by {who} {when}', rf'archived by {who.replace("main", "you")} {when}'
         assert re.match(rf'{speaking} "Voice cards": you, \d\d:\d\d; {by}$', (await vibe('topic', '--archived')), re.M)
         assert re.match(rf'{speaking} "Voice cards"; {by}$', await vibe('topic', 'read', speaking), re.M)
-        assert re.fullmatch(rf'Not sent: {who.replace("main", "you")} ended this topic at \d\d:\d\d\. If they still need these words, send them '
-                            r'again with --reopen: the topic comes back to them, unread\.', await vibe('send', speaking, words='late'))
+        assert re.fullmatch(rf'Not sent: {who.replace("main", "you")} ended this topic at \d\d:\d\d\. An answer they asked for still belongs in it: send it '
+                            r'again with --reopen, and the topic comes back to them with it, unread\. Anything else can rest\.', await vibe('send', speaking, words='late'))
         assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                             await vibe('topic', 'title', speaking, 'x'))
         for verb, begins in (('--edit', 'Not changed'), ('--withdraw', 'Not withdrawn')):
@@ -183,7 +183,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert re.search(rf'^{theirs} .*; archived by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
-    assert (await vibe('send', speaking, words='late')).startswith('Not sent: this topic was ended. If they still need these words, ')
+    assert (await vibe('send', speaking, words='late')).startswith('Not sent: this topic was ended. An answer they asked for ')
     assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))

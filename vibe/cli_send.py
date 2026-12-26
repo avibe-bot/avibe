@@ -48,7 +48,7 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{ended}. If they still need these words, send them again with --reopen: the topic comes back to them, unread.",
+    "room_archived": "{ended}. An answer they asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
     "room_archived_with_project": "{ended}, and its Project is archived.",
     "room_nothing_to_show": "the message has no words to show.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",

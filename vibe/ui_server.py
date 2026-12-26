@@ -15570,10 +15570,9 @@ async def sessions_messages_create(session_id: str):
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             authorization = getattr(g, "authorization_context", None)
-            if workbench_sessions_service.is_session_archived(conn, session_id):
-                reopened = workbench_sessions_service.reopen_topic(conn, session_id, authorization)
-                if reopened is None:
-                    return None
+            ended = workbench_sessions_service.is_session_archived(conn, session_id)
+            if ended and not where.topic:
+                return None
             reply = None if retry_for else revision_replies.admission(session_id, authorization, held)
             if continue_agent is None:
                 current_session = workbench_sessions_service.get_session(
@@ -15643,6 +15642,8 @@ async def sessions_messages_create(session_id: str):
                         "draft": _session_draft_payload(message_deliveries.get_draft_state(conn, session_id, authorization)),
                         "draft_advanced": False,
                     }
+            if ended and (reopened := workbench_sessions_service.reopen_topic(conn, session_id, authorization)) is None:
+                raise workbench_sessions_service.SessionArchivedError(session_id)  # Its Project is archived.
             delivery_id = heard_id(session_id, message_deliveries.new_delivery_id())
             message_metadata = resource_access_service.metadata_with_resource_user_context(
                 {
