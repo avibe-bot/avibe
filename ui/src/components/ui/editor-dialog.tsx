@@ -84,15 +84,8 @@ export const EditorDialog: React.FC<EditorDialogProps> = ({
       savingRef.current = true;
       setSaving(true);
       result.then(
-        () => {
-          savingRef.current = false;
-          setSaving(false);
-          onClose();
-        },
-        () => {
-          savingRef.current = false;
-          setSaving(false);
-        },
+        () => { savingRef.current = false; setSaving(false); onClose(); },
+        () => { savingRef.current = false; setSaving(false); },
       );
     } else {
       onClose();
