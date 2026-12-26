@@ -9,7 +9,32 @@ import time
 
 import pytest
 
+from core.daemon_pool import DaemonPool
 from core.folder_health import FolderTimeout, folder_silence, on_folder_change, read_folder, read_folder_sync
+
+
+async def test_bounded_pool_queue_is_not_silence_and_cancel_frees_reserved_directory(tmp_path):
+    pool = DaemonPool(1, thread_name_prefix='bounded')
+    release = threading.Event()
+    pool.submit(lambda: release.wait(5))
+    calls = []
+    try:
+        async def read(name):
+            await read_folder(tmp_path, lambda: calls.append(name), timeout=.1, pool=pool)
+
+        first = asyncio.create_task(read('withdrawn'))
+        second = asyncio.create_task(read('kept'))
+        await asyncio.sleep(.2)
+        assert not first.done() and not second.done() and folder_silence(tmp_path) is None
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        await asyncio.wait_for(second, 2)
+        assert calls == ['kept']
+    finally:
+        release.set()
+        pool.shutdown()
 
 
 async def test_only_one_abandoned_read_across_threads_and_loops(tmp_path):

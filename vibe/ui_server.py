@@ -105,6 +105,7 @@ from core import browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
+from vibe.ui_file_pool import MediaFileResponse, media_step
 from vibe.ui_files_routes import register_files_routes
 from vibe.ui_harness_routes import (
     _HARNESS_READ_READY_INODES,
@@ -14786,7 +14787,7 @@ _INLINE_SAFE_MEDIA_TYPES = {
 
 
 @app.route("/api/media/<token>", methods=["GET"])
-def media_get(token: str):
+async def media_get(token: str):
     """Serve a registered chat-media file (agent reply / upload) by opaque token.
 
     Only files minted into ``media_objects`` are reachable. Tokens stay stable
@@ -14796,7 +14797,7 @@ def media_get(token: str):
     carries the session cookie. Defaults to ``inline`` (so images render in
     ``<img>`` and PDFs preview); ``?download=1`` forces an attachment download.
     """
-    return _registered_media_response(token)
+    return await _registered_media_response(token)
 
 
 def _media_row_show_page_access_allowed(context: Any, row: dict[str, Any]) -> bool:
@@ -14895,15 +14896,13 @@ def _joined_request_header(headers: Any, name: str) -> str | None:
     return value if value else None
 
 
-def _registered_media_response(
+def _authorized_media_row(
     token: str,
     *,
     expected_session_id: str | None = None,
     expected_source: str | None = None,
     public_show_page: bool = False,
 ):
-    from urllib.parse import quote
-
     from storage import media_service
 
     engine = _projects_engine()
@@ -14935,12 +14934,23 @@ def _registered_media_response(
             row,
         ):
             row = None
-    if not row or row.get("revoked_at"):
-        return jsonify({"error": "not_found"}), 404
-    if not matches_expected_session:
-        return jsonify({"error": "not_found"}), 404
-    if not matches_expected_source:
-        return jsonify({"error": "not_found"}), 404
+    if not row or row.get("revoked_at") or not matches_expected_session or not matches_expected_source:
+        return None
+    return row
+
+
+async def _registered_media_response(token: str, **expected):
+    row = await asyncio.to_thread(_authorized_media_row, token, **expected)
+    if row:
+        response = await media_step(row['local_path'], _serve_media_row, row)
+        if response is not None:
+            return response
+    return jsonify({"error": "not_found"}), 404
+
+
+def _serve_media_row(row):
+    from urllib.parse import quote
+
     stored = row["local_path"]
     from core.mobile_storage_boundary import is_mobile_private_path
 
@@ -15003,7 +15013,7 @@ def _registered_media_response(
                 "Accept-Ranges": "bytes",
             },
         )
-    response = send_file(candidate, mimetype=mime_type)
+    response = MediaFileResponse(candidate, media_type=mime_type, stat_result=file_stat)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     # Authorization is checked on every request and can change independently of
@@ -21261,8 +21271,8 @@ async def serve_public_show_page(share_id, asset_path):
         token = asset_path.strip("/").removeprefix("__show/media/")
         if not token or "/" in token:
             return _show_page_file_not_found_response()
-        return await asyncio.to_thread(
-            _registered_media_response, token,
+        return await _registered_media_response(
+            token,
             expected_session_id=page.session_id,
             expected_source="show_annotation",
             public_show_page=True,

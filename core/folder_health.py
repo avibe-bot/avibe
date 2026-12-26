@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
+from core.daemon_pool import DaemonPool
+
 
 @dataclass(frozen=True)
 class FolderSilence:
@@ -121,6 +123,18 @@ def _silent_area(key: str) -> bool:
 _worker = threading.local()
 
 
+def allow_processing_time(seconds: float) -> None:
+    """After a successful read, allow the active worker a longer total budget.
+
+    Never revive an expired slot. The waiter rechecks remaining() when the
+    initial deadline wakes it, including after a client disconnect.
+    """
+    owner = getattr(_worker, 'access', None)
+    with _lock:
+        if owner is not None and not owner.slot.done() and owner.remaining():
+            owner.timeout = max(owner.timeout, seconds)
+
+
 @contextmanager
 def shared_root(root: str | Path):
     """An ancestor or global root can be visited from many different workdirs.
@@ -198,16 +212,22 @@ class _Access:
             if not self.slot.done():
                 self.slot.set_result(None)
 
-    def start(self, operation):
+    def start(self, operation, pool=None):
         context = contextvars.copy_context()
 
         def run():
+            if pool is not None:
+                with _lock:
+                    self.began = time.monotonic()
+                    self.waiting_since = None
             _worker.access = self
             error = None
             try:
                 value = context.run(operation)
             except BaseException as exc:
                 error = exc
+            finally:
+                del _worker.access
             with _lock:
                 hung = self in _hung
                 self.release()
@@ -224,6 +244,12 @@ class _Access:
 
         # Even a private ThreadPoolExecutor would join the syscall at interpreter exit.
         try:
+            if pool is not None:
+                # Reserve the directory before enqueueing, not a worker per waiter.
+                # As with shared_root, time in the queue isn't disk silence.
+                with _lock:
+                    self.waiting_since = self.began
+                return pool.submit(run)
             threading.Thread(target=run, daemon=True, name="folder-read").start()
         except BaseException:
             self.release()
@@ -266,12 +292,12 @@ async def _wait(future, timeout):
 
 
 async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,
-                      abandon: Callable[[_T], None] | None = None) -> _T:
+                      abandon: Callable[[_T], None] | None = None, pool: DaemonPool | None = None) -> _T:
     """Never put a transaction here. A started operation may land after timeout or cancellation."""
     access = _Access(root, timeout)
     while previous := access.acquire():
         await _wait(previous.slot, previous.remaining())
-    access.start(operation)
+    job = access.start(operation, pool)
     try:
         while not await _wait(access.result, access.remaining()):
             if access.remaining():
@@ -279,7 +305,10 @@ async def read_folder(root: str | Path, operation: Callable[[], _T], *, timeout:
             access.detach(abandon, timeout=True)
             raise FolderTimeout(access.silent_key, started=True, seconds=int(time.monotonic() - access.began))
     except asyncio.CancelledError:
-        access.detach(abandon, timeout=False)
+        if job is not None and job.cancel():
+            access.release()
+        else:
+            access.detach(abandon, timeout=False)
         raise
     return access.result.result()
 
