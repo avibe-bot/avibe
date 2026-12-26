@@ -1762,6 +1762,56 @@ def activity_tail(conn, session_id, types, limit, authorization_context, mask, t
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 
+def _history_membership(mask, *, context=False):
+    return (_in_chat(messages), *context_visibility.visible(mask, messages, context=context))
+
+
+@context_visibility.masked
+def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
+    """Read only the history behind a visible rewrite, never the partner's edit authority."""
+    row = conn.execute(select(messages).where(
+        messages.c.session_id == session_id, messages.c.id == message_id,
+        messages.c.type.in_(TRANSCRIPT_TYPES), *_history_membership(_mask),
+    )).mappings().first()
+    if row is None:
+        return None
+    projection = revision_display.Projection(conn, authorization_context)
+    current = _row_to_payload(row, conn=conn, revisions=projection)
+    number = current.get('revision', 0)
+    if number <= 1 or current.get('withdrawn') or current.get('revision_restored'):
+        return None
+
+    from core.mention_resolution import enrich_message_rows_in_conn
+    from storage import revision_replies
+
+    saved, total = revision_replies.wordings(conn, session_id, message_id, number, limit=50)
+    if total < 2:
+        return None
+
+    rows = []
+    for revision, at, display in reversed(saved):
+        # If a retry brought the latest wording back, keep its original time but the live revision.
+        if revision == saved[0].revision:
+            item = current
+        else:
+            item = _row_to_payload(
+                dict(id=message_id, session_id=session_id, author='agent', type='result', content_json=display),
+                revisions=projection,
+            )
+            if item.get('revision') != revision:
+                return None
+        # Resolve names afresh for this reader. Never serve a saved title or openable flag.
+        item['content'].pop('references', None)
+        item['at'] = at
+        rows.append(item)
+    enrich_message_rows_in_conn(conn, rows, authorization_context=authorization_context)
+    versions = []
+    for item in rows:
+        content = {k: item['content'][k] for k in ('quick_replies', 'references', 'citations') if k in item['content']}
+        versions.append(dict(revision=item['revision'], at=item['at'], text=item['text'], content=content))
+    return dict(message_id=message_id, versions=versions, total=total)
+
+
 @context_visibility.masked
 def list_session_messages(
     conn: Connection,
@@ -1817,7 +1867,7 @@ def list_session_messages(
     allowed = list(types) if types is not None else None
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
-    membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
+    membership = _history_membership(_mask, context=context)
     anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)

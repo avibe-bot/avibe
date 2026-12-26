@@ -14,7 +14,7 @@ import { InboxPage } from './InboxPage';
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
     inboxSessions: [], unreadBySession: {}, totalUnread: 0, unreadSessions: 0,
-    unreadByCategory: { bot: 0, session: 0 }, nextCursor: null, loading: false, loadingMore: false,
+    nextCursor: null, loading: false, loadingMore: false,
     feedStatus: 'loaded', refresh: vi.fn(), loadMore: vi.fn(), markRead: vi.fn(),
   }),
 }));

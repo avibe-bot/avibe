@@ -11,7 +11,7 @@ type Row = { session_id: string; last_activity_at: string };
 const minute = (n: number) => new Date(Date.UTC(2026, 10, 6, 8, 0) - n * 60_000).toISOString();
 const row = (n: number) => ({
   session_id: `ses_${String(n).padStart(3, '0')}`, scope_id: null, project_id: 'proj', project_name: 'Regression',
-  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent', replied: false,
+  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent',
   preview_text: `Reply ${n}`, preview_at: minute(n), unread_count: 0, unread: false,
 });
 const cursorOf = (r: Row) => `${r.last_activity_at}|${r.session_id}`;
