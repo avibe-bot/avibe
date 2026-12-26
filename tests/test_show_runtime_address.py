@@ -1,0 +1,101 @@
+"""Show Page runtime address filter, observed at the HTTP transport."""
+from unittest.mock import AsyncMock
+from urllib.parse import quote
+
+import httpx
+import pytest
+
+from config import paths
+from core import show_runtime
+from tests.test_ui_show_pages import _active_org_cookie, _create_show_page
+from tests.ui_server_test_helpers import _remote_peer, _save_config, csrf_headers
+from vibe import remote_access, ui_server
+
+
+@pytest.fixture
+def runtime(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    config = _save_config(tmp_path)
+    share = _create_show_page('ses123', 'public')
+    manager = show_runtime.ShowRuntimeManager(offline=True, auto_install=False)
+    manager._base_url = 'http://127.0.0.1:43210'
+    monkeypatch.setattr(manager, '_negotiate_context_key_capability', AsyncMock())
+    monkeypatch.setattr(manager, 'supports_render_markdown', AsyncMock(return_value=True))
+    monkeypatch.setattr(show_runtime, 'get_show_runtime_manager', lambda: manager)
+    seen = []
+
+    async def record(self, request):
+        seen.append((request.method, request.url.raw_path.decode(), request.headers.get('X-Vibe-Show-Target')))
+        return httpx.Response(200, text='ok', headers={'content-type': 'text/markdown'})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', record)
+    return config, share, seen
+
+
+@pytest.mark.parametrize('surface', ['shared', 'editor', 'local'])
+def test_show_runtime_address_filter(runtime, surface):
+    config, share, seen = runtime
+    client = ui_server.app.test_client()
+    base = f'/p/{share}/' if surface == 'shared' else '/show/ses123/'
+    kwargs = {'base_url': 'http://127.0.0.1:5123'}
+    if surface != 'local':
+        kwargs = {'base_url': 'https://alex.avibe.bot', 'environ_base': _remote_peer()}
+    if surface == 'editor':
+        client.set_cookie(remote_access.SESSION_COOKIE_NAME, _active_org_cookie(config), domain='alex.avibe.bot')
+    page = paths.get_show_page_dir('ses123')
+    name = '图片 [1].png'
+    (page / name).write_bytes(b'picture')
+    (page / '.notes').write_text('notes')
+    for path in ('@id/@scope/module%2Bextra', '@id/__x00__virtual:avibe-show-hmr-transition-client',
+                 'src/main.tsx?import&t=1780732068677', 'index.html?html-proxy&index=0.js',
+                 'app.js?worker_file&type=module', 'app.js?raw', 'app.js?url', quote(name),
+                 'api/item?tag=%5Bblue%5D&tag=green'):
+        assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 200, path
+        assert seen.pop() == ('GET', '/sessions/ses123/app/' + path, None)
+    for path in ('?tab=2', 'reports/daily?tab=2'):
+        assert client.get(base + path, headers={'accept': 'text/html'}, **kwargs).status_code == 200
+        assert seen.pop() == ('GET', '/sessions/ses123/app/', None)
+    assert client.get(base + 'reports?tab=2', headers={'accept': 'text/markdown'}, **kwargs).status_code == 200
+    assert seen.pop() == ('GET', '/sessions/ses123/render-markdown', '/reports?tab=2')
+    for path in ('@id/item[1]', '@id/item%60', '@id/item%255b', '@id/item%252525255D',
+                 '@id/' + 'a' * 513, 'item%60?import', 'item[1].js', 'item%5Cpath.js',
+                 'app.js?v=%255b', 'app.js?t=1', 'app.js?import&import', 'app.js?extra',
+                 'app.js?worker_file&type=demo', 'app.js?raw=1', 'app.js?inline&inline',
+                 '.notes?raw', '.notes?url', 'api%25252Fitem?tab=2', 'item%2500.js', 'item%255cfile.js',
+                 'src//item[1].js', 'item%25255B.js'):
+        assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 404, path
+    assert client.get(base + '@id/item%60', headers={'accept': 'text/html'}, **kwargs).status_code == 404
+    assert client.request('HEAD', base + 'app.js?demo', **kwargs).status_code == 404
+    assert client.get(base + 'docs%2525252525255b', headers={'accept': 'text/markdown'}, **kwargs).status_code == 404
+    assert not seen
+
+
+async def test_show_runtime_address_filter_prewarm(runtime):
+    _, _, seen = runtime
+    manager = show_runtime.get_show_runtime_manager()
+    envelope = show_runtime.ShowRuntimeProtocolEnvelope(show_runtime.ShowRuntimeContext.PRIVATE)
+    path = '/sessions/ses123/app/'
+    result = await manager._prewarm_session_module_graph(
+        'ses123', runtime_path=path, envelope=envelope, base_path='/show/ses123/',
+        seed_responses=[(path, httpx.Response(200, headers={'content-type': 'text/javascript'},
+                                           text='import "/show/ses123/src/a.js"; import "/show/ses123/src/b.js?demo";'))],
+    )
+    assert result.available
+    assert seen == [('GET', path + 'src/main.tsx', None), ('GET', path + 'src/a.js', None)]
+
+
+def test_show_runtime_address_filter_post_and_vendor(runtime):
+    _, _, seen = runtime
+    client = ui_server.app.test_client()
+    origin = 'http://127.0.0.1:5123'
+    headers = csrf_headers(client, origin)
+    for suffix, status in [('api/item?tag=%5Bblue%5D', 200), ('api/item%252525255b', 404)]:
+        response = client.post('/show/ses123/' + suffix, base_url=origin, headers=headers, json={})
+        assert response.status_code == status
+    assert seen.pop() == ('POST', '/sessions/ses123/app/api/item?tag=%5Bblue%5D', None)
+    vendor = '/_show-runtime/vendor/abc123/index.js'
+    assert client.get(vendor + '?v=1', base_url=origin).status_code == 200
+    assert seen.pop() == ('GET', vendor + '?v=1', None)
+    for suffix in ('?v=%5B', '?import&extra', '%2560'):
+        assert client.get(vendor + suffix, base_url=origin).status_code == 404
+    assert not seen

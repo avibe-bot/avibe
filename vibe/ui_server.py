@@ -5911,17 +5911,17 @@ async def _proxy_show_runtime_websocket(
             await websocket.accept(subprotocol=protocol)
 
             async def client_to_upstream():
+                from core.show_runtime_address import hmr_message
+
                 try:
                     while True:
                         message = await websocket.receive()
                         if message["type"] == "websocket.disconnect":
                             return
-                        if "text" in message:
+                        text = hmr_message(message.get("text"), editor=context is ShowRuntimeContext.PRIVATE)
+                        if text and protocol == "vite-hmr":
                             await fence.check()
-                            await upstream.send_str(message["text"])
-                        elif "bytes" in message:
-                            await fence.check()
-                            await upstream.send_bytes(message["bytes"])
+                            await upstream.send_str(text)
                 except WebSocketDisconnect:
                     return
 
@@ -18184,9 +18184,12 @@ def _is_show_page_runtime_denied_path(
     session_id: str,
     confine_to_workspace: bool = False,
 ) -> bool:
-    decoded = _decode_show_page_asset_path(asset_path)
     from core.mobile_storage_boundary import is_mobile_private_path
+    from core.show_runtime_address import decoded_path
 
+    decoded = decoded_path(asset_path)
+    if decoded is None or decoded.startswith("/"):
+        return True
     if not decoded.startswith("@fs/") and is_mobile_private_path(
         paths.get_show_page_dir(session_id) / decoded,
     ):
@@ -19669,6 +19672,7 @@ async def _show_page_runtime_response(
     forwarded_headers = _show_runtime_forwarded_headers(starlette_request.headers)
     history_route_candidate = (
         not _is_show_page_entry_asset(asset_path)
+        and not _is_show_page_non_document_path(asset_path)
         and _is_show_page_spa_route_request(asset_path, starlette_request)
     )
     served_entry_fallback = history_route_candidate and not _show_page_runtime_asset_exists(

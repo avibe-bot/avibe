@@ -95,6 +95,32 @@ def route(browser, share_id, public):
     return ui_server.show_runtime_hmr_websocket(browser.socket, "ses123")
 
 
+@pytest.mark.parametrize('public', [False, True])
+async def test_show_runtime_socket_address_filter(page, public, monkeypatch):
+    manager = ShowRuntimeManager(offline=True, auto_install=False)
+    seen = []
+
+    async def record(*args, **kwargs):
+        seen.append(args)
+        raise AssertionError('unexpected connection')
+
+    from unittest.mock import AsyncMock
+    import aiohttp
+    manager._base_url = 'http://127.0.0.1:43210'
+    monkeypatch.setattr(manager, '_negotiate_context_key_capability', AsyncMock())
+    monkeypatch.setattr(aiohttp.ClientSession, 'ws_connect', record)
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        for query in (b'token=%255B', b'token=abc&token=def', b'extra=1'):
+            browser = Browser(f'/p/{page}/__vite_hmr' if public else '/show/ses123/__vite_hmr')
+            browser.socket.scope['query_string'] = query
+            await asyncio.wait_for(route(browser, page, public), 2)
+            assert (await browser.receive())['type'] == 'websocket.close'
+        assert not seen
+    finally:
+        set_show_runtime_manager_for_tests(None)
+
+
 @pytest.mark.parametrize("public", [False, True])
 @pytest.mark.parametrize("status", [404, 503])
 def test_hmr_rejects_upstream_failure_before_browser_upgrade(page, public, status):
@@ -116,6 +142,9 @@ def test_hmr_rejects_upstream_failure_before_browser_upgrade(page, public, statu
 @pytest.mark.parametrize("protocol", ["vite-hmr", "vite-ping"])
 def test_hmr_preserves_protocol_and_closes_both_pumps(page, public, protocol):
     async def run():
+        ping = '{"type":"ping"}'
+        invalidate = ('{"type":"custom","event":"vite:invalidate",'
+                      '"data":{"path":"/src/App.tsx","firstInvalidatedBy":"/src/App.tsx"}}')
         seen = []
         upstream_closed = asyncio.Event()
         async def serve(request):
@@ -124,7 +153,9 @@ def test_hmr_preserves_protocol_and_closes_both_pumps(page, public, protocol):
             await ws.prepare(request)
             if protocol == "vite-hmr":
                 await ws.send_str('{"type":"connected"}')
-                assert (await ws.receive()).data == "client-message"
+                if not public:
+                    assert (await ws.receive()).data == invalidate
+                assert (await ws.receive()).data == ping
                 await ws.send_bytes(b"update")
             await ws.close(code=1001)
             upstream_closed.set()
@@ -139,7 +170,10 @@ def test_hmr_preserves_protocol_and_closes_both_pumps(page, public, protocol):
                 assert accepted == {"type": "websocket.accept", "subprotocol": protocol, "headers": []}
                 if protocol == "vite-hmr":
                     assert (await browser.receive())["text"] == '{"type":"connected"}'
-                    browser.incoming.put_nowait({"type": "websocket.receive", "text": "client-message"})
+                    browser.incoming.put_nowait({'type': 'websocket.receive', 'bytes': ping.encode()})
+                    for text in ('client-message', ' ' * 8192 + ping, '{"type":"custom","event":"demo"}',
+                                 '{"type":"custom","event":"vite:invalidate","data":{}}', invalidate, ping):
+                        browser.incoming.put_nowait({'type': 'websocket.receive', 'text': text})
                     assert (await browser.receive())["bytes"] == b"update"
                 assert (await browser.receive())["type"] == "websocket.close"
                 await asyncio.wait_for(task, 2)
