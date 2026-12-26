@@ -1240,7 +1240,7 @@ class Agent:
                     trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
                     request = replace(request, image_trial=trial)
                 if purpose == "conversation" and (inputs := self._inputs_unanswered()):
-                    await emit(InputsSent, message_ids=inputs)
+                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False

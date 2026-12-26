@@ -33,6 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import { SeenSign } from './SeenSign';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -48,7 +49,6 @@ import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { QuickReplies } from './QuickReplies';
-import { SeenSign } from './SeenSign';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp } from './RewrittenParts';
 import {
   createVisitRevisionTracker,

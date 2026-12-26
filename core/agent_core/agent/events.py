@@ -117,12 +117,14 @@ class SteerApplied:
 class InputsSent:
     """A request to the model leaves with these inputs, oldest first: every one no answer stands after yet.
 
-    A request sent again (a retry, a resumed run) names them again.
+    A request sent again (a retry, a resumed run) names them again. ``at`` is taken here, not where the event is
+    handled: tools may answer before a slow consumer gets to it, and an answer is never older than its request.
     """
 
     turn_id: str
     seq: int
     message_ids: tuple[str, ...]
+    at: str
 
 
 @dataclass(frozen=True)

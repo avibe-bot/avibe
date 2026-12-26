@@ -16,6 +16,7 @@ from tests.test_vibey_agent import _Harness, _turn, engine, published, session  
 from tests.two_rooms import begin, hear, open_topic, wait_here
 
 ANA = "ses_main"
+AT = "2026-12-26T12:00:00.000000Z"
 
 
 def _signed(engine, chat):  # noqa: F811
@@ -55,10 +56,36 @@ async def test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_non
     go_on.set()
     # The model has not said anything yet, and will not before it is told to.
     await _until(lambda: _signed(engine, session) == ["While you are at it"])
-    assert [row["text"] for name, row in published if name == "message.updated" and row.get("seen_at")] == [
-        "Work", "While you are at it"]
+    await _until(lambda: [row["text"] for name, row in published if name == "message.updated" and row.get("seen_at")] == [
+        "Work", "While you are at it"])
     answer.set()
     await asyncio.wait_for(running, 5)
+
+
+async def test_no_answer_is_older_than_the_sign_of_its_message(engine, session, tmp_path, published, monkeypatch):  # noqa: F811
+    """The page tells an answer by its time. Tools run ahead of a slow adapter, so the moment is the loop's own."""
+    from modules.agents.vibey import agent as adapter
+
+    ran = asyncio.Event()
+
+    async def tool(_arguments, _ctx):
+        ran.set()
+        return ToolResult((text("done"),))
+
+    async def slow(*sent):
+        await asyncio.wait_for(ran.wait(), 5)
+        await seen.inputs_went_out(*sent)
+
+    monkeypatch.setattr(adapter, "inputs_went_out", slow)
+    h = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("", calls=(ToolCallBlock(id="call_1", name="echo", arguments={}),)))], [Done(assistant("answer"))],
+    ], tools=[FakeTool("echo", execute=tool)])
+    await h.agent.handle_message(h.request("Work"))
+    with engine.connect() as conn:
+        page = messages_service.list_session_messages(conn, session_id=session, limit=50)["messages"]
+        first = conn.exec_driver_sql("SELECT min(created_at) FROM messages WHERE session_id=? AND author='agent'", (session,)).scalar()
+    [at] = [row["seen_at"] for row in page if row.get("seen_at")]
+    assert at <= first
 
 
 async def test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote(engine, session, tmp_path, published):  # noqa: F811
@@ -99,12 +126,12 @@ async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
         await hear(engine, turn, row)
     ids = [row["id"] for row in rows]
 
-    await seen.inputs_went_out(engine, ids[:2])
+    await seen.inputs_went_out(engine, ids[:2], AT)
     assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic one"])
-    await seen.inputs_went_out(engine, ids[2:])
+    await seen.inputs_went_out(engine, ids[2:], AT)
     assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic two"])
     # An older one that goes out once more (a retry after a restart) does not take the sign back.
-    await seen.inputs_went_out(engine, ids[1:2])
+    await seen.inputs_went_out(engine, ids[1:2], AT)
     assert _signed(engine, topic) == ["topic two"]
 
 
