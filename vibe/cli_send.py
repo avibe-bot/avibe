@@ -645,7 +645,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable"})
+_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:

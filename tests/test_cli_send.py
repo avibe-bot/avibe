@@ -638,7 +638,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     ("superseded", "it is not your latest message there any more.", True),
     ("disabled", "topics are turned off in this Avibe, and changing a message with them.", False),
     ("im_not_editable", "this Turn has input from a chat app, and what you said in the main chat may stand there too.", True),
-    ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", False),
+    ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", True),
     ("invalid_text", "the new text has 30001 characters; the limit is 30000.", False),
     ("invalid_request", "say which message, as in product/50434.", False),
     ("service_unavailable", "the Avibe service did not accept the request.", False),
