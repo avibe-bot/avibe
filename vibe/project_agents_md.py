@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import secrets
+
+from core.file_browser_work import step
 
 AGENTS_FILENAME = "AGENTS.md"
 CLAUDE_FILENAME = "CLAUDE.md"
@@ -78,6 +81,7 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
     """
     agents = project_dir / AGENTS_FILENAME
     claude = project_dir / CLAUDE_FILENAME
+    step(publish=True)
     agents.write_text(content, encoding="utf-8")
 
     migrated = False
@@ -89,25 +93,27 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
         # CLAUDE.md without leaving a replacement behind.
         if not _claude_points_to_agents(claude):
             was_regular = _is_regular_file(claude)
-            tmp = claude.with_name(CLAUDE_FILENAME + ".vrtmp")
+            tmp = claude.with_name(f'.{CLAUDE_FILENAME}.{secrets.token_hex(8)}.tmp')
             try:
-                if tmp.is_symlink() or tmp.exists():
-                    tmp.unlink()
+                step(publish=True)
                 os.symlink(AGENTS_FILENAME, tmp)  # relative target, sibling file
-                os.replace(tmp, claude)  # atomic swap over the existing file/link
-                migrated = was_regular  # we replaced a real CLAUDE.md file
-            except OSError as err:  # e.g. unprivileged Windows symlink
-                symlink_error = str(err)
-                if tmp.is_symlink() or tmp.exists():
+                try:
+                    step(publish=True)
+                    os.replace(tmp, claude)
+                finally:
                     try:
-                        tmp.unlink()
+                        tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
+                migrated = was_regular
+            except OSError as err:  # e.g. unprivileged Windows symlink
+                symlink_error = str(err)
     else:
         # Only remove the CLAUDE.md -> AGENTS.md link this feature manages; a
         # foreign symlink or a real CLAUDE.md file is left untouched.
         if _claude_points_to_agents(claude):
             try:
+                step(publish=True)
                 claude.unlink()
             except OSError as err:
                 symlink_error = str(err)

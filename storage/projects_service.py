@@ -91,7 +91,16 @@ def _make_scope_id(native_id: str) -> str:
     return f"{PROJECT_PLATFORM}::{PROJECT_SCOPE_TYPE}::{native_id}"
 
 
-def _resolve_folder(folder_path: str) -> Path:
+class CheckedProjectFolder:
+    """A server-side folder check completed before opening the write transaction."""
+
+    def __init__(self, path: str):
+        self.path = _resolve_folder(path)
+
+
+def _resolve_folder(folder_path: str | CheckedProjectFolder) -> Path:
+    if isinstance(folder_path, CheckedProjectFolder):
+        return folder_path.path
     folder = Path(folder_path).expanduser().resolve()
     if not folder.exists():
         raise FileNotFoundError(f"Folder does not exist: {folder}")
@@ -498,7 +507,7 @@ def get_project_workdir(
 
 def create_project(
     conn: Connection,
-    folder_path: str,
+    folder_path: str | CheckedProjectFolder,
     display_name: Optional[str] = None,
     description: Any = _UNSET,
     *,
@@ -598,7 +607,7 @@ def update_project(
     project_id: str,
     *,
     display_name: Optional[str] = None,
-    folder_path: Optional[str] = None,
+    folder_path: Optional[str | CheckedProjectFolder] = None,
     description: Any = _UNSET,
     agent_id: Any = _UNSET,
     expected_agent_id: Any = _UNSET,

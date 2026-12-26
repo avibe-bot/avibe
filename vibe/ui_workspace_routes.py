@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import wraps
 import html
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,28 @@ from urllib.parse import urlparse
 
 from fastapi import Request as FastAPIRequest
 
+from core.file_browser_work import BrowserTimeout, file_work
+from core.folder_health import FolderTimeout, read_folder
 from vibe.ui_compat import Response, g, jsonify, request
+
+
+def _folder_route(*, write=False):
+    """Translate folder deadlines only, never a generic command timeout."""
+    def decorate(fn):
+        @wraps(fn)
+        async def route(*args, **kwargs):
+            from vibe.ui_files_routes import _file_browser_error_response
+            try:
+                return await fn(*args, **kwargs)
+            except BrowserTimeout as exc:
+                return _file_browser_error_response(exc)
+            except FolderTimeout as exc:
+                code = 'folder_silent'
+                if write:
+                    code = 'outcome_unknown' if exc.pending_write else 'folder_silent_unchanged'
+                return _file_browser_error_response(BrowserTimeout(code, {}))
+        return route
+    return decorate
 
 
 def _ui_server():
@@ -36,7 +58,32 @@ def projects_list():
         )
 
 
-def projects_create():
+async def _check_project_folder(engine, folder_path, project_id=None):
+    from storage import projects_service
+    from vibe.authorization import require_instance_role
+
+    context = require_instance_role(getattr(g, 'authorization_context', None), 'member')
+    if project_id is not None:
+        def visible():
+            with engine.connect() as conn:
+                projects_service.get_project_workdir(conn, project_id, authorization_context=context)
+        await asyncio.to_thread(visible)
+    # The service repeats authorization inside the committing transaction.
+    # Nothing on this worker can update the database after a timeout.
+    # Match the spelling used by Files for home-relative input, without
+    # resolving links or other users' home directories on the loop.
+    path = Path(folder_path)
+    root = path.expanduser() if path.parts[:1] == ("~",) else path
+    try:
+        return await read_folder(root, lambda: projects_service.CheckedProjectFolder(folder_path))
+    except FolderTimeout as exc:
+        # Another write may hang in this folder. This change has not begun.
+        exc.pending_write = False
+        raise
+
+
+@_folder_route(write=True)
+async def projects_create():
     from storage import projects_service
 
     payload = request.json or {}
@@ -47,14 +94,15 @@ def projects_create():
     description = payload.get("description", projects_service._UNSET)
     engine = _ui_server()._projects_engine()
     try:
-        with engine.begin() as conn:
-            project = projects_service.create_project(
-                conn,
-                folder_path,
-                display_name=display_name,
-                description=description,
-                authorization_context=getattr(g, "authorization_context", None),
-            )
+        checked = await _check_project_folder(engine, folder_path)
+
+        def create():
+            with engine.begin() as conn:
+                return projects_service.create_project(
+                    conn, checked, display_name=display_name, description=description,
+                    authorization_context=getattr(g, 'authorization_context', None),
+                )
+        project = await asyncio.to_thread(create)
     except (FileNotFoundError, NotADirectoryError) as err:
         return jsonify({"error": str(err)}), 400
     except LookupError as err:
@@ -118,7 +166,8 @@ def projects_get(project_id: str):
         return jsonify({"error": str(err)}), 404
 
 
-def projects_update(project_id: str):
+@_folder_route(write=True)
+async def projects_update(project_id: str):
     from storage import projects_service
 
     ui_server = _ui_server()
@@ -144,20 +193,20 @@ def projects_update(project_id: str):
         return jsonify({"error": "no updatable fields provided"}), 400
     engine = ui_server._projects_engine()
     try:
-        with engine.begin() as conn:
-            update_kwargs = {
-                "display_name": display_name,
-                "folder_path": folder_path,
-                "authorization_context": getattr(g, "authorization_context", None),
-                **agent_kwargs,
-            }
-            if description is not projects_service._UNSET:
-                update_kwargs["description"] = description
-            project = projects_service.update_project(
-                conn,
-                project_id,
-                **update_kwargs,
-            )
+        if folder_path is not None:
+            folder_path = await _check_project_folder(engine, folder_path, project_id)
+
+        update_kwargs = dict(agent_kwargs)
+        if description is not projects_service._UNSET:
+            update_kwargs["description"] = description
+
+        def update():
+            with engine.begin() as conn:
+                return projects_service.update_project(
+                    conn, project_id, display_name=display_name, folder_path=folder_path,
+                    authorization_context=getattr(g, "authorization_context", None), **update_kwargs,
+                )
+        project = await asyncio.to_thread(update)
     except projects_service.StaleProjectAgentBindingError as err:
         return ui_server._project_agent_conflict_response(err)
     except projects_service.ProjectAgentUnavailableError as err:
@@ -292,24 +341,27 @@ def _require_project_editor_for_skill_mutation(
     return None
 
 
-def project_agents_md_get(project_id: str):
+@_folder_route()
+async def project_agents_md_get(project_id: str):
     """Read the project's AGENTS.md (falling back to CLAUDE.md) for the editor."""
     from vibe.project_agents_md import read_agents_md
 
     ui_server = _ui_server()
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
         return _project_no_folder_error()
     folder = Path(project_dir)
-    if not folder.is_dir():
+    result = await file_work(lambda: read_agents_md(folder) if folder.is_dir() else None, root=folder, quick=True)
+    if result is None:
         return jsonify({"error": f"project folder not found: {folder}"}), 400
-    return jsonify(read_agents_md(folder))
+    return jsonify(result)
 
 
-def project_agents_md_save(project_id: str):
+@_folder_route(write=True)
+async def project_agents_md_save(project_id: str):
     """Write the project's AGENTS.md and reconcile the optional CLAUDE.md symlink."""
     from vibe.project_agents_md import save_agents_md
 
@@ -320,15 +372,19 @@ def project_agents_md_save(project_id: str):
         return jsonify({"error": "content is required"}), 400
     symlink = bool(payload.get("symlink", True))
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
         return _project_no_folder_error()
     folder = Path(project_dir)
-    if not folder.is_dir():
+    result = await file_work(
+        lambda: save_agents_md(folder, str(content), symlink) if folder.is_dir() else None,
+        root=folder, write=True,
+    )
+    if result is None:
         return jsonify({"error": f"project folder not found: {folder}"}), 400
-    return jsonify({"ok": True, **save_agents_md(folder, str(content), symlink)})
+    return jsonify({"ok": True, **result})
 
 
 # MCP Hub (docs/plans/mcp-hub-mvp.md §8): reads come from published artifacts,
@@ -521,6 +577,7 @@ async def mcp_oauth_logout(name: str, starlette_request: FastAPIRequest):
 # Agent Skills — thin shells over api.* (which wraps the askill CLI). Pure
 # data CRUD, so it stays in the UI-server process via core/services (no
 # dispatch-socket round-trip). See docs/plans/workbench-skills-page.md.
+@_folder_route()
 async def skills_list():
     from vibe import api
 
@@ -530,7 +587,7 @@ async def skills_list():
     backends = [b for b in (request.args.get("backends") or "").split(",") if b]
     project_id = request.args.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -556,6 +613,7 @@ async def skills_list():
     )
 
 
+@_folder_route()
 async def skills_preview():
     from vibe import api
 
@@ -564,7 +622,7 @@ async def skills_preview():
     payload = request.json or {}
     project_id = payload.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -579,6 +637,7 @@ async def skills_preview():
     )
 
 
+@_folder_route(write=True)
 async def skills_add():
     from vibe import api
 
@@ -587,7 +646,7 @@ async def skills_add():
     payload = request.json or {}
     project_id = payload.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -613,6 +672,7 @@ async def skills_add():
     )
 
 
+@_folder_route(write=True)
 async def skills_remove(name):
     from vibe import api
 
@@ -621,7 +681,7 @@ async def skills_remove(name):
     backends = [b for b in (request.args.get("backends") or "").split(",") if b]
     project_id = request.args.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -644,6 +704,7 @@ async def skills_remove(name):
     )
 
 
+@_folder_route()
 async def skills_find():
     from vibe import api
 
@@ -655,6 +716,7 @@ async def skills_find():
     )
 
 
+@_folder_route()
 async def skills_check():
     from vibe import api
 
@@ -663,7 +725,7 @@ async def skills_check():
     scope = request.args.get("scope") or "project"
     project_id = request.args.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -679,6 +741,7 @@ async def skills_check():
     )
 
 
+@_folder_route(write=True)
 async def skills_update():
     from vibe import api
 
@@ -687,7 +750,7 @@ async def skills_update():
     payload = request.json or {}
     project_id = payload.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:
@@ -709,6 +772,7 @@ async def skills_update():
     )
 
 
+@_folder_route()
 async def skills_upload():
     from vibe import api
 
@@ -717,7 +781,7 @@ async def skills_upload():
     payload = request.json or {}
     project_id = payload.get("project_id")
     try:
-        project_dir = ui_server._resolve_project_dir(project_id)
+        project_dir = await asyncio.to_thread(ui_server._resolve_project_dir, project_id)
     except LookupError as err:
         return _project_not_found(err)
     except ui_server._ProjectNoFolder:

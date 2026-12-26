@@ -11,6 +11,13 @@ A filesystem call can wait indefinitely for a device or a permission dialog. Tim
 - Timeout after a write has started is an unknown outcome. A caller owns late-result cleanup and ordering. File tools and native session launch must not infer that a timed-out operation failed or that replay is safe.
 - Existing Session lookup is lexical. Vibey prepares folder content separately from durable state. A silent read reuses the last matching Session prefix's folder components, never another caller's identity. The optional snapshot provenance does not change the prefix revision. Native startup failure does not retire a healthy transport or blame the model. Workbench keeps prewrite input for explicit retry. A human input on an IM surface can be retired only after delivery of its resend notice is proven; an unproven send leaves it to the existing recovery path.
 
+## Project routes
+
+- Validate a proposed Project folder before the write transaction. Recheck access when committing. A late filesystem result has no database handle and cannot create, revive or change a Project.
+- Run Project Skill discovery and fingerprints off the HTTP loop. The command supervisor, not the Web process, enters the Project. On command timeout signal the tree, bound the drain and probe the folder once: only a silent probe warrants a folder error. Never replay the command.
+- Use the file browser's worker and publication checks for `AGENTS.md` and the optional `CLAUDE.md` link. The shared HTTP 423 contract distinguishes reads, changes not started and changes whose outcome is unknown. A refused write behind a still-pending expired writer is also uncertain.
+- Avibe's own home is taken as answering. Project MCP has its own pool; a stalled operation there may still delay other MCP work.
+
 ## Verification and remaining work
 
 The tests block real prompt reads behind an event, check independent Turns, steer and Stop, exercise old and new snapshots, and verify exit with a parked worker. The service-level check stops a private userspace mount server, observes an outstanding kernel request, drives 20 Sessions and an independent Session through an isolated local model, thaws the mount and checks shutdown after refreezing.

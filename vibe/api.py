@@ -19741,7 +19741,12 @@ def _skills_error_message(exc, context, project_id):
 
 
 async def _skills_guarded(call, *, user_context=None, project_id=None):
-    askill = resolve_cli_path("askill")
+    from core.folder_health import read_folder
+
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service
@@ -19999,17 +20004,21 @@ async def upload_skill_zip(
         shutil.rmtree(workdir, ignore_errors=True)
         return {"ok": False, "error": {"code": "bad_zip", "message": f"could not extract archive: {exc}"}}
 
-    preview = await _skills_guarded(
-        lambda askill, svc: svc.preview_source(
-            askill,
-            unpack,
-            project_dir=project_dir,
-            project_id=project_id,
+    try:
+        preview = await _skills_guarded(
+            lambda askill, svc: svc.preview_source(
+                askill,
+                unpack,
+                project_dir=project_dir,
+                project_id=project_id,
+                user_context=context,
+            ),
             user_context=context,
-        ),
-        user_context=context,
-        project_id=project_id,
-    )
+            project_id=project_id,
+        )
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
     if preview.get("ok"):
         preview["dir"] = unpack
     else:
