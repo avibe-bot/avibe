@@ -311,6 +311,19 @@ async def test_a_failed_read_keeps_the_last_figure_and_its_age():
 
 
 @pytest.mark.asyncio
+async def test_a_key_that_answers_too_slowly_does_not_hide_the_wallet_the_others_read():
+    """MH-BALANCE-004"""
+    host = _Host()
+    host.wallets = {"b": 50.0, "c": 50.0}
+    host.answers = {"a": BalanceError("unavailable")}
+    [account] = _checked(await host.book().summary([_ref(key) for key in "abc"]))["accounts"]
+    assert host.asked == ["a", "b", "c"]
+    assert (account["state"], account["error_key"]) == ("ok", None)
+    assert [(item["amount"], item["state"], item["source_ids"]) for item in account["balances"]] == [(50.0, "ok", ["b", "c"])]
+    assert [source["error_key"] for source in account["sources"]] == ["models.balance.error.unavailable", None, None]
+
+
+@pytest.mark.asyncio
 async def test_reads_are_rate_limited_and_a_429_is_waited_out():
     host = _Host()
     host.wallets = {"a": 1.0}
@@ -522,10 +535,11 @@ async def host():
     """A local relay whose answers a test sets; it records each request's path and Authorization."""
 
     seen: list[tuple[str, str | None]] = []
-    state = SimpleNamespace(status=200, body=json.dumps(WALLET), headers={}, seen=seen)
+    state = SimpleNamespace(status=200, body=json.dumps(WALLET), headers={}, seen=seen, delay=0)
 
     async def handler(request):
         seen.append((request.path_qs, request.headers.get("Authorization")))
+        await asyncio.sleep(state.delay)
         if "Authorization" not in request.headers:
             return web.json_response({"code": "API_KEY_REQUIRED", "message": "API key is required"}, status=401)
         return web.Response(status=state.status, text=state.body, headers=state.headers)
@@ -609,6 +623,24 @@ async def test_an_unreachable_host_is_unavailable(adapter, store, unused_tcp_por
         await adapter.recognize_relay(root)
     assert (caught.value.reason, caught.value.host_wide) == ("unavailable", True)
     assert str(unused_tcp_port) not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_answer_is_waited_for_and_then_blamed_on_the_key_alone(adapter, store, host, monkeypatch):
+    """MH-BALANCE-004"""
+    ref = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url=host.root)
+    host.delay = 0.3
+    # Longer than a host gets to say what it is: summing a much-used key takes its time.
+    monkeypatch.setattr(runtime_adapter_module, "BALANCE_PROBE_TIMEOUT_SECONDS", 0.1)
+    assert (await adapter.api_key_balance(ref, "sub2api", host.root))["balances"][0]["amount"] == 128.4
+    monkeypatch.setattr(runtime_adapter_module, "BALANCE_FETCH_TIMEOUT_SECONDS", 0.1)
+    with pytest.raises(BalanceError) as caught:
+        await adapter.api_key_balance(ref, "sub2api", host.root)
+    assert (caught.value.reason, caught.value.host_wide) == ("unavailable", False)
+    # Without a key the short wait holds.
+    monkeypatch.setattr(runtime_adapter_module, "BALANCE_FETCH_TIMEOUT_SECONDS", 60)
+    with pytest.raises(BalanceError):
+        await adapter.recognize_relay(host.root)
 
 
 # ── Other relays and vendors ────────────────────────────────────────────────
