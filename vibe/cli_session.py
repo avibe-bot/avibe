@@ -934,7 +934,8 @@ def _session_update(args, invocation: _ServiceInvocation):
                 updates.update(writes)
                 route_fields = {
                     "applies_from": _route_applies_from(backend),
-                    "turn_running": _session_turn_running(conn, session_id, previous_session),
+                    "turn_running": _session_turn_running(
+                        conn, previous_session.get("person_id") or session_id, previous_session),
                 }
                 if notes:
                     route_fields["notes"] = notes

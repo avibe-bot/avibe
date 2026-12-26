@@ -160,16 +160,15 @@ def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
     c = agent_sessions.c
     row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if handle else None
     if not row or visible_bot_session_agent_id(conn, sid) != agent_id:
-        return {"person_id": None, "agent_status": "idle"}
+        return {"person_id": None}
     metadata = _load_metadata(row["metadata_json"])
     facts = {key: row[key] for key in ("agent_id", "agent_name", "agent_backend", "agent_variant", "model",
-                                       "reasoning_effort", "agent_status", "native_session_id")}
+                                       "reasoning_effort", "native_session_id")}
     facts.update(assistant_history.session_label(row, metadata, assistant_history.binding_names(conn, [row])))
     speed = session_speed(metadata)
     if metadata.get("context_edited") is True:
         facts["context_edited"] = True
-    # What became of its last Turn is told in the main chat alone. Here it is at work, or it is not.
-    return {**facts, "speed": speed, "agent_status": "running" if facts["agent_status"] == "running" else "idle", "person_id": sid}
+    return {**facts, "speed": speed, "person_id": sid}
 
 
 def _session_payloads(conn, rows, *, include_local_details, context):
@@ -183,15 +182,17 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     people = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
-        # A topic is a room: model, work and status are those of the partner who answers in it.
+        # A topic is a room: the model is that of the partner who answers in it. That it works, or how its work
+        # ended, is said in its main chat alone.
         agent_id = metadata.get("partner_agent_id")
         if agent_id not in people:
             people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
         facts = people[agent_id]
         if project_access_service.partner_topic_owner(context):
             topic.update(facts)
-        else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
-            topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
+        else:
+            topic.update(metadata={}, workdir=None, person_id=facts["person_id"])
+        topic["agent_status"] = "idle"
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):

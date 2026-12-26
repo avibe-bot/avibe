@@ -1629,13 +1629,13 @@ def _history_streams(conn, session_id, allowed):
     return None
 
 
-def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
     # Split coalesce into disjoint ordered runs. SQLite can merge to LIMIT
     # instead of sorting the Session. Only equal non-null delivery timestamps
     # need a local id sort (created_at precedes id in the covering index).
     order, op = ("DESC", "<") if older else ("ASC", ">")
     from storage.message_deliveries import TOPIC_INPUT
-    params = {"sid": session_id, "limit": limit, "topic": TOPIC_INPUT + "%"}
+    params = {"sid": session_id, "limit": limit, "topic": "" if topics else TOPIC_INPUT + "%"}
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1653,13 +1653,13 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
     return conn.exec_driver_sql(sql, params).all()
 
 
-def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
     # Normally one batch. Imported prefixes may need more; only each batch's
     # best limit keys can enter the final page.
     best = []
     for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
         batch = streams[start:start + _HISTORY_STREAM_BATCH]
-        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id)
+        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id, topics)
         best = sorted(best + keys, reverse=older)[:limit] if best else keys
     return best
 
@@ -1715,19 +1715,22 @@ def _tail_page(conn, records, limit, include_private_metadata, include_local_err
     }
 
 
-def activity_message_filter(types, table=messages):
-    """Exclude private room mirrors before the shared summary/detail scan limit."""
+def activity_message_filter(types, table=messages, topics=False):
+    """Exclude private room mirrors before the shared summary/detail scan limit.
+
+    ``topics``: also what words from a topic began. The partner's steps stand in its main chat, for its Owner.
+    """
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
-    return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+    return and_(topics or _in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
                 c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
-def activity_rows(conn, session_id, types, limit, mask, projection=select):
+def activity_rows(conn, session_id, types, limit, mask, projection=select, topics=False):
     """Newest qualifying rows inside Activity's pinned read snapshot."""
     def project(table):
-        return projection(table).where(activity_message_filter(types, table))
+        return projection(table).where(activity_message_filter(types, table, topics))
 
     streams = _history_streams(conn, session_id, types) if mask is None else None
     if streams is None:
@@ -1741,7 +1744,7 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     while len(rows) < limit:
         # Advance by the last candidate, even if the entire batch was private.
         size = min(limit, max(32, limit - len(rows)))
-        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id)
+        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id, topics)
         rows.extend(_hydrate_history(conn, [key.id for key in keys], project))
         if len(keys) < size:
             break
@@ -1749,24 +1752,11 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     return rows[:limit]
 
 
-def topic_activity_rows(conn, topic, person, turns, types, limit, projection=select):
-    """What stands in the topic, and the steps of the Turns that took words from it. Each half by its own index."""
-    c = messages.c
-    hidden = [kind for kind in types if kind not in TRANSCRIPT_TYPES]
-    newest = (transcript_order_value().desc(), c.id.desc())
-    shown = projection(messages).where(c.session_id == topic, c.type.in_(types)).order_by(*newest).limit(limit)
-    steps = projection(messages).where(literal_column(MESSAGE_TURN_ID_SQL).in_(turns), c.session_id == person,
-                                       c.type.in_(hidden), c.id.not_like('stop:%')).order_by(*newest).limit(limit)
-    rows = [*conn.execute(shown).mappings().all(), *(conn.execute(steps).mappings().all() if turns else ())]
-    return sorted(rows, key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
-
-
-def activity_tail(conn, session_id, types, limit, authorization_context, mask, topic_turns=None):
+def activity_tail(conn, session_id, types, limit, authorization_context, mask, topics=False):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
     limit = min(max(int(limit), 1), 500)
-    records = activity_rows(conn, session_id, types, limit + 1, mask) if topic_turns is None else (
-        topic_activity_rows(conn, session_id, *topic_turns, types, limit + 1))
+    records = activity_rows(conn, session_id, types, limit + 1, mask, topics=topics)
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 

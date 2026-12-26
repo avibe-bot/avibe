@@ -54,7 +54,7 @@ const designFrames = frames([
   { name: 'phone-new-partner', title: '手机 · 点了头像之后：头像和名字，输入框已经就绪', ...phone, route: `/topics/new?with=${partner.handle}`, fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
   { name: 'phone-new-temporary', title: '手机 · 临时 Agent 的那一页：只有模型在它本来的地方', ...phone, route: '/topics/new', fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
   { name: 'phone-partner-topic', title: '手机 · 和伙伴的话题：标题下面是伙伴的名字，回答带按钮', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(false), render: chatPhone },
-  { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
+  { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙：这里不说，它的工作只在主话题里', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
   {
     name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'shipped', route: '/',
     fixtures: workbenchFixtures(api, shell),

@@ -620,7 +620,7 @@ scenarios:
     test:
       - tests/test_rooms.py::test_a_message_waits_is_heard_and_answered_where_it_was_said
       - tests/test_rooms.py::test_one_turn_takes_words_from_two_topics
-      - tests/test_rooms.py::test_other_readers_of_a_project_see_the_words_not_the_steps
+      - tests/test_rooms.py::test_the_steps_are_for_the_partners_owner_in_its_main_chat
       - tests/test_rooms.py::test_a_reset_draws_one_line_in_every_room
       - tests/test_rooms.py::test_a_reset_puts_back_unread_words_in_their_room
       - tests/test_rooms.py::test_words_in_a_topic_are_not_words_in_the_main_chat

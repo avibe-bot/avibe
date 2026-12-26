@@ -3,12 +3,13 @@ import { createPortal } from 'react-dom';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search, Square } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { useBots } from '../../context/BotsContext';
-import { isBotSessionId, type BotAvatar as BotAvatarSpec } from '../../lib/bots';
+import { botSessionPath, isBotSessionId, type BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BotConversationTitle } from './bots/BotSwitch';
 import type { VoiceTarget } from '../voice/VoiceCard';
@@ -333,7 +334,8 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // ``!readOnly`` twice over: useSessionActions already yields an empty list for a
   // read-only session, and the withdrawal is re-stated here so this header cannot
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
-  // What the partner's main chat offers about the partner, every topic with it offers.
+  // What the partner's main chat offers about the partner, every topic with it offers, but for what decides
+  // how much of its work is shown: that stands in the main chat alone.
   const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
   const botActions: SessionActionDescriptor[] = partner && writable && canManageBots
     ? [
@@ -344,18 +346,22 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
           label: t('bots.conversation.editProfile'),
           onSelect: () => openBotProfile({ kind: 'edit', handle: partner.handle }),
         },
-        {
-          id: 'details',
-          group: 'organize',
-          icon: EyeOff,
-          label: t('bots.conversation.hideDetails'),
-          checked: partner.hide_details,
-          onSelect: () => {
-            void setHideDetails(partner.handle, !partner.hide_details).then((saved) => {
-              if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
-            });
-          },
-        },
+        ...(conversationBot
+          ? [
+              {
+                id: 'details' as const,
+                group: 'organize' as const,
+                icon: EyeOff,
+                label: t('bots.conversation.hideDetails'),
+                checked: conversationBot.hide_details,
+                onSelect: () => {
+                  void setHideDetails(conversationBot.handle, !conversationBot.hide_details).then((saved) => {
+                    if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
+                  });
+                },
+              },
+            ]
+          : []),
         ...(onResetConversation
           ? [
               {
@@ -454,11 +460,21 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         >
           <ArrowLeft className="size-3.5" />
         </Button>
-        {topicPartner && (
+        {topicPartner && (partner ? (
+          // The way to its main chat, where its work stands.
+          <Link
+            to={botSessionPath(partner)}
+            aria-label={topicPartner.name}
+            title={t('bots.openConversation')}
+            className="relative -mr-1 inline-grid shrink-0 rounded-full after:absolute after:-inset-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
+          </Link>
+        ) : (
           <span role="img" aria-label={topicPartner.name} title={topicPartner.name} className="-mr-1 inline-grid shrink-0">
             <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
           </span>
-        )}
+        ))}
         {conversationBot ? (
           <BotConversationTitle bot={conversationBot} />
         ) : (

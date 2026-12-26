@@ -16692,16 +16692,14 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
-    if data and event_type in _BOT_MESSAGE_EVENTS:
-        if str(data.get('id') or '').startswith(TOPIC_INPUT) and not is_partner_topic(session_id):
-            return False
+    step = event_type in _BOT_MESSAGE_EVENTS and data is not None and data.get('type') in ('assistant', 'tool_call')
+    if data and event_type in _BOT_MESSAGE_EVENTS and str(data.get('id') or '').startswith(TOPIC_INPUT) and not step:
+        return False  # What a partner remembers of a topic. Its steps are told in its main chat, below.
     if is_partner_topic(session_id) and event_type != "show.event":  # Its page has a rule of its own, below.
         from storage.project_access_service import partner_topic_owner
 
-        # The steps, what still waits and its page are the owner's. Everything else, whoever reads the topic.
-        owners = (event_type == 'queue.updated' or data.get('event') == 'show_event'
-                  or (event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call')))
-        if owners and not partner_topic_owner(context):
+        # What still waits and its page are the owner's. Everything else, whoever reads the topic.
+        if (event_type == 'queue.updated' or data.get('event') == 'show_event') and not partner_topic_owner(context):
             return False
         return _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
@@ -16712,7 +16710,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                 if is_bot_session(conn, session_id):
                     if visible_bot_session_agent_id(conn, session_id) is None:
                         return False
-                    if event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call'):
+                    if step:
                         from storage.agent_activity_service import private_steps
 
                         metadata = data.get('metadata')
