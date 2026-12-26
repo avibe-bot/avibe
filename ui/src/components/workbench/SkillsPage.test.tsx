@@ -340,7 +340,7 @@ describe('SkillsPage silent folder handling', () => {
 
     try {
       renderPage('/skills?scope=project&project=proj_a&skill=repo-conventions');
-      await screen.findByText('repo-conventions');
+      await screen.findAllByText('repo-conventions');
       const updateBtn = await screen.findByRole('button', { name: en.skills.detail.update });
 
       fireEvent.click(updateBtn);
@@ -349,14 +349,14 @@ describe('SkillsPage silent folder handling', () => {
       await waitFor(() => expect(api.removeSkill).toHaveBeenCalledTimes(1));
 
       // Row and detail panel stay intact, and ApiError (already toasted by transport) does not re-toast.
-      expect(screen.getByText('repo-conventions')).toBeTruthy();
+      expect(screen.getAllByText('repo-conventions')).toHaveLength(2);
       expect(screen.getByText(en.skills.detail.subtitleProject.replace('{{project}}', 'alpha'))).toBeTruthy();
       expect(screen.queryByText(unknownMsg)).toBeNull();
 
       api.listSkills.mockRejectedValueOnce(new ApiError(silentMsg, 423, 'folder_silent'));
       fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
       expect(await screen.findByText(silentMsg)).toBeTruthy();
-      expect(screen.getByText('repo-conventions')).toBeTruthy();
+      expect(screen.getAllByText('repo-conventions')).toHaveLength(2);
     } finally {
       confirmSpy.mockRestore();
     }
