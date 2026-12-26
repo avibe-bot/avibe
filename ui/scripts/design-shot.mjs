@@ -192,6 +192,7 @@ async function seenWalk() {
       del: [...document.querySelectorAll('[data-history-body] del')].map((el) => el.textContent).slice(0, 6),
       pieces: [...document.querySelectorAll('[data-history-body] [data-changed-piece]')].map((el) => `${el.dataset.changedPiece}:${el.tagName}:${(el.textContent ?? '').trim().slice(0, 24)}`).slice(0, 8),
       scroll: Math.round(document.querySelector('[data-history-body]')?.scrollTop ?? -1),
+      seen: (() => { const el = document.querySelector('[data-history-body] ins, [data-history-body] del, [data-history-body] [data-changed-piece]'); const b = document.querySelector('[data-history-body]'); if (!el || !b) return ''; const r = el.getBoundingClientRect(); const v = b.getBoundingClientRect(); return r.top >= v.top && r.bottom <= v.bottom ? 'first change in view' : 'FIRST CHANGE OUT OF VIEW'; })(),
       sheet: (() => { const box = document.querySelector('[data-history-sheet]')?.getBoundingClientRect(); return box ? `${Math.round(box.top)},${Math.round(box.height)}` : ''; })(),
     }));
     const place = () => page.evaluate(() => {

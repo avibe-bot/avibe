@@ -144,8 +144,9 @@ const PROGRESS: [string, number][] = [
   [progress(8, { docs: true, pictures: true, note: true }), 1190],
 ];
 
-/** A long message with headings, a table and code: one paragraph changes, then one cell of the table. */
-const draft = (stop: string, every: string) =>
+/** A long message with headings, a table, code and a list: first a paragraph and two cells of the table
+ *  change, then one line near its end, below what a phone shows at once. */
+const draft = (stop: string, every: string, known: string) =>
   [
     '## 3.2.14 更新说明（草稿）',
     '',
@@ -175,9 +176,19 @@ const draft = (stop: string, every: string) =>
     '```',
     '',
     '旧版本的链接照样能打开。',
+    '',
+    '### 已知问题',
+    '',
+    `- ${known}`,
+    '- 关掉实验性里的「话题」开关，界面和上一版完全一样。',
   ].join('\n');
 const STOP = { was: '「急停」搬到每个对话右上角的菜单里。', now: '「急停」搬到每个对话右上角的菜单里，最后一项。它只停下这一轮，别的都不变。' };
-const DRAFT: [string, number][] = [[draft(STOP.was, '每 10 分钟'), 0], [draft(STOP.now, '每 10 分钟'), 50], [draft(STOP.now, '每 5 分钟'), 95]];
+const KNOWN = { was: '旧版 iOS 应用里看不到话题的入口，更新应用后就有了。', now: '3.2.12 之前的 iOS 应用里看不到话题的入口，更新到 3.2.14 就有了。' };
+const DRAFT: [string, number][] = [
+  [draft(STOP.was, '每 10 分钟', KNOWN.was), 0],
+  [draft(STOP.now, '每 5 分钟', KNOWN.was), 50],
+  [draft(STOP.now, '每 5 分钟', KNOWN.now), 95],
+];
 
 interface Said {
   who: 'he' | 'it';

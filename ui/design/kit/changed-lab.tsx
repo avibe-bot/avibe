@@ -206,7 +206,7 @@ function drawVersion(into: HTMLElement, now: HTMLElement, was: HTMLElement | nul
         }
         continue;
       }
-      if (alike && keptOf(diff(wording(old), wording(piece))) * 2 >= Math.max(wording(old).length, wording(piece).length)) {
+      if (alike && keptOf(diff(wording(old), wording(piece))) * 2 >= Math.min(wording(old).length, wording(piece).length)) {
         kept += markInside(piece, old.textContent ?? '');
         piece.dataset.changedPiece = 'in';
         continue;
@@ -301,13 +301,14 @@ function HistorySheet() {
 
   const was = useRef<HTMLDivElement>(null);
   const now = useRef<HTMLDivElement>(null);
-  const page = useRef<HTMLDivElement>(null);
+  // The dialog puts its inside on the page a moment after it opens: the drawing waits for the element.
+  const [page, setPage] = useState<HTMLDivElement | null>(null);
   const body = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (!shown || !now.current || !page.current) return;
+    if (!shown || !now.current || !page) return;
     const draw = () => {
-      if (!now.current || !page.current) return;
-      const result = drawVersion(page.current, now.current, before ? was.current : null);
+      if (!now.current || !page.isConnected) return;
+      const result = drawVersion(page, now.current, before ? was.current : null);
       setAnew(result.anew);
       const scroller = body.current;
       if (!scroller) return;
@@ -327,7 +328,7 @@ function HistorySheet() {
     observer.observe(now.current, { childList: true, subtree: true, characterData: true });
     if (was.current) observer.observe(was.current, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
-  }, [shown, before]);
+  }, [shown, before, page]);
 
   // A swipe goes through time: towards the right, the version before.
   const touch = useRef<{ x: number; y: number } | null>(null);
@@ -381,7 +382,7 @@ function HistorySheet() {
             <div ref={now}>{shown ? <Markdown content={shown.text} interactive={false} /> : null}</div>
             <div ref={was}>{before ? <Markdown content={before.text} interactive={false} /> : null}</div>
           </div>
-          <div ref={page} className="text-sm leading-relaxed [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full" />
+          <div ref={setPage} className="text-sm leading-relaxed [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full" />
           {shown ? <Buttons now={shown.buttons ?? []} was={before ? (before.buttons ?? []) : null} /> : null}
         </div>
         <div className="-mx-2 -mb-2 flex items-center gap-1" data-sheet-no-drag="">
