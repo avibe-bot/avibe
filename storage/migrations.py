@@ -277,6 +277,7 @@ HEAD_TABLES = (
         "session_digest_runs",
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
+        "message_search_words", "message_search_words_state",
         "task_clock",
     }
 )

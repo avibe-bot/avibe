@@ -80,7 +80,7 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
-        if table == 'agent_messages' and database == 'main':
+        if table in {'agent_messages', 'message_search_words'} and database == 'main':
             # The public name could also be an untrusted CTE. Only the private
             # projection created after the statement was supplied may read it.
             return bool(source and source == self.sources.get('transcript'))
