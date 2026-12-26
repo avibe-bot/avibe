@@ -28,7 +28,7 @@ def exercise(root, server):
     assert plain.wait(4) == 0 and plain.stdout.readline().strip() == 'open returned'
     print(f'CONTROL same open returned correct bytes after CONT, total {time.monotonic()-started:.2f}s', flush=True)
     env = {**os.environ, 'FROZEN_ROOT': str(root), 'FUSE_PID': str(server.pid)}
-    subprocess.run([sys.executable, '-I', '-B', '-u', 'driver.py'], env=env, timeout=240, check=True)
+    subprocess.run([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve().with_name('driver.py'))], env=env, timeout=240, check=True)
 
 
 def main():
@@ -40,6 +40,8 @@ def main():
         skill.parent.mkdir(parents=True)
         skill.write_text('---\nname: parked\ndescription: test-only skill\n---\nhello\n')
         (real / 'AGENTS.md').write_text('local sentinel\n')
+        (real / 'read.txt').write_text('read-sentinel\n')
+        (real / 'edit.txt').write_text('edit-original\n')
         server = subprocess.Popen(['bindfs', '-f', '--no-allow-other', '-o', 'attr_timeout=0,entry_timeout=0,negative_timeout=0', str(real), str(root)])
         try:
             for _ in range(100):

@@ -12,8 +12,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e9a568fc774ca2a23e0a49a45390f67d84f81954
+          path: frozen-product
+          persist-credentials: false
       - name: Prepare synthetic offline test
+        working-directory: frozen-product
         run: |
+          git rev-parse HEAD
+          git diff --exit-code HEAD
           test -c /dev/fuse
           sudo apt-get -qq update
           sudo apt-get -y -qq install bindfs fuse3
@@ -22,4 +30,5 @@ jobs:
       - name: Freeze, observe and release
         env:
           EXPECT_RED: '0'
-        run: bash scripts/ci_loopback_only.sh .venv/bin/python -I -B frozen_mount.py
+        working-directory: frozen-product
+        run: bash scripts/ci_loopback_only.sh .venv/bin/python -I -B ../frozen_mount.py

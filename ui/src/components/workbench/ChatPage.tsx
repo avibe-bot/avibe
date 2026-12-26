@@ -4998,15 +4998,16 @@ export const ChatPage: React.FC = () => {
           },
     [heardByName, heardByAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
+  // Not known yet: which Agent the chat runs on, or the partner of a topic.
+  const partnerUnread = partnerTopic && !conversationBot && !botsListed;
+  const showRoutePickerSkeleton = partnerUnread || Boolean(chatSnapshotView && !session?.agent_name);
   // A partner is stopped, and given its model, by who manages it. A topic is known as one before the list of partners is.
   const canStop = writable && offlineSessionId !== sessionId && working && !((isBotTarget || partnerTopic) && !canManageBots);
-  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot));
+  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot && !partnerUnread));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (
-        // Opened from a list that does not say which Agent the chat runs on:
-        // the picker's place holds a block until the bootstrap names it.
+        // The picker's place holds a block until its route is known.
         <Skeleton data-route-picker-skeleton className="h-6 w-36 rounded-full" />
       ) : (
         <ChatRoutePicker

@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
   canManageBots: true,
+  botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
   askInNew: null as null | ((text: string) => void),
@@ -109,7 +110,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       ...actual.useBots(),
       enabled: true,
       loaded: true,
-      listed: true,
+      listed: mocks.botsListed,
       canManage: mocks.canManageBots,
       statusBySession: mocks.partnerStatus,
       bots: mocks.bot ? [mocks.bot] : [],
@@ -309,6 +310,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   mocks.bot = null;
   mocks.canManageBots = true;
+  mocks.botsListed = true;
   mocks.partnerStatus = {};
   mocks.vaultRequests = {};
   mocks.capabilities.can_use_vault_secrets = false;
@@ -435,6 +437,21 @@ describe('a topic with a partner', () => {
     const { container } = mount({ id: 'ses_cso', visibility: 'foreground' }, [], 'idle', [], { show_agent_activity: true });
     await waitFor(() => expect(container.textContent).toContain('chat.agentActivity.steps'));
     expect(screen.queryByText('bots.conversation.emptyTitle')).toBeNull();
+  });
+
+  it('holds the place of the model picker while the partners are still being read', async () => {
+    mocks.bot = null;
+    mocks.botsListed = false;
+    const { container } = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(container.querySelector('[data-route-picker-skeleton]')).toBeTruthy();
+    cleanup();
+
+    mocks.botsListed = true;  // Read, and this one is gone.
+    const gone = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(gone.container.querySelector('[data-route-picker-skeleton]')).toBeNull();
+    expect(screen.queryByTestId('route-picker')).toBeNull();
   });
 
   it('leads by the face of the partner to its main chat, while there is such a partner', async () => {

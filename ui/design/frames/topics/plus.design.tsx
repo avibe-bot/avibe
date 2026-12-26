@@ -1,12 +1,12 @@
 // The plus and a partner's topic, drawn by the shipped pages themselves on made-up data. The owner nodded
-// to this flow on 2026-12-25: the plus asks with whom, one tap on a face and he is in the topic; nothing
-// is chosen on the page behind it, and a topic with a partner has no model, no menu and no Show Page.
+// to this flow on 2026-12-25: the plus asks with whom, one tap on a face and he is in the topic. The new page
+// shows the partner's own model, as every chat with it does (2026-12-26).
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
 import { NewTopicPage } from '@/components/workbench/topics/NewTopicPage';
 
 import { frames } from '../../frame';
-import { demoBots, demoProjects, type WorkbenchFixtures } from '../../shell/fixtures';
+import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 import { agentsApi } from '../../shell/teamFixtures';
 import { agentSays, chatFixtures, chatPhone, chatRoute, runningTurn, userSays } from '../chat/fixtures';
@@ -19,7 +19,13 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 const TOPIC_ID = 'topk7m2x9qf4c';
 const partner = demoBots[2];
 const shell: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true };
-const api = { ...agentsApi, '/api/config': { ...settingsConfig, language: undefined } };
+const api = {
+  ...agentsApi,
+  '/api/config': { ...settingsConfig, language: undefined },
+  [`/api/sessions/${partner.session_id}`]: session(partner.session_id, '', partner.display_name, {
+    agent_name: partner.agent_name, agent_backend: 'vibey', model: 'claude-opus-5-5', reasoning_effort: 'high',
+  }),
+};
 const asked = pick('飞书那边的语音消息丢了，帮我看看', 'Voice messages from Lark get lost. Can you look into it?');
 
 const topic = (running: boolean) => chatFixtures({

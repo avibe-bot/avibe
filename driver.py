@@ -156,8 +156,20 @@ def api(fd):
     server.run(sockets=[socket.socket(fileno=fd)])
 
 
+TOOLS = {
+    'read': ({'path': 'read.txt'}, 'Nothing was read:', 'read-sentinel'),
+    'write': ({'path': 'written.txt', 'content': 'write-sentinel\n'}, 'Nothing was written:', 'Successfully wrote'),
+    'edit': ({'path': 'edit.txt', 'edits': [{'oldText': 'edit-original', 'newText': 'edit-changed'}]},
+             'Nothing was written:', 'Successfully replaced'),
+    'bash': ({'command': 'cat read.txt && echo ran > command.txt && echo command-ran'},
+             'The command was not started:', 'command-ran'),
+}
+
+
 class StandIn:
     def __init__(self):
+        self.started_tool = {}
+        self.tool_results = {}
         self.seen = set()
         self.answers = {}
         self.started = asyncio.Event()
@@ -191,6 +203,25 @@ class StandIn:
             await stream.write(('data: ' + json.dumps(data) + '\n\n').encode())
 
         await chunk({'role': 'assistant'})
+        if key.startswith(('coldtool', 'warmtool')):
+            name = key[8:]
+            args, refusal, success = TOOLS[name]
+            call = 'call_' + key
+            if key not in self.started_tool:
+                self.started_tool[key] = monotonic()
+                await chunk({'tool_calls': [{'index': 0, 'type': 'function', 'id': call,
+                                             'function': {'name': name, 'arguments': json.dumps(args)}}]})
+                await chunk({}, 'tool_calls')
+                await stream.write(b'data: [DONE]\n\n')
+                await stream.write_eof()
+                return stream
+            matches = [m for m in messages if m['role'] == 'tool' and m.get('tool_call_id') == call]
+            text = json.dumps(matches[-1]['content']) if matches else ''
+            elapsed = ms(self.started_tool[key])
+            valid = (refusal in text and 'did not answer within' in text and elapsed <= 3500
+                     if key.startswith('cold') else success in text and 'did not answer' not in text)
+            report('tool_' + key, paired=len(matches), valid=valid, ms=elapsed)
+            self.tool_results[key] = len(matches) == 1 and valid
         if key == 'hold':
             # No terminal event. Only a real Stop can abandon this still-live stream.
             self.started.set()
@@ -332,6 +363,30 @@ class Probe:
         await self.until_answer(session, 'afterstop')
         await self.idle(session)
 
+    async def tools(self, projects, frozen):
+        phase = 'coldtool' if frozen else 'warmtool'
+        stage(phase)
+        backing = self.mount.root.parent / 'backing'
+        for sid, name in zip(projects[2:6], TOOLS, strict=True):
+            require(self.mount.stopped() == frozen)
+            await self.idle(sid)
+            await self.until_answer(sid, phase + name)
+            await self.idle(sid)
+        require(self.mount.stopped() == frozen)
+        require(all(self.model.tool_results.get(phase + name) for name in TOOLS))
+        if frozen:
+            self.verify_untouched(backing)
+        else:
+            require((backing / 'written.txt').read_text() == 'write-sentinel\n')
+            require((backing / 'edit.txt').read_text() == 'edit-changed\n')
+            require((backing / 'command.txt').read_text() == 'ran\n')
+        report(phase, checked=4, verified_disk=1)
+
+    @staticmethod
+    def verify_untouched(backing):
+        require(not (backing / 'written.txt').exists() and not (backing / 'command.txt').exists())
+        require((backing / 'edit.txt').read_text() == 'edit-original\n')
+
     async def wave(self, projects, other, red):
         stage('frozen')
         await self.mount.freeze()
@@ -384,7 +439,8 @@ class Probe:
         stage('stop_after_release' if red else 'stop_frozen')
         await self.stop_and_resume(other)
         if not red:
-            require(self.mount.stopped())
+            require(keys <= self.model.notes)
+            await self.tools(projects, True)
             self.mount.thaw()
         stage('folder_recovery')
         await self.idle(projects[0])
@@ -393,6 +449,8 @@ class Probe:
         await self.idle(projects[0])
         if not red:
             require('reopened' in self.model.instructions and 'reopened' in self.model.skill)
+            self.verify_untouched(self.mount.root.parent / 'backing')
+            await self.tools(projects, False)
             # Establish a fresh pending kernel request; don't test exit against a thawed mount.
             stage('refreeze')
             await self.mount.freeze()
