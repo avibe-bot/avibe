@@ -2281,7 +2281,9 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        composerRef.current.withdrawUnsent(send);
+        if (composerRef.current.withdrawUnsent(send) && send.quote && sessionDraftQuotes.get(sessionId)?.message_id === send.quote.message_id) {
+          setDraftQuote(null);
+        }
       }
       if (!pass.retry || pass.running) return;
     }
@@ -2380,6 +2382,7 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
+          if (stored.quote && !sessionDraftQuotes.get(sessionId)) setDraftQuote(stored.quote);
           current.sends.set(stored.clientId, stored);
           return true;
         });
@@ -2391,7 +2394,7 @@ export const ChatPage: React.FC = () => {
         current.running = false;
       }
     })();
-  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api]);
+  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, setDraftQuote]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -3352,6 +3355,7 @@ export const ChatPage: React.FC = () => {
           sessionId,
           clientId,
           text,
+          ...(quote ? { quote } : {}),
           attachments: ready.map((a) => ({
             token: a.token,
             name: a.name,
@@ -4908,12 +4912,19 @@ export const ChatPage: React.FC = () => {
       metadata: Parameters<typeof sendMessage>[2],
     ) => {
       const reader = sessionDraftQuotes.reader();
-      const quote = sessionId ? sessionDraftQuotes.take(sessionId) : null;
+      const quote = sessionId ? sessionDraftQuotes.get(sessionId) : null;
       const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
-      if (!quote) return sent;
+      if (!quote || !sessionId) return sent;
+      // It leaves with the message, and the draft has it no more.
+      const keep = (next: MessageQuote | null) => {
+        const typed = api.getCachedSessionDraft(sessionId) ?? '';
+        sessionDraftQuotes.set(sessionId, next);
+        api.cacheSessionDraft(sessionId, typed);
+      };
+      keep(null);
       // What did not leave comes back whole: the composer restores the words, and this the quote.
       const giveBack = () => {
-        if (sessionId) sessionDraftQuotes.giveBack(sessionId, quote, reader);
+        if (reader === sessionDraftQuotes.reader() && !sessionDraftQuotes.get(sessionId)) keep(quote);
       };
       return sent.then((outcome) => {
         if (outcome === false) giveBack();
@@ -4923,7 +4934,7 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [sendMessage, sessionId],
+    [api, sendMessage, sessionId],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 

@@ -10,6 +10,7 @@ import type { SessionRuntimeState, VibeAgentBrief, WorkbenchSession } from '../.
 import { ApiProvider } from '../../context/ApiContext';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
+import { UNACKNOWLEDGED_SEND_PREFIX } from '../../lib/unacknowledgedSends';
 import type { ComposerProps } from './Composer';
 
 const mocks = vi.hoisted(() => ({
@@ -190,7 +191,6 @@ beforeEach(async () => {
   mocks.composer = null;
   mocks.boxText = 'typed so far';
   sessionDraftQuotes.discardAll();
-  sessionDraftQuotes.reopen();
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
     value: 'visible',
@@ -359,7 +359,7 @@ describe('ChatPage post-send draft persistence', () => {
     });
 
     expect(draftPuts).toEqual([
-      { text: 'typed while sending', expected_updated_at: 'rev-clear-inflight' },
+      { text: 'typed while sending', expected_updated_at: 'rev-clear-inflight', quote: null },
     ]);
   });
 
@@ -425,7 +425,7 @@ describe('ChatPage post-send draft persistence', () => {
     });
 
     expect(draftPuts).toEqual([
-      { text: 'typed after reconcile', expected_updated_at: 'rev-clear-after' },
+      { text: 'typed after reconcile', expected_updated_at: 'rev-clear-after', quote: null },
     ]);
   });
 
@@ -520,9 +520,9 @@ describe('ChatPage post-send draft persistence', () => {
     });
 
     expect(draftPuts).toEqual([
-      { text: 'follow up', expected_updated_at: null },
-      { text: 'follow up!', expected_updated_at: 'rev-clear-delayed' },
-      { text: 'follow up! more', expected_updated_at: 'rev-followup-2' },
+      { text: 'follow up', expected_updated_at: null, quote: null },
+      { text: 'follow up!', expected_updated_at: 'rev-clear-delayed', quote: null },
+      { text: 'follow up! more', expected_updated_at: 'rev-followup-2', quote: null },
     ]);
   });
 });
@@ -533,7 +533,7 @@ describe('the message he quotes', () => {
     text: '**All** seven are in.\n\nTwo things are open.', content: {}, metadata: {}, created_at: '2026-12-03T00:59:00Z',
     updated_at: '2026-12-03T00:59:00Z', delivered_at: null, read_at: '2026-12-03T00:59:00Z',
   };
-  type Sent = { quote?: unknown; text: string };
+  type Sent = { quote?: unknown; text: string; expected_updated_at?: string | null };
   const serve = (over: { draft?: object; send?: () => Response } = {}) => {
     const puts: Sent[] = [];
     const posts: Sent[] = [];
@@ -551,7 +551,9 @@ describe('the message he quotes', () => {
       }
       if (path.endsWith('/draft') && method === 'PUT') {
         puts.push(body);
-        return Response.json({ ok: true, draft: { text: body.text, updated_at: `rev-${puts.length}` } });
+        const target = body.quote as { message_id: string; text: string | null } | null;
+        const quote = target && { message_id: target.message_id, number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: target.text ?? 'All seven are in.', selection: target.text };
+        return Response.json({ ok: true, draft: { text: body.text, updated_at: `rev-${puts.length}`, ...(quote ? { quote } : {}) } });
       }
       if (path.endsWith('/draft')) return Response.json({ text: '', updated_at: 'rev-clear' });
       if (path.includes('/turn-state')) return Response.json(idleTurnState);
@@ -579,10 +581,10 @@ describe('the message he quotes', () => {
     expect(document.querySelector('[data-message-bar]')).toBeNull();
     await settle(700);
     expect(puts.map(({ text, quote }) => ({ text, quote }))).toEqual([{ text: 'typed so far', quote: { message_id: 'report', text: null } }]);
-    // The text alone changes: nothing is said of the quote, and the instance keeps it.
+    // The draft is both, whichever of them changed.
     act(() => mocks.composer!.onDraftChange?.('typed so far, and more'));
     await settle(700);
-    expect('quote' in puts[1]).toBe(false);
+    expect(puts[1]).toMatchObject({ text: 'typed so far, and more', quote: { message_id: 'report', text: null } });
 
     act(() => mocks.composer!.onDraftChange?.(''));
     let sending!: Promise<unknown>;
@@ -643,49 +645,86 @@ describe('the message he quotes', () => {
     expect(puts.at(-1)?.quote).toEqual({ message_id: 'report', text: null });
   });
 
-  it('of one reader is not given to the next by an answer that was still on its way', () => {
-    const quote = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok' as const, text: 'His words' };
-    const before = sessionDraftQuotes.held(SESSION);
-    sessionDraftQuotes.discardAll();
-    sessionDraftQuotes.reopen();
-    sessionDraftQuotes.read(SESSION, before, quote);
-    expect(sessionDraftQuotes.get(SESSION)).toBeNull();
-    sessionDraftQuotes.read(SESSION, sessionDraftQuotes.held(SESSION), quote);
-    expect(sessionDraftQuotes.get(SESSION)?.text).toBe('His words');
-    // Taken back meanwhile: the same message, and nothing of its words.
-    sessionDraftQuotes.read(SESSION, sessionDraftQuotes.held(SESSION), { ...quote, state: 'withdrawn', text: undefined });
-    expect(sessionDraftQuotes.get(SESSION)?.state).toBe('withdrawn');
-    // Nor by a send of his that is refused only now.
-    const his = sessionDraftQuotes.reader();
-    sessionDraftQuotes.discardAll();
-    sessionDraftQuotes.reopen();
-    sessionDraftQuotes.giveBack(SESSION, quote, his);
-    expect(sessionDraftQuotes.get(SESSION)).toBeNull();
-  });
-
   it.each([['chosen', true], ['put away', false]])('is still %s after the page closed before the instance was told', async (_, chosen) => {
     vi.useFakeTimers();
     const kept = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' };
     const over = chosen ? {} : { draft: { text: 'typed so far', updated_at: 'rev-0', quote: kept } };
     serve(over);
     await mountChat();
-    const stored = () => Object.keys(window.localStorage).filter((key) => key.includes('draft-quote'));
     if (chosen) choose();
     else fireEvent.click(screen.getByRole('button', { name: 'chat.quote.drop' }));
-    const [key] = stored();
-    const left = window.localStorage.getItem(key)!;
+    window.dispatchEvent(new Event('pagehide'));
+    const left = { ...window.localStorage };
+    // An older page finds the words he typed, and nothing it cannot read.
+    expect(Object.values(left).filter((each) => String(each).includes('typed so far')).map((each) => JSON.parse(String(each)).text)).toContain('typed so far');
     cleanup();
-    await settle(10);
+    await settle(1_000);
     // Another page, which knows only what the device and the instance have.
     sessionDraftQuotes.discardAll();
-    sessionDraftQuotes.reopen();
-    expect(stored()).toEqual([]); // A sign-out leaves nothing behind.
-    window.localStorage.setItem(key, left);
+    window.localStorage.clear();
+    for (const [key, value] of Object.entries(left)) window.localStorage.setItem(key, String(value));
     const { puts } = serve(over);
     await mountChat();
     await settle(1_000);
     expect(above()).toBe(chosen ? 'All seven are in.' : null);
     expect(puts.at(-1)?.quote).toEqual(chosen ? { message_id: 'report', text: null } : null);
-    expect(stored()).toEqual([]);
+  });
+
+  it('that left with a message is not brought back by a read from before the instance had it', async () => {
+    vi.useFakeTimers();
+    const kept = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' };
+    const reply = deferred<Response>();
+    serve({ draft: { text: '', updated_at: 'rev-0', quote: kept }, send: () => reply.promise as unknown as Response });
+    const view = await mountChat();
+    expect(above()).toBe('things are open');
+    act(() => {
+      mocks.composer!.onDraftChange?.('');
+      void mocks.composer!.onSend('Which?');
+    });
+    view.unmount();
+    await mountChat(); // Away and back: the instance still has the draft from before.
+    await settle(100);
+    expect(above()).toBeNull();
+    await act(async () => {
+      reply.resolve(Response.json({ ...REPORT, id: 'mine', author: 'user', type: 'user', text: 'Which?', draft_advanced: true, draft: { text: '', updated_at: 'rev-clear' } }, { status: 202 }));
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(above()).toBeNull();
+  });
+
+  it('is told again when another device changed the draft in between', async () => {
+    vi.useFakeTimers();
+    const { puts } = serve();
+    const real = mocks.apiFetch.getMockImplementation()!;
+    let refused = 0;
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/draft') && init?.method === 'PUT' && refused === 0) {
+        refused += 1;
+        return Response.json({ ok: false, code: 'draft_conflict', draft: { text: 'typed so far', updated_at: 'rev-other' } }, { status: 409 });
+      }
+      return real(path, init);
+    });
+    await mountChat();
+    choose();
+    await settle(700);
+    act(() => mocks.composer!.onDraftChange?.('typed so far!'));
+    await settle(700);
+    expect(puts.at(-1)).toMatchObject({ text: 'typed so far!', expected_updated_at: 'rev-other', quote: { message_id: 'report', text: null } });
+    expect(above()).toBe('All seven are in.');
+  });
+
+  it('returns with a message no page saw answered and the instance never had', async () => {
+    vi.useFakeTimers();
+    serve();
+    const real = mocks.apiFetch.getMockImplementation()!;
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => (
+      path.includes('/messages?') ? Response.json({ messages: [], next_after_id: null, next_before_id: null }) : real(path, init)));
+    window.localStorage.setItem(`${UNACKNOWLEDGED_SEND_PREFIX}${SESSION}:lost`, JSON.stringify({
+      version: 1, sessionId: SESSION, clientId: 'lost', principal: 'remote:user-a', text: 'Which ones?', attachments: [], sentAt: Date.now(),
+      quote: { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' },
+    }));
+    await mountChat();
+    await settle(2_000);
+    expect(above()).toBe('things are open');
   });
 });
