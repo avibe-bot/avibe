@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
 from core.message_mirror import _publish_event
-from storage import messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
+from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import agent_sessions, scopes
@@ -181,6 +181,7 @@ def _read(engine, caller, args, invocation) -> dict:
     return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']), 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
+        'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
         'withdrawn': row['content'].get('withdrawn') is True,
         'files': [str(item.get('name') or item.get('kind') or 'file') for item in row['content'].get('attachments') or ()],
     } for row in kept]}

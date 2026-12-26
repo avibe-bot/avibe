@@ -3990,13 +3990,18 @@ class SessionTurnManager:
             first, *payloads = ({**payload, "source": "user"} for payload in (first, *payloads))
         # One merged user input can own several independent witnesses. Supply
         # them before native dispatch; the accepted Message keeps the same order.
-        from storage import revision_replies
+        from storage import message_quotes, revision_replies
 
         # Never consume reply facts supplied by an input surface. Resolve only
         # the host's admission ids, including a merged non-leader after restart.
         members = (first.get('metadata') or {}).get(revision_replies.FACTS) if deliveries[0].get('message_id') else (
             revision_replies.member_keys(deliveries))
         context.platform_specific.pop('owner_reply_facts', None)
+        context.platform_specific.pop('quoted_words', None)
+        if first.get('source') == 'user' and first.get('platform') == 'avibe' and message_quotes.KEY in (first.get('content') or {}):
+            with self._sqlite_engine().connect() as conn:
+                context.platform_specific['quoted_words'] = message_quotes.heard(
+                    conn, room_of(deliveries[0]), first['content'])
         if isinstance(members, list) and members and first.get('source') == 'user' and first.get('platform') == 'avibe':
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(
