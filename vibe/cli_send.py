@@ -15,7 +15,7 @@ _HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [-
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
   --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
-  --edit            replace message N of yours to the user, until they write below it; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
+  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
   --no-reply        no answer and no read receipt wanted
