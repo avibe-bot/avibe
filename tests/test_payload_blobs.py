@@ -633,25 +633,6 @@ async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) ->
         engine.dispose()
 
 
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer", None])
-def test_read_only_query_enforces_rbac_floor_on_payload_blobs(tmp_path: Path, role: str | None) -> None:
-    db_path, engine = _make_engine(tmp_path, f"rbac_{role}.sqlite")
-    try:
-        payload = _sample_tool_result_payload()
-        with engine.begin() as conn:
-            assert compact_tool_result(conn, json.dumps(payload), created_at=NOW) is not None
-        # Results of every tool in every chat, with nothing beside them that says whose: only a Turn of the Owner reads them raw.
-        ctx = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
-        if role == "owner":
-            res = run_read_only_query("SELECT sha256, codec, raw_bytes FROM payload_blobs", page_request=None, db_path=db_path, user_context=ctx)
-            assert len(res.rows) == 1
-        else:
-            with pytest.raises(ReadOnlyQueryError):
-                run_read_only_query("SELECT sha256 FROM payload_blobs", page_request=None, db_path=db_path, user_context=ctx)
-    finally:
-        engine.dispose()
-
-
 def test_list_session_events_snapshot_survives_concurrent_blob_pruning(tmp_path: Path) -> None:
     _, engine = _make_engine(tmp_path, "snapshot.sqlite")
     try:

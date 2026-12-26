@@ -391,10 +391,6 @@ vibe data query --sql "select id, status, created_at from agent_runs order by cr
 vibe data query --sql-file query.sql --limit 50
 ```
 
-如果这个 Turn 是为实例主人以外的人运行的，查询只能读到那个人在 Web 里也能读到的
-Session、消息、Turn 和摘要，不含草稿。Member 还能读诊断数据和普通会话的步骤。其他表
-一律不开放。
-
 四个历史视图为每次查询提供读取对话历史的稳定入口；原始表照样可以直接查询。先用 `digests`
 认出 Session，再到 `transcript` 或 `turns` 里读细节。缓存诊断另外提供两个仅连接内
 存在的临时视图，不会创建数据库表：
