@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterator, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig
 from .identifiers import canonical_model_id
@@ -58,3 +58,21 @@ def offered_models(
         if not model.retired:
             family = families.get(model.id.rpartition("-")[0])
             yield model, family.base if family and model.id in family.members.values() else model.id
+
+
+def listed_by_subscriptions(sources: Iterable[ModelHubSourceConfig]) -> dict[str, set[str]]:
+    """The models.dev providers of the vendors whose own subscription lists a model.
+
+    A key's vendor may resell it, and what is stored for a native Source includes our own guesses.
+    """
+
+    from vibe.model_hub_runtime.api_key_vendors import official_models_dev_provider
+
+    listed: dict[str, set[str]] = {}
+    for source in sources:
+        if source.kind == "subscription" and source.supply_channel == "hub":
+            provider = official_models_dev_provider(source.vendor, None) or source.vendor
+            for model in source.models:
+                if model.provenance == "discovered" and not model.retired:
+                    listed.setdefault(model.id, set()).add(provider)
+    return listed
