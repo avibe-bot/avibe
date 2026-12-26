@@ -1,9 +1,10 @@
-import { StrictMode } from 'react';
+import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createHashRouter, Route, RouterProvider, Routes } from 'react-router-dom';
 import { InboxPage } from '../../src/components/workbench/InboxPage';
 import { ApiProvider } from '../../src/context/ApiContext';
 import { WorkbenchInboxProvider } from '../../src/context/WorkbenchInboxProvider';
+import { useWorkbenchInbox } from '../../src/context/WorkbenchInboxContext';
 import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
 import { ToastContext } from '../../src/context/ToastContext';
 import { WindowManagerContext, type WindowManagerValue } from '../../src/context/WindowManagerContext';
@@ -17,9 +18,19 @@ import '../../src/index.css';
 // the provider pages exactly as it does against a server.
 const noop = () => {};
 
+function RefreshBridge() {
+  const { refresh } = useWorkbenchInbox({ feed: false });
+  useEffect(() => {
+    (window as unknown as { __inboxRefresh?: () => Promise<void> }).__inboxRefresh = refresh;
+    return () => { delete (window as unknown as { __inboxRefresh?: () => Promise<void> }).__inboxRefresh; };
+  }, [refresh]);
+  return null;
+}
+
 export function Fixture() {
   return (
     <WorkbenchInboxProvider>
+      <RefreshBridge />
       <main id={APP_SHELL_SCROLL_ID} className="min-h-dvh bg-background px-4 py-5 text-foreground md:px-10 md:py-8">
         <Routes>
           <Route path="/inbox" element={<InboxPage onOpenSearch={noop} />} />

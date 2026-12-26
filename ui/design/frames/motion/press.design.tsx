@@ -28,8 +28,8 @@ const phone = { width: 390, height: 844, status: 'shipped' as const };
 const inboxPage = { ...phone, route: '/inbox', fixtures: inbox, render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />) };
 const projectsPage = { ...phone, route: '/projects', fixtures: projects, render: phoneShell('/projects', <ProjectsPage />) };
 
-/** The first card's Open chip, and a Session's row in the Projects tree. */
-const CHIP = '[data-inbox-session-id="ses_demo_cache"] button';
+/** The Mark all read control on the Inbox, and a Session's row in the Projects tree. */
+const CHIP = '[data-inbox-markall]';
 const ROW = 'button:has-text("合约审计")';
 
 const designFrames = frames([

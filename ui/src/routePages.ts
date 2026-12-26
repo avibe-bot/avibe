@@ -16,7 +16,6 @@ import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { isDesktopViewport } from './lib/useIsDesktop';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
-import { DeferredInboxPreview } from './components/workbench/deferredInboxPreview';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
@@ -205,7 +204,6 @@ const PREFETCH_ORDER = [
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
-  DeferredInboxPreview,
   DeferredMarkdown,
   InboxPage,
   ProjectsPage,

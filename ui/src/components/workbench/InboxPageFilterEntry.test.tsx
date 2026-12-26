@@ -4,12 +4,14 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { readInboxFilter, writeInboxFilter } from '../../lib/inboxFilterMemory';
 import { InboxPage } from './InboxPage';
 
 const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
+  unreadLoaded: true as boolean | undefined,
+  feedStatus: 'loaded' as 'pending' | 'loaded' | 'failed',
   loading: false,
   nextCursor: null as string | null,
   refresh: vi.fn(),
@@ -66,6 +68,8 @@ afterEach(() => {
 it('honours a tab recorded just before navigating to the inbox it is already on', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = { 'session-1': 1 };
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
   writeInboxFilter('all', 0);
   mount();
   expect(visibleRows()).toBe(3);
@@ -74,4 +78,86 @@ it('honours a tab recorded just before navigating to the inbox it is already on'
   // Same route, so React Router keeps this page mounted and the mount-time
   // resolve never runs again. Re-entering still has to mean what entering means.
   expect(visibleRows()).toBe(1);
+});
+
+it('arriving with nothing unread opens on All and writes nothing to the remembered tab', () => {
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = {};
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  writeInboxFilter('unread', 0);
+  mount();
+  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
+  expect(visibleRows()).toBe(3);
+  expect(readInboxFilter().tab).toBe('unread');
+});
+
+it('decides once counts arrive when entered before the first answer, without jumping after a user tap', () => {
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = {};
+  feed.unreadLoaded = false;
+  feed.feedStatus = 'pending';
+  writeInboxFilter('unread', 0);
+  const view = render(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  // Before counts arrive, starts on Unread.
+  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }).getAttribute('aria-selected')).toBe('true');
+
+  // Counts land with 0 unread -> auto-opens All without writing to storage.
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  view.rerender(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
+  expect(readInboxFilter().tab).toBe('unread');
+  view.unmount();
+
+  // If the user explicitly tapped Unread before counts landed, never jump away to All.
+  feed.unreadLoaded = false;
+  feed.feedStatus = 'pending';
+  writeInboxFilter('unread', 0);
+  const view2 = render(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  fireEvent.click(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }));
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  view2.rerender(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }).getAttribute('aria-selected')).toBe('true');
+});
+
+it('supports arrow-key navigation and roving tabindex on the two-word tablist', () => {
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = { 'session-1': 1 };
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  writeInboxFilter('unread', 0);
+  mount();
+  const unreadTab = screen.getByRole('tab', { name: /workbench.inbox.filterUnread/ });
+  const allTab = screen.getByRole('tab', { name: 'workbench.inbox.filterAll' });
+  expect(unreadTab.tabIndex).toBe(0);
+  expect(allTab.tabIndex).toBe(-1);
+
+  unreadTab.focus();
+  fireEvent.keyDown(unreadTab, { key: 'ArrowRight' });
+  expect(allTab.getAttribute('aria-selected')).toBe('true');
+  expect(allTab.tabIndex).toBe(0);
+  expect(unreadTab.tabIndex).toBe(-1);
+  expect(document.activeElement).toBe(allTab);
+
+  fireEvent.keyDown(allTab, { key: 'ArrowLeft' });
+  expect(unreadTab.getAttribute('aria-selected')).toBe('true');
+  expect(document.activeElement).toBe(unreadTab);
 });

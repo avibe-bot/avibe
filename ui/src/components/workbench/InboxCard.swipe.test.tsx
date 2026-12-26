@@ -6,19 +6,20 @@ import { MemoryRouter } from 'react-router-dom';
 import type { TFunction } from 'i18next';
 
 import type { InboxSession } from '../../context/ApiContext';
-import { InboxCard } from './InboxCard';
+import { InboxRow } from './InboxRow';
 
-// A finger swipes an unread Inbox card sideways, either way, to mark it read (`useCardSwipe`'s rule), as
-// the card's handlers see a finger: it follows once the finger has gone 10 px more across than down; let
-// go past 30% of its width, or flicked, it marks read through the card's own 「Mark read」 path; any other
+// A finger swipes an unread Inbox row sideways, either way, to mark it read (`useCardSwipe`'s rule), as
+// the row's handlers see a finger: it follows once the finger has gone 10 px more across than down; let
+// go past 30% of its width, or flicked, it marks read through the row's own 「Mark read」 path; any other
 // release springs it back. A touch that goes down first is the page's scroll, the left screen edge is the
-// system's Back, a mouse never swipes, and a card that moved never opens. jsdom has no pointer input or
-// layout, so the events carry their fields as plain properties and the card is given its width.
+// system's Back, a mouse never swipes, and a row that moved never opens. jsdom has no pointer input or
+// layout, so the events carry their fields as plain properties and the row is given its width.
 
 const t = ((key: string) => key) as unknown as TFunction;
 const session = (unread: number): InboxSession => ({
   session_id: 'ses_a', title: 'Fix the cache', scope_id: null, project_id: 'proj', project_name: 'avibe',
   last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent',
+  summary: { text: 'Opened PR #3141, waiting on review.' },
   preview_text: 'Opened PR #3141, waiting on review.', preview_at: null, unread_count: unread, unread: unread > 0,
 });
 
@@ -26,13 +27,14 @@ const onOpen = vi.fn();
 const onMarkRead = vi.fn();
 const card = ({ unread = 2, canChat = true } = {}) => (
   <MemoryRouter>
-    <InboxCard
+    <InboxRow
       session={session(unread)}
       unread={unread}
       quiet={false}
       bot={undefined}
       botLabel=""
-      canChat={canChat}
+      canMark={canChat}
+      finePointer={false}
       minute={0}
       t={t}
       onOpen={onOpen}

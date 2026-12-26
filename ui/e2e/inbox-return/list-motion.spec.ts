@@ -78,14 +78,20 @@ test('under reduced motion the change fades in place: nothing travels', async ({
   await expect(rows(page).first()).toHaveAttribute('data-inbox-session-id', 'session-3');
 });
 
-test('another tab is another list: switching cuts', async ({ page }) => {
+test('another tab is another list: switching cuts', async ({ page, isMobile }) => {
   await open(page);
-  // Read one card on the Unread tab, so the All tab holds a card this one does not.
-  await page.locator('[data-inbox-session-id="session-2"]').getByRole('button', { name: copy('workbench.inbox.markRead') }).click();
+  // Read one row on the Unread tab, so the All tab holds a row this one does not.
+  const markBtn = page.locator('[data-flip-id="session-2"]').getByRole('button', { name: copy('workbench.inbox.markRead') });
+  if (isMobile) {
+    await markBtn.evaluate((el) => (el as HTMLButtonElement).click());
+  } else {
+    await page.locator('[data-inbox-session-id="session-2"]').hover();
+    await markBtn.click();
+  }
   await expect(page.locator('[data-inbox-session-id="session-2"]')).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => document.getAnimations().length)).toBe(0);
   await record(page);
-  await page.getByRole('radio', { name: copy('workbench.inbox.filterAll'), exact: true }).click();
+  await page.getByRole('tab', { name: copy('workbench.inbox.filterAll'), exact: true }).click();
   await expect(page.locator('[data-inbox-session-id="session-2"]')).toHaveCount(1);
   await expect(rows(page).first()).toBeVisible();
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));

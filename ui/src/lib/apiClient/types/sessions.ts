@@ -538,6 +538,10 @@ export type InboxSession = {
   /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
   partner?: string | null;
   agent_backend?: string | null;
+  /** Short first-sentence summary computed by the server; absent on older servers. */
+  summary?: { text: string; kind?: 'image' } | null;
+  /** Preview message id for bounded `until_message_id` mark-read writes. */
+  preview_message_id?: string | null;
   preview_text: string;
   preview_at: string | null;
   unread_count: number;

@@ -12,8 +12,10 @@ import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
-import type { TopicRowData, TopicSentence } from '@/lib/topicList/types';
+import type { TopicRowData } from '@/lib/topicList/types';
 
+import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
+import { ConversationRowBody } from '../ConversationRowContent';
 import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { TopicCount } from './TopicCount';
@@ -28,18 +30,6 @@ const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
 const SENTENCE_WIDTHS = ['w-[56%]', 'w-[42%]', 'w-[50%]', 'w-[36%]', 'w-[46%]'];
-
-function formatTopicSentence(
-  sentence: TopicSentence | null,
-  t: ReturnType<typeof useTranslation>['t'],
-): string {
-  if (!sentence) return '';
-  const text = sentence.text.trim();
-  if (sentence.kind === 'image') {
-    return text ? t('topics.summary.imageNamed', { name: text }) : t('topics.summary.image');
-  }
-  return text;
-}
 
 function useResponderName(topic: TopicRowData): string {
   const { botForHandle, displayName } = useBots();
@@ -170,7 +160,7 @@ export const TopicRow = memo(function TopicRow({
 
   const displayTitle = topic.title?.trim() || t('workbench.untitledSession');
   const relativeTime = formatRelativeTime(topic.sorted_at, t);
-  const sentence = formatTopicSentence(topic.sentence, t);
+  const sentence = formatRowSummary(topic.sentence, t);
   const statusLabel =
     topic.agent_status === 'running' || topic.agent_status === 'failed'
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
@@ -270,35 +260,39 @@ export const TopicRow = memo(function TopicRow({
         onContextMenu={handleContextMenu}
         onKeyDown={handleKeyDown}
         className={clsx(
-          'press press-surface flex min-h-[3.375rem] min-w-0 flex-1 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
+          CONVERSATION_ROW_SURFACE_CLASS,
+          'select-none [-webkit-touch-callout:none]',
         )}
       >
-        <TopicFace topic={topic} size={24} className="pointer-events-none" />
-        <span className="pointer-events-none flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex items-center gap-2">
+        <ConversationRowBody
+          pointerEventsNone
+          face={<TopicFace topic={topic} size={24} className="pointer-events-none" />}
+          title={(
             <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
               {displayTitle}
             </span>
-            {topic.context_edited === true && (
-              <span
-                data-session-context-edited=""
-                className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
-              >
-                {t('chat.contextEditedShortBadge')}
-              </span>
-            )}
-            <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-            <TopicCount count={unread} />
-          </span>
-          <span className="flex items-baseline gap-4">
-            <span className="min-w-0 flex-1 truncate text-scope-body leading-4 text-muted">
-              {sentence}
-            </span>
+          )}
+          line1End={(
+            <>
+              {topic.context_edited === true && (
+                <span
+                  data-session-context-edited=""
+                  className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
+                >
+                  {t('chat.contextEditedShortBadge')}
+                </span>
+              )}
+              <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
+              <TopicCount count={unread} />
+            </>
+          )}
+          summary={sentence}
+          time={(
             <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
               {relativeTime}
             </span>
-          </span>
-        </span>
+          )}
+        />
       </Link>
       {onMenu && hasTopicRowMenuActions(topic) && (
         <button

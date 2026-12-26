@@ -1,7 +1,17 @@
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { CheckCheck, ChevronDown, Filter, Inbox, RefreshCw, Search } from 'lucide-react';
+import { CheckCheck, Inbox, RefreshCw, Search } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
@@ -11,8 +21,10 @@ import { useNotificationPreferences } from '../../context/NotificationPreference
 import { useBotRoster } from '../../context/BotRosterContext';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
+import { formatInboxTabCount } from '../../lib/conversationRowSummary';
 import { useLatestRef } from '../../lib/useLatestRef';
-import { InboxCard } from './InboxCard';
+import { InboxRow } from './InboxRow';
+import { TopicRowsSkeleton } from './topics/TopicRow';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
@@ -23,13 +35,12 @@ import { Button } from '../ui/button';
 import { NotificationMenu } from './NotificationMenu';
 import { useNotificationMode } from './useNotificationMode';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
 import { useChatPrefetch } from './useChatPrefetch';
-import { TextLine } from './listSkeletons';
-import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
+import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
-import { SegmentedRadio } from '../ui/segmented';
 import {
   readInboxFilter,
   writeInboxFilter,
@@ -40,29 +51,51 @@ import {
 
 const EMPTY_VAULT_REQUESTS: ReturnType<typeof liveVaultRequests> = [];
 const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
+const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
+const FILTER_TABS = ['unread', 'all'] as const;
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
 
-/** Notifications mode popover isolated from the Inbox list so opening or closing
- *  the menu never re-renders visible InboxCard rows. */
-const InboxNotificationPopover = memo(function InboxNotificationPopover() {
+/** Whether this device has a fine pointer with hover (mouse/trackpad), by pointer capability
+ *  rather than viewport width. */
+function useFinePointer(): boolean {
+  return useMemo(
+    () => typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(hover: hover) and (pointer: fine)').matches,
+    [],
+  );
+}
+
+/** Notifications bell button + shipped NotificationMenu popover, isolated so opening or closing
+ *  the menu never re-renders visible InboxRow items. */
+const InboxBellPopover = memo(function InboxBellPopover({ word }: { word: boolean }) {
   const { t } = useTranslation();
-  const { mode: notification, icon: NotificationIcon } = useNotificationMode();
+  const { mode, icon: BellIcon } = useNotificationMode();
   const [open, setOpen] = useState(false);
   const onNavigate = useCallback(() => setOpen(false), []);
+  const says = word && mode !== 'all';
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          className="flex min-w-0 items-center gap-1.5 rounded-md border border-edge px-2.5 py-1.5 text-[12px] font-semibold text-foreground transition bg-field hover:bg-field-hover sm:shrink-0 sm:px-3"
+          data-inbox-control=""
+          data-inbox-bell={mode}
+          aria-label={t('workbench.notifications.open')}
+          title={t('workbench.notifications.open')}
+          className={clsx(
+            'press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            says ? 'px-2' : 'w-8',
+          )}
         >
-          <NotificationIcon className={clsx('size-3.5 shrink-0', notification === 'off' && 'text-muted')} />
-          <span className="truncate">
-            {t('workbench.notifications.button', { mode: t(`workbench.notifications.mode.${notification}`) })}
-          </span>
-          <ChevronDown className="size-3 shrink-0 text-muted" />
+          <BellIcon className={clsx('size-4 shrink-0', mode === 'off' && 'text-muted')} />
+          {says ? (
+            <span data-inbox-bell-word="" className="whitespace-nowrap">
+              {t(`workbench.notifications.mode.${mode}`)}
+            </span>
+          ) : null}
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[320px] p-3">
@@ -72,38 +105,141 @@ const InboxNotificationPopover = memo(function InboxNotificationPopover() {
   );
 });
 
-/** One Inbox card (`InboxCard`), drawn at the most common real card: an unread one (its
- *  「Mark read」 row), whose preview runs two lines on a phone and one on a wider screen.
- *  Every card leads with the 24px face of who answers there. */
-const InboxCardSkeleton = memo(function InboxCardSkeleton({ index }: { index: number }) {
-  return (
-  <SkeletonShimmer className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-4 shadow-elevation-0">
-    <div className="flex h-6 items-center gap-2 text-[11px]">
-      <Skeleton className="size-6 rounded-full" />
-      <TextLine textClass="flex-1 text-[13px]" barClass="h-2.5" titleIndex={index} />
-      <TextLine textClass="font-mono" barClass="h-2 w-10" />
-    </div>
-    <div className="flex flex-col text-[13px] leading-relaxed">
-      <TextLine textClass="" barClass={clsx('h-2', index % 2 ? 'w-full md:w-[46%]' : 'w-full md:w-[78%]')} />
-      <TextLine textClass="md:hidden" barClass={clsx('h-2', index % 2 ? 'w-[46%]' : 'w-[70%]')} />
-    </div>
-    {/* An unread card's 「Mark read」 row: the card itself opens the conversation. */}
-    <div className="flex items-center gap-2">
-      <Skeleton className="border border-transparent px-3 py-1.5 text-[11px]">
-        <span className="block h-[1lh] w-14" />
-      </Skeleton>
-    </div>
-  </SkeletonShimmer>
-  );
-});
-
-/** Conversation cards on the Inbox page before the first page arrives. */
-const InboxCardsSkeleton = memo(function InboxCardsSkeleton({ rows }: { rows: number }) {
+/** One 32 px row over the Inbox panel (ui/design: inbox/rows/two):
+ *  left: 「未读 N」 and 「全部」 as a keyboard-roving tablist;
+ *  right: 「✓ 全部已读」 (only while unread > 0 and canChat) and the bell last so it never moves.
+ *  When a kind is muted, the bell also names the mode whenever the row has room. */
+const InboxControlsRow = memo(function InboxControlsRow({
+  filter,
+  unreadSessions,
+  totalUnread,
+  canChat,
+  onFilter,
+  onMarkAllRead,
+}: {
+  filter: FilterMode;
+  unreadSessions: number;
+  totalUnread: number;
+  canChat: boolean;
+  onFilter: (next: FilterMode) => void;
+  onMarkAllRead: () => void;
+}) {
   const { t } = useTranslation();
+  const { mode } = useNotificationMode();
+  const rowRef = useRef<HTMLDivElement>(null);
+  const leftRef = useRef<HTMLDivElement>(null);
+  const rightRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<HTMLSpanElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [roomy, setRoomy] = useState(true);
+  const unreadLabel = t('workbench.inbox.filterUnread');
+  const allLabel = t('workbench.inbox.filterAll');
+  const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel };
+
+  useLayoutEffect(() => {
+    if (mode === 'all') return undefined;
+    const whole = rowRef.current;
+    const words = leftRef.current;
+    const acts = rightRef.current;
+    const word = probeRef.current;
+    if (!whole || !words || !acts || !word) return undefined;
+    const measure = () => {
+      const style = getComputedStyle(whole);
+      const room = whole.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      if (room <= 0) return;
+      const shown = acts.querySelector<HTMLElement>('[data-inbox-bell-word]');
+      // Acts without the bell's word; the word with its gap; and 20 px of air between both sides.
+      const bare = acts.offsetWidth - (shown ? shown.offsetWidth + 6 : 0);
+      setRoomy(words.offsetWidth + 20 + bare + word.offsetWidth + 6 <= room);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    for (const each of [whole, words, acts]) observer.observe(each);
+    return () => observer.disconnect();
+  }, [mode, totalUnread, unreadSessions, unreadLabel, allLabel]);
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (index + 1) % FILTER_TABS.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (index - 1 + FILTER_TABS.length) % FILTER_TABS.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = FILTER_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = FILTER_TABS[nextIndex];
+    onFilter(nextTab);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
-    <div role="status" aria-busy="true" className="flex flex-col gap-3">
-      <span className="sr-only">{t('common.loading')}</span>
-      {Array.from({ length: rows }, (_, index) => <InboxCardSkeleton key={index} index={index} />)}
+    <div ref={rowRef} data-inbox-row="" className="relative flex h-8 items-center px-1">
+      <div
+        ref={leftRef}
+        role="tablist"
+        aria-label={t('workbench.inbox.filterLabel')}
+        className="flex shrink-0 items-center gap-5"
+      >
+        {FILTER_TABS.map((id, index) => {
+          const active = filter === id;
+          return (
+            <button
+              key={id}
+              ref={(node) => { tabRefs.current[index] = node; }}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              tabIndex={active ? 0 : -1}
+              data-inbox-control=""
+              data-inbox-filter={id}
+              onClick={() => onFilter(id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+              className={clsx(
+                'press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md text-scope-lead focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                active ? 'font-semibold text-foreground' : 'font-medium text-muted hover:text-foreground',
+              )}
+            >
+              {labels[id]}
+              {id === 'unread' && unreadSessions > 0 ? (
+                <span className="text-scope-body font-medium tabular-nums text-muted">
+                  {formatInboxTabCount(unreadSessions)}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <span className="min-w-3 flex-1" />
+      <div ref={rightRef} className="flex shrink-0 items-center gap-1.5">
+        <Presence show={canChat && totalUnread > 0} kind="fade">
+          {() => (
+            <button
+              type="button"
+              data-inbox-control=""
+              data-inbox-markall=""
+              onClick={onMarkAllRead}
+              className="press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-field px-2.5 text-[12px] font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <CheckCheck className="size-3.5 shrink-0" />
+              {t('workbench.inbox.markAllRead')}
+            </button>
+          )}
+        </Presence>
+        <InboxBellPopover word={roomy} />
+      </div>
+      {/* Bell mode text, measured out of sight without moving the visible row. */}
+      <span
+        ref={probeRef}
+        aria-hidden="true"
+        className="pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap text-[12px] font-medium"
+      >
+        {mode === 'all' ? '' : t(`workbench.notifications.mode.${mode}`)}
+      </span>
     </div>
   );
 });
@@ -113,6 +249,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const navigate = useNavigate();
   const location = useLocation();
   const listRef = useRef<HTMLDivElement>(null);
+  const finePointer = useFinePointer();
   const { enabled: hasBots, botForSession, displayName: botName } = useBots();
   const { preferences } = useNotificationPreferences();
   const { roster } = useBotRoster();
@@ -120,6 +257,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const {
     inboxSessions,
     unreadBySession,
+    unreadLoaded,
     totalUnread,
     unreadSessions,
     nextCursor,
@@ -129,63 +267,90 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     refresh,
     loadMore,
     markRead,
+    markAllRead,
   } = useWorkbenchInbox();
-  // Refresh spins only for the refresh the reader asked for: the first load and the
-  // feed's own revalidations are not an action they are waiting on.
-  const [refreshing, setRefreshing] = useState(false);
-  const onRefresh = useCallback(() => {
-    setRefreshing(true);
-    void refresh().finally(() => setRefreshing(false));
-  }, [refresh]);
+  const countsKnown = unreadLoaded ?? feedStatus === 'loaded';
   // Warm the conversations the reader is most likely to open next.
   useChatPrefetch(inboxSessions, !loading);
-  // Remember the tab across visits instead of always snapping back to Unread.
-  // On (re)entry resume the last tab, unless the user has been away long enough
-  // that defaulting to Unread is more useful (see resolveInboxFilter).
-  const [filter, setFilterState] = useState<FilterMode>(() => resolveInboxFilter(readInboxFilter(), Date.now()));
+
+  // Remember the tab across visits, reverting to Unread after an hour away.
+  // Arriving with nothing unread opens on All and writes nothing to the remembered tab.
+  // If we arrived before counts were known, decide once counts arrive — unless the user
+  // already touched a tab, so we never jump under their hand.
+  const [filterState, setFilterState] = useState<{
+    tab: FilterMode;
+    resumed: FilterMode;
+    awaitingCounts: boolean;
+  }>(() => {
+    const resumed = resolveInboxFilter(readInboxFilter(), Date.now());
+    const autoAll = countsKnown && resumed === 'unread' && unreadSessions === 0;
+    return {
+      tab: autoAll ? 'all' : resumed,
+      resumed,
+      awaitingCounts: !countsKnown && resumed === 'unread',
+    };
+  });
+
+  if (countsKnown && filterState.awaitingCounts) {
+    setFilterState((prev) => ({
+      ...prev,
+      tab: unreadSessions === 0 ? 'all' : prev.tab,
+      awaitingCounts: false,
+    }));
+  }
+
+  const filter = filterState.tab;
 
   const setFilter = useCallback((next: FilterMode) => {
-    setFilterState(next);
-    // Persist the choice immediately; keep leftAt (it's stamped on leave below).
+    setFilterState((prev) => ({ ...prev, tab: next, awaitingCounts: false }));
+    // Persist the user's explicit choice immediately; keep leftAt (stamped on leave).
     writeInboxFilter(next, readInboxFilter().leftAt);
   }, []);
 
-  // Entering /inbox while this page is already mounted — the user is on the inbox
-  // and something navigates to it again — keeps the same element, so the resolve
-  // in the initializer above never runs a second time and the tab would simply
-  // not move. Re-entry has to mean what entry means, so redo exactly what mount
-  // does: resolve from the store, and align the store with what is now shown.
-  // Keyed on location.key, which changes once per navigation and not on renders.
+  // Re-entering /inbox while already mounted: redo entry resolution without overwriting
+  // the stored tab when auto-opening All on zero unread.
   const entryKeyRef = useRef(location.key);
+  const latestCountsRef = useLatestRef({ countsKnown, unreadSessions });
   useEffect(() => {
     if (entryKeyRef.current === location.key) return;
     entryKeyRef.current = location.key;
     const resumed = resolveInboxFilter(readInboxFilter(), Date.now());
-    setFilterState(resumed);
-    writeInboxFilter(resumed, 0);
-  }, [location.key]);
+    const { countsKnown: known, unreadSessions: count } = latestCountsRef.current;
+    const autoAll = known && resumed === 'unread' && count === 0;
+    setFilterState({
+      tab: autoAll ? 'all' : resumed,
+      resumed,
+      awaitingCounts: !known && resumed === 'unread',
+    });
+    if (readInboxFilter().tab !== resumed || readInboxFilter().leftAt !== 0) {
+      writeInboxFilter(resumed, 0);
+    }
+  }, [location.key, latestCountsRef]);
 
-  // Stamp when the user leaves the inbox (route change → unmount, app/tab
-  // backgrounded, reload/close) so the next entry can measure the absence. If
-  // they background the page itself for a long time, revert to Unread on return.
+  // Stamp leave time so the next entry can measure absence; revert after an hour away.
+  const initialResumedRef = useRef(filterState.resumed);
   useEffect(() => {
-    // On entry, align storage with the tab actually shown (persists a
-    // revert-to-Unread) and clear leftAt — the user is present, not away, so a
-    // brief background-and-return isn't measured against a stale pre-entry stamp.
-    writeInboxFilter(filter, 0);
+    const resumed = initialResumedRef.current;
+    // Align storage with the resolved tab (never writing an auto-opened 'all').
+    if (readInboxFilter().tab !== resumed || readInboxFilter().leftAt !== 0) {
+      writeInboxFilter(resumed, 0);
+    }
     const markLeft = () => writeInboxFilter(readInboxFilter().tab, Date.now());
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         markLeft();
       } else if (document.visibilityState === 'visible') {
         const { tab, leftAt } = readInboxFilter();
-        if (leftAt === 0) return; // already marked present
+        if (leftAt === 0) return;
         if (Date.now() - leftAt > INBOX_REVERT_AFTER_MS) {
-          setFilterState('unread');
+          const { countsKnown: known, unreadSessions: count } = latestCountsRef.current;
+          setFilterState({
+            tab: known && count === 0 ? 'all' : 'unread',
+            resumed: 'unread',
+            awaitingCounts: !known,
+          });
           writeInboxFilter('unread', 0);
         } else {
-          // Returned within the window → present again; clear the stale stamp so a
-          // later kill-without-pagehide can't measure against this old background time.
           writeInboxFilter(tab, 0);
         }
       }
@@ -197,52 +362,48 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', markLeft);
     };
-    // Mount/unmount only: listeners are stable and `filter` is read once on entry.
-    // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, []);
+  }, [latestCountsRef]);
 
-  // The unread map is the single source of truth (loaded pagination-independent
-  // and kept in sync by realtime upserts + mark-read). A session drops out of
-  // the map once its count hits zero, so a missing key means 0 — never fall
-  // back to the card's own (now stale) unread_count, or a marked-read session
-  // would stay badged / stuck in the Unread tab.
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
   const visible = useMemo(() => {
     if (filter === 'all') return inboxSessions;
-    return inboxSessions.filter((s) => unreadOf(s) > 0);
-    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+    return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
   }, [filter, inboxSessions, unreadBySession]);
 
   const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
 
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
-    // Unsaved changes elsewhere ask first; a canceled open reads nothing.
     const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
     if (!authorization) return;
     capturePosition();
-    // Do not mark read ahead of navigation: ChatPage captures the session's
-    // unread boundary from /bootstrap first (for the visit's unread divider and
-    // jump chip), then clears the server read state and badges once hydrated.
     authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(s.session_id)}`));
   }, [capturePosition, navigate, unsavedChanges]);
 
   const unreadBySessionRef = useLatestRef(unreadBySession);
-  const onMarkAllRead = useCallback(async () => {
+  const onMarkAllRead = useCallback(() => {
+    if (markAllRead) {
+      markAllRead();
+      return;
+    }
+    // Fallback for test fixtures that provide WorkbenchInboxContext directly without WorkbenchInboxProvider.
     const ids = Object.entries(unreadBySessionRef.current)
       .filter(([, n]) => (n || 0) > 0)
       .map(([id]) => id);
-    await Promise.all(ids.map((id) => markRead(id)));
-  }, [markRead, unreadBySessionRef]);
+    for (const id of ids) void markRead(id);
+  }, [markAllRead, markRead, unreadBySessionRef]);
 
-  // A card draws again only when what it shows changed (`InboxCard`); the minute is
-  // what moves its "3 minutes ago" on, rather than any re-render of the page.
+  const onMarkSingleRead = useCallback((sessionId: string) => {
+    void markRead(sessionId);
+  }, [markRead]);
+
+  const onRetry = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+
   const minute = useMinute();
 
-  // The Vault requests waiting on the reader, above the conversations and outside the tabs: they are
-  // answered here with the same rows and dialog as on Vaults (ui/design: inbox/approvals/desktop).
-  // Entering the Inbox reads them again, so one that expired meanwhile leaves the list and the badge.
   const { requests: pendingRequests, refresh: refreshPendingRequests, forget: forgetPendingRequest } = usePendingVaultRequestsList();
   const {
     requests: pendingDeviceRequests,
@@ -271,11 +432,6 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     refreshPendingDeviceRequests();
   }, [forgetPendingDeviceRequest, refreshPendingDeviceRequests]);
 
-  // "Load more" belongs to the view: it is offered only when a further page could
-  // bring a row this tab shows. On All that is any row. The Unread tab shows only
-  // unread conversations, and the unread map covers every page, so it has more only
-  // while an unread conversation is not loaded yet. A click reads on until such a
-  // row arrives (``loadMore``), so it never ends on nothing new.
   const loadedSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const row of inboxSessions) ids.add(row.session_id);
@@ -292,45 +448,47 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const onLoadMore = useCallback(() => {
     void loadMore(filter === 'unread' ? 'unread' : 'any');
   }, [filter, loadMore]);
-  const filterOptions = useMemo(
-    () => [
-      { id: 'unread' as const, label: t('workbench.inbox.filterUnread'), icon: Filter },
-      { id: 'all' as const, label: t('workbench.inbox.filterAll'), icon: Filter },
-    ],
-    [t],
-  );
-  // What the list draws, in order, for its motion (M7): a row the order changes moves,
-  // the rows around it glide. Another tab is another list.
-  const flipIds = useMemo(() => [
-    ...(visible.length === 0 ? ['beyond'] : []),
-    ...visible.map((row) => row.session_id),
-    ...(hasMore ? ['more'] : []),
-  ], [hasMore, visible]);
-  // Only declare "all clear" when nothing is visible AND nothing left to load
-  // could match (``hasMore`` is already the view's). An unread conversation on a
-  // later page keeps the list, its "further down" note and the button instead.
-  // Nothing known yet: no rows (from the server or the local snapshot) and the
-  // feed's first answer still owed. Skeleton cards, not an empty state that the
-  // first page would then replace.
-  const showSkeleton = inboxSessions.length === 0 && feedStatus === 'pending';
-  // The read failed with nothing to show: say so and offer a retry, not a skeleton
-  // that never ends or an "all caught up" that nobody said.
-  const showFailed = inboxSessions.length === 0 && feedStatus === 'failed';
-  const cardsHandover = useSkeletonHandover(showSkeleton);
-  const showEmpty =
-    !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
-  const inboxBody = (
-    <>
-      {/* Mobile search entry: the search bar a phone app keeps at the top of a list
-          (iOS, WeChat, Telegram, Lark) -- a 36px rounded field one shade off the page,
-          no border or shadow, that opens the full-screen search page (ui/design:
-          inbox/inbox-page/phone). It scrolls away with the list: search is an
-          occasional act, and the list keeps the screen. Desktop searches via the
-          sidebar field and ⌘K (md:hidden). */}
+  const flipIds = useMemo(() => [
+    ...visible.map((row) => row.session_id),
+  ], [visible]);
+
+  const showSkeleton = inboxSessions.length === 0 && feedStatus === 'pending';
+  const showFailed = inboxSessions.length === 0 && feedStatus === 'failed';
+  const rowsHandover = useSkeletonHandover(showSkeleton);
+  const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
+
+  return (
+    <div
+      ref={listRef}
+      className="mx-auto flex w-full max-w-2xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
+    >
+      {/* Desktop header: title and counts, without Refresh (live feed + reconnect catch-up). */}
+      <div className="hidden flex-wrap items-center gap-4 md:flex">
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
+          <Inbox className="size-5" />
+        </div>
+        <div className="flex flex-1 flex-col">
+          <h1 className="text-2xl font-bold text-foreground">{t('workbench.inbox.title')}</h1>
+          {showSkeleton ? (
+            <span className="flex h-[1lh] items-center text-[13px]">
+              <Skeleton className="h-2 w-28" />
+            </span>
+          ) : showFailed ? (
+            <span className="h-[1lh] text-[13px]" />
+          ) : (
+            <p className="text-[13px] text-muted">
+              {t('workbench.inbox.headerCount', { unread: unreadSessions, total: inboxSessions.length })}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile search bar */}
       <Button
         type="button"
         variant="ghost"
+        data-inbox-control=""
         onClick={onOpenSearch}
         className="h-9 w-full justify-start gap-2 rounded-[10px] bg-foreground/[0.06] px-3 text-left font-normal hover:bg-foreground/[0.09] md:hidden"
       >
@@ -350,167 +508,88 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
-      {/* Toolbar */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-2">
-        <SegmentedRadio
-          value={filter}
-          onChange={setFilter}
-          ariaLabel={t('workbench.inbox.filterLabel')}
-          className="w-full sm:w-auto"
-          options={filterOptions}
+      <div className="flex flex-col gap-1.5">
+        <InboxControlsRow
+          filter={filter}
+          unreadSessions={unreadSessions}
+          totalUnread={totalUnread}
+          canChat={capabilities.can_chat}
+          onFilter={setFilter}
+          onMarkAllRead={onMarkAllRead}
         />
-        <div className="flex min-w-0 flex-nowrap items-center gap-1.5 sm:ml-auto sm:flex-wrap sm:justify-end sm:gap-2">
-          <InboxNotificationPopover />
-          {capabilities.can_chat && (
-            <button
-              type="button"
-              onClick={onMarkAllRead}
-              disabled={totalUnread === 0}
-              className={clsx(
-                'flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-[12px] font-semibold transition sm:px-3',
-                totalUnread === 0
-                  ? 'cursor-not-allowed border-edge text-muted bg-field hover:bg-field-hover'
-                  : 'border-mint/30 bg-mint/[0.06] text-mint-ink hover:bg-mint/[0.12]',
-              )}
-            >
-              <CheckCheck className="size-3.5 shrink-0" />
-              {t('workbench.inbox.markAllRead')}
-            </button>
-          )}
-          {/* A phone's Refresh: the feed stays live on its own, so this is the quiet fallback. */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={onRefresh}
-            disabled={loading}
-            aria-label={t('workbench.inbox.refresh')}
-            title={t('workbench.inbox.refresh')}
-            className="ml-auto size-8 shrink-0 text-muted hover:text-foreground md:hidden"
-          >
-            <RefreshCw className={clsx('size-4', refreshing && 'animate-spin')} />
-          </Button>
-        </div>
-      </div>
 
-      {/* Empty state */}
-      {showSkeleton ? (
-        <InboxCardsSkeleton rows={3} />
-      ) : showFailed ? (
-        <div
-          role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:py-16"
-        >
-          <div className="text-[13px] text-muted">{t('workbench.inbox.loadError')}</div>
-          <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
-            <RefreshCw className={clsx('size-3.5', refreshing && 'animate-spin')} />
-            {t('common.retry')}
-          </Button>
-        </div>
-      ) : showEmpty ? (
-        <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:gap-3 sm:py-16">
-          <CheckCheck className="size-8 text-mint-ink" />
-          <div className="text-[15px] font-semibold text-foreground">
-            {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
-          </div>
-          <div className="max-w-md text-[12.5px] text-muted">
-            {filter === 'unread' ? t('workbench.inbox.allClearBody') : t('workbench.inbox.emptyBody')}
-          </div>
-        </div>
-      ) : (
-        <FlipList ids={flipIds} group={filter} className={clsx('flex flex-col gap-3', cardsHandover)}>
-          {/* Unread tab, current pages hold no unread but more exist further
-              down — prompt to load instead of rendering nothing. */}
-          {visible.length === 0 && (
-            <div data-flip-id="beyond" className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12.5px] text-muted">
-              {t('workbench.inbox.moreUnreadBeyond')}
+        {showSkeleton ? (
+          <div className={PANEL_CLASS}>
+            <div className="px-2 py-2">
+              <TopicRowsSkeleton rows={8} />
             </div>
-          )}
-          {visible.map((session) => {
-            const bot = botForSession(session.session_id);
-            return (
-              <InboxCard
-                key={session.session_id}
-                session={session}
-                unread={unreadOf(session)}
-                // Muted in the notification switches, by its kind: marked unread all the same.
-                quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(session.session_id, roster.sessionIds))}
-                bot={bot}
-                botLabel={bot ? botName(bot) : ''}
-                canChat={capabilities.can_chat}
-                minute={minute}
-                t={t}
-                onOpen={openSession}
-                onMarkRead={markRead}
-              />
-            );
-          })}
-
-          {/* Load more walks the full feed by activity; the active tab then
-              re-derives ``visible``. Only while this tab has more to show, and on
-              the Unread tab it reads on until an unread conversation arrives. */}
-          {hasMore && loadingMore && <div data-flip-id="more"><InboxCardsSkeleton rows={1} /></div>}
-          {hasMore && !loadingMore && (
-            <button
-              type="button"
-              data-flip-id="more"
-              onClick={onLoadMore}
-              className="flex items-center justify-center gap-1.5 self-center rounded-md border border-edge px-4 py-2 text-[12px] font-medium text-foreground transition bg-field hover:bg-field-hover active:bg-field-hover"
-            >
-              {t('workbench.inbox.loadMore')}
-            </button>
-          )}
-        </FlipList>
-      )}
-    </>
-  );
-
-  return (
-    <div
-      ref={listRef}
-      className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
-    >
-      {/* Header. A phone's tab page has none: the brand header and the tab bar say
-          where you are, and Refresh rides at the end of the toolbar below. */}
-      <div className="hidden flex-wrap items-center gap-4 md:flex">
-        <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
-          <Inbox className="size-5" />
-        </div>
-        {/* No eyebrow: it only repeated the title. */}
-        <div className="flex flex-1 flex-col">
-          <h1 className="text-2xl font-bold text-foreground">{t('workbench.inbox.title')}</h1>
-          {/* Counts that are not known yet are not zero. */}
-          {showSkeleton ? (
-            <span className="flex h-[1lh] items-center text-[13px]">
-              <Skeleton className="h-2 w-28" />
-            </span>
-          ) : showFailed ? (
-            <span className="h-[1lh] text-[13px]" />
-          ) : (
-            <p className="text-[13px] text-muted">
-              {t('workbench.inbox.headerCount', { unread: unreadSessions, total: inboxSessions.length })}
-            </p>
-          )}
-        </div>
-        <div className="flex w-full justify-end sm:w-auto">
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className={clsx(
-              'flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium transition',
-              refreshing
-                ? 'cursor-wait border-edge text-muted bg-field hover:bg-field-hover'
-                : 'border-edge text-foreground bg-field hover:bg-field-hover',
-            )}
+          </div>
+        ) : showFailed ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:py-16"
           >
-            <RefreshCw className={clsx('size-3.5', refreshing && 'animate-spin')} />
-            {t('workbench.inbox.refresh')}
-          </button>
-        </div>
-      </div>
+            <div className="text-[13px] text-muted">{t('workbench.inbox.loadError')}</div>
+            <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={loading}>
+              <RefreshCw className="size-3.5" />
+              {t('common.retry')}
+            </Button>
+          </div>
+        ) : showEmpty ? (
+          <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
+            {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {visible.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12.5px] text-muted">
+                {t('workbench.inbox.moreUnreadBeyond')}
+              </div>
+            ) : (
+              <div className={PANEL_CLASS}>
+                <FlipList ids={flipIds} group={filter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
+                  {visible.map((session) => {
+                    const bot = botForSession(session.session_id);
+                    return (
+                      <InboxRow
+                        key={session.session_id}
+                        session={session}
+                        unread={unreadOf(session)}
+                        quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(session.session_id, roster.sessionIds))}
+                        bot={bot}
+                        botLabel={bot ? botName(bot) : ''}
+                        canMark={capabilities.can_chat}
+                        finePointer={finePointer}
+                        minute={minute}
+                        t={t}
+                        onOpen={openSession}
+                        onMarkRead={onMarkSingleRead}
+                      />
+                    );
+                  })}
+                </FlipList>
+              </div>
+            )}
 
-      {inboxBody}
+            {hasMore && loadingMore && (
+              <div data-flip-id="more" className={PANEL_CLASS}>
+                <div className="px-2 py-2">
+                  <TopicRowsSkeleton rows={2} />
+                </div>
+              </div>
+            )}
+            {hasMore && !loadingMore && (
+              <button
+                type="button"
+                onClick={onLoadMore}
+                className="flex items-center justify-center gap-1.5 self-center rounded-md border border-edge bg-field px-4 py-2 text-[12px] font-medium text-foreground transition hover:bg-field-hover active:bg-field-hover"
+              >
+                {t('workbench.inbox.loadMore')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

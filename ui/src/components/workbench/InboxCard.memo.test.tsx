@@ -50,6 +50,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 const row = (id: string, at: string): InboxSession => ({
   session_id: id, title: id, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
   last_activity_at: at, last_message_author: 'agent',
+  summary: { text: `Reply in ${id}` },
   preview_text: `Reply in ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 const page = () => (
@@ -75,11 +76,11 @@ describe('Inbox cards', () => {
     const view = render(page());
     expect(relative.calls).toHaveLength(3);
     relative.calls = [];
-    // b gets a reply and moves to the top; a and c arrive as new, equal objects.
+    // b gets a reply and moves to the top; a and c arrive as new objects with equal `summary` content.
     feed.inboxSessions = [
-      { ...row('b', '2026-11-06T08:00:00Z'), preview_text: 'A new reply', unread_count: 2 },
-      { ...feed.inboxSessions[0] },
-      { ...feed.inboxSessions[2] },
+      { ...row('b', '2026-11-06T08:00:00Z'), summary: { text: 'A new reply' }, preview_text: 'A new reply', unread_count: 2 },
+      { ...feed.inboxSessions[0], summary: { text: 'Reply in a' } },
+      { ...feed.inboxSessions[2], summary: { text: 'Reply in c' } },
     ];
     feed.unreadBySession = { ...feed.unreadBySession, b: 2 };
     view.rerender(page());

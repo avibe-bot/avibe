@@ -1444,18 +1444,13 @@
   ],
   "inbox": [
     "workbench.search.entryAll",
-    "workbench.inbox.markRead",
     "workbench.inbox.swipeRead",
-    "workbench.inbox.refresh",
     "workbench.inbox.filterLabel",
     "workbench.inbox.filterUnread",
     "workbench.inbox.filterAll",
     "workbench.inbox.emptyTitle",
-    "workbench.inbox.emptyBody",
     "workbench.inbox.allClearTitle",
-    "workbench.inbox.allClearBody",
-    "workbench.inbox.moreUnreadBeyond",
-    "workbench.notifications.button"
+    "workbench.inbox.moreUnreadBeyond"
   ],
   "projects": [
     "projects.title",

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
@@ -42,6 +42,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 const row = (id: string): InboxSession => ({
   session_id: id, title: id, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
   last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent',
+  summary: { text: `Reply in ${id}` },
   preview_text: `Reply in ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 
@@ -66,9 +67,11 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the Inbox first load', () => {
-  it('shows skeleton cards, not an empty state, a zero count, or a spinner', () => {
+  it('shows 8 topic-row skeletons in one panel, not an empty state, a zero count, or a spinner', () => {
     render(app());
-    expect(cardsSkeleton()).toHaveLength(3);
+    const skeletons = cardsSkeleton();
+    expect(skeletons).toHaveLength(1);
+    expect(skeletons[0].querySelectorAll('.min-h-\\[3\\.375rem\\]')).toHaveLength(8);
     expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
     expect(screen.queryByText('workbench.inbox.headerCount')).toBeNull();
     expect(spinning()).toHaveLength(0);
@@ -112,54 +115,28 @@ describe('the Inbox first load', () => {
     expect(feed.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it('spins the refresh icon only for the refresh the reader asked for', async () => {
-    feed.inboxSessions = [row('ses_a')];
-    feed.unreadBySession = { ses_a: 1 };
-    feed.loading = false;
-    feed.feedStatus = 'loaded';
-    let finish!: () => void;
-    feed.refresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-    render(app());
-    expect(spinning()).toHaveLength(0);
-    fireEvent.click(screen.getAllByText('workbench.inbox.refresh')[0]);
-    expect(spinning().length).toBeGreaterThan(0);
-    await act(async () => { finish(); });
-    expect(spinning()).toHaveLength(0);
-  });
-
-  it('with Bots, draws the same one list: three cards, each led by a face, and no head', () => {
+  it('with Bots, draws the same one panel of 8 face-led skeleton rows and no head', () => {
     render(app(true));
-    const region = screen.getAllByRole('status')[0];
+    const region = cardsSkeleton()[0];
     expect(region.querySelector('section')).toBeNull();
-    expect(cardsSkeleton()).toHaveLength(3);
-    expect(region.querySelectorAll('.size-6.rounded-full')).toHaveLength(3);
+    expect(region.querySelectorAll('.size-6.rounded-full')).toHaveLength(8);
   });
 
-  it('draws a skeleton card in the box of a real unread card: its rows, and its 「Mark read」 row', () => {
+  it('matches the real 54px two-line row box in the skeleton', () => {
     const view = render(app());
-    const skeleton = cardsSkeleton()[0];
-    const skeletonRows = [...skeleton.children].filter((node) => !node.classList.contains('skeleton-shimmer'));
+    const skeletonRow = cardsSkeleton()[0].querySelector<HTMLElement>('.min-h-\\[3\\.375rem\\]')!;
+    expect(skeletonRow.className).toContain('px-3');
+    expect(skeletonRow.className).toContain('py-2');
+    expect(skeletonRow.className).toContain('gap-2.5');
     view.unmount();
     feed.inboxSessions = [row('ses_a')];
     feed.unreadBySession = { ses_a: 1 };
     feed.loading = false;
     feed.feedStatus = 'loaded';
     render(app());
-    const card = document.querySelector<HTMLElement>('[data-inbox-session-id="ses_a"]')!;
-    const cardRows = [...card.children];
-    // The same padding, border and gap, and as many rows.
-    for (const box of ['p-4', 'border', 'gap-3', 'rounded-xl']) {
-      expect(skeleton.classList.contains(box) && card.classList.contains(box)).toBe(true);
-    }
-    expect(skeletonRows).toHaveLength(cardRows.length);
-    // The header at the card's text size; the last row one button tall, with the button's box.
-    expect(skeletonRows[0].className).toContain('text-[11px]');
-    expect(cardRows[0].className).toContain('text-[11px]');
-    const button = cardRows.at(-1)!.querySelector('button')!;
-    const blocks = [...skeletonRows.at(-1)!.children];
-    expect(blocks).toHaveLength(1);
-    for (const box of ['px-3', 'py-1.5', 'text-[11px]', 'border']) {
-      expect(button.classList.contains(box) && blocks[0].classList.contains(box)).toBe(true);
+    const realRow = document.querySelector<HTMLElement>('[data-inbox-session-id="ses_a"]')!;
+    for (const token of ['min-h-[3.375rem]', 'px-3', 'py-2', 'gap-2.5']) {
+      expect(realRow.className).toContain(token);
     }
   });
 });
