@@ -65,6 +65,7 @@ from core.show_runtime_failures import (
     classify_show_runtime_failure,
     show_runtime_recovery_action,
 )
+from core.show_runtime_address import runtime_address
 from core.show_runtime_source import retired_show_runtime_source
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
@@ -1163,6 +1164,12 @@ class ShowRuntimeManager:
         start_if_needed: bool = True,
         max_response_bytes: int | None = None,
     ) -> httpx.Response:
+        checked = await runtime_address(
+            path, workspace_root=self.workspace_root, runtime_dir=self.runtime_dir, render_target=render_target,
+        )
+        if checked is None:
+            return httpx.Response(404)
+        path = checked
         base_url = self._base_url
         process = self._process
         if base_url is None:
@@ -1237,6 +1244,8 @@ class ShowRuntimeManager:
         body: bytes | None = None,
     ) -> httpx.Response:
         """Request a capability-independent Runtime resource without an app context."""
+        if await runtime_address(path) is None:
+            return httpx.Response(404)
         base_url = self._base_url
         process = self._process
         if base_url is None:
@@ -1417,6 +1426,8 @@ class ShowRuntimeManager:
         envelope: ShowRuntimeProtocolEnvelope,
     ) -> ShowRuntimeWebSocketTarget:
         """Address the existing runtime; an old tab must never start one."""
+        if await runtime_address(path, socket=True) is None:
+            raise ValueError("Invalid Show Runtime socket address")
         base_url = self._base_url
         if base_url is None:
             evidence = ShowRuntimeFailureEvidence(ShowRuntimeFailureDimension.RUNTIME, "runtime_unavailable")
