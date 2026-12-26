@@ -1,0 +1,147 @@
+"""Disposable CLI install: apply the pinned browser suite's existing picture check after each restart."""
+import hashlib
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.request
+import zipfile
+import zlib
+from pathlib import Path
+
+ROOT = Path.cwd()
+REPO = Path(sys.argv[2])
+CLI = ROOT / 'env/bin/vibe'
+ORIGIN = 'http://127.0.0.1:5123'
+WHEELS = {n: ROOT / f'avibe_os-3.2.15rc{n}-py3-none-any.whl' for n in (27, 29)}
+
+
+def prepare():
+    for n, wheel in WHEELS.items():
+        with zipfile.ZipFile(wheel) as z:
+            data = json.loads(z.read('vibe/show_runtime_manifest.json'))
+        entry = data['archives']['linux-x64']
+        assert entry['url'].startswith('https://github.com/avibe-bot/avibe/releases/download/')
+        file = ROOT / 'bundles' / (entry['sha256'] + '.tgz')
+        if not file.exists():
+            subprocess.run(['curl', '-fsSL', '--retry', '2', '-o', str(file), entry['url']], check=True)
+        assert file.stat().st_size == entry['size'] and hashlib.sha256(file.read_bytes()).hexdigest() == entry['sha256']
+        print('verified wheel and bundle', n, data['runtime_version'])
+    # Select case 4 only, reusing the suite functions verbatim. Keep its own module resolution.
+    suite = REPO / 'tests/fixtures/show_pages/browser_suite.mjs'
+    src = suite.read_text()
+    runner = src[:src.index('const chromiumBrowser =')]
+    runner += 'const chromiumBrowser = await chromium.launch()\ntry {\n'
+    chromium_cases = src[src.index('const chromiumBrowser ='):src.index('  await checkHmrInShow(chromiumBrowser')]
+    runner += '\n'.join(s for s in chromium_cases.splitlines() if 'for (const [surface, pathKey]' in s or 'await checkPictures(chromiumBrowser' in s)
+    runner += '\n  }\n} finally { await chromiumBrowser.close() }\n'
+    assert runner.count('for (const [surface, pathKey]') == runner.count('await checkPictures(chromiumBrowser') == 1
+    suite.with_name('picture-only.mjs').write_text(runner)
+
+
+def seed(directory):
+    # Only run the original test-data maker, not pytest nor a checkout service.
+    src = (REPO / 'tests/test_show_browser_integration.py').read_text()
+    png = src[src.index('def _png_bytes('):src.index('def _create_public_page(')]
+    case = src[src.index('    # 4. Pictures'):src.index('    # 5. Styles')]
+    scope = dict(json=json, struct=struct, zlib=zlib, textwrap=textwrap, record=lambda key, sid: (directory, None))
+    exec(png + '\n' + textwrap.dedent(case), scope)
+    assert 'sample.png?v=3-zh' in (directory / 'src/pages/index.tsx').read_text()
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, check=True, cwd=ROOT / 'work', timeout=105).stdout
+
+
+def ready(n, old):
+    from vibe.runtime import read_service_instance_lock_record
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        time.sleep(.15)
+        record = read_service_instance_lock_record() or {}
+        if record.get('phase') != 'running' or record.get('avibe_version') != f'3.2.15rc{n}' or record['pid'] == old:
+            continue
+        try:
+            with urllib.request.urlopen(ORIGIN + '/status', timeout=2) as response:
+                status = json.load(response)
+            if status.get('running') and status.get('service_pid') == record['pid']:
+                return record['pid']
+        except (OSError, ValueError):
+            continue
+    raise TimeoutError('readiness')
+
+
+def install(n, old):
+    dest = ROOT / 'state/runtime/show-runtime/downloads'
+    dest.mkdir(parents=True, exist_ok=True)
+    for bundle in (ROOT / 'bundles').glob('*.tgz'):
+        if not (dest / bundle.name).exists():
+            shutil.copyfile(bundle, dest / bundle.name)
+    if old:
+        run(sys.executable, '-m', 'pip', 'install', '--no-index', '--no-compile', '--no-deps', WHEELS[n])
+        run(CLI, 'restart')
+    else:
+        run(CLI, 'start', '--no-open-browser')
+    return ready(n, old)
+
+
+def check():
+    assert ROOT == Path(__file__).parent and sys.prefix == str(ROOT / 'env') and Path.home() == ROOT / 'home'
+    assert os.getuid() and socket.if_nameindex() == [(1, 'lo')]
+    from config import paths
+    from config.v2_config import V2Config
+    assert paths.get_vibe_remote_dir() == ROOT / 'state' and not paths.get_config_path().exists()
+    cfg = V2Config.default()
+    cfg.setup_completed = True
+    cfg.runtime.default_cwd = str(ROOT / 'work')
+    cfg.platforms.enabled = []
+    cfg.platforms.primary = cfg.platform = 'avibe'
+    cfg.ui.setup_host, cfg.ui.setup_port, cfg.ui.open_browser = '127.0.0.1', 5123, False
+    cfg.update.auto_update = cfg.update.notify_admins = cfg.update.model_hub_engine_auto_update = False
+    cfg.update.check_interval_minutes = 0
+    cfg.remote_access.vibe_cloud.enabled = False
+    paths.ensure_data_dirs()
+    cfg.save(paths.get_config_path())
+    pid = None
+    manifest = ROOT / 'fixture.json'
+    failures = []
+    for step, n in enumerate([27, 29, 27, 29]):
+        start = time.monotonic()
+        pid = install(n, pid)
+        print('step', step, 'rc', n, 'service s', round(time.monotonic()-start, 3))
+        if step == 0:
+            sid = json.loads(run(CLI, 'bot', 'create', '--name', 'Elm', '--handle', 'elm', '--role', 'Inventory'))['bot']['session_id']
+            directory = Path(json.loads(run(CLI, 'show', 'path', '--session-id', sid))['path'])
+            assert directory.resolve().is_relative_to(ROOT / 'state/show')
+            seed(directory)
+            page = json.loads(run(CLI, 'show', 'update', '--session-id', sid, '--visibility', 'public'))
+            assert page['share_id'] and page['visibility'] == 'public'
+            pictures = {'showPath': '/show/' + sid + '/', 'publicPath': '/p/' + page['share_id'] + '/'}
+            manifest.write_text(json.dumps(dict(origin=ORIGIN, pages=dict(pictures=pictures))))
+        check_start = time.monotonic()
+        try:
+            output = run('node', REPO / 'tests/fixtures/show_pages/picture-only.mjs', '--manifest', manifest)
+            assert output.count(b'PASS chromium:4-pictures:show ') == output.count(b'PASS chromium:4-pictures:public ') == 1
+            print('both surfaces passed; picture check s', round(time.monotonic()-check_start, 3))
+        except subprocess.CalledProcessError as exc:
+            failures.append(step)
+            print('fixture failure', step, 'surfaces passed', exc.stdout.count(b'PASS chromium:4-pictures:'),
+                  'timeout', b'Timeout' in exc.stderr, 'failed requests', b'failed requests on' in exc.stderr)
+    assert not failures, failures
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'prepare':
+        prepare()
+    else:
+        try:
+            check()
+        except Exception as e:
+            import traceback
+            print('incomplete', type(e).__name__, [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.filename == __file__])
+            raise

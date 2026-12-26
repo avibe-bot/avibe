@@ -1,0 +1,30 @@
+name: Published wheel page continuity
+on:
+  push:
+    branches: [ci/published-pages]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.1'
+      - name: Prepare published wheels and existing case 4 instrument
+        run: |
+          set -euo pipefail
+          git diff --exit-code 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2 HEAD -- tests/test_show_browser_integration.py tests/fixtures/show_pages/browser_suite.mjs
+          cd ui
+          npm ci --silent
+          npx --no-install playwright install --only-shell chromium
+      - name: Measure both surfaces in one home
+        run: bash .github/published/run.sh
