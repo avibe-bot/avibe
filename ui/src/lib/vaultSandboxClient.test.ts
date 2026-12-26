@@ -440,6 +440,9 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     ['this Avibe and the sandbox disagree, as they would in a browser', 'sandbox_integrity_failed'],
     ['the device is offline, as it would be in a browser', 'sandbox_offline'],
     ['the vault has no passkey, as in a browser', 'passkey_not_configured'],
+    ['the wrong passkey was presented', 'passkey_wrong_credential'],
+    ['user verification did not finish', 'passkey_uv_missing'],
+    ['the passkey PRF output mismatched', 'passkey_prf_mismatch'],
   ])('stays in the app when %s', async (_label, code) => {
     const page = await freshPage('in-app');
     await page.step('approveRelease', failure(code));
@@ -459,16 +462,43 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     const page = await freshPage('in-app');
     const attempt = () => (page.instance as unknown as VaultSandboxClient)
       .seal({ kind: 'static', name: 'fixture-name', value: 'fixture-value' });
+    const handoffCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff');
+    const unlockDiagCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
-    expect(page.diagnostics).not.toHaveBeenCalled();
+    expect(handoffCalls()).toHaveLength(0);
+    expect(unlockDiagCalls()).toHaveLength(0);
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     await expect(attempt()).rejects.toMatchObject({ code: 'sandbox_browser_required' });
-    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+    expect(handoffCalls()).toHaveLength(1);
+    expect(handoffCalls()[0]).toEqual([
       '/api/vault/desktop-passkey-handoff',
       expect.objectContaining({
         body: JSON.stringify({ operation: 'static_seal', stage: 'reply', code: 'passkey_cancelled' }),
       }),
-    );
+    ]);
+    expect(unlockDiagCalls()).toHaveLength(0);
+  });
+
+  it('reports passkey_cancelled only on unlock and reports other unlock failures on all protected ops (not setup)', async () => {
+    const webPage = await freshPage('browser');
+    await webPage.step('unlock', failure('passkey_cancelled'));
+    await webPage.step('approveRelease', failure('passkey_cancelled'));
+    await webPage.step('sign', failure('passkey_cancelled'));
+    await webPage.step('approveRelease', failure('passkey_prf_mismatch'));
+    await webPage.step('setup', failure('passkey_cancelled'));
+    await webPage.step('setup', failure('passkey_prf_unavailable'));
+    const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(webDiagCalls).toHaveLength(2);
+    expect(JSON.parse(String(webDiagCalls[0][1]?.body))).toMatchObject({
+      outcome_code: 'passkey_cancelled',
+      source_surface: 'web',
+      os_version: 'unknown',
+    });
+    expect(JSON.parse(String(webDiagCalls[1][1]?.body))).toMatchObject({
+      outcome_code: 'passkey_prf_mismatch',
+      source_surface: 'web',
+      os_version: 'unknown',
+    });
   });
 
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {

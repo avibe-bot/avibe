@@ -24,7 +24,17 @@ import {
 } from './vaultProtectedHd';
 
 /** Why the window ended without a result; in every case nothing reached Avibe. */
-export type ProtectedHdLaunchFailure = 'blocked' | 'cancelled' | 'closed' | 'timeout' | 'reset' | 'unavailable' | 'failed';
+export type ProtectedHdLaunchFailure =
+  | 'blocked'
+  | 'cancelled'
+  | 'closed'
+  | 'timeout'
+  | 'reset'
+  | 'unavailable'
+  | 'passkey_wrong_credential'
+  | 'passkey_uv_missing'
+  | 'passkey_prf_mismatch'
+  | 'failed';
 
 /** Avibe's answer to a refused save: its code (shown in the UI's language when known) and its text. */
 export type ProtectedHdRefusal = { code: string | null; text: string };
@@ -74,6 +84,9 @@ const LAUNCH_FAILURES: Record<string, ProtectedHdLaunchFailure> = {
   sandbox_request_timeout: 'timeout',
   sandbox_reset: 'reset',
   protected_hd_unavailable: 'unavailable',
+  passkey_wrong_credential: 'passkey_wrong_credential',
+  passkey_uv_missing: 'passkey_uv_missing',
+  passkey_prf_mismatch: 'passkey_prf_mismatch',
 };
 
 function launchFailure(error: unknown): ProtectedHdLaunchFailure {
