@@ -934,6 +934,86 @@ def _bot_context(session_id):
     )
 
 
+@pytest.mark.parametrize("case", ["stop", "replace", "queued", "restart", "lifecycle"])
+def test_bot_stop_committed_after_start_validation(installed_state, monkeypatch, case):
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import message_deliveries as store
+
+    sid = "ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    owner = signed_client(installed_state, "owner")
+    assert call(owner, "POST", f"/api/sessions/{sid}/messages", json={"text": "first"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    turn_id = store.new_turn_id()
+    with engine.begin() as conn:
+        first = store.get_delivery(conn, key)
+        store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[first],
+                                dispatch_text=first["dispatch_text"])
+        if case in {"queued", "restart"}:
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+
+    manager = SessionTurnManager(build_context=_bot_context)
+    native = AsyncMock()
+    monkeypatch.setattr(manager, "_run", native)
+    off_loop = manager._run_off_loop
+    controls = []
+
+    async def stop_after_commit(operation):
+        checked = await off_loop(operation)
+        if not controls and getattr(operation, "__name__", None) == "validate_start":
+            # The writer has released its lock, but the launch has not yet
+            # compared the validated version with the current Turn.
+            assert checked[0]["control_state"] is None
+            replacement = "instead" if case == "replace" else None
+            result = await manager.deliver(DeliveryRequest(
+                session_id=sid, priority="p0", content=replacement, person_stop=not replacement,
+            ))
+            with engine.connect() as conn:
+                pending = store.get_turn(conn, turn_id)
+                assert pending["control_state"] == "pending" and pending["version"] > checked[0]["version"]
+            controls.append(result)
+            if case == "lifecycle":
+                await manager.run_session_lifecycle(sid, AsyncMock())
+            if case == "restart":
+                replacement_manager = SessionTurnManager(build_context=_bot_context)
+                replacement_manager._run = native
+                await replacement_manager.recover_durable_delivery_state(sid, service_restart=True)
+        return checked
+
+    monkeypatch.setattr(manager, "_run_off_loop", stop_after_commit)
+    async def exercise():
+        assert not await manager._start_persisted_turn(turn_id)
+        with engine.connect() as conn:
+            settled = store.get_turn(conn, turn_id)
+            assert (settled["state"], settled["control_state"]) == ("terminal", "settled")
+        # A late second launch of the old owner cannot settle or start it again.
+        assert not await manager._start_persisted_turn(turn_id)
+        with engine.connect() as conn:
+            assert store.get_turn(conn, turn_id)["version"] == settled["version"]
+
+    asyncio.run(exercise())
+    assert len(controls) == 1
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, turn_id)
+        saved = store.get_delivery(conn, key)
+        assert saved["snapshot_json"] == first["snapshot_json"]
+        event = store.last_history_event(saved)
+        if case == "restart":
+            # Recovery owns the unknown write; the stale validator cannot supersede it.
+            assert turn["settled_by"] == "restart_unknown_start"
+            assert saved["state"] == "retired" and event["outcome"] == "restart_retry_exhausted"
+        else:
+            assert turn["terminal_outcome"] == "not_written" and turn["settled_by"] == "stopped"
+            if case == "replace":
+                assert saved["state"] == "queued" and event["outcome"] == "not_written"
+            else:
+                assert saved["state"] == "retired" and event["web_unsent"]
+    expected = {"queued": ["next"], "restart": ["next"], "replace": ["instead"]}
+    assert [entry.args[2] for entry in native.await_args_list] == expected.get(case, [])
+
+
 @pytest.mark.parametrize("kind", ["personal", "organization"])
 def test_web_bot_input_never_carries_a_lost_right(kind):
     from itertools import product

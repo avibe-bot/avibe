@@ -7393,17 +7393,14 @@ class SessionTurnManager:
         checked = await self._run_off_loop(validate_start) if shared_bot_inputs else validate_start()
         if checked is None:
             return False
+        turn, deliveries, archived_before_dispatch, run_terminal_before_dispatch, invalid_delivery_ids, remote_authorization_denials = checked
         if shared_bot_inputs:
             # A competing launch, reset or backend drain can win while the
             # worker runs. Recheck loop-owned fences before any native dispatch.
             projected = self.in_flight.get(session_id)
             if projected is not None and not projected.task.done():
                 return projected.logical_turn_id == turn_id
-            if (
-                session_id in self._resetting_conversations
-                or self._defer_for_pending_terminal(session_id)
-                or not self.session_lifecycle_snapshot_matches(lifecycle_anchor, lifecycle_snapshot)
-            ):
+            if session_id in self._resetting_conversations or self._defer_for_pending_terminal(session_id):
                 return False
             if backend in self._draining_backends:
                 self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
@@ -7411,9 +7408,21 @@ class SessionTurnManager:
             # A durable pre-write Stop may win without creating a live projection.
             with self._sqlite_engine().connect() as conn:
                 current = delivery_store.get_turn(conn, turn_id)
-            if current is None or current["state"] != "starting" or current["version"] != checked[0]["version"]:
+            if (
+                current is None or current["state"] != "starting"
+                or current["start_attempt_id"] != attempt_id
+                or current["start_receipt_outcome"] != turn["start_receipt_outcome"]
+            ):
                 return False
-        turn, deliveries, archived_before_dispatch, run_terminal_before_dispatch, invalid_delivery_ids, remote_authorization_denials = checked
+            # Stop can acquire the writer immediately after validation. Its version
+            # bump still needs settlement, even if the lifecycle no longer permits launch.
+            if current["control_state"] == "pending":
+                turn = current
+            elif (
+                current["version"] != turn["version"]
+                or not self.session_lifecycle_snapshot_matches(lifecycle_anchor, lifecycle_snapshot)
+            ):
+                return False
         delivery = deliveries[0]
         if archived_before_dispatch:
             await self._terminalize_durable_turn_async(
