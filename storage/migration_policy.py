@@ -414,7 +414,10 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
         emitted.append(operation)
     if not emitted:
         raise UnprovenMigration("no proven additive operations")
-    _validate_search_journal_operations(emitted)
+    if any(isinstance(item, ops.CreateTableOp) and item.table_name == "message_words" for item in emitted):
+        _validate_words_copy_operations(emitted)
+    else:
+        _validate_search_journal_operations(emitted)
     return emitted
 
 
@@ -478,6 +481,41 @@ def _validate_search_journal_operations(operations: list[ops.MigrateOperation]) 
         for item in operations
     ):
         raise UnprovenMigration("journal target cannot have additional operations")
+
+
+_WORDS_TRIGGERS = {
+    "CREATE TRIGGER IF NOT EXISTS message_words_insert AFTER INSERT ON messages WHEN new.content_text != '' BEGIN "
+    "DELETE FROM message_words WHERE message_id = new.id; "
+    "INSERT INTO message_words (message_id, text) VALUES (new.id, new.content_text); END",
+    "CREATE TRIGGER IF NOT EXISTS message_words_update AFTER UPDATE OF id, content_text ON messages "
+    "WHEN old.id IS NOT new.id OR old.content_text IS NOT new.content_text BEGIN "
+    "DELETE FROM message_words WHERE message_id IN (old.id, new.id); "
+    "INSERT INTO message_words (message_id, text) SELECT new.id, new.content_text WHERE new.content_text != ''; END",
+    "CREATE TRIGGER IF NOT EXISTS message_words_delete AFTER DELETE ON messages BEGIN "
+    "DELETE FROM message_words WHERE message_id = old.id; END",
+}
+
+
+def _validate_words_copy_operations(operations: list[ops.MigrateOperation]) -> None:
+    """Prove the second permitted trigger bundle: a new copy of the words that no write of an old binary can break.
+
+    Each body first deletes the id it writes, so its insert meets no conflict, and the target takes every non-empty
+    text. No user-defined function and no module takes part.
+    """
+    statements = [" ".join(item.sqltext.split()) for item in operations if isinstance(item, ops.ExecuteSQLOp)]
+    if len(statements) != len(_WORDS_TRIGGERS) or set(statements) != _WORDS_TRIGGERS:
+        raise UnprovenMigration("only the complete message-words trigger bundle is additive")
+    touching = [item for item in operations if getattr(item, "table_name", None) == "message_words"]
+    if len(touching) != 1 or not isinstance(touching[0], ops.CreateTableOp):
+        raise UnprovenMigration("the copy requires its new independent table and nothing else on it")
+    columns = {column.name: column for column in touching[0].columns if isinstance(column, sa.Column)}
+    if len(touching[0].columns) != 3 or set(columns) != {"id", "message_id", "text"} or not (
+        type(columns["id"].type) is sa.Integer and columns["id"].primary_key
+        and all(type(columns[name].type) is sa.Text and columns[name].server_default is None for name in ("message_id", "text"))
+        and columns["message_id"].unique and not columns["text"].unique
+        and all(_column_safe(column, independent=True) for column in columns.values())
+    ):
+        raise UnprovenMigration("the copy must accept the id and the words of every message")
 
 
 def _column_safe(column: object, *, independent: bool) -> bool:

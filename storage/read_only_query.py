@@ -15,6 +15,7 @@ from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipt
 from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
+from storage.message_words import READY_SQL
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
@@ -36,7 +37,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Topics are owner-only, including titles and previews.
 # state_meta carries Protected Vault root metadata and daemon binding key material;
 # SQLite's authorizer operates per table/column, so closing the table closes all reads.
-_DENIED_TABLES = frozenset({"agent_messages", "agent_message_bodies", "session_message_when", "session_envelopes",
+_DENIED_TABLES = frozenset({"agent_messages", "message_words", "message_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
                             "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
@@ -122,7 +123,7 @@ def _asked_ids(statement: str) -> list[str]:
     return [sid for right, left in _ASKED_SESSIONS.findall(statement) for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
-def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = ()) -> str:
+def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False) -> str:
     """Everything said, each word once. The one place that knows how a partner's words are kept.
 
     What is said in a topic stands in the topic; the partner remembers its user's words in a copy of its own. Here all of it is
@@ -130,7 +131,8 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     copy is left out. A topic ``asked`` for by its own id, as the ``sessions`` view lists it, has its words under that id
     in this statement, unless its partner is asked for as well. They stand there INSTEAD of under the partner's: whatever the
     statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came after it, also
-    what its topics still show.
+    what its topics still show. ``by_words``: read the compact copy of the words first and only then the messages that have them.
+    The rows are the same; without it a search for a word reads every message.
     """
     turn = MESSAGE_TURN_ID_SQL
     ids = ", ".join(f"'{sid}'" for sid in dict.fromkeys(asked))
@@ -147,24 +149,46 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
         # of ``m.session_id`` would cost its index.
         return f"""
             SELECT {who} AS session_id, coalesce(m.delivered_at,m.created_at) AS at,
-                   CAST({topic} AS TEXT) AS topic, m.author AS role, m.type AS kind, m.content_text AS text,
+                   CAST({topic} AS TEXT) AS topic, m.author AS role, m.type AS kind, {"w.text" if by_words else "m.content_text"} AS text,
                    {turn} AS turn_id, m.id AS message_id, {"n.number" if numbered else "CAST(NULL AS INTEGER)"} AS number,
                    CAST({context_seq} AS INTEGER) AS context_seq
             FROM {source} {_NUMBER_JOIN if numbered else ""}
-            WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != '' AND {which}"""
+            WHERE m.type != 'topic_removed' AND {"" if by_words else "m.content_text IS NOT NULL AND m.content_text != '' AND "}{which}"""
 
     # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
     # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
     main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
+    # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in.
+    said = "main.message_words w CROSS JOIN messages m ON m.id = w.message_id" if by_words else "messages m"
+    in_topic = (f"{said} CROSS JOIN ({spoken_in}) r ON r.topic = m.session_id" if by_words
+                else f"({spoken_in}) r CROSS JOIN messages m ON m.session_id = r.topic")
     return " UNION ALL ".join((
-        words("m.session_id", "NULL", "m.context_seq", "messages m",
+        words("m.session_id", "NULL", "m.context_seq", said,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
-        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", "messages m",
+        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
               f"{main_chat} AND NOT {IS_COPY_SQL}"),
         words("r.person", "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
-              f"({spoken_in}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
+              in_topic, f"TRUE {forgotten}"),
     ))
+
+
+#: ``text`` tested for a word, and an address that finds the rows without one.
+_WORD_TESTED = re.compile(r"""\btext["`\]]?\s*(?:not\s+)?(?:like|glob|regexp)\b|\b(?:instr|lower|upper|excerpt)\s*\(\s*(?:\w+\s*\.\s*)?text\b""", re.IGNORECASE)
+_ADDRESSED = re.compile(r"""\b(?:session_id|message_id|topic|number|turn_id)["`\]]?\s*(?:==?|\bin\b\s*\()\s*(?:'|\d)""", re.IGNORECASE)
+
+
+def _looks_for_words(statement: str) -> bool:
+    """Whether ``transcript`` is searched by a word alone. A wrong answer costs time, never a row."""
+    bare = re.sub(r"'[^']*'", "''", statement)
+    return bool(_WORD_TESTED.search(bare)) and not _ADDRESSED.search(bare)
+
+
+def _words_are_ready(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.execute(READY_SQL).fetchone() is not None
+    except sqlite3.DatabaseError:
+        return False  # A database from before the copy.
 
 
 def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
@@ -380,6 +404,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                         "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'").fetchone()),
                     returned=recall.mask is not None,
                     asked=_asked_ids(statement),
+                    by_words=_looks_for_words(statement) and _words_are_ready(conn),
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"

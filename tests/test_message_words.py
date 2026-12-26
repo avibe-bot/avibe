@@ -1,0 +1,226 @@
+"""The compact copy of the words: always what ``messages`` says, in the same transaction, and never a different answer.
+
+Product, 2026-12-26: one owner. A word that is withdrawn, rewritten, deleted or cleaned away is gone from the copy at the
+same moment, held by the database itself, so that no writer can forget it.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from threading import Event
+
+from alembic import command
+import pytest
+
+from storage import message_words, migrations, read_only_query
+from storage.db import create_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.migration_policy import classify_migration, classify_migration_source
+from storage.pagination import PageRequest
+from tests.test_message_search import _insert_msg, _seed_scope, _seed_session
+from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
+from tests.two_rooms import begin, step
+
+MIGRATION = next((migrations.alembic_dir() / "versions").glob("*_message_words.py"))
+INSERT = ("INSERT INTO messages (id,platform,author,type,content_text,content_json,metadata_json,created_at,updated_at) "
+          "VALUES (?,'avibe','user','user',?,'{}','{}','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')")
+
+
+@pytest.fixture
+def engine(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    result = create_sqlite_engine()
+    yield result
+    result.dispose()
+
+
+def fill(engine):
+    for _ in range(1000):
+        if (status := message_words.run_batch(engine)) != "pending":
+            return status
+    pytest.fail("a small database was not filled")
+
+
+def in_step(engine):
+    """The copy and what ``messages`` says, word for word."""
+    with engine.connect() as conn:
+        copied = conn.exec_driver_sql("SELECT message_id, text FROM message_words ORDER BY 1").all()
+        said = conn.exec_driver_sql("SELECT id, content_text FROM messages WHERE content_text != '' ORDER BY 1").all()
+    assert copied == said
+    return dict(copied)
+
+
+def test_whatever_happens_to_a_message_happens_to_its_words(engine):
+    def do(statement, *values):
+        with engine.begin() as conn:
+            conn.exec_driver_sql(statement, values)
+        return in_step(engine)
+
+    assert do(INSERT, "a", "first") == {"a": "first"}
+    assert do(INSERT, "silent", None) == do(INSERT, "empty", "") == {"a": "first"}
+    assert do("UPDATE messages SET content_text='rewritten' WHERE id='a'") == {"a": "rewritten"}
+    assert do("UPDATE messages SET content_text='now it speaks' WHERE id='silent'")["silent"] == "now it speaks"
+    assert do("UPDATE messages SET id='b' WHERE id='a'")["b"] == "rewritten"
+    assert "b" not in do("UPDATE messages SET content_text=NULL WHERE id='b'")
+    assert "silent" not in do("UPDATE messages SET content_text='' WHERE id='silent'")
+    assert do(INSERT + " ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text", "b", "upsert")["b"] == "upsert"
+    assert do(INSERT.replace("INSERT INTO", "INSERT OR REPLACE INTO"), "b", "replaced")["b"] == "replaced"
+    assert do("DELETE FROM messages") == {}
+    # With its Session or its chat, a message goes by the foreign key.
+    for parent in ("agent_sessions", "scopes"):
+        with engine.begin() as conn:
+            scope = _seed_scope(conn)
+            _seed_session(conn, scope, "gone")
+            _insert_msg(conn, scope, "gone", "user", "goes with it", "2026-11-01T00:00:00Z", msg_id="child")
+        assert in_step(engine) == {"child": "goes with it"}
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM agent_sessions WHERE id='gone'")
+            conn.exec_driver_sql("DELETE FROM messages") if parent == "agent_sessions" else conn.exec_driver_sql("DELETE FROM scopes")
+        assert in_step(engine) == {}
+    # A writer that gives up leaves both as they were.
+    with engine.connect() as conn:
+        conn.exec_driver_sql(INSERT, ("never", "said"))
+        conn.rollback()
+    assert in_step(engine) == {}
+
+
+def test_what_does_not_change_the_words_does_not_touch_the_copy(engine):
+    """The slimming of old rows rewrites their raw content by the hundred thousand."""
+    with engine.begin() as conn:
+        conn.exec_driver_sql(INSERT, ("a", "words"))
+        before = conn.exec_driver_sql("SELECT id FROM message_words").scalar()
+        conn.exec_driver_sql("UPDATE messages SET content_json='{\"slim\":1}', metadata_json='{\"x\":1}', content_text=content_text")
+        conn.exec_driver_sql(INSERT, ("b", "later"))
+        ids = dict(conn.exec_driver_sql("SELECT message_id, id FROM message_words").all())
+    assert ids["a"] == before and ids["b"] == before + 1
+
+
+def test_older_messages_are_filled_in_small_steps_beside_writers(engine):
+    count = message_words.BATCH_SIZE * 2 + 5
+    with engine.begin() as conn:
+        for n in range(count):
+            conn.exec_driver_sql(INSERT, (f"m{n:04d}", f"word {n}" if n % 3 else None))
+        conn.exec_driver_sql("DELETE FROM message_words")  # As after the update to this version.
+    ready = lambda: engine.connect().exec_driver_sql(message_words.READY_SQL).first() is not None  # noqa: E731
+    assert message_words.run_batch(engine) == "pending" and not ready()
+    # What is written, rewritten and deleted meanwhile, on both sides of the step.
+    with engine.begin() as conn:
+        for statement in ("UPDATE messages SET content_text='early, rewritten' WHERE id='m0001'", "DELETE FROM messages WHERE id='m0002'",
+                          f"UPDATE messages SET content_text='late, rewritten' WHERE id='m{count - 1:04d}'", "DELETE FROM messages WHERE id='m0100'"):
+            conn.exec_driver_sql(statement)
+        conn.exec_driver_sql(INSERT, ("a-before-the-step", "new"))
+        conn.exec_driver_sql(INSERT, ("z-behind-it", "new"))
+    assert fill(engine) == "idle" and ready()
+    assert in_step(engine)["m0001"] == "early, rewritten"
+    assert message_words.run_batch(engine) == "idle"
+
+
+def test_the_filling_gives_way_and_stops(engine, monkeypatch):
+    with engine.begin() as conn:
+        for n in range(200):
+            conn.exec_driver_sql(INSERT, (f"m{n:04d}", "word"))
+    with closing(sqlite3.connect(engine.url.database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert message_words.run_batch(engine) == "busy"
+        monkeypatch.setattr(message_words, "PASS_SECONDS", 0.1)
+        assert message_words.run_pass(engine) == "pending"
+        writer.rollback()
+    stop = Event()
+    stop.set()
+    assert message_words.run_pass(engine, cancel_event=stop) == "cancelled"
+    monkeypatch.setattr(message_words, "PASS_SECONDS", 5.0)
+    assert message_words.run_pass(engine) == "idle"
+
+
+def test_without_its_triggers_the_copy_is_not_used(engine):
+    assert fill(engine) == "idle"
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql(message_words.READY_SQL).first()
+        conn.exec_driver_sql("DROP TRIGGER message_words_update")
+        assert conn.exec_driver_sql(message_words.READY_SQL).first() is None
+    assert message_words.run_batch(engine) == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_a_search_gives_the_same_rows_from_both(talk, monkeypatch):  # noqa: F811
+    """The guess which source is faster can cost time. It can never cost or add a row."""
+    engine, owner, wakes = talk
+    here = create(owner, "main")
+    send(owner, here, "额度 question")
+    tid = await begin(engine, wakes[0])
+    await step(engine, tid, "a", address=here, words="额度 promise")
+    await step(engine, tid, "b", address="ses_main", words="额度 in the main topic")
+    assert end(engine, tid, text="额度 note")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(INSERT, ("elsewhere", "额度 of nobody"))
+    path = Path(engine.url.database)
+    chosen = []
+    view = read_only_query.transcript_view
+    monkeypatch.setattr(read_only_query, "transcript_view", lambda **facts: chosen.append(facts["by_words"]) or view(**facts))
+
+    def ask(sql):
+        return read_only_query.run_read_only_query(sql, db_path=path, page_request=PageRequest(page=1, limit=100)).rows
+
+    searches = {
+        "SELECT * FROM transcript WHERE text LIKE '%额度%' ORDER BY at, message_id": True,
+        "SELECT session_id, excerpt(text, '额度') AS x FROM transcript WHERE text REGEXP '额.' AND role='agent' ORDER BY at, message_id": True,
+        "SELECT t.message_id, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.text LIKE '%额度%' ORDER BY t.message_id": True,
+        "SELECT kind, count(*) AS n FROM transcript WHERE instr(text, '额度') GROUP BY kind ORDER BY kind": True,
+        "SELECT * FROM transcript WHERE session_id='ses_main' AND text LIKE '%额度%' ORDER BY at, message_id": False,
+        f"SELECT * FROM transcript WHERE topic='{here}' AND text LIKE '%额度%' ORDER BY at, message_id": False,
+        "SELECT * FROM transcript ORDER BY at, message_id": False,
+    }
+    before = {sql: ask(sql) for sql in searches}
+    assert not any(chosen) and len(before[next(iter(searches))]) >= 4
+    assert fill(engine) == "idle"
+    chosen.clear()
+    assert {sql: ask(sql) for sql in searches} == before
+    assert chosen == list(searches.values())
+    in_step(engine)
+
+
+@pytest.mark.parametrize("table", ["message_words", "main.message_words", "message_words_state"])
+def test_nobody_reads_the_copy_itself(engine, table):
+    with engine.begin() as conn:
+        conn.exec_driver_sql(INSERT, ("a", "words"))
+    fill(engine)
+    for sql in (f"SELECT * FROM {table}", f"SELECT count(*) FROM {table}",
+                f"SELECT text FROM transcript WHERE text LIKE '%w%' AND EXISTS (SELECT 1 FROM {table})"):
+        with pytest.raises(read_only_query.ReadOnlyQueryError, match="prohibited|not readable|not authorized"):
+            read_only_query.run_read_only_query(sql, db_path=Path(engine.url.database))
+
+
+@pytest.mark.no_sqlite_template
+def test_the_update_brings_empty_tables_and_the_way_back_throws_them_away(tmp_path):
+    path = tmp_path / "fixture.sqlite"
+    source = MIGRATION.read_text()
+    revision, before = (source.split(f'\n{name} = "')[1].split('"')[0] for name in ("revision", "down_revision"))
+    migrations.run_migrations(path, revision=before)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(INSERT, ("old", "from before"))
+    migrations.run_migrations(path, revision=revision)
+    assert classify_migration(MIGRATION).permitted == "additive"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        assert conn.execute("SELECT * FROM message_words").fetchall() == conn.execute("SELECT * FROM message_words_state").fetchall() == []
+    command.downgrade(migrations.alembic_config(path), before)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        assert conn.execute("SELECT name FROM sqlite_schema WHERE name LIKE 'message_words%'").fetchall() == []
+        conn.execute("UPDATE messages SET content_text='an older version writes'")
+    migrations.run_migrations(path, revision=revision)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("AFTER INSERT ON messages", "BEFORE INSERT ON messages"),
+    ("AFTER UPDATE OF id, content_text ON messages", "AFTER UPDATE ON messages"),
+    ("DELETE FROM message_words WHERE message_id = new.id;", ""),
+    ("VALUES (new.id, new.content_text)", "VALUES (new.id, new.content_json)"),
+    ('sa.Column("message_id", sa.Text(), nullable=False, unique=True)', 'sa.Column("message_id", sa.Integer(), nullable=False, unique=True)'),
+    ('sa.Column("text", sa.Text(), nullable=False)', 'sa.Column("text", sa.Text(), nullable=False, unique=True)'),
+    ('END""")\n\n\ndef downgrade', 'DELETE FROM messages; END""")\n\n\ndef downgrade'),
+])
+def test_only_these_triggers_are_proven_harmless(old, new):
+    source = MIGRATION.read_text()
+    assert old in source
+    assert classify_migration_source(source.replace(old, new)).permitted == "breaking"
