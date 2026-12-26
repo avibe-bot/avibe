@@ -194,13 +194,29 @@ async function pointWalk(dir, walkTheme) {
     rows: document.querySelectorAll('[data-message-id]').length,
     last: [...document.querySelectorAll('[data-message-id]')].slice(-1)[0]?.textContent?.slice(0, 40) ?? '',
   }));
+  // A tap on the partner's last bubble, on its own words (its quote, at the top, is another target).
+  const tapLast = async () => {
+    const box = await page.locator('[data-message-bubble]').last().boundingBox();
+    await page.mouse.click(box.x + 24, box.y + box.height - 16);
+  };
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1`);
   await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
   await step('open', async () => { await page.waitForTimeout(600); await snap('open'); seen.open = await facts(); });
   await step('only reacts', async () => { await chip('只表态'); await page.waitForTimeout(120); await snap('eyes-turning'); await page.waitForTimeout(500); await snap('eyes-turned'); seen.reacted = await facts(); });
   await step('he sends', async () => { await chip('我发一条'); await page.waitForTimeout(700); await snap('sent'); await page.waitForTimeout(1300); await snap('seen'); seen.seen = await facts(); });
-  await step('it answers', async () => { await chip('回最后一条'); await page.waitForTimeout(130); await snap('eyes-flying'); await page.waitForTimeout(700); await snap('answered'); seen.answered = await facts(); });
+  await step('it answers', async () => {
+    await chip('回最后一条');
+    for (const at of [90, 80, 80, 80]) { await page.waitForTimeout(at); await snap('eyes-flying'); }
+    await page.waitForTimeout(600); await snap('answered'); seen.answered = await facts();
+  });
+  await step('drawn eyes', async () => {
+    await chip('画的眼睛'); await chip('我发一条'); await page.waitForTimeout(1900); await snap('drawn-eyes-seen');
+    await chip('只表态'); await page.waitForTimeout(500); await snap('drawn-eyes-turned');
+    await chip('我发一条'); await page.waitForTimeout(1900);
+    await chip('回最后一条'); await page.waitForTimeout(170); await snap('drawn-eyes-flying'); await page.waitForTimeout(600);
+    await chip('系统 👀');
+  });
   await step('answers an older one', async () => {
     await chip('我发一条'); await page.waitForTimeout(1900);
     await chip('我发一条'); await page.waitForTimeout(1900);
@@ -214,7 +230,7 @@ async function pointWalk(dir, walkTheme) {
     await page.waitForTimeout(1200); await snap('back'); seen.back = await facts();
   });
   await step('tap a bubble', async () => {
-    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await tapLast();
     await page.waitForTimeout(300); await snap('bar'); seen.bar = await facts();
     await page.click('[data-point-bar] button:text-is("❤️")', { timeout: 3000 });
     await page.waitForTimeout(500); await snap('his-reaction'); seen.hisReaction = await facts();
@@ -222,7 +238,7 @@ async function pointWalk(dir, walkTheme) {
     await page.waitForTimeout(400); seen.takenBack = await facts();
   });
   await step('he quotes', async () => {
-    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await tapLast();
     await page.click(`[data-point-bar] button:has-text("引用")`, { timeout: 3000 });
     await page.waitForTimeout(300); await snap('draft-quote'); seen.draft = await facts();
     const field = page.locator('[contenteditable="true"]:visible').first();
@@ -250,7 +266,7 @@ async function pointWalk(dir, walkTheme) {
     await page.waitForTimeout(500); await snap('reacted-from-selection'); seen.fromSelection = await facts();
   });
   await step('more emojis', async () => {
-    await page.locator('[data-message-bubble]').last().click({ position: { x: 20, y: 14 }, timeout: 3000 });
+    await tapLast();
     await page.click('[data-point-bar] button[aria-label="更多表情"]', { timeout: 3000 });
     await page.waitForTimeout(900); await snap('catalog');
     await page.keyboard.press('Escape'); await page.waitForTimeout(400);

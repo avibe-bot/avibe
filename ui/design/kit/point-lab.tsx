@@ -19,7 +19,7 @@ import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Copy, SmilePlus, TextQuote, Undo2, X } from 'lucide-react';
+import { Copy, Quote as QuoteMark, SmilePlus, TextQuote, Undo2, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -34,7 +34,9 @@ const WORD = { quote: '引用', copy: '复制', more: '更多表情', picture: '
 const QUICK = ['👍', '❤️', '😂', '🎉', '👀'];
 const ICON = {
   quote: renderToStaticMarkup(<TextQuote className="size-3.5 shrink-0" aria-hidden="true" />),
-  quoteSmall: renderToStaticMarkup(<TextQuote className="mt-1 size-3 shrink-0" aria-hidden="true" />),
+  // On a bubble and above the box a quote wears quote marks; 引用 in the bar keeps the shipped glyph.
+  quoteSmall: renderToStaticMarkup(<QuoteMark className="mt-1 size-3 shrink-0" aria-hidden="true" />),
+  quoteDraft: renderToStaticMarkup(<QuoteMark className="size-3.5 shrink-0" aria-hidden="true" />),
   react: renderToStaticMarkup(<SmilePlus className="size-4 shrink-0" aria-hidden="true" />),
   close: renderToStaticMarkup(<X className="size-3.5 shrink-0" aria-hidden="true" />),
   pencil:
@@ -281,7 +283,7 @@ function drawDraft(state: LabState) {
   el.dataset.pointDraft = key;
   el.className = 'flex items-center gap-1.5 rounded-lg border border-edge bg-surface py-1 pl-2.5 pr-1 text-xs leading-5 text-muted';
   const words = quote.kind === 'image' ? WORD.picture : quote.kind === 'file' ? (quote.name ?? WORD.file) : quote.text;
-  el.innerHTML = `${ICON.quote}<span class="min-w-0 flex-1 truncate">${escape(words)}</span><button type="button" class="grid size-7 shrink-0 place-items-center rounded-full text-muted" aria-label="${WORD.drop}">${ICON.close}</button>`;
+  el.innerHTML = `${ICON.quoteDraft}<span class="min-w-0 flex-1 truncate">${escape(words)}</span><button type="button" class="grid size-7 shrink-0 place-items-center rounded-full text-muted" aria-label="${WORD.drop}">${ICON.close}</button>`;
   el.querySelector('button')?.addEventListener('click', () => lab.setDraft(null));
 }
 
@@ -303,7 +305,7 @@ function dressToolbar(bar: HTMLElement) {
   if (!target) return;
   bar.dataset.pointDressed = '';
   bar.style.flexWrap = 'wrap';
-  bar.style.maxWidth = 'min(calc(100vw - 16px), 340px)';
+  bar.style.width = 'max-content';
   const keep = (event: Event) => event.preventDefault();
   const done = () => window.getSelection()?.removeAllRanges();
   // The emojis: a row of their own, over a hairline.
@@ -514,7 +516,7 @@ function fly(root: HTMLElement, from: HTMLElement, face: HTMLElement, mode: LabS
   const start = from.getBoundingClientRect();
   const end = face.getBoundingClientRect();
   const ghost = document.createElement('span');
-  ghost.className = 'pointer-events-none absolute z-20 grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
+  ghost.className = 'pointer-events-none absolute z-[70] grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
   ghost.style.width = '22px';
   ghost.style.height = '22px';
   ghost.style.left = `${start.left + start.width / 2 - 11 - home.left}px`;
@@ -737,6 +739,16 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
     back.current = holder;
     const made = createRoot(holder);
     const to = state.returnTo;
+    // He scrolled back to where he was: the button has nothing left to do.
+    let left = false;
+    const watch = () => {
+      const place = root?.querySelector(`[data-message-id="${CSS.escape(to)}"]`)?.getBoundingClientRect();
+      const view = scroller!.getBoundingClientRect();
+      const there = Boolean(place && place.bottom > view.top + 40 && place.top < view.bottom - 40);
+      if (!there) left = true;
+      else if (left) ui.set({ returnTo: null });
+    };
+    scroller!.addEventListener('scroll', watch, { passive: true });
     made.render(
       <Button
         type="button"
@@ -753,8 +765,13 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       </Button>,
     );
     return () => {
-      made.unmount();
-      holder.remove();
+      scroller!.removeEventListener('scroll', watch);
+      // Not while React is at work on the page.
+      window.setTimeout(() => {
+        made.unmount();
+        holder.remove();
+      }, 0);
+      holder.style.display = 'none';
     };
   }, [state.returnTo]);
   return (
