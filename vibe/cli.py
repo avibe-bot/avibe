@@ -18403,14 +18403,14 @@ def build_parser(*, account_browser: bool = False):
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one read-only SQL query against local SQLite state.",
+        description="Run one read-only SQL query on local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
             "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness\n"
-            "    A Bot's session_id covers all its topics; topic/number is an address: top.../280, or product/50431 in the main one\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431 or top.../50431\n"
+            "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
             "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
@@ -18428,8 +18428,8 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe data query --help",
     )
     sql_group = data_query_parser.add_mutually_exclusive_group(required=True)
-    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA to run.")
-    sql_group.add_argument("--sql-file", help="Read SQL from a UTF-8 file, or '-' for stdin.")
+    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA.")
+    sql_group.add_argument("--sql-file", help="UTF-8 file with SQL, or '-' for stdin.")
     data_query_parser.add_argument(
         "--format",
         choices=("json", "text"),
