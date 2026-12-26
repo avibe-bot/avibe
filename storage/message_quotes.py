@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import logging
+import re
 
 from sqlalchemy import func, select
 
@@ -99,30 +100,40 @@ def capture(conn, sid, value, *, previous=None):
     return False
 
 
-def _render(conn, sid, ref, row, subject, editable):
-    mid = ref['message_id']
-    result = dict(message_id=mid, number=None, author=ref['author'], at=ref['at'], author_name=None, state='withdrawn')
-    if not row:
-        return result
-    result['number'] = row.get('number')
-    body = json.loads(row['content_json'] or '{}')
+def _cut(text):
+    return text if len(text) <= 500 else text[:499] + '…'
+
+
+def _quoted(conn, sid, ref, row):
+    """The quoted words, whether a sentence was picked and whether they are all there is. None once taken back."""
+    body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
     if body.get('withdrawn'):
-        return result
+        return None
     span = ref['span']
     if ref['version'] and body.get('revision') != ref['version']:
         saved = conn.exec_driver_sql('''SELECT display_json FROM message_revisions
-            WHERE message_id=? AND revision=? AND author_session_id=?''', (mid, ref['version'], sid)).scalar()
+            WHERE message_id=? AND revision=? AND author_session_id=?''', (ref['message_id'], ref['version'], sid)).scalar()
         if saved:
             body = json.loads(saved)
             row = dict(row, content_text=None)
         else:
             span = None
-    text, attachments = _display(row, body)
+    shown, attachments = _display(row, body)
     if span:
         start, size = span
-        text = _fold(text)[start:start + size]
+        text = _fold(shown)[start:start + size]
     else:
-        text = _fold(text.split('\n', 1)[0])
+        text = _fold(shown.split('\n', 1)[0])
+    return text, attachments, bool(span), len(text) <= 500 and (bool(span) or text == _fold(shown))
+
+
+def _render(conn, sid, ref, row, subject, editable):
+    mid = ref['message_id']
+    result = dict(message_id=mid, number=row.get('number') if row else None, author=ref['author'], at=ref['at'],
+                  author_name=None, state='withdrawn')
+    if not (quoted := _quoted(conn, sid, ref, row)):
+        return result
+    text, attachments, picked, whole = quoted
     if not text and attachments:
         item = attachments[0]
         if item.get('kind') == 'image':
@@ -131,16 +142,110 @@ def _render(conn, sid, ref, row, subject, editable):
             result.update(kind='file', name=item.get('name'))
     if row['author'] == 'user' and row['author_id'] != f'remote:{subject}':
         result['author_name'] = row.get('sender_label')
-    result.update(state='ok', text=text[:499] + '…' if len(text) > 500 else text)
+    result.update(state='ok', text=_cut(text))
+    if picked:
+        result['picked'] = True
+    if not whole:
+        result['more'] = True
     if editable:
-        result['selection'] = text if span else None
+        result['selection'] = text if picked else None
     return result
+
+
+def line(sid, quote):
+    """What an Agent reads of a quote: ``> `` and the words, on one line, above those of the message.
+
+    Where they are not the whole message, or there are none, its number says where the rest stands.
+    """
+    from core.bots import bot_handle_for_session_id
+
+    where = f"{bot_handle_for_session_id(sid) or sid}/{quote['number']}" if quote.get('number') else None
+    if quote['state'] == 'ok' and quote['text']:
+        words = '> ' + quote['text']
+        if not quote.get('more'):
+            return words
+        return words.removesuffix('…') + '…' + (f' [{where}]' if where else '')
+    if quote['state'] != 'ok':
+        what = 'a message taken back since'
+    elif quote.get('kind') == 'image':
+        what = 'a picture'
+    else:
+        what = f"the file {_fold(str(quote.get('name') or ''))}".strip()
+    return f"> [{', '.join(filter(None, (what, where)))}]"
+
+
+def heard(conn, sid, content):
+    """The line above an input that quotes a message, from the server's own reference and never from a sender's."""
+    row, = project(conn, [{'session_id': sid, 'content': content}])
+    return line(sid, row['quote']) if 'quote' in row else None
 
 
 def _answered(author, metadata):
     """The message a partner's word answers: it named it by its number. A client cannot claim one for a person's."""
     mid = metadata.get('answer_to') if author == 'agent' and isinstance(metadata, dict) else None
     return mid if isinstance(mid, str) else None
+
+
+#: How far back a sentence quoted from another message than the answered one is looked for.
+_NEAR = 20
+_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
+
+
+def _blocks(text):
+    """The ``> `` lines at the left edge, outside of code: (first line, how many, the words folded)."""
+    fence, block = None, None
+    for at, line in enumerate(text.split('\n')):
+        mark = _FENCE.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not line.strip(' `~'):
+                fence = None
+        elif line.startswith('>'):
+            block = block or [at, 0, []]
+            block[1] += 1
+            block[2].append(line[1:])
+            continue
+        elif mark:
+            fence = mark[1]
+        if block:
+            yield block[0], block[1], _fold(' '.join(block[2]))
+            block = None
+    if block:
+        yield block[0], block[1], _fold(' '.join(block[2]))
+
+
+def _stands_in(words, row):
+    """Exactly these words, as they were written or as the page shows them."""
+    body = json.loads(row['content_json'] or '{}')
+    if body.get('withdrawn'):
+        return False
+    return words in _fold(row['content_text'] or body.get('text') or '') or words in _fold(_display(row, body)[0])
+
+
+def _sentences(conn, sid, answer, answered):
+    """Which ``> `` lines of an answer are words of the person's, and of which message.
+
+    They stand exactly in the message it answers, or in exactly one of his last before the answer: who wrote three
+    times gets one answer, and it names one number. Anything else is ordinary Markdown: nothing is guessed.
+    """
+    text = answer.get('text')
+    if not answered or answered['author'] != 'user' or '>' not in (text or ''):
+        return []
+    near, found = None, []
+    for at, lines, words in _blocks(text):
+        if not words:
+            continue
+        source = answered if _stands_in(words, answered) else None
+        if not source:
+            if near is None:
+                ids = conn.exec_driver_sql('''SELECT id FROM messages WHERE session_id=? AND type='user' AND author='user'
+                    AND created_at <= ? AND id != ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+                    (sid, answer['created_at'], answered['id'], _NEAR)).scalars().all()
+                near = list(_sources(conn, {(sid, mid) for mid in ids}).values())
+            holders = [row for row in near if _stands_in(words, row)]
+            source = holders[0] if len(holders) == 1 else None
+        if source:
+            found.append(dict(line=at, lines=lines, text=_cut(words), message_id=source['id']))
+    return found
 
 
 def project(conn, rows, context=None, *, editable=False):
@@ -174,6 +279,8 @@ def project(conn, rows, context=None, *, editable=False):
                     row['quote'] = _render(conn, key[0], ref, source, getattr(context, 'subject', None), editable)
                     if answers:
                         row['quote']['answers'] = True
+                        if sentences := _sentences(conn, key[0], row, source):
+                            row['quote']['sentences'] = sentences
     return rows
 
 
@@ -185,16 +292,17 @@ def saved(conn, pairs, context=None):
     if hits:
         with _optional(conn):
             m = _history_by_id().columns(*messages.c).subquery().c
-            sources = conn.execute(select(m.session_id, m.id, m.author, m.content_json, m.metadata_json),
+            sources = conn.execute(select(m.session_id, m.id, m.author, m.created_at, m.content_text, m.content_json, m.metadata_json),
                                    {'ids': [mid for _, mid in hits]})
             refs = []
-            for sid, mid, author, raw, meta in sources:
+            for sid, mid, author, at, text, raw, meta in sources:
                 if (sid, mid) not in hits:
                     continue
                 if raw and KEY in raw and (ref := _parse_json_dict(raw).get(KEY)):
                     refs.append({'session_id': sid, 'id': mid, 'content': {KEY: ref}})
                 elif meta and 'answer_to' in meta:
-                    refs.append({'session_id': sid, 'id': mid, 'author': author, 'metadata': _parse_json_dict(meta)})
+                    refs.append({'session_id': sid, 'id': mid, 'author': author, 'created_at': at, 'text': text,
+                                 'metadata': _parse_json_dict(meta)})
             for entry in project(conn, refs, context):
                 if 'quote' in entry:
                     hits[entry['session_id'], entry['id']]['quote'] = entry['quote']

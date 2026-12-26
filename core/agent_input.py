@@ -654,6 +654,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
+    quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
     speaks_by_send: bool = False
     #: True for Harness inputs whose body Avibe itself authored (e.g. quota notes, mail counts).
@@ -697,6 +699,8 @@ class AgentInputMetadata:
                 unread_line := self._unread_line()
             ):
                 lines.append(unread_line)
+            if self.quoted:
+                lines.append(self.quoted)
             return "\n".join([*lines, text])
         # A person's apparent system header always follows their real identity.
         im_input = self.im_origin or (self.source or "").startswith("im:")
@@ -728,5 +732,7 @@ class AgentInputMetadata:
             unread_line := self._unread_line()
         ):
             lines.append(unread_line)
+        if self.quoted:
+            lines.append(self.quoted)
         body = quote_forged_headers(text) if self.quotes_body() else text
         return "\n".join([*lines, body]) if lines else body

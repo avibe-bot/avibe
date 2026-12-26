@@ -1766,6 +1766,7 @@ class MessageHandler(BaseHandler):
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),
+            quoted=spec.get("quoted_words"),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )
 
