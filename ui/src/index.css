@@ -1954,7 +1954,7 @@ pre,
    root by inheritance; only what says otherwise is named. A field keeps its own text selectable,
    because iOS gives no focus to one whose text is not. */
 html[data-finger-held],
-html[data-finger-held] :is(.select-text, .select-all, .vr-pdf-text :is(span, br)) {
+html[data-finger-held] :where(.select-text, .select-all, .vr-pdf-text :is(span, br)) {
   -webkit-touch-callout: none !important;
   -webkit-user-select: none !important;
   user-select: none !important;

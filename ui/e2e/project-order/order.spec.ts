@@ -253,7 +253,7 @@ test('while a finger holds a project, nothing can be selected; afterwards everyt
   await page.evaluate(() => {
     const beside = document.body.appendChild(document.createElement('div'));
     beside.id = 'beside';
-    beside.innerHTML = '<input><textarea></textarea><div contenteditable="true"><p>typed</p></div><p class="select-text">quoted</p>';
+    beside.innerHTML = '<input><textarea class="select-text"></textarea><div contenteditable="true"><p>typed</p></div><p class="select-text">quoted</p>';
   });
   const beside = () => page.locator('#beside :is(input, textarea, p)').evaluateAll((elements) => (
     elements.map((element) => getComputedStyle(element).getPropertyValue('-webkit-user-select'))
