@@ -19,9 +19,10 @@ WORDS = ("One", "Two", "Three")
 @pytest.fixture
 def rung(monkeypatch):
     """The wait is over when a test says so; what then goes to the phones."""
-    waiting, sent = [], Mock()
+    waiting, sent, quiet = [], Mock(), []
     monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
     monkeypatch.setattr(push, "ring_again", lambda *what: waiting.append(what))
+    monkeypatch.setattr(push, "new_words", lambda *what: quiet.append(what))
     monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
 
     def over():
@@ -31,7 +32,7 @@ def rung(monkeypatch):
         sent.reset_mock()
         return calls
 
-    over.waiting, over.sent, over.told = waiting, sent, []
+    over.waiting, over.sent, over.told, over.quiet = waiting, sent, [], quiet
     monkeypatch.setattr(revision_events, "_emit", lambda name, data: over.told.append((name, data)))
     return over
 
@@ -90,6 +91,13 @@ async def test_an_unread_one_changes_where_it_stands_and_is_silent(talk, here, r
     first, *_ = await _said(talk, here, rung, read=False)
     assert "unread" not in _call(engine, _ref(first, here), "One, corrected")
     assert not rung.waiting and _texts(owner, here) == ["One, corrected", "Two", "Three"]
+    assert [what[1:] for what in rung.quiet] == [(here, first["id"])]
+    push._new_words(*rung.quiet[0])
+    (sent,), kept = rung.sent.call_args.args, rung.sent.call_args.kwargs
+    assert (sent["message_id"], sent["body"], sent["quiet"], kept) == (first["id"], "One, corrected", True, {"delay": 0.0})
+    with engine.connect() as conn:
+        rows = [row for row in page(owner, here)["messages"] if row["author"] == "agent"]
+        assert [push._is_newest(conn, here, row["id"]) for row in rows] == [False, False, True]
 
 
 @pytest.mark.parametrize("meanwhile", ["reads", "writes", "emoji", "withdrawn"])
@@ -140,3 +148,30 @@ async def test_the_partner_hears_which_of_them_he_had_seen_older(talk, here, run
     assert response.status_code in (200, 202), response.text
     told = [line for line in await asyncio.to_thread(_read, engine, [wakes[-1]]) if "revision" in line]
     assert len(told) == 1 and f"revision 1 of your message {rows[0]['number']}. Revision 2 is newer." in told[0]
+
+
+def test_only_new_words_are_quiet_and_each_message_has_its_own_notification(monkeypatch):
+    from core import web_push
+
+    calls = []
+    monkeypatch.setattr("pywebpush.webpush", lambda **kwargs: calls.append(kwargs))
+    phone = {"endpoint": f"{web_push.NATIVE_PUSH_RELAY_ORIGIN}/api/push/apns/{'A' * 43}", "p256dh": "p", "auth": "a"}
+    browser = {"endpoint": "https://fcm.googleapis.com/fcm/send/x", "p256dh": "p", "auth": "a"}
+    keys = web_push._generate_vapid_keys()
+    for subscription, payload in ((phone, {"message_id": "m1"}), (phone, {"message_id": "m1", "quiet": True}),
+                                  (phone, {"message_id": "m2"}), (browser, {"message_id": "m1", "quiet": True})):
+        web_push.send_web_push(subscription=subscription, payload=payload, vapid_keys=keys)
+    first, again, other, web = (call["headers"] for call in calls)
+    assert first["Topic"] == again["Topic"] != other["Topic"] and "m1" not in first["Topic"] and len(first["Topic"]) == 32
+    assert "Urgency" not in first and again["Urgency"] == "very-low" and web == {}
+
+
+@pytest.mark.parametrize("endpoint, newest, takes", [
+    ("https://fcm.googleapis.com/fcm/send/x", True, True), ("https://fcm.googleapis.com/fcm/send/x", False, False),
+    ("https://web.push.apple.com/Qx", True, False), ("relay", False, True),
+])
+def test_who_can_take_new_words_without_a_sound(endpoint, newest, takes):
+    from core import web_push
+
+    endpoint = f"{web_push.NATIVE_PUSH_RELAY_ORIGIN}/api/push/apns/{'A' * 43}" if endpoint == "relay" else endpoint
+    assert web_push.takes_quiet_words({"endpoint": endpoint}, newest) is takes

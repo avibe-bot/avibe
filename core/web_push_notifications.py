@@ -859,6 +859,45 @@ def _ring_again(engine: Any, session_id: str, message_id: str) -> None:
         _send_to_enabled_subscriptions(_inbox_payload(message, card), delay=0.0)
 
 
+def new_words(engine: Any, session_id: str, message_id: str) -> None:
+    """An unread message says something else: a notification that shows it takes the new words, without a sound.
+    After the wait of the first, so it never overtakes it. The words are read when it goes out, so one is enough for
+    several changes."""
+    key = (session_id, message_id)
+    with _new_words_lock:
+        if key in _new_words_waiting:
+            return
+        _new_words_waiting.add(key)
+    threading.Thread(target=_new_words, args=(engine, *key), name="new-words", daemon=True).start()
+
+
+_new_words_lock = threading.Lock()
+_new_words_waiting: set[tuple[str, str]] = set()
+
+
+def _new_words(engine: Any, session_id: str, message_id: str) -> None:
+    time.sleep(max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS))
+    with _new_words_lock:
+        _new_words_waiting.discard((session_id, message_id))
+    try:
+        with engine.connect() as conn:
+            message = messages_service.get_message(conn, message_id, session_id=session_id)
+            card = messages_service.get_inbox_session(conn, session_id)
+    except Exception:
+        logger.exception("web push: new words for a notification could not be read")
+        return
+    if message and card:
+        _send_to_enabled_subscriptions({**_inbox_payload(message, card), "quiet": True}, delay=0.0)
+
+
+def _is_newest(conn: Any, session_id: Any, message_id: Any) -> bool:
+    order = messages_service.transcript_order_value()
+    return conn.execute(
+        select(messages.c.id).where(messages.c.session_id == session_id, messages.c.platform == "avibe",
+                                    messages.c.author == "agent", messages.c.type.in_(_NOTIFIABLE_TYPES))
+        .order_by(order.desc(), messages.c.id.desc()).limit(1)).scalar() == message_id
+
+
 def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[str, Any]:
     # ``badge_count`` is computed per subscription owner at send time, not from
     # this one session's unread count. That keeps it current after the debounce
@@ -1724,7 +1763,7 @@ def _record_workspace_skip(attempt, reason):
 
 def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None):
     from config.json_time import utc_now_iso_z
-    from core.web_push import is_native_relay_subscription, send_web_push
+    from core.web_push import is_native_relay_subscription, send_web_push, takes_quiet_words
     from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
@@ -1923,10 +1962,14 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None)
             deliveries = []
             linked_devices = {}
             seen_endpoints: set[str] = set()
+            quiet = bool(payload.get("quiet"))
+            newest = quiet and _is_newest(conn, session_id, payload.get("message_id"))
             for user_key in authorized_keys:
                 for subscription in web_push_service.list_enabled(conn, user_key=user_key):
                     endpoint = subscription.get("endpoint")
                     if not isinstance(endpoint, str) or endpoint in seen_endpoints:
+                        continue
+                    if quiet and not takes_quiet_words(subscription, newest):
                         continue
                     if workspace and user_key != "local":
                         try:

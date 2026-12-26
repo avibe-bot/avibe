@@ -12,11 +12,11 @@ log = logging.getLogger(__name__)
 PENDING = 'revision_message_changes'
 
 
-def defer(conn, sid, mid, *, revision=None, new=False, preview=True, consumed_unread=False, unread=False):
+def defer(conn, sid, mid, *, revision=None, new=False, preview=True, consumed_unread=False, unread=False, words=False):
     """Only an explicit post-commit transaction scope may collect effects."""
     changes = conn.info.get(PENDING)
     if changes is not None:
-        changes[sid, mid] = dict(revision=revision, new=new, preview=preview, consumed_unread=consumed_unread, unread=unread)
+        changes[sid, mid] = dict(revision=revision, new=new, preview=preview, consumed_unread=consumed_unread, unread=unread, words=words)
 
 
 def _emit(topic, data):
@@ -30,7 +30,7 @@ def _emit(topic, data):
         log.warning('Revision notification unavailable: %s', topic)
 
 
-def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consumed_unread=False, unread=False):
+def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consumed_unread=False, unread=False, words=False):
     """Re-read after commit; a rolled-back savepoint/deleted source must not announce a change."""
     try:
         with engine.connect() as conn, context_visibility.scope(conn, sid) as mask:
@@ -57,5 +57,9 @@ def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consume
 
             _emit('inbox.unread.changed', {'session_id': sid, 'scope_id': None, 'delta': 1})
             ring_again(engine, sid, mid)
+        elif words and not record['read_at']:
+            from core.web_push_notifications import new_words
+
+            new_words(engine, sid, mid)
     except Exception as exc:
         log.warning('Could not publish committed revision: %s', type(exc).__name__)

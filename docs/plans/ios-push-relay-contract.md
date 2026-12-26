@@ -797,6 +797,13 @@ The compact UTF-8 APNs body has exactly this shape:
 {"aps":{"alert":{"loc-key":"AVIBE_PUSH_FALLBACK"},"mutable-content":1,"sound":"default"},"avibe":{"v":1,"kid":"<registration_id>","ct":"<base64url body>"}}
 ```
 
+For `Urgency: very-low`, and for no other, `"interruption-level":"passive"`
+stands in place of `"sound":"default"`: new words for a notification that
+already rang take its place without a sound, and the screen stays dark. It is
+said here so that every App version is quiet. An instance sends it with the
+`Topic` of the message, a hash that is the same for the first notification and
+each change.
+
 It never exposes title, body, URL, badge, account, or instance origin outside
 the ciphertext.
 

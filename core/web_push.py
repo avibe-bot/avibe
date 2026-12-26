@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -288,6 +289,29 @@ def is_native_relay_subscription(subscription: dict[str, Any]) -> bool:
     return _native_relay_registration_id(subscription) is not None
 
 
+def takes_quiet_words(subscription: dict[str, Any], newest: bool) -> bool:
+    """Whether new words for a notification that already rang can reach this endpoint without a sound.
+
+    The iPhone App: always, each message has its own notification there. A browser holds one for each chat, so only
+    while this message is the newest. Apple's browsers cannot be told to be silent and are left alone.
+    """
+    if is_native_relay_subscription(subscription):
+        return True
+    return newest and (urllib.parse.urlsplit(str(subscription.get("endpoint") or "")).hostname or "") != "web.push.apple.com"
+
+
+def _relay_headers(subscription: dict[str, Any], payload: dict[str, Any] | None) -> dict[str, str]:
+    """The relay turns ``Topic`` into the name APNs replaces a notification by, and rings for all but ``very-low``.
+
+    The relay reads both, so the message is not named in clear.
+    """
+    message_id = (payload or {}).get("message_id")
+    if not message_id or not is_native_relay_subscription(subscription):
+        return {}
+    topic = _b64url_no_padding(hashlib.sha256(str(message_id).encode("utf-8")).digest())[:32]
+    return {"Topic": topic, **({"Urgency": "very-low"} if (payload or {}).get("quiet") else {})}
+
+
 def _binding_scoped_send(send):
     """A selected remote endpoint cannot outlive its binding, even when re-enrolled.
 
@@ -422,6 +446,7 @@ def send_web_push(
         vapid_claims={"sub": subject},
         timeout=timeout,
         ttl=ttl,
+        headers=_relay_headers(subscription, payload),
     )
 
 
