@@ -349,7 +349,9 @@ export function BalanceRow({
                 })}
               </span>
             </span>
-            {balance.staleFetchedAtMs !== null ? (
+            {balance.unreadKey !== null ? (
+              <span className="text-xs text-muted">{t(balance.unreadKey as never) as string}</span>
+            ) : balance.staleFetchedAtMs !== null ? (
               <span className="text-xs text-muted">
                 {t('intelligence.balance.staleFigure', {
                   age: formatAge(t, balance.staleFetchedAtMs, now),

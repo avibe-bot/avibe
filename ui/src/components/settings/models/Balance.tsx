@@ -15,6 +15,7 @@ import { useVisibleNow } from '@/lib/useVisibleNow';
 import { cn } from '@/lib/utils';
 import {
   balanceDays,
+  balanceFailureKey,
   coversAWeek,
   formatMoney,
   freshBalances,
@@ -44,11 +45,7 @@ const useBalanceText = (now: number) => {
     const date = new Date(at);
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   };
-  /** Why nothing was read. Of several keys on a relay, the row of the refused one says that it was. */
-  const failure = (account: BalanceAccount): string => {
-    const refusedOne = account.kind === 'relay' && account.sources.length > 1 && account.error_key === 'models.balance.error.refused';
-    return t(((refusedOne ? null : account.error_key) ?? 'models.balance.error.unavailable') as never) as string;
-  };
+  const failure = (account: BalanceAccount): string => t(balanceFailureKey(account) as never) as string;
   /** 「余额 $128.40，约够 9 天。」, or what the last try could not say. */
   const state = (account: BalanceAccount): string => {
     const read = account.fetched_at === null ? null : quota.ago(Date.parse(account.fetched_at));

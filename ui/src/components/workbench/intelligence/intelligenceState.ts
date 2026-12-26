@@ -4,6 +4,7 @@
 import {
   BALANCE_LOW_DAYS,
   balanceDays,
+  balanceFailureKey,
   freshBalances,
   limitLeftPct,
   limitWasReset,
@@ -667,6 +668,8 @@ export interface IntelligenceBalanceRow {
   staleFetchedAtMs: number | null;
   /** Present for key_limit / plan accounts that report limits rather than a wallet balance. */
   limit: IntelligenceBalanceLimit | null;
+  /** Copy key of why nothing was ever read here; the row then says that and no figure. */
+  unreadKey: string | null;
   to: string;
 }
 
@@ -721,6 +724,7 @@ function directAccountName(account: BalanceAccount): string {
 }
 
 function balanceRowUrgency(row: IntelligenceBalanceRow): [number, number] {
+  if (row.unreadKey !== null) return [5, 0];
   if (row.limit) {
     return [row.limit.leftPct <= 0 ? 0 : 2, row.limit.leftPct];
   }
@@ -743,14 +747,20 @@ export function deriveBalanceRows(
 
   const rows: IntelligenceBalanceRow[] = [];
   for (const account of summary.accounts) {
-    // Contract: `state: "error"` (never read) -> no row.
-    if (account.state === 'error') continue;
-
     const primarySource = account.sources[0] ?? null;
     const vendor = account.kind === 'direct' ? (primarySource?.vendor ?? null) : null;
     const name = account.kind === 'direct' ? directAccountName(account) : null;
     const host = account.kind === 'relay' ? (account.host || null) : null;
     const to = modelHubBalancePath(account.id);
+
+    if (account.state === 'error') {
+      // Never read: said in its row, or the relay he uses most would be missing without a word.
+      rows.push({
+        id: account.id, kind: account.kind, vendor, name, host, amounts: [], lastsDays: null,
+        staleFetchedAtMs: null, limit: null, unreadKey: balanceFailureKey(account), to,
+      });
+      continue;
+    }
 
     const visibleBalances = shownBalances(account);
     if (visibleBalances.length > 0) {
@@ -797,6 +807,7 @@ export function deriveBalanceRows(
         lastsDays,
         staleFetchedAtMs,
         limit: null,
+        unreadKey: null,
         to,
       });
       continue;
@@ -825,6 +836,7 @@ export function deriveBalanceRows(
         lastsDays: null,
         staleFetchedAtMs,
         limit,
+        unreadKey: null,
         to,
       });
     }
