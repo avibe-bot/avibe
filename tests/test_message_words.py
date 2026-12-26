@@ -20,6 +20,8 @@ from storage.migration_policy import classify_migration, classify_migration_sour
 from storage.pagination import PageRequest
 from tests.test_message_search import _insert_msg, _seed_scope, _seed_session
 from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
+from tests.test_partner_topic_revisions import _answers
+from tests.test_room_revisions import _call, _start
 from tests.two_rooms import begin, step
 
 MIGRATION = next((migrations.alembic_dir() / "versions").glob("*_message_words.py"))
@@ -84,6 +86,19 @@ def test_whatever_happens_to_a_message_happens_to_its_words(engine):
         conn.exec_driver_sql(INSERT, ("never", "said"))
         conn.rollback()
     assert in_step(engine) == {}
+
+
+@pytest.mark.asyncio
+async def test_words_a_partner_takes_back_or_changes_are_gone_from_the_copy(talk):  # noqa: F811
+    """The same through the product's own commands, in a topic, where the user's words stand twice."""
+    engine, *_ = talk
+    (_, changed), (_, taken) = await _answers(talk, "main", "main")
+    assert "original" in in_step(engine)[changed]
+    _start(engine)
+    assert _call(engine, f"{changed}@1", "fresh")["changed"] and _call(engine, f"{taken}@1")["withdrawn"]
+    words = in_step(engine)
+    assert words[changed] == "fresh" and taken not in words
+    assert not [text for text in words.values() if "original" in text]
 
 
 def test_what_does_not_change_the_words_does_not_touch_the_copy(engine):
