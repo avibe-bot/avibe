@@ -341,6 +341,8 @@ async def plan_send(
     if not ordinary:
         if not session:
             ordinary = "side_or_pause"
+        elif isinstance(session, CheckpointThread) and session.refused:
+            ordinary = "thread_refused"
         elif gateway and (not ep.source_id or ep.portable):
             ordinary = "unbound_source"
         elif parent is not None and parent.carry_projection != carry_projection:

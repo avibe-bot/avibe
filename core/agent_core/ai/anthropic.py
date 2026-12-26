@@ -1124,15 +1124,19 @@ class AnthropicAdapter(ProviderAdapter):
                                 yield event
                                 return
                             if recovering_thread and event.kind != "aborted":
-                                # No retries at the Agent layer, even if this
-                                # failure ordinarily permits them. Never store
-                                # the provider's prose in an attempt or notice.
+                                # A rejected optional thread must not take away a checkpoint's ordinary
+                                # pre-output retry. Never retry a silence replay or retain provider prose.
+                                retry_checkpoint = (
+                                    isinstance(session, threads.CheckpointThread) and unsupported_replay
+                                    and not silence_replay and event.retryable and not (visible or assembler.streamed)
+                                    and not (event.partial and event.partial.content)
+                                )
                                 diagnostic = f"thread recovery failed: {event.kind}"
                                 yield replace(
                                     event,
-                                    kind="thread_recovery_failed",
+                                    kind=event.kind if retry_checkpoint else "thread_recovery_failed",
                                     message=diagnostic,
-                                    retryable=False,
+                                    retryable=retry_checkpoint,
                                     continuable=False,
                                     after_thinking=False,
                                     refusal=None,
@@ -1198,6 +1202,11 @@ class AnthropicAdapter(ProviderAdapter):
                                     # Unverified provenance or a format refusal of a full create needs the
                                     # ordinary path, not another pinned send with the same shape.
                                     plain_replay = failed
+                                if isinstance(session, threads.CheckpointThread) and (
+                                    explicit_thread_refusal or (attempt.mode == "create" and event.status in (400, 404)
+                                                                and plain_replay is not None)
+                                ):
+                                    session.refused = True
                                 break
                             if explicit_thread_refusal and event.kind != "aborted":
                                 yield replace(

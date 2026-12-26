@@ -529,8 +529,9 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
-@pytest.mark.parametrize("reject", [False, True])
-async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, reject):
+@pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format"])
+async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, case):
+    from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
     from core.agent_core.ai import message_threads as mt
     from core.agent_core.ai.anthropic import AnthropicAdapter
     from tests.agent_core.ai.test_anthropic_prompt_cache import _breakpoints
@@ -546,9 +547,15 @@ async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(
     def gateway(wire):
         bodies.append(json.loads(wire.content))
         n = len(bodies)
-        if reject and n == 2:
+        if case in ("unsupported", "format"):
+            if "thread" in bodies[-1]:
+                return httpx.Response(400, text=UNSUPPORTED if case == "unsupported" else "thread: Extra inputs are not permitted")
+            if n == 2:
+                return httpx.Response(529, text="private overload detail")
+            n = sum("thread" not in body for body in bodies) - 1
+        if case == "missing" and n == 2:
             return httpx.Response(404, json={"error": {"message": "thread not found"}})
-        if n <= (1 if reject else 5):
+        if n <= (1 if case == "missing" else 5):
             frames = [
                 {"type": "content_block_start", "content_block": {"type": "tool_use", "id": f"step{n}", "name": "read", "input": {}}},
                 {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": '{"path":"f"}'}},
@@ -574,15 +581,20 @@ async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(
                 return adapter.stream(request, cancel)
 
         agent = make_agent(Route([[Done(assistant("after"))]]), store=store, tools=[reader("small")], selection=ROOMY,
-                           system="fixed")
+                           system="fixed", retry=RetryPolicy(initial_delay_s=0))
         events = await cross(agent)
     assert events[-1].reason == "completed"
     assert bodies[0].get("thread") == {"type": "create"}
     marks = [where.split(".")[0] for where, _ in _breakpoints(bodies[0])]
     assert marks == ["system", "messages", "messages"]
     assert len(bodies[0]["messages"][-3]["content"]) == 24
+    if case in ("unsupported", "format"):
+        assert any(row.kind == "compaction" and row.payload["checkpoint"] for row in await store.load("session"))
+        assert len(bodies) == 9 and bodies[1] == bodies[2]
+        assert all("thread" not in b and len(_breakpoints(b)) == 4 for b in bodies[1:])
+        return
     assert bodies[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
-    if reject:
+    if case == "missing":
         assert len(bodies[2]["messages"]) > len(bodies[0]["messages"])
         assert any(isinstance(event, CompactionFailed) for event in events)
     else:

@@ -158,6 +158,8 @@ class MediaLoader(Protocol):
 class CheckpointThread:
     """An identity local to one checkpoint, never equal to a conversation Session id."""
 
+    refused: bool = False
+
 
 @dataclass
 class ThreadObservation:
