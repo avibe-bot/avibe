@@ -1029,6 +1029,33 @@ def test_a_purge_leaves_a_file_that_merely_has_a_home_name(layout):
 
 
 @posix_only
+@pytest.mark.parametrize("gaps", ["1", "1|3|5|6", "6"])
+def test_uninstall_requires_consecutive_clear_lists(installed, gaps):
+    layout, first, second, foreign, legacy_home, env = installed
+    # process_table runs in a subshell. Count across calls, including a final confirmation.
+    command = f"""
+    process_table() {{
+        echo look >> looks
+        echo '1 0 other'
+        case $(wc -l < looks | tr -d ' ') in
+            {gaps}) ;;
+            *) echo "4242 1 python $AVIBE_RUNTIME_HOME/logs" ;;
+        esac
+    }}
+    sleep() {{ :; }}
+    main --uninstall --purge --yes
+    """
+    result = _installer_shell(layout, command, **env)
+    if gaps == "1|3|5|6":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len((layout.tmp / "looks").read_text().splitlines()) == 6
+        assert not layout.avibe_home.exists()
+    else:
+        assert result.returncode == 1 and "pid 4242 " in result.stdout
+        _assert_untouched(layout, first, second, foreign, legacy_home)
+
+
+@posix_only
 def test_uninstall_removes_nothing_when_no_process_list_is_available(installed):
     layout, first, second, foreign, legacy_home, env = installed
 
@@ -1286,6 +1313,66 @@ def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_ove
     else:
         assert f"[INFO] {line}" in output, text
         assert not layout.root.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows process table")
+@pytest.mark.parametrize("shell", _rule_implementations())
+@pytest.mark.parametrize(
+    "case",
+    ["gap", "late-gap", "reused-ancestor", "reused-parent", "unreadable", "unknown-owner", "mixed", "recovers", "clear"],
+)
+def test_powershell_uninstall_requires_consecutive_clear_lists(layout, shell, case):
+    command = r"""
+    $Purge = $Yes = $true
+    $script:looks = 0
+    function Start-Sleep {}
+    function Invoke-CimMethod {
+        param($InputObject, $MethodName)
+        if ($env:CASE -eq 'unknown-owner' -and $InputObject.ProcessId -eq 4242) { throw 'access denied' }
+        $sid = if ($InputObject.ProcessId -eq 4242) { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+               else { 'S-1-5-18' }
+        [pscustomobject]@{ ReturnValue = 0; Sid = $sid }
+    }
+    function Get-CimInstance {
+        $script:looks++
+        $parent = if ($env:CASE -eq 'reused-ancestor') { 4242 } else { 9999 }
+        [pscustomobject]@{ ProcessId = $PID; ParentProcessId = $parent; CreationDate = [datetime]'2026-01-02' }
+        [pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; Name = 'System'; ExecutablePath = ''; CommandLine = '' }
+        [pscustomobject]@{ ProcessId = 8; ParentProcessId = 0; Name = 'node.exe'; ExecutablePath = ''; CommandLine = '' }
+        if (($env:CASE -eq 'gap' -and $script:looks -eq 1) -or
+            ($env:CASE -eq 'late-gap' -and $script:looks -eq 6) -or $env:CASE -eq 'clear') { return }
+        $worker = [pscustomobject]@{
+            ProcessId = 4242; ParentProcessId = 0; CreationDate = [datetime]'2026-01-03'; Name = 'python.exe'
+            ExecutablePath = $null; CommandLine = $null
+        }
+        if ($env:CASE -eq 'reused-parent') { $worker.ParentProcessId = $PID; $worker.CreationDate = [datetime]'2026-01-01' }
+        if ($env:CASE -eq 'recovers') {
+            if ($script:looks -gt 1) { $worker.CommandLine = 'python other.py' }
+        } elseif ($env:CASE -eq 'mixed') {
+            [pscustomobject]@{ ProcessId = 4243; ParentProcessId = 0; ExecutablePath = ''; CommandLine = $env:AVIBE_HOME }
+        } elseif ($env:CASE -notin 'unreadable', 'unknown-owner') {
+            $worker.CommandLine = "python $env:AVIBE_HOME\logs"
+        }
+        $worker
+    }
+    Set-StrictMode -Version 2.0
+    "status=$(Uninstall-Avibe | Select-Object -Last 1) looks=$script:looks"
+    """
+    output = _powershell(layout, shell, command, CASE=case)
+    text = "\n".join(output)
+    if case in ("clear", "recovers"):
+        assert output[-1] == f"status=0 looks={2 if case == 'clear' else 3}", text
+        assert not layout.avibe_home.exists()
+        return
+    assert output[-1].startswith("status=1 ") and "pid 4242" in text, text
+    if case in ("unreadable", "unknown-owner", "mixed"):
+        assert "cannot confirm" in text and "pid 4242 python.exe" in text and "looks=6" in text
+        assert "No process list" not in text
+    if case == "mixed":
+        assert "pid 4243 " in text
+    assert output[-2] == STOP_THEM.strip(), text
+    assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
+    assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
 
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
