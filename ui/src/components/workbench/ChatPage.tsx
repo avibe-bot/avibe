@@ -19,7 +19,7 @@ import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
 import { composeReady } from './composeReady';
-import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { MessageQuote, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { nativeDirectPageHidden } from '../../lib/native';
 import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
@@ -55,6 +55,9 @@ import { isBotResetSupported, requestResetConversation, resetConversationErrorKe
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
+import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
+import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
+import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
 import {
   applyMessageUpdateById,
@@ -610,14 +613,30 @@ export const ChatPage: React.FC = () => {
     [],
   );
 
-  // Chat-selection toolbar actions. "Quote" appends the quoted selection to the
-  // current composer; "Ask in a new session" forks this session and seeds the
+  // Chat-selection toolbar actions. "Quote" puts the selected words above the
+  // current composer, to go with the next message; "Ask in a new session" forks this session and seeds the
   // fork's draft with the same quote, then navigates to it.
+  const onDraftChangeRef = useRef<(text: string) => void>(() => undefined);
+  const setDraftQuote = useCallback((quote: MessageQuote | null) => {
+    if (!sessionId) return;
+    sessionDraftQuotes.set(sessionId, quote);
+    onDraftChangeRef.current(composerRef.current?.readText() ?? '');
+  }, [sessionId]);
+  const dropDraftQuote = useCallback(() => setDraftQuote(null), [setDraftQuote]);
+  const quoteMessage = useCallback((message: WorkbenchMessage, words?: string) => {
+    setDraftQuote(quoteOf(message, words));
+    composerRef.current?.focusInput();
+  }, [setDraftQuote]);
   const quoteSelectionToComposer = useCallback(
-    // Trailing space so the user's next typed text is separated from the quote.
-    (text: string) => composerRef.current?.appendText(quoteText(text) + ' '),
-    [],
+    (text: string, message?: WorkbenchMessage) => {
+      if (canBeQuoted(message)) quoteMessage(message, text);
+      // Words across several messages, or no one's in this chat, are only words. The trailing space separates
+      // what the user types next.
+      else composerRef.current?.appendText(quoteText(text) + ' ');
+    },
+    [quoteMessage],
   );
+  const aboveComposer = useMemo(() => (sessionId ? <DraftQuote sessionId={sessionId} onDrop={dropDraftQuote} /> : null), [sessionId, dropDraftQuote]);
   const topicListEnabled = useTopicListEnabled();
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
   const askedPartner = topicListEnabled && canManageBots
@@ -2174,6 +2193,9 @@ export const ChatPage: React.FC = () => {
     },
     [api, sessionId],
   );
+  useLayoutEffect(() => {
+    onDraftChangeRef.current = onDraftChange;
+  });
 
   // Flush a still-pending draft for the session we're leaving, so switching
   // chats within the debounce window doesn't drop it (Codex P2). Runs on
@@ -3224,8 +3246,9 @@ export const ChatPage: React.FC = () => {
       attachments?: ComposerAttachment[],
       metadata?: Record<string, unknown>,
       references?: MentionReference[],
-      { fromComposer = false, onAccepted, keepDraft = false, clientId: fixedClientId }: {
+      { fromComposer = false, onAccepted, keepDraft = false, clientId: fixedClientId, quote = null }: {
         fromComposer?: boolean;
+        quote?: MessageQuote | null;
         onAccepted?: () => void;
         keepDraft?: boolean;
         clientId?: string;
@@ -3296,7 +3319,7 @@ export const ChatPage: React.FC = () => {
       // An explicit resend (Send again on an unsent/unconfirmed row) carries a stable id derived
       // from that row so two presses or two pages share one server delivery identity without
       // consuming any unrelated uncertain composer send.
-      const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null, heldRevision]);
+      const sameSend = JSON.stringify([sessionId, text, content ?? null, metadata?.quick_reply_for ?? null, metadata?.input ?? null, heldRevision, quote && quoteToSend(quote)]);
       const uncertain = fixedClientId ? undefined : uncertainSendsRef.current.get(sessionId);
       if (!fixedClientId) uncertainSendsRef.current.delete(sessionId);
       // Taken together with others that waited, it stands in a row that carries only the first one's id.
@@ -3375,6 +3398,7 @@ export const ChatPage: React.FC = () => {
         native_message_id: null,
         parent_native_message_id: null,
         text,
+        ...(quote ? { quote } : {}),
         content: content ?? {},
         metadata: sentMetadata,
         created_at: sentAt,
@@ -3406,6 +3430,7 @@ export const ChatPage: React.FC = () => {
         const requestBody = {
           text,
           ...(content ? { content } : {}),
+          ...(quote ? { quote: quoteToSend(quote) } : {}),
           metadata: sentMetadata,
           // Not the composer's submit: what the person is typing there stays saved.
           ...(keepDraft ? { keep_draft: true } : {}),
@@ -3972,12 +3997,13 @@ export const ChatPage: React.FC = () => {
     async (item: WorkbenchMessage) => {
       const sid = sessionId;
       if (!sid || resendingRef.current.has(item.id)) return;
-      const { text, attachments, references } = resendParts(item);
+      const { text, attachments, references, quote } = resendParts(item);
       setResending(item.id, true);
       let accepted = false;
       try {
         await sendMessage(text, attachments, undefined, references, {
           keepDraft: true,
+          quote,
           clientId: RESEND_ID_PREFIX + item.id,
           onAccepted: () => { accepted = true; },
         });
@@ -4016,12 +4042,13 @@ export const ChatPage: React.FC = () => {
           return;
         }
         setQueue((prev) => prev.filter((m) => m.id !== item.id));
+        if (item.quote?.state === 'ok' && !sessionDraftQuotes.get(sid)) setDraftQuote(item.quote);
         if (item.text) composerRef.current?.appendText(item.text);
       } catch {
         if (sessionIdRef.current === sid) void refreshQueue();
       }
     },
-    [api, sessionId, refreshQueue],
+    [api, sessionId, refreshQueue, setDraftQuote],
   );
 
   const sendQueueNow = useCallback(async () => {
@@ -4879,8 +4906,23 @@ export const ChatPage: React.FC = () => {
       attachments: Parameters<typeof sendMessage>[1],
       references: Parameters<typeof sendMessage>[3],
       metadata: Parameters<typeof sendMessage>[2],
-    ) => sendMessage(text, attachments, metadata, references, { fromComposer: true }),
-    [sendMessage],
+    ) => {
+      const quote = sessionId ? sessionDraftQuotes.take(sessionId) : null;
+      const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
+      if (!quote) return sent;
+      // What did not leave comes back whole: the composer restores the words, and this the quote.
+      const giveBack = () => {
+        if (sessionId && !sessionDraftQuotes.get(sessionId)) sessionDraftQuotes.set(sessionId, quote);
+      };
+      return sent.then((outcome) => {
+        if (outcome === false) giveBack();
+        return outcome;
+      }, (error) => {
+        giveBack();
+        throw error;
+      });
+    },
+    [sendMessage, sessionId],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 
@@ -5368,6 +5410,7 @@ export const ChatPage: React.FC = () => {
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
+          onQuoteMessage={quoteMessage}
           onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!writable}
           followingTailRef={followingTailRef}
@@ -5443,6 +5486,7 @@ export const ChatPage: React.FC = () => {
           botName={heardByName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
+          above={aboveComposer}
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is
           // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).

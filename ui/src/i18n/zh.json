@@ -7336,7 +7336,8 @@
       "withdrawn": "已撤回",
       "picture": "图片",
       "file": "文件",
-      "back": "回到刚才"
+      "back": "回到刚才",
+      "drop": "不引用了"
     },
     "scrollToBottom": "回到最新",
     "unreadDivider": "未读",

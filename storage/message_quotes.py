@@ -11,6 +11,8 @@ from storage.models import messages
 from storage.sender_identity import attach_sender_labels
 
 KEY = '_chat_quote'
+#: What the page draws and hands over no text for: the mark of a list item, a rule, the line below a table's head.
+_DRAWN = re.compile(r'(?m)^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|[ \t:|-]*-{3,}[ \t:|-]*$)')
 
 
 @contextmanager
@@ -50,7 +52,8 @@ def _display(row, body):
 
     # Never substitute persisted display names: access to the referenced room can change.
     text = row['content_text'] or body.get('text') or ''
-    shown = normalize_transcript_text(text, {**body, 'references': []}, render_link_labels=True).strip()
+    shown = normalize_transcript_text(text, {**body, 'references': []}, render_link_labels=True)
+    shown = _DRAWN.sub('', shown).strip()
     attachments = body.get('attachments') or []
     if not shown and not attachments and _FIND_PROXY_IMG_RE.search(text):
         attachments = [{'kind': 'image'}]
@@ -67,6 +70,25 @@ def request_key(value):
         if selection is None or isinstance(selection, str):
             return value['message_id'], _fold(selection or '')
     return None
+
+
+def _place(text, selection):
+    """Where exactly these words stand: (start, how many).
+
+    What is no letter of a word may differ: between two cells or two lines of a list the browser hands over a tab,
+    or nothing at all.
+    """
+    if not selection:
+        return None
+    start = text.find(selection)
+    if start < 0:
+        letters = [at for at, letter in enumerate(text) if letter not in ' |']
+        bare = selection.translate({ord(' '): None, ord('|'): None})
+        first = ''.join(text[at] for at in letters).find(bare) if bare else -1
+        if first < 0:
+            return None
+        start, selection = letters[first], text[letters[first]:letters[first + len(bare) - 1] + 1]
+    return [start, min(len(selection), 501)]
 
 
 def capture(conn, sid, value, *, previous=None):
@@ -93,8 +115,7 @@ def capture(conn, sid, value, *, previous=None):
                         quoted = _render(conn, sid, old, row, None, True)
                         if (quoted.get('selection') or '') == selection:
                             return old
-            start = _fold(text).find(selection)
-            span = [start, min(len(selection), 501)] if selection and start >= 0 else None
+            span = _place(_fold(text), selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'],
                         version=body.get('revision') if row['author'] == 'agent' else None, span=span)
     return False

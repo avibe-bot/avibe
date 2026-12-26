@@ -3,6 +3,7 @@ import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '.
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
+import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
   SessionDraftPersistence,
   type SessionDraftSaveResult,
@@ -85,6 +86,9 @@ export function createSessionDraftsController(transport: ApiTransport) {
   ): Promise<SessionDraftSaveResult> => {
     const controller = new AbortController();
     let timedOut = false;
+    // Told only when he changed it: a save of the text alone leaves the instance's quote as it is.
+    const held = sessionDraftQuotes.held(sessionId);
+    const quote = held?.unsaved ? held : null;
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -98,6 +102,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
           body: JSON.stringify({
             text: draft.text,
             expected_updated_at: draft.expectedUpdatedAt,
+            ...(quote ? { quote: quote.quote && quoteToSend(quote.quote) } : {}),
           }),
           signal: controller.signal,
         },
@@ -119,6 +124,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       if (res.ok && hasServerDraft && server.text !== expectedStored) {
         return { ok: false };
       }
+      if (res.ok && quote) sessionDraftQuotes.saved(sessionId, quote);
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }
         : { ok: false };
@@ -166,6 +172,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       discards += 1;
       sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
+      sessionDraftQuotes.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       transport.clearReadCache();
     };

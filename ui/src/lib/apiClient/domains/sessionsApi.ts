@@ -17,6 +17,7 @@ import {
   createSessionDraftsController,
   sessionDraftServerState,
 } from '../sessionDrafts';
+import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
@@ -174,6 +175,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const quote = sessionDraftQuotes.held(sessionId);
       const stored = beginLocalStoreRead(sessionId);
       try {
         const payload = await getJson<WorkbenchSessionBootstrap>(
@@ -194,6 +196,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           return payload;
         }
         const server = sessionDraftServerState(payload?.draft);
+        sessionDraftQuotes.read(sessionId, quote, payload?.draft?.quote ?? null);
         const text = drafts.persistence.reconcileRead(sessionId, read, server);
         void drafts.persistence.retry(
           sessionId,
@@ -512,9 +515,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getSessionDraft: async (sessionId: string): Promise<{ text: string }> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const quote = sessionDraftQuotes.held(sessionId);
       try {
         const payload = await getJson(`/api/sessions/${encodeURIComponent(sessionId)}/draft`);
         const server = sessionDraftServerState(payload);
+        sessionDraftQuotes.read(sessionId, quote, payload?.quote ?? null);
         const text = drafts.persistence.reconcileRead(sessionId, read, server);
         void drafts.persistence.retry(
           sessionId,
