@@ -1366,7 +1366,8 @@ function Test-UvToolOwnsItsLaunchers {
 
 # Each live process that removal must wait for, as "pid command": one that runs
 # from, or names on its command line, a path about to be deleted. The
-# uninstaller's own process tree never counts.
+# uninstaller's own process tree never counts. An integer PID alone means a
+# possible worker whose paths could not be checked, not a confirmed match.
 function Get-BlockingProcesses {
     param([string[]]$Paths)
 
@@ -1384,7 +1385,7 @@ function Get-BlockingProcesses {
     # CIM is the one source of command lines; without it nothing is removed.
     try {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
-            [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Text = "$($_.ExecutablePath) $($_.CommandLine)" }
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Row = $_ }
         })
     } catch {
         $processes = @()
@@ -1392,12 +1393,18 @@ function Get-BlockingProcesses {
     if ($processes.Count -eq 0) {
         throw "no process list is available"
     }
-    $parents = @{}
+    $byId = @{}
+    foreach ($process in $processes) { $byId[$process.Id] = $process }
+    # Windows recycles PIDs. A dead ancestor's PID may now belong to the
+    # very worker we must find. Break stale links before walking either way.
     foreach ($process in $processes) {
-        $parents[$process.Id] = $process.Parent
+        $parent = $byId[$process.Parent]
+        if ($parent -and $parent.Row.CreationDate -gt $process.Row.CreationDate) {
+            $process.Parent = 0
+        }
     }
     $own = @{}
-    for ($id = $PID; $id -and -not $own.ContainsKey($id); $id = $parents[$id]) {
+    for ($id = $PID; $id -and -not $own.ContainsKey($id); $id = $byId[$id].Parent) {
         $own[$id] = $true
     }
     $descendants = @{ $PID = $true }
@@ -1414,7 +1421,19 @@ function Get-BlockingProcesses {
         if ($own.ContainsKey($process.Id) -or $descendants.ContainsKey($process.Id)) {
             continue
         }
-        $text = $process.Text + " "
+        $row = $process.Row
+        $text = "$($row.ExecutablePath) $($row.CommandLine) "
+        if (-not $text.Trim()) {
+            # Protected system processes routinely omit both fields. Check
+            # ownership only for names that could be running the installation.
+            if ($row.Name -match '^(pythonw?[0-9.]*|vibe|avibe(-desktop)?|uvx?|node|opencode|cloudflared|cmd|powershell|pwsh)\.exe$') {
+                $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
+                if ($owner.ReturnValue -ne 0 -or !$owner.Sid -or $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                    $process.Id
+                }
+            }
+            continue
+        }
         foreach ($needle in $needles) {
             $at = $text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase)
             $found = $false
@@ -1423,7 +1442,7 @@ function Get-BlockingProcesses {
                 $at = $text.IndexOf($needle, $at + 1, [System.StringComparison]::OrdinalIgnoreCase)
             }
             if ($found) {
-                "$($process.Id) $($process.Text.Trim())"
+                "$($process.Id) $($text.Trim())"
                 break
             }
         }
@@ -1773,18 +1792,30 @@ function Uninstall-Avibe {
     if ($Purge -or (-not $stopped -and -not $desktopRunsHome)) {
         $doomed += @($runtimeHome) + @($unlinkedData)
     }
-    # Children of a stopped service can take a moment to exit.
-    for ($attempt = 1; $attempt -le 6; $attempt++) {
+    # Wait for children to exit. One incomplete snapshot must not authorize
+    # deletion, even when the first clear look is the last scheduled check.
+    $clear = $false
+    for ($attempt = 1; ; $attempt++) {
         try {
             $running = @(Get-BlockingProcesses -Paths $doomed)
         } catch {
             Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
             return 1
         }
-        if ($running.Count -eq 0 -or $attempt -eq 6) {
-            break
+        if ($running.Count -eq 0) {
+            if ($clear) { break }
+            $clear = $true
+        } else {
+            if ($attempt -ge 6) { break }
+            $clear = $false
         }
         Start-Sleep -Seconds 1
+    }
+    $unreadable = @($running | Where-Object { $_ -is [int] })
+    if ($unreadable.Count) {
+        Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
+        foreach ($id in $unreadable) { Write-Host "  pid $id" }
+        return 1
     }
     if ($running.Count -gt 0) {
         Write-Warning "These processes still use what the uninstall would delete, so nothing was removed:"

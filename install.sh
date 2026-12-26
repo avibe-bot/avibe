@@ -1858,18 +1858,24 @@ uninstall_avibe() {
         # Without a confirmed stop, anything still using the home counts too.
         doomed+=("$AVIBE_RUNTIME_HOME")
     fi
-    # Children of a stopped service can take a moment to exit.
+    # Require two clear snapshots, even if children exit on the sixth look.
+    local clear=0
     local attempt=""
     local blocking=""
     local listed=1
-    for attempt in 1 2 3 4 5 6; do
+    for attempt in 1 2 3 4 5 6 7; do
         running=()
         blocking="$(blocking_processes "${doomed[@]}")" || listed=0
         while IFS= read -r item; do
             if [ -n "$item" ]; then running+=("$item"); fi
         done <<< "$blocking"
-        if [ "${#running[@]}" -eq 0 ] || [ "$attempt" = 6 ]; then
-            break
+        if [ "$listed" != 1 ]; then break; fi
+        if [ "${#running[@]}" -eq 0 ]; then
+            if [ "$clear" = 1 ]; then break; fi
+            clear=1
+        else
+            if [ "$attempt" -ge 6 ]; then break; fi
+            clear=0
         fi
         sleep 1
     done
