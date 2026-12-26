@@ -9,14 +9,9 @@ from sqlalchemy import func, select
 from storage import context_visibility, message_revisions, room_numbers
 from storage.models import messages
 from storage.sender_identity import attach_sender_labels
+from storage.shown_words import shown_words
 
 KEY = '_chat_quote'
-#: What the page draws and hands over no text for: the mark of a list item, a rule, the line below a table's head.
-_DRAWN = re.compile(r'(?m)^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|[ \t:|-]*-{3,}[ \t:|-]*$)')
-#: Code, as a block or within a line: every letter of it is shown, also one that is a mark elsewhere.
-_CODE = re.compile(r'(?ms)^[ \t]*(`{3,}|~{3,})[^\n`]*\n(.*?)(?:^[ \t]*\1[`~]*[ \t]*$|\Z)'
-                   r'|(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\3(?!`)')
-_KEPT = re.compile('\ue000([0-9]+)\ue001')
 
 
 @contextmanager
@@ -51,23 +46,14 @@ def _sources(conn, targets):
         mask.close()
 
 
-def _display(row, body, *, marks=False):
-    from storage.messages_service import _FIND_PROXY_IMG_RE, normalize_transcript_text
+def _display(row, body, *, old=False):
+    from storage.messages_service import _FIND_PROXY_IMG_RE, _strip_find_result_footer, normalize_transcript_text
 
     # Never substitute persisted display names: access to the referenced room can change.
     text = row['content_text'] or body.get('text') or ''
-    code = []
-
-    def keep(found):
-        code.append(found[2] if found[1] else found[4])
-        return f'\ue000{len(code) - 1}\ue001'
-
-    # Places saved before the marks were left out are counted with them (``_quoted``).
-    shown = normalize_transcript_text(text if marks else _CODE.sub(keep, text), {**body, 'references': []},
-                                      render_link_labels=True)
-    if not marks:
-        shown = _KEPT.sub(lambda at: code[int(at[1])] if int(at[1]) < len(code) else at[0], _DRAWN.sub('', shown))
-    shown = shown.strip()
+    # Places saved before the page's own words were counted are counted the old way (``_quoted``).
+    shown = (normalize_transcript_text(text, {**body, 'references': []}, render_link_labels=True) if old
+             else shown_words(_strip_find_result_footer(text, body))).strip()
     attachments = body.get('attachments') or []
     if not shown and not attachments and _FIND_PROXY_IMG_RE.search(text):
         attachments = [{'kind': 'image'}]
@@ -153,7 +139,7 @@ def _quoted(conn, sid, ref, row):
             row = dict(row, content_text=None)
         else:
             span = None
-    shown, attachments = _display(row, body, marks=bool(span) and ref.get('form') != 2)
+    shown, attachments = _display(row, body, old=bool(span) and ref.get('form') != 2)
     if span:
         start, size = span
         text = _fold(shown)[start:start + size]
