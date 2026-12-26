@@ -569,6 +569,7 @@ describeInRooms('ChatPage revise-latest sends (held_revision + seen_revisions)',
       metadata: {
         quick_reply_for: 'm_old_q',
         held_revision: { message_id: 'm_old_q', revision: 1 },
+        held_revisions: [{ message_id: 'm_new_r', revision: 3 }],
         client_message_id: expect.any(String),
       },
     });

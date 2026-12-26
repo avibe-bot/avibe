@@ -682,7 +682,8 @@ const MessageRowInner = memo(function MessageRowInner({
           : 'opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100',
       )}
     >
-      <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
+      {/* One that was changed and went to the end stands there since then. */}
+      <span className="whitespace-nowrap">{formatLocalDateTime((agentAuthored && message.delivered_at) || message.created_at)}</span>
       {!isWithdrawn && resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
     </span>
   );

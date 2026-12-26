@@ -13,6 +13,7 @@ import {
   heldRevisionForMessage,
   isSinceLineDue,
   latestHeldBotRevision,
+  otherHeldRevisions,
   MAX_SEEN_REVISIONS_PER_REQUEST,
   mergeReadRow,
   parseHeldRevision,
@@ -529,6 +530,13 @@ describe('held_revision helpers', () => {
     });
     expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), false)).toBeNull();
     expect(heldRevisionForMessage(msg({ id: 'm1', revision: undefined }), true)).toBeNull();
+  });
+
+  it('otherHeldRevisions names every other one of the partner since the last word of the person', () => {
+    const said = (id: string, revision?: number) => msg({ id, author: 'agent', type: 'result', revision });
+    const rows = [said('before', 4), msg({ id: 'u1', author: 'user', type: 'user', revision: undefined }), said('m1', 1), said('m2', 3), said('plain'), said('m3', 2)];
+    expect(otherHeldRevisions(rows, { message_id: 'm3', revision: 2 })).toEqual([{ message_id: 'm2', revision: 3 }, { message_id: 'm1', revision: 1 }]);
+    expect(otherHeldRevisions(rows.slice(0, 5), null)).toEqual([{ message_id: 'm2', revision: 3 }, { message_id: 'm1', revision: 1 }]);
   });
 
   it('latestHeldBotRevision picks newest Bot row (including withdrawn) and omits on unrevised newest, historical window, or switch off', () => {
