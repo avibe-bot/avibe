@@ -362,6 +362,21 @@ describe('TopicRowMenu', () => {
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_gamma'));
   });
 
+  it('puts the focus on the sheet itself after a press, and on its first action when the keyboard opened it', () => {
+    const pressed = renderMenu({ mode: 'sheet' });
+    expect(document.activeElement).toBe(screen.getByRole('dialog'));
+    pressed.unmount();
+    const row = document.createElement('a');
+    row.href = '/chat/ses_demo_1';
+    document.body.appendChild(row);
+    row.focus();
+    // jsdom has no notion of which input moved the focus.
+    vi.spyOn(row, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    renderMenu({ mode: 'sheet' });
+    expect(document.activeElement?.hasAttribute('data-topic-action')).toBe(true);
+    row.remove();
+  });
+
   it('closes an open sheet on browser Back without leaving the page and returns focus to the row', async () => {
     const initialHref = window.location.href;
     const { anchorEl, onClose, rerenderMenu } = renderMenu({ mode: 'sheet' });
