@@ -1,7 +1,5 @@
-"""Encode outgoing requests and their fingerprints, never the stored messages."""
-
+"""Encode outgoing JSON and fingerprints, not stored messages. Adapters set application/json."""
 import json
-from typing import Any
 
 
 def utf8(text: str) -> bytes:
@@ -12,7 +10,7 @@ def utf8(text: str) -> bytes:
         return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode()
 
 
-def encoded(obj: Any) -> bytes:
+def encoded(obj: object) -> bytes:
     # Same encoder options as HTTPX's compact JSON body.
     return utf8(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
 
