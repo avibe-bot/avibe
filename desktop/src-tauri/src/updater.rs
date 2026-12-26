@@ -192,6 +192,7 @@ pub struct Updater {
     state: Mutex<State>,
     busy: AtomicBool,
     bootstrap_verified: AtomicBool,
+    pending_check: Mutex<Option<UpdateStatusRecord>>,
     /// Index into `update::sources` of the source that last completed a
     /// download; the next download tries it first.
     source: AtomicUsize,
@@ -292,13 +293,30 @@ fn reconcile_persisted_record_on_ready(
     state: &State,
     current: &str,
     previous: Option<UpdateStatusRecord>,
+    pending_check: Option<UpdateStatusRecord>,
 ) -> Option<UpdateStatusRecord> {
     if state.install.is_some() {
         return None;
     }
-    let previous = previous?;
-    let reconciled = overlay_status(previous.clone().reconcile_running_version(current), state);
-    (reconciled != previous).then_some(reconciled)
+    let base = match (pending_check, &previous) {
+        (Some(check), _) => check,
+        (None, Some(prev)) => prev.clone().reconcile_running_version(current),
+        (None, None) => return None,
+    };
+    let remote_request = state
+        .remote_request
+        .clone()
+        .or_else(|| previous.as_ref().and_then(|p| p.remote_request.clone()));
+    let control_request = state
+        .control_request
+        .clone()
+        .or_else(|| previous.as_ref().and_then(|p| p.control_request.clone()));
+    let mut reconciled = base
+        .with_remote(true, remote_request)
+        .with_auto_update(Some(state.auto_update))
+        .with_control(control_request);
+    reconciled.install = state.install.clone();
+    (previous.as_ref() != Some(&reconciled)).then_some(reconciled)
 }
 
 fn reconcile_persisted_status_on_ready(app: &AppHandle) {
@@ -306,8 +324,10 @@ fn reconcile_persisted_status_on_ready(app: &AppHandle) {
         return;
     };
     let state = updater.state.lock().expect("updater state");
+    let pending_check = updater.pending_check.lock().expect("pending check").take();
     let current = app.package_info().version.to_string();
-    let Some(reconciled) = reconcile_persisted_record_on_ready(&state, &current, updater.status.read().ok().flatten())
+    let Some(reconciled) =
+        reconcile_persisted_record_on_ready(&state, &current, updater.status.read().ok().flatten(), pending_check)
     else {
         return;
     };
@@ -355,12 +375,14 @@ fn publish_check(app: &AppHandle) {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
     let current = app.package_info().version.to_string();
-    if should_defer_reconcile(app, &updater, &state, &current) {
-        return;
-    }
     let Some(record) = check_record(&state, &current, SystemTime::now()) else {
         return;
     };
+    if should_defer_reconcile(app, &updater, &state, &current) {
+        *updater.pending_check.lock().expect("pending check") = Some(record);
+        return;
+    }
+    *updater.pending_check.lock().expect("pending check") = None;
     let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
@@ -1071,6 +1093,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         }),
         busy: AtomicBool::new(remote_busy),
         bootstrap_verified: AtomicBool::new(false),
+        pending_check: Mutex::new(None),
         source: AtomicUsize::new(0),
         channel_path,
         skipped_path: app.path().app_local_data_dir()?.join("update-skipped.json"),
@@ -1332,6 +1355,7 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
             }),
             busy: AtomicBool::new(false),
             bootstrap_verified: AtomicBool::new(false),
+            pending_check: Mutex::new(None),
             source: AtomicUsize::new(0),
             channel_path: path.join("channel.json"),
             skipped_path: path.join("skipped.json"),
@@ -4012,9 +4036,13 @@ mod tests {
 
         // Once bootstrap proves Ready, reconcile_persisted_record_on_ready updates `current`
         // while keeping the original `checked_at` (never re-dating to Ready time).
-        let post_ready =
-            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(pre_fix_record))
-                .expect("stale current must reconcile on Ready");
+        let post_ready = reconcile_persisted_record_on_ready(
+            &checked_pre_ready_state,
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            None,
+        )
+        .expect("stale current must reconcile on Ready");
         assert_eq!(post_ready.current, "3.2.15-rc.27");
         assert_eq!(post_ready.phase, UpdateStatusPhase::Current);
         assert!(!post_ready.has_update);
@@ -4022,9 +4050,50 @@ mod tests {
 
         // A later recovery Ready hours after a check must neither re-date nor rewrite.
         assert!(
-            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(post_ready)).is_none(),
+            reconcile_persisted_record_on_ready(&checked_pre_ready_state, "3.2.15-rc.27", Some(post_ready), None)
+                .is_none(),
             "already-reconciled status must not be re-dated or rewritten on later Ready"
         );
+
+        // A real check (e.g. discovering a newer rc.28 offer) that finished before Ready is
+        // preserved in memory with its own check time and published when Ready arrives.
+        let pre_ready_offer_at = checked_at + Duration::from_secs(45);
+        let pending_newer = UpdateStatusRecord::new(
+            UpdateStatusPhase::Available,
+            "3.2.15-rc.27",
+            Some("3.2.15-rc.28".to_owned()),
+            Channel::Test,
+            pre_ready_offer_at,
+        );
+        let published_pending = reconcile_persisted_record_on_ready(
+            &idle_state(None),
+            "3.2.15-rc.27",
+            Some(pre_fix_record.clone()),
+            Some(pending_newer.clone()),
+        )
+        .expect("pending pre-Ready check must publish on Ready");
+        assert_eq!(published_pending.current, "3.2.15-rc.27");
+        assert_eq!(published_pending.phase, UpdateStatusPhase::Available);
+        assert!(published_pending.has_update);
+        assert_eq!(published_pending.latest.as_deref(), Some("3.2.15-rc.28"));
+        assert_eq!(published_pending.checked_at, pending_newer.checked_at);
+
+        // If init transiently missed reading update-status.json (state.remote_request == None),
+        // Ready must preserve any persisted terminal receipt instead of wiping it with None.
+        let completed_rc27 = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000027",
+            "3.2.15-rc.27",
+            RemoteRequestPhase::Completed,
+            None,
+            None,
+            completed_at,
+        );
+        let persisted_completed = pre_fix_record.with_remote(true, Some(completed_rc27.clone()));
+        let preserved =
+            reconcile_persisted_record_on_ready(&idle_state(None), "3.2.15-rc.27", Some(persisted_completed), None)
+                .expect("reconcile with recovered receipt");
+        assert_eq!(preserved.current, "3.2.15-rc.27");
+        assert_eq!(preserved.remote_request, Some(completed_rc27));
 
         // Restored old version (from_version == current, RolledBack) does NOT defer reconciliation.
         let rolled_back_rb =
