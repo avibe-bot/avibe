@@ -60,6 +60,7 @@ from core.services.session_fork import (
 from core.session_titles import persist_and_publish_session_title
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
 from modules.agents.acp import (
@@ -475,6 +476,11 @@ class AntigravityAgent(AcpRuntimeBase):
         runtime_key: str,
         resolved_model: str,
     ) -> tuple[AntigravityLaunchSpec, dict[str, str], dict[str, Any] | None]:
+        from config.workdirs import ensure_workdir
+        from core.folder_health import read_folder
+
+        if request.working_path:
+            await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
         cli_path = await asyncio.to_thread(
             resolve_antigravity_cli_path,
             _config_cli_path(self.antigravity_config),
@@ -487,19 +493,14 @@ class AntigravityAgent(AcpRuntimeBase):
 
         caller_env = self._caller_env(request)
         skills_project_base = managed_skill_project_base(request.context)
-        managed_skills_env = await asyncio.to_thread(
-            managed_skill_environment,
-            request.working_path,
-            project_base=skills_project_base,
-        )
-        launch_env = await asyncio.to_thread(
-            build_antigravity_env,
-            self.antigravity_config,
-            cli_path=cli_path,
-            working_dir=request.working_path,
-            caller_env=caller_env,
-            managed_skills_env=managed_skills_env,
-        )
+        def environment():
+            skills = managed_skill_environment(request.working_path, project_base=skills_project_base)
+            return skills, build_antigravity_env(
+                self.antigravity_config, cli_path=cli_path, working_dir=request.working_path,
+                caller_env=caller_env, managed_skills_env=skills,
+            )
+
+        managed_skills_env, launch_env = await read_folder(request.working_path, environment)
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
         platform = (
@@ -516,8 +517,7 @@ class AntigravityAgent(AcpRuntimeBase):
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,
-            skills_cwd=request.working_path,
-            skills_project_base=skills_project_base,
+            **await native_prompt_folder(request.working_path, skills_project_base),
             skill_catalog_sink=skill_catalog_sink,
             model=resolved_model,
         )

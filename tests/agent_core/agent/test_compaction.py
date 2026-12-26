@@ -16,6 +16,7 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from core.agent_core.agent.fork import DREAMING, Decision, PolicyGate
@@ -26,6 +27,7 @@ from core.agent_core.agent.events import (
     CompactionFailed,
     CompactionFinished,
     CompactionStarted,
+    InputsSent,
     ContextExhausted,
     MessageCommitted,
     RunEnded,
@@ -37,6 +39,7 @@ from core.agent_core.agent.models import RetryPolicy
 from core.agent_core.ai._common import endpoint_origin, prepare_messages
 from core.agent_core.ai.anthropic import build_messages_payload
 from core.agent_core.ai.errors import classify_error
+from core.agent_core.ai.google import GoogleAdapter, build_google_payload
 from core.agent_core.ai.openai_chat import build_chat_payload
 from core.agent_core.ai.openai_responses import build_responses_payload
 from core.agent_core.ai.provider import Done, ModelEndpoint, ProviderError, TextDelta
@@ -387,11 +390,12 @@ async def _wire(request):
     messages, images = prepared.messages, prepared.loaded_images
     build = {
         "anthropic": build_messages_payload,
+        "google": build_google_payload,
         "openai_chat": build_chat_payload,
         "openai_responses": build_responses_payload,
     }[request.endpoint.protocol]
     payload = _strip_cache_markers(build(request, messages, loaded_images=images))
-    key = "input" if request.endpoint.protocol == "openai_responses" else "messages"
+    key = {"google": "contents", "openai_responses": "input"}.get(request.endpoint.protocol, "messages")
     items = payload.pop(key)
     return payload, [json.dumps(item, ensure_ascii=False, sort_keys=True).encode() for item in items]
 
@@ -1079,6 +1083,23 @@ async def test_the_ladder_rolls_when_no_fork_can_take_the_whole_context():
     assert events[-1].reason == "completed"
 
 
+async def test_recent_checkpoint_budgets_the_opening_message_before_taking_another_batch():
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 9)
+
+    async def retry(limit):
+        route = replace(SELECTION, capabilities=replace(SELECTION.capabilities, input_limit=limit))
+        model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
+        await run(make_agent(model, store=deepcopy(store), selection=route))
+        (fork,) = model.checkpoint_requests
+        return fork
+
+    three = await retry(32_000)
+    exact = request_tokens(three.system, three.tools, three.messages) + 4_096 + 8_000
+    assert _calls(await retry(exact)) == ["read-6", "read-7", "read-8"]
+    assert _calls(await retry(exact - 1)) == ["read-7", "read-8"]
+
+
 async def test_a_run_whose_route_moves_to_a_smaller_window_between_requests_rolls_before_the_next_one_is_sent():
     # A Turn can move to another model between two requests (its Session's model changed). Nine results read on the
     # 200,000-token window meet the engine route's 32,000-token input limit at the next request: it rolls on the new
@@ -1360,15 +1381,20 @@ async def test_length_retry_uses_one_lower_effort_through_tools_then_restores_th
     assert (await store.load_for_run("session")).checkpoint_lengths is None
 
 
-async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches():
+@pytest.mark.parametrize("protocol", ["google", "anthropic", "openai_chat", "openai_responses"])
+async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches(protocol):
     # Even below T, the provider can count more than the estimate on both the conversation and its fork.
     model = Model(
         [*_long_context(8), [OVERFLOW], [Done(assistant("done"))]], [[OVERFLOW], [Done(assistant(CHECKPOINT))]]
     )
-    agent = make_agent(model, tools=[reader(tokens(100_000))], selection=MILLION, max_tokens=128_000)
+    route = replace(MILLION, endpoint=replace(ENDPOINT, protocol=protocol))
+    agent = make_agent(model, tools=[reader(tokens(100_000))], selection=route, max_tokens=128_000)
     events = await run(agent)
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
     normal, rolling = model.checkpoint_requests
+    _, items = await _wire(rolling)
+    roles = [json.loads(item).get("role") for item in items[:2]]
+    assert roles[1 if protocol == "openai_chat" else 0] == "user"  # Chat carries system inline
     refused, sent = model.conversation_requests[-2:]
     assert normal.messages[:-1] == refused.messages and _calls(rolling) == ["r4", "r5", "r6", "r7"]
     assert "Older messages were omitted" in rolling.messages[-1].content[0].text
@@ -1377,6 +1403,56 @@ async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batch
         assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 64_000 + 30_000 <= 1_000_000
     assert _calls(sent) == ["r7"] and CHECKPOINT_BODY in checkpoint_message(sent)
     assert {request.max_tokens for request in model.conversation_requests} == {128_000}
+    assert events[-1].reason == "completed"
+
+
+@pytest.mark.parametrize("first", [4, 5])  # halfway at the next input, or still in the first Turn
+async def test_recent_checkpoint_keeps_the_fitting_half_even_before_the_next_input(first):
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [2_700] * first)
+    model = Model(reads(8 - first), [[OVERFLOW], [Done(assistant(CHECKPOINT))]])
+    await run(make_agent(model, store=store, tools=[reader(tokens(2_700))]), "second turn")
+    normal, recent = model.checkpoint_requests
+    start = normal.messages.index(UserMessage((text("second turn"),)))
+    if first == 4:
+        assert recent.messages[:-1] == normal.messages[start:-1]
+    else:
+        # The fifth read and its result, then the reply, fit before the new input. Don't skip them.
+        assert recent.messages[0] == UserMessage((text("Older messages were omitted to fit this request."),))
+        assert recent.messages[1:-1] == normal.messages[start - 3:-1]
+
+
+async def test_google_accepts_a_recent_checkpoint_inside_a_200_step_turn():
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "old", UserMessage((text("begin"),)))
+    for i in range(200):
+        tool = ToolCallBlock(f"r{i}", "read", {"path": "f"})
+        await store.append_response("session", assistant("", calls=[tool]), final=False)
+        result = ToolResultMessage(tool.id, tool.name, (text(tokens(100)),))
+        await store.append_tool_result("session", result, details={})
+    await store.append_response("session", assistant("done"), final=True)
+    sent = []
+
+    def transport(request):
+        contents = json.loads(request.content)["contents"]
+        sent.append(contents)
+        if contents[0]["role"] == "model":
+            return httpx.Response(400, json={"error": {"message": "Function call must follow a user turn"}})
+        if len(sent) == 1:
+            return httpx.Response(400, json={"error": {"message": "prompt is too long: 40000 tokens > 32000 maximum"}})
+        reply = CHECKPOINT if len(sent) == 2 else "ok"
+        candidate = {"content": {"parts": [{"text": reply}]}, "finishReason": "STOP"}
+        return httpx.Response(200, text="data: " + json.dumps({"candidates": [candidate]}) + "\n\n")
+
+    route = replace(SELECTION, endpoint=ModelEndpoint("google", "https://model.invalid", "test-model", "key"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        events = await run(make_agent(GoogleAdapter(client), store=store, selection=route, tools=[reader("")]))
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
+    normal, recent, resumed = sent
+    assert normal[0]["parts"] == [{"text": "begin"}]
+    assert recent[0]["parts"] == [{"text": "Older messages were omitted to fit this request."}]
+    assert sum(item["role"] == "model" for item in recent) == 101  # last 100 calls and final reply
+    assert CHECKPOINT_BODY in resumed[0]["parts"][0]["text"]
     assert events[-1].reason == "completed"
 
 
@@ -1631,6 +1707,18 @@ async def test_the_ladder_drops_mechanically_once_a_checkpoint_request_fails():
         assert dropped.payload["first_kept_seq"] > first_row.payload["first_kept_seq"]
     assert checkpoint_message(model.conversation_requests[-1]) == drops[-1].payload["summary"]
     assert events[-1].reason == "completed"
+
+
+async def test_an_input_a_drop_moved_out_is_not_among_what_the_request_takes_out():
+    # A Turn that ended before its request left keeps its input. If the next Turn has to drop it, the model never
+    # got it, and nobody may be told that it did.
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "unsent", input_row("unsent", tokens(20_000)).message)
+    model = Model([[Done(assistant("done"))]], [[ProviderError("server", "down", False)]] * 3)
+    events = await run(make_agent(model, store=store), tokens(20_000), row="new")
+    assert events[-1].reason == "completed"
+    assert "dropped" in [event.mode for event in events if isinstance(event, CompactionFinished)]
+    assert [event.message_ids for event in events if isinstance(event, InputsSent)] == [("new",)]
 
 
 #: A 16,000-token route answering at most 4,000 tokens (the Avibe Agent's budget, a quarter of the window).

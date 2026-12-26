@@ -1,9 +1,11 @@
-import { forwardRef, useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import clsx from 'clsx';
+import { PenLine } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { REVISION_SHOWN_DWELL_MS } from '../../lib/messageRevision';
 
-/** The stamp after the Bot's name: quieter than the name, and never cut (a long name gives way first). */
+/** The stamp of a withdrawn message after the Bot's name: quieter than the name, and never cut (a long name gives way first). */
 export function HeadStamp({
   children,
   title,
@@ -22,32 +24,44 @@ export function HeadStamp({
   );
 }
 
-/** The line at the foot of the bubble: the mark of the unread divider (mint dot, mint label), without its rules. */
-export const SinceLine = forwardRef<HTMLParagraphElement, { children: ReactNode }>(
-  function SinceLine({ children }, ref) {
-    return (
-      <p
-        ref={ref}
-        data-since-line=""
-        className="mt-2 flex items-center gap-1.5 text-[11px] font-medium leading-4 text-mint-ink"
-      >
-        <span className="size-1.5 shrink-0 rounded-full bg-mint" aria-hidden="true" />
-        <span>{children}</span>
-      </p>
-    );
-  },
-);
+/**
+ * Said in the line under a bubble, which holds what is true of this message; the head says who speaks
+ * (ui/design: chat/changed). `news`: the reader has not seen this change yet, in the unread's mint and
+ * dot, and in words for whoever hears the page. One element from the first change on, so that five
+ * changes in a row move nothing. Never part of what a reader copies or quotes from the conversation.
+ */
+export function ChangedMark({ kind, news = false, title, className }: {
+  kind: 'rewritten' | 'edited';
+  news?: boolean;
+  title?: string;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <span
+      {...{ [`data-message-${kind}`]: '' }}
+      title={title}
+      className={clsx(
+        'inline-flex shrink-0 select-none items-center gap-1 whitespace-nowrap text-[11px] font-medium leading-none',
+        news ? 'text-mint-ink' : 'text-foreground/80',
+        className,
+      )}
+    >
+      {news && <span className="size-1.5 shrink-0 rounded-full bg-mint" aria-hidden="true" />}
+      <PenLine className="size-3 shrink-0" aria-hidden="true" />
+      <span aria-hidden={news || undefined}>{t(kind === 'rewritten' ? 'chat.rewrittenMark' : 'chat.messageEditedTag')}</span>
+      {news && <span data-since-line="" className="sr-only">{t('chat.rewrittenSinceLastLooked')}</span>}
+    </span>
+  );
+}
 
 /**
- * Renders the last child inside a rewritten agent bubble: the `SinceLine` when
- * due, otherwise a zero-layout-height end-of-bubble sentinel, and observes it
- * with an `IntersectionObserver` to report `(messageId, revision)` once it has
- * been on screen.
+ * The last child inside a rewritten agent bubble: a sentinel without height at its
+ * end, observed to report `(messageId, revision)` once it has been on screen.
  */
 export function BubbleRevisionFooter({
   messageId,
   revision,
-  showSinceLine,
   surfaceVisible = true,
   transcriptHydrated = true,
   transcriptScrollRef,
@@ -55,14 +69,12 @@ export function BubbleRevisionFooter({
 }: {
   messageId: string;
   revision: number | undefined;
-  showSinceLine: boolean;
   surfaceVisible?: boolean;
   transcriptHydrated?: boolean;
   transcriptScrollRef?: RefObject<HTMLDivElement | null>;
   onRevisionShown?: (messageId: string, revision: number) => void;
 }) {
-  const { t } = useTranslation();
-  const targetRef = useRef<HTMLParagraphElement | HTMLSpanElement | null>(null);
+  const targetRef = useRef<HTMLSpanElement | null>(null);
   const rev = typeof revision === 'number' && Number.isFinite(revision) ? revision : null;
   const shouldObserve = rev !== null && rev > 1 && Boolean(onRevisionShown);
 
@@ -118,21 +130,12 @@ export function BubbleRevisionFooter({
     rev,
     transcriptScrollRef,
     onRevisionShown,
-    showSinceLine,
   ]);
-
-  if (showSinceLine) {
-    return (
-      <SinceLine ref={targetRef as RefObject<HTMLParagraphElement | null>}>
-        {t('chat.rewrittenSinceLastLooked')}
-      </SinceLine>
-    );
-  }
 
   if (shouldObserve) {
     return (
       <span
-        ref={targetRef as RefObject<HTMLSpanElement | null>}
+        ref={targetRef}
         data-revision-end-sentinel=""
         aria-hidden="true"
         className="pointer-events-none -mt-px block h-px w-full"

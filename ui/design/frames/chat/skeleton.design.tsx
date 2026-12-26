@@ -51,7 +51,7 @@ const card: InboxSession = {
   title: session.title,
   last_activity_at: at(2),
   last_message_author: 'agent',
-  replied: true,
+ 
   preview_text: latest,
   preview_at: at(2),
   unread_count: 1,

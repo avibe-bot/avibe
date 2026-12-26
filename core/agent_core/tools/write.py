@@ -13,9 +13,9 @@ import os
 import secrets
 import stat
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Generator, Mapping, Optional
 
-from core.read_attribution import track_read_op
+from core.folder_health import FolderTimeout
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -24,11 +24,10 @@ from core.agent_core.tools.paths import (
     KIND_REASON,
     NotRegularFile,
     database_refusal,
-    file_mutation_lock,
+    Mutation,
     os_reason,
     resolve_to_cwd,
     target_kind,
-    to_thread_joined,
 )
 
 _WINDOWS = os.name == "nt"
@@ -63,18 +62,18 @@ class WriteTool:
             absolute = resolve_to_cwd(path, ctx.cwd)
         except ToolInputError as exc:
             return error_result(str(exc))
-        async with file_mutation_lock(absolute):
-            # Checked before each step, never in the middle of one, so the lock is held until
-            # the filesystem operation in progress has finished.
+        mutation = Mutation(os.path.dirname(absolute))
+
+        def write():
             if ctx.cancel.cancelled:
                 return error_result("Operation aborted")
             try:
-                refusal = await to_thread_joined(_prepare_target, absolute)
+                refusal = _prepare_target(absolute, mutation)
                 if refusal:
                     return error_result(f"Cannot write {path}: {refusal}.")
                 if ctx.cancel.cancelled:
                     return error_result("Operation aborted")
-                await to_thread_joined(write_text, absolute, content)
+                yield from mutation.chunks("tool_write_io", write_bytes(absolute, content.encode("utf-8"), mutation=mutation))
             except LiveDatabaseRead as exc:
                 return error_result(database_refusal(exc, 'edit', path))
             except NotReplaceable:
@@ -85,10 +84,13 @@ class WriteTool:
                 return error_result(f"Cannot write {path}: it changed while it was being written; write it again.")
             except NotRegularFile as exc:
                 return error_result(f"Cannot write {path}: {KIND_REASON[exc.kind]}.")
+            except FolderTimeout:
+                raise
             except OSError as exc:
                 return error_result(f"Cannot write {path}: {os_reason(exc)}.")
-        receipt = await to_thread_joined(write_receipt, absolute, content)
-        return text_result(f"Successfully wrote to {path}", details={"file_write": receipt})
+            return text_result(f"Successfully wrote to {path}", details={"file_write": write_receipt(absolute, content)})
+
+        return await mutation.run(absolute, path, write)
 
 
 def write_receipt(path: str, data: bytes | str) -> dict[str, str]:
@@ -96,7 +98,7 @@ def write_receipt(path: str, data: bytes | str) -> dict[str, str]:
     return {"path": path, "revision": hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()}
 
 
-def _prepare_target(absolute: str) -> Optional[str]:
+def _prepare_target(absolute: str, mutation: Mutation) -> Optional[str]:
     """Why ``write`` will not replace what ``absolute`` names, or ``None`` once it may.
 
     The target is what the path names after symlinks: only a writable regular file is replaced; a
@@ -108,6 +110,7 @@ def _prepare_target(absolute: str) -> Optional[str]:
     try:
         kind = target_kind(target)
     except FileNotFoundError:
+        mutation.check()
         os.makedirs(os.path.dirname(target), exist_ok=True)
         return None
     if kind != "regular":
@@ -122,11 +125,6 @@ def may_write(path: str) -> bool:
     """Whether this user may write the existing file ``path``: by its mode on POSIX, and on Windows by its
     ACL, which ``os.access`` does not consult there (it sees only the read-only bit)."""
     return windows_files.may_write(path) if _WINDOWS else os.access(path, os.W_OK)
-
-
-def write_text(path: str, content: str) -> None:
-    """UTF-8 without newline translation; ``content`` came through the one sanitizer for model text."""
-    write_bytes(path, content.encode("utf-8"))
 
 
 class FileChanged(Exception):
@@ -197,8 +195,7 @@ def _check_publishable(path: str, target: str, expected: Optional[FileIdentity])
     return st
 
 
-@track_read_op("tool_write_io")
-def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None) -> None:
+def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None, *, mutation: Mutation) -> Generator[None, None, None]:
     """Create or replace ``path`` only once ``data`` is completely on disk (C-7 tools.md section 3).
 
     The temp file sits beside the real target (through symlinks). Replacing a file, it is private while it
@@ -224,9 +221,10 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None)
     """
     target = os.path.realpath(path)
     try:
-        mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
+        original = os.stat(target)
+        mode: Optional[int] = stat.S_IMODE(original.st_mode)
     except FileNotFoundError:
-        mode = None
+        original = mode = None
     # Short and not derived from the target's name, which may already be at NAME_MAX.
     tmp = os.path.join(os.path.dirname(target), f".avibe-{secrets.token_hex(6)}.tmp")
     try:
@@ -241,20 +239,28 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None)
         raise NotReplaceable() from None
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            view = memoryview(data)
+            while view:
+                view = view[handle.write(view[:1024 * 1024]):]
+                if view:
+                    yield
             handle.flush()
+            yield
             os.fsync(handle.fileno())
             if mode is not None and not _WINDOWS:
                 os.fchmod(handle.fileno(), mode)
         current = _check_publishable(path, target, expected)
+        if original is None or current is None:
+            if original is not current:
+                raise FileChanged()
+        elif (not os.path.samestat(original, current) or original.st_size != current.st_size
+              or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
+            raise FileChanged()
         if _WINDOWS and current is not None:
             os.unlink(tmp)  # it showed the volume has room
-            _rewrite(path, target, expected, data)
-        elif _WINDOWS and mode is not None:
-            # Gone since it was read: renaming the private temp file into place would publish a file only
-            # this user can read.
-            raise FileChanged()
+            _rewrite(path, target, expected, data, mutation)
         else:
+            mutation.publish()
             os.replace(tmp, target)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -262,7 +268,7 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None)
         raise
 
 
-def _rewrite(path: str, target: str, expected: Optional[FileIdentity], data: bytes) -> None:
+def _rewrite(path: str, target: str, expected: Optional[FileIdentity], data: bytes, mutation: Mutation) -> None:
     """Rewrite the existing Windows file ``target`` through its own file object: from the start, then cut to length.
 
     The open does not follow a link, and no other program can write, rename, or delete the file while it is
@@ -277,6 +283,7 @@ def _rewrite(path: str, target: str, expected: Optional[FileIdentity], data: byt
         if (expected is not None and held != expected) or _check_publishable(path, target, held) is None:
             raise FileChanged()
         view = memoryview(data)
+        mutation.publish()
         while view:
             view = view[os.write(fd, view) :]
         os.ftruncate(fd, len(data))

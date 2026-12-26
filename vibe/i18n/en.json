@@ -895,7 +895,10 @@
     "opencodeHistoryDowngrade": "This session has newer OpenCode 2.x history that OpenCode 1.x cannot read. Reopen it with OpenCode 2.x, or start a new session.",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x has not finished migrating session history. Wait a moment and retry, or check the OpenCode server logs.",
     "opencodeHistoryContinuityError": "Could not verify message history continuity for this OpenCode session. Reopen it with the OpenCode version holding the latest history, or start a new session.",
-    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry."
+    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry.",
+    "folderSilent": "Avibe can't read “{folder}” right now.",
+    "folderMacQuestion": "Check your Mac's screen: macOS may be waiting for an answer.",
+    "folderResend": "This message was not processed. Please send it again once the folder can be read."
   },
   "success": {
     "settingsUpdated": "Settings updated successfully!",

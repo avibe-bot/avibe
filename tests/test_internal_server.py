@@ -3423,10 +3423,8 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
         controller.command_handler.handle_stop = AsyncMock(side_effect=_not_active)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             path = f"/internal/cancel/{session_id}"
-            controller.session_turns._reset_stopped_turns[session_id] = 'other'
             stale = await client.post(path, params={"archive_turn_id": "previous"})
             assert stale.status_code == 404 and stale.json()["code"] == "not_in_flight"
-            assert controller.session_turns._reset_stopped_turns[session_id] == 'other'
             controller.command_handler.handle_stop.assert_not_awaited()
             resp = await client.post(path, params={"archive_turn_id": turn_id})
         for _ in range(200):
@@ -3504,7 +3502,6 @@ def test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt(
         ) as client:
             if archiving:
                 response = await client.post(f"/internal/cancel/{session_id}", params={"archive_turn_id": turn_id})
-                assert session_id not in controller.session_turns._reset_stopped_turns
             else:
                 response = await client.post(f"/internal/cancel/{session_id}")
         task.cancel()

@@ -683,10 +683,10 @@ def _owner_topic(row: Mapping[str, Any]) -> bool:
     )
 
 
-def person_input(conn: Connection, row: dict[str, Any]) -> bool:
+def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str, Any] | None = None) -> bool:
     # Some older run-owned submissions have user-shaped snapshots. Canceling
     # that run must not turn its input into work for the person.
-    snapshot = _json_object(row.get("snapshot_json"))
+    snapshot = snapshot or _json_object(row.get("snapshot_json"))
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
@@ -2337,7 +2337,7 @@ def materialize_acceptance(
         history_event={
             "kind": str(delivery.get("current_attempt_kind") or evidence.get("kind") or "start"),
             "attempt_id": delivery.get("current_attempt_id"),
-            **_carry_envelope(delivery),
+            **_carry_envelope(delivery, steered=target_turn),
             "turn_id": turn_id,
             "outcome": "accepted",
             "evidence": evidence,
@@ -2429,7 +2429,7 @@ def materialize_steer_acceptance(
             history_event={
                 "kind": "steer",
                 **(turn_speech.take_transition(conn, target_turn) if row['id'] == message_id else {}),
-                **_carry_envelope(row),
+                **_carry_envelope(row, steered=target_turn),
                 **_batch_member(conn, row, rows, turn_id=turn_id),
                 "attempt_id": expected_attempt_id,
                 "turn_id": turn_id,
@@ -2830,21 +2830,24 @@ def _batch_member(
     return {}
 
 
-def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
-    """What a steer from another Session, a Task or a Watch keeps until its Turn ends.
+def _own_words(snapshot: Mapping[str, Any]) -> bool:
+    """A person's message, mark, or press of a page's button, not another Session's or a Task's input."""
+    return snapshot.get("author") == "user" or snapshot.get("author_name") == "show_intent"
 
-    Acceptance merges an input into one Message and drops its own snapshot, so the
-    Turn's end could not send it again. A person's own message keeps none: it stays
-    in the context and is answered with the next thing they send, as before.
+
+def _carry_envelope(delivery: dict[str, Any], *, steered: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """What an accepted input keeps until its Turn ends, to be sent again.
+
+    Acceptance merges an input into one Message and drops its own snapshot. A person's
+    own words keep theirs only when they joined a Turn (``steered``) that can say what it
+    had read: a Stop that came before puts them back in the queue. Otherwise they stay
+    in the context and are answered with the next thing they send.
     """
     snapshot = _json_object(delivery.get("snapshot_json"))
-    # Harness inputs a person did not produce: another Session's Run or callback,
-    # a Task, a Watch, a hook. A page button (``show_intent``) is the person's own
-    # action, and a transcript resume carries no input of its own.
+    # A transcript resume carries no input of its own.
     if (
-        snapshot.get("source") != "harness"
-        or snapshot.get("type") != "harness"
-        or snapshot.get("author_name") == "show_intent"
+        (not steered or steered["backend"] != "vibey" if _own_words(snapshot)
+         else snapshot.get("source") != "harness" or snapshot.get("type") != "harness")
         or is_quota_row(delivery)
         or (snapshot.get("author_name") == RETRY_HARNESS_SOURCE and failure_retry_binding(delivery))
         or _owner_topic(delivery)
@@ -3369,6 +3372,8 @@ def _rebind_runs(
 
 
 DIRECT_EMPTY_REPLY_KEY = "direct_empty_reply"
+#: ``output_provenance`` of a stopped Vibey Turn: the last row in the last request the model began to answer.
+READ_THROUGH_KEY = "read_through"
 
 
 def _vibey_empty_reply_consumed_input(
@@ -3480,6 +3485,16 @@ def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
     ), {'turn': turn['id'], 'session': turn['session_id']}) or 0
 
 
+def _unread(conn: Connection, turn: dict[str, Any], row: Mapping[str, Any], provenance: Mapping[str, Any]) -> bool:
+    """Whether a Stop came before the model had this input.
+
+    The run names the last input the model had begun to answer. Without its word, after a kill,
+    the last response decides. In doubt it is unread: an answer too many costs less than none.
+    """
+    seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row["message_id"]))
+    return seq is None or seq > max(provenance.get(READ_THROUGH_KEY) or 0, _last_carry_response(conn, turn))
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3487,7 +3502,10 @@ def carry_accepted_inputs(
 
     Provider failures carry Harness inputs, including the initiating one. A Stop
     or other failure carries collateral inputs only. Repeated provider failures
-    park the input without asking its sender to submit it again.
+    park the input without asking its sender to submit it again. A Stop of Vibey
+    carries exactly what it had not read, a person's words too: they stopped one
+    piece of work, not what they said meanwhile. The copy takes the original's
+    place in the model's view (``storage.carry_projection``).
 
     ``late``: a steer whose receipt arrived after its Turn had ended. The same
     rules apply; the notices it owes are left in ``conn.info`` for the Turn owner
@@ -3495,6 +3513,10 @@ def carry_accepted_inputs(
     """
     turn_id = str(turn["id"])
     reason = _carry_reason(turn)
+    # A failure or a restart can win over a person's Stop. What was unread waits all the same.
+    if turn["backend"] == "vibey" and reason == "failed" and person_stop_origin(turn):
+        reason = "stopped"
+    stopped = turn["backend"] == "vibey" and reason in {"stopped", "stopped_unattributed"}
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
     exhausted_inputs: dict[str, dict[str, Any]] = {}
@@ -3563,7 +3585,9 @@ def carry_accepted_inputs(
             and ending.get("cause") == "quota_cut" and agent_run_ids_for_delivery(conn, row)
             and not _carriable_run_ids(conn, row)
         )
-        if envelope is not None and (quota_owned or joined or closed_quota_input):
+        snapshot = _json_object(envelope[0]) if envelope is not None else {}
+        own_words = _own_words(snapshot)
+        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not stopped):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
@@ -3579,6 +3603,12 @@ def carry_accepted_inputs(
         # terminal result must not dispatch its other members a second time.
         if row["turn_role"] == "initial" and turn.get("terminal_evidence_kind") == "agent_run_terminal_after_native_dispatch":
             eligible = False
+        if stopped and envelope is not None:
+            eligible = (row["id"] != turn["initial_delivery_id"] and not continues_context(row)
+                        and _unread(conn, turn, row, provenance))
+            if eligible and own_words:  # An archive stops the Turn too, and nothing said before it starts again.
+                eligible = conn.scalar(select(agent_sessions.c.status).where(
+                    agent_sessions.c.id == turn["session_id"])) != "archived"
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
@@ -3607,7 +3637,6 @@ def carry_accepted_inputs(
         if envelope is not None and reason is not None and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
             # Consecutive provider failures only: a Stop or other carry starts no count.
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
-            snapshot = _json_object(envelope[0])
             metadata = _json_object(snapshot.get("metadata_json"))
             retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
                         if ordinary and run_ids and depth <= 3 else None)
@@ -3623,7 +3652,11 @@ def carry_accepted_inputs(
                         messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
                     ))
                     keep_request = seq is not None and seq < last_response
-            metadata[TURN_CARRY_METADATA_KEY] = reason
+            if own_words:
+                # They stand in the chat already. The copy is read, not shown.
+                snapshot["type"] = "agent_initiated"
+            else:
+                metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
             # kept for provenance only, never read as a Run id or a reaction target.
@@ -3655,6 +3688,7 @@ def carry_accepted_inputs(
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
                     **({'keep_request': True} if keep_request else {}),
+                    **({'unread': True} if stopped else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
@@ -4415,21 +4449,15 @@ def retire_for_run_cancellation(
     return True
 
 
-def retire_for_archive(conn: Connection, session_id: str, *, room_id: str | None = None) -> dict[str, Any]:
-    """Retire only states proven not written; ambiguity remains reconcilable.
-
-    With ``room_id`` a topic is archived, not the Session that answers in it: only what waits there goes.
-    """
+def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
+    """Retire only states proven not written; ambiguity remains reconcilable."""
 
     query = select(message_deliveries).where(
         message_deliveries.c.session_id == session_id, message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
-    if room_id:
-        query = query.where(message_deliveries.c.room_id == room_id)
     rows = [dict(row) for row in conn.execute(query).mappings()]
-    if not room_id:
-        from storage import quota_episode
+    from storage import quota_episode
 
-        quota_episode.clear(conn, session_id)
+    quota_episode.clear(conn, session_id)
     retired = 0
     retired_delivery_ids: list[str] = []
     # The leader retires its own members; do not let SQLite's scan order

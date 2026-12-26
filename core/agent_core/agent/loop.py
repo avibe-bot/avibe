@@ -36,6 +36,7 @@ from core.agent_core.agent.events import (
     ContextExhausted,
     ContextPart,
     ErrorOrigin,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     RunEndReason,
@@ -97,6 +98,7 @@ from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CHECKPOINT_LENGTH_COOLDOWN_S,
     CHECKPOINT_MAX_TOKENS,
+    CHECKPOINT_TRIM_NOTICE,
     CLEAR_SOFT_RATIO,
     DEFAULT_MAX_OUTPUT_TOKENS,
     INEFFECTIVE_RATIO,
@@ -197,6 +199,7 @@ from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
+_TRIM_NOTICE = UserMessage((text(CHECKPOINT_TRIM_NOTICE),))
 #: The result of a call a hook's ``end`` or ``skip_tools`` settled without running it (C-3 section 3).
 _SKIPPED = "[skipped by policy]"
 #: Safe model-visible result for a provider tool call whose arguments failed strict JSON validation.
@@ -467,6 +470,8 @@ class Agent:
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
         self._rows: list[ContextEntry] = []
+        #: The last row of the last request the model began to answer. Later inputs it has not read.
+        self.read_through: int | None = None
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -510,7 +515,7 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None, person: bool = False) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
@@ -519,7 +524,7 @@ class Agent:
             queued = deepcopy(input)
             if admit is not None and not await admit():
                 return False
-            self._steers.append(queued)
+            self._steers.append(replace(queued, person_at=time.monotonic()) if person else queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -807,6 +812,21 @@ class Agent:
         )
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
+
+    def _inputs_unanswered(self) -> tuple[str, ...]:
+        """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
+        ids = []
+        cut: Mapping[str, Any] | None = None  # The latest checkpoint's: what it moved out does not go out any more.
+        for row in reversed(self._rows):
+            if row.kind == "response" or row.session_id != self.session_id:
+                break
+            if row.kind == "compaction" and cut is None:
+                cut = row.payload
+            elif row.kind == "input" and (
+                cut is None or row.context_seq >= cut["first_kept_seq"] or row.context_seq in cut["kept_inputs"]
+            ):
+                ids.append(row.row_id)
+        return tuple(reversed(ids))
 
     def _validate_response(self, message: AssistantMessage, *, after: Sequence[Message] = ()) -> None:
         """A response is valid after the committed rows and then ``after`` (a side turn's own messages)."""
@@ -1225,6 +1245,8 @@ class Agent:
                     source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
                     trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
                     request = replace(request, image_trial=trial)
+                if purpose == "conversation" and (inputs := self._inputs_unanswered()):
+                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1238,6 +1260,8 @@ class Agent:
                                 terminal = event
                                 break
                             streamed = True
+                            if purpose == "conversation":
+                                self.read_through = self._rows[-1].context_seq
                             if isinstance(event, TextDelta):
                                 if event.delta and event.delta.strip():
                                     streamed_text = True
@@ -2003,6 +2027,7 @@ class Agent:
             dict(self.env),
             self._ctx.cancel,
             on_progress=progress,
+            person_waiting_since=lambda: next((i.person_at for i in self._steers if i.person_at is not None), None),
         )
         async def execute():
             from core.speech_route import ENV, shell_call
@@ -2632,12 +2657,17 @@ class Agent:
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
         # Select history against the ordinary reserve, not the bonus space an empty view would offer.
         room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
+        # Keep the earliest whole batch that fits, even mid-Turn. Only a response without a
+        # preceding checkpoint needs room for a user message before it.
+        reserve = message_tokens(_TRIM_NOTICE, extra=fixed.extra)
         start = len(view.units)
-        while start > skip:
-            room -= unit_tokens(view.units[start - 1], extra=fixed.extra)
+        for i in range(len(view.units) - 1, skip - 1, -1):
+            unit = view.units[i]
+            room -= unit_tokens(unit, extra=fixed.extra)
             if room < 0:
                 break
-            start -= 1
+            if view.checkpoint is not None or unit.lead.kind == "input" or room >= reserve:
+                start = i
         return replace(turn, skip_units=start) if start < cut else None
 
     def _checkpoint_turn(
@@ -2913,7 +2943,14 @@ class Agent:
         if not candidates:
             return ()
         names = [name for name, _ in candidates]
-        rendered = await self._scope.call(lambda: asyncio.to_thread(host.skill_contents, self.session_id, names))
+        from core.folder_health import FolderTimeout, read_folder
+
+        try:
+            rendered = await self._scope.call(lambda: read_folder(
+                self.cwd or ".", lambda: host.skill_contents(self.session_id, names),
+            ))
+        except FolderTimeout:
+            return ()
         return carry_skills(candidates, rendered.get, window)
 
     # --- C-10 side turn (agent-core-contracts/fork.md section 7) ----------------
@@ -3142,6 +3179,8 @@ class Agent:
             view = replace(view, units=view.units[turn.skip_units:], pinned=0)
             anchor = None
         base = view.prefix(len(view.units) if turn.units is None else turn.units)
+        if turn.skip_units and base and not isinstance(base[0], UserMessage):
+            base = (_TRIM_NOTICE, *base)
         transcript = (*base, turn.prompt, *so_far)
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)

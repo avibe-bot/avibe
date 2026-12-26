@@ -76,3 +76,26 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
             assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key)) == value
     finally:
         store.close()
+
+
+async def test_bot_keeps_its_identity_through_a_linked_home(engine, session, published, tmp_path, monkeypatch):
+    from core import bots
+
+    store = _agent_store(engine)
+    try:
+        bot = BotService(store).create_bot(handle="research", display_name="Research")
+        directory = bot.directory
+        link = tmp_path / "linked-home"
+        link.symlink_to(directory.parent, target_is_directory=True)
+        harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Done"))] for _ in range(2)],
+                           session_id=bot.session_id)
+        harness.controller.vibe_agent_store = store
+        for cwd in (directory, link / bot.handle):
+            monkeypatch.setattr(bots, "bot_directory", lambda handle, parent=cwd.parent: parent / handle)
+            request = _as_agent(harness.request("Continue"), bot.agent)
+            request.working_path = str(cwd)
+            await harness.agent.handle_message(request)
+        first, linked = harness.provider.requests
+        assert "Research" in first.system and linked.system == first.system
+    finally:
+        store.close()

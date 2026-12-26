@@ -73,9 +73,10 @@ def put_away(conn: Connection, topics: list[str]) -> list[dict]:
     facts = {sid: (sessions._load_metadata(raw), sessions._load_metadata(raw).get("archived") or {}) for sid, raw in rows}
     handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta, _ in facts.values()})
     projects = {sid: access.get_session_project_id(conn, sid) for sid in facts}
+    shut = {sid: bool(pid) and not access.is_active_project(conn, pid) for sid, pid in projects.items()}
     return [{"address": sid, "at": fact.get("at"),
              "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by"),
-             "restorable": not projects[sid] or access.is_active_project(conn, projects[sid])}
+             "restorable": not shut[sid], "project_archived": shut[sid]}
             for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
 
 

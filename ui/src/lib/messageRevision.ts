@@ -170,6 +170,7 @@ export function patchReadProvenance(
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
+    (existing.seen_at == null && incoming.seen_at != null) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -190,6 +191,7 @@ export function patchReadProvenance(
       ...(existing.author_id == null && incoming.author_id != null
         ? { author_id: incoming.author_id }
         : {}),
+      ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }
@@ -589,38 +591,21 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
   };
 }
 
-/** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
-export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revision_restored'>,
-  options: {
-    enabled: boolean;
-    isWithdrawn: boolean;
-    t: TFunction;
-    now?: Date;
-  },
-): string | null {
-  const { enabled, isWithdrawn, t, now } = options;
-  if (!enabled) return null;
+/** Whether the words that stand there are not the first ones. A withdrawn message has no words, and one put
+ *  back to what he had answered is not rewritten to him. */
+export function isRewritten(
+  message: Pick<WorkbenchMessage, 'revision' | 'withdrawn' | 'revision_restored'>,
+): boolean {
+  return (revisionOf(message) ?? 1) > 1 && message.withdrawn !== true && message.revision_restored !== true;
+}
 
-  if (isWithdrawn) {
-    const stampTime = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
-    return stampTime && stampTime !== '—'
-      ? t('chat.withdrawnStamp', { time: stampTime })
-      : t('chat.withdrawnStampNoTime');
-  }
-
-  // The words he answered stand there again: nothing about them is rewritten to him.
-  if (message.revision_restored === true) return null;
-
-  const rev = revisionOf(message);
-  if (rev !== null && rev > 1) {
-    const stampTime = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
-    return stampTime && stampTime !== '—'
-      ? t('chat.rewrittenStamp', { time: stampTime })
-      : t('chat.rewrittenStampNoTime');
-  }
-
-  return null;
+/** The stamp of a withdrawn message, after the name. */
+export function formatWithdrawnStamp(
+  message: Pick<WorkbenchMessage, 'revised_at'>,
+  { t, now }: { t: TFunction; now?: Date },
+): string {
+  const time = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
+  return time && time !== '—' ? t('chat.withdrawnStamp', { time }) : t('chat.withdrawnStampNoTime');
 }
 
 /** Whether `element` has a non-empty box that intersects `scrollContainer`'s visible rect. */

@@ -5235,7 +5235,7 @@
     },
     "search": {
       "roleYou": "You",
-      "includeArchived": "Include archived",
+      "includeArchived": "Include archived sessions",
       "roleAutomated": "Automated",
       "roleAgent": "Agent",
       "title": "Search",
@@ -5271,9 +5271,7 @@
       "loadError": "Couldn't load the Inbox.",
       "allClearBody": "No unread agent messages right now. Switch to \"All\" to browse history.",
       "backToCanvas": "Back to canvas",
-      "agent": "Agent",
       "you": "You",
-      "replied": "Replied",
       "loadMore": "Load more",
       "moreUnreadBeyond": "More unread sessions may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread sessions aren't in this preview — open the full inbox.",
@@ -5309,12 +5307,6 @@
       "pendingRequestCount_one": "{{count}} pending request",
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
-      "sections": {
-        "bots": "Bots",
-        "sessions": "Sessions",
-        "muted": "Muted",
-        "markRead": "Mark section read"
-      },
       "navQuiet": "Inbox, unread with notifications off"
     },
     "modules": {
@@ -6484,7 +6476,6 @@
     "mainDefaultName": "Vibey",
     "mainBadge": "Main",
     "mainRole": "Your first point of contact: talks things through with you, hands work on, and follows it up",
-    "tag": "Bot",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "Handle: how the CLI names this Bot; fixed once created",
@@ -7105,7 +7096,6 @@
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed.",
       "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
@@ -7229,8 +7219,7 @@
     "contextEditedBadge": "Context edited",
     "contextEditedShortBadge": "Edited",
     "messageEditedTag": "Edited",
-    "rewrittenStamp": "Rewritten {{time}}",
-    "rewrittenStampNoTime": "Rewritten",
+    "rewrittenMark": "Rewritten",
     "withdrawnStamp": "Withdrawn {{time}}",
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",
@@ -7336,6 +7325,7 @@
     "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
+    "seen": "Seen",
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",
@@ -8056,7 +8046,7 @@
         "noteMember": "Only the instance owner can change or reset it.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
-        "noteChanged": "The old passkey is inactive; you can remove it from your password manager.",
+        "noteChanged": "The new passkey is in use. Open the vault once on each of your devices before you delete the old one.",
         "noteInterrupted": "The last change didn't finish. Your old passkey still works as usual.",
         "noteInterruptedCreated": "The new passkey created then wasn't used; you can remove it.",
         "lostLink": "Lost your passkey?",
@@ -10626,7 +10616,10 @@
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
+    "ended": "Topic ended",
+    "endedPlaceholder": "Write here and the topic comes back",
     "menu": {
+      "end": "End topic",
       "move": "Move to…",
       "moveTitle": "Move to…",
       "noProject": "No project",

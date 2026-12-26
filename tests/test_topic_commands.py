@@ -6,7 +6,11 @@ it stands on top of his list, unread, with that partner's first words, and the a
 import asyncio
 import io
 import json
+import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -16,7 +20,7 @@ from core.caller_context import CallerContext
 from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
 from core.speech_route import ENV, shell_call
-from storage import topic_list_setting
+from storage import messages_service, topic_list_setting
 from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 from tests.test_partner_speech import _call
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
@@ -148,9 +152,9 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
     last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
-        f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
+        f'Ended {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
-    assert speaking not in await vibe('topic') and '1 archived: vibe topic --archived' in await vibe('topic')
+    assert speaking not in await vibe('topic') and '1 ended: vibe topic --archived' in await vibe('topic')
     # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
     when = r'on \d\d-\d\d \d\d:\d\d'
     for who, again in (('main', None), ('the user', lambda: owner('DELETE', f'/api/sessions/{speaking}'))):
@@ -158,33 +162,32 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
             await vibe('topic', 'restore', speaking)
             assert again().status_code == 200
         assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200  # Put away already: this changes nothing.
-        fact, by = rf'{speaking} was archived by {who} {when}', rf'archived by {who.replace("main", "you")} {when}'
+        fact, by = rf'{speaking} was ended by {who} {when}', rf'ended by {who.replace("main", "you")} {when}'
         assert re.match(rf'{speaking} "Voice cards": you, \d\d:\d\d; {by}$', (await vibe('topic', '--archived')), re.M)
         assert re.match(rf'{speaking} "Voice cards"; {by}$', await vibe('topic', 'read', speaking), re.M)
-        assert re.fullmatch(rf'Not sent: {fact}\. `vibe topic restore {speaking}` brings it back\.',
-                            await vibe('send', speaking, words='late'))
+        assert re.fullmatch(rf'Not sent: {who.replace("main", "you")} ended this topic at \d\d:\d\d\. An answer {"they" if again else "the user"} asked for still belongs in it: send it '
+                            r'again with --reopen, and the topic comes back to them with it, unread\. Anything else can rest\.', await vibe('send', speaking, words='late'))
         assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                             await vibe('topic', 'title', speaking, 'x'))
         for verb, begins in (('--edit', 'Not changed'), ('--withdraw', 'Not withdrawn')):
             assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                                 await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
-        link = rf'{fact}: {"they" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
+        link = rf'{fact}\. `vibe topic restore {speaking}` brings it back\.'
         assert re.fullmatch(rf'Sent as main/\d+\.\n{link}', said)
         assert re.fullmatch(rf'Changed main/\d+\..*\n{link}', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
     many = ' '.join(f'#<topaaaaaaaa{a}{b}>' for a in 'bcdef' for b in 'bcdef')  # However many it links to, none is left out.
-    assert re.search(rf'\n{speaking} was archived by the user', await vibe('send', 'main', words=f'{many} #<{speaking}>'))
+    assert re.search(rf'\n{speaking} was ended by the user', await vibe('send', 'main', words=f'{many} #<{speaking}>'))
     theirs = create(owner)  # What another partner put away is not "by you".
     with engine.begin() as conn:
         workbench_sessions_service.set_partner_topic_archived(
             conn, theirs, True, authorization_context=instance_owner_context(), by_partner=True)
-    assert re.search(rf'^{theirs} .*; archived by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
+    assert re.search(rf'^{theirs} .*; ended by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
-    assert await vibe('send', speaking, words='late') == (
-        f'Not sent: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
+    assert (await vibe('send', speaking, words='late')).startswith('Not sent: this topic was ended. An answer the user asked for ')
     assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
@@ -204,13 +207,15 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
     assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
     with engine.begin() as conn:
         projects_service.archive_project(conn, project['id'])
-    fact = rf'{speaking} was archived by the user on \S+ \S+'
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: they can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
-    for argv, begins in ((('send', speaking), 'Not sent'), (('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
+    fact = rf'{speaking} was ended by the user on \S+ \S+\. Its Project is archived'
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', await vibe('send', 'main', words=f'#<{speaking}>'))
+    for flag in ((), ('--reopen',)):
+        assert re.fullmatch(r'Not sent: the user ended this topic at \d\d:\d\d, and its Project is archived\.', await vibe('send', speaking, *flag, words='x'))
+    for argv, begins in ((('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is archived.'
+    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is ended.'
 
 
 @pytest.mark.asyncio
@@ -220,7 +225,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     send(owner, other, 'For research', key='other')
     assert await vibe('send', other, words='hi') == (
         f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
-    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not archived')):
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not ended')):
         rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
         assert await vibe('topic', verb, other, *rest) == (
             f'{not_done}: {other} is a topic of research, and only research changes it.')
@@ -233,7 +238,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
     # Archived, it can be brought back by its own partner alone, so nobody else is told how.
     assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
-    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: they can read it, not write in it\.',
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was ended by the user on \S+ \S+\.',
                         await vibe('send', 'main', words=f'See #<{other}>.'))
 
 
@@ -252,7 +257,8 @@ async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaki
         assert await vibe('topic', *argv, words=words) == answer
     monkeypatch.delenv(ENV)
     assert await vibe('topic', 'new', '--title', 'T', words='x') == (
-        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.')
+        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\nx')
     assert before == (await vibe('topic'), owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'])
     monkeypatch.setenv('AVIBE_SESSION_ID', 'sesaaaaaaaaaa')
     assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: only a Bot has topics.'
@@ -294,7 +300,6 @@ async def test_a_stopped_turn_opens_nothing(talk, vibe, speaking):  # noqa: F811
 
 @pytest.mark.asyncio
 async def test_the_quiet_line_tells_nobody_else_which_topic_it_is(talk, vibe, speaking, published):  # noqa: F811
-    from storage import messages_service
     from vibe import ui_server
     from vibe.authorization import AuthorizationContext, instance_owner_context
 
@@ -373,7 +378,34 @@ async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, 
             handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
     if why != 'no answer':
-        assert await vibe('send', speaking, words='late') == f'Not sent: {speaking} is archived.'
+        for flag in ((), ('--reopen',)):
+            assert await vibe('send', speaking, *flag, words='late') == 'Not sent: this topic was ended.'
+
+
+@pytest.mark.asyncio
+async def test_words_that_are_still_needed_bring_an_ended_topic_back(talk, vibe, speaking, published, monkeypatch):  # noqa: F811
+    """MESSAGE-DELIVERY-345: With them it stands in the list again, unread, and its Show Page was never away."""
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, _ = talk
+    assert owner('POST', f'/api/show-pages/{speaking}/ensure', payload={}).status_code == 200
+    assert owner('POST', f'/api/sessions/{speaking}/mark-read').status_code == 200
+    assert await vibe('send', speaking, '--reopen', words='open anyway') != ''  # An open one takes the words as always.
+    assert owner('POST', f'/api/sessions/{speaking}/mark-read').status_code == 200
+    assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
+    assert not owner('GET', f'/api/show-pages/{speaking}').get_json().get('offline_at')
+    from core.show_pages import ShowPageStore
+
+    pages = ShowPageStore()  # And it is his as before: he can take it away and put it back while the topic is ended.
+    assert pages.set_offline(speaking, True).offline_at and not pages.set_offline(speaking, False).offline_at
+    published.clear()
+    assert (await vibe('send', speaking, words='The answer')).startswith('Not sent: the user ended this topic at ')
+    assert published == [] and owner('GET', f'/api/sessions/{speaking}').get_json()['status'] == 'archived'
+    assert re.fullmatch(rf'Sent as {speaking}/\d+\.', await vibe('send', speaking, '--reopen', words='The answer'))
+    assert owner('GET', f'/api/sessions/{speaking}').get_json()['status'] == 'active'
+    with engine.connect() as conn:
+        assert messages_service.unread_counts_by_session(conn, platform='avibe', topics=True, session_ids=[speaking]) == {speaking: 1}
+    assert [data['event'] for kind, data in published if kind == 'session.activity'][:2] == ['restored', 'agent_activity']
+    assert await vibe('send', 'main', '--reopen', words='x') == 'Not sent: --reopen is for a topic of yours that was ended.'
 
 
 @pytest.mark.asyncio
@@ -434,3 +466,176 @@ async def test_a_notification_names_the_topic_it_links_to(talk, vibe, speaking, 
     payload = {'title': 'main', 'body': word['text'], 'session_id': speaking, 'message_id': word['id']}
     web_push_notifications._deliver_inbox_push(payload, web_push_notifications._new_delivery_attempt(payload), set(), None)
     assert [message['body'] for message in sent] == ['开好了 画画']
+
+
+@pytest.mark.asyncio
+async def test_refused_background_and_ended_turn_print_unsent_words_through_real_command(talk, speaking, monkeypatch, capsys, tmp_path):  # noqa: F811
+    """Refusing a background or ended-Turn send/edit/topic-new prints the exact unsent text to stderr; other refusals stay unchanged."""
+    engine, owner, _ = talk
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
+    real_submit = lambda payload, **_: asyncio.run(handle_control_request(controller, payload))
+    monkeypatch.setattr(internal_client, 'control_request_sync', real_submit)
+
+    async def raw(*argv, words=''):
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(words))
+        monkeypatch.setattr(sys, 'argv', ['vibe', *argv])
+        with pytest.raises(SystemExit) as done:
+            await asyncio.to_thread(cli.main)
+        out, err = capsys.readouterr()
+        return done.value.code, out, err
+
+    asked = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'][0]['number']
+    rc, out, err = await raw('send', speaking, words='initial reply\n')
+    assert (rc, err) == (0, '')
+    said = out.strip().split()[2].rstrip('.')
+    saved_token = os.environ[ENV]
+    before_msgs = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages']
+    before_topics = owner('GET', '/api/topic-list').get_json()['root']['rows']
+
+    rich = 'Line 1: 51 orders\nLine 2 with "double" and \'single\' quotes\n> quoted line\n\n---\n[👌 Continue] | [👀 Check]\n'
+    expected_tail = 'The words that were not sent:\n' + rich
+    text_file = tmp_path / 'msg.txt'
+    text_file.write_text(rich, encoding='utf-8')
+
+    # Ordinary refusals while the Turn is live stay byte-for-byte unchanged.
+    for argv, words, expected in (
+        (('send', speaking), '<silent>hide</silent>\n', 'Not sent: a message cannot contain <silent>. To say nothing, send nothing.\n'),
+        (('send', f'{speaking}/999999'), rich, f'Not sent: 999999 is not a message in {speaking}. The first line of an input shows the address to answer.\n'),
+        (('topic', 'new', '--title', 'T', '--project', 'Nope'), rich, 'Not opened: there is no Project "Nope". `vibe project list` shows them.\n'),
+        (('send', '--edit', f'{speaking}/{asked}'), rich, f'Not changed: {speaking}/{asked} is not a message of yours to the user.\n'),
+    ):
+        assert await raw(*argv, words=words) == (1, '', expected)
+
+    # 1. room_background: active Turn, command no longer in the foreground shell.
+    monkeypatch.delenv(ENV)
+    bg_send = f'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\n{expected_tail}'
+    bg_open = f'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n{expected_tail}'
+    assert await raw('send', 'main', words=rich) == (1, '', bg_send)
+    assert await raw('send', speaking, words=rich) == (1, '', bg_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', bg_send)
+    assert await raw('send', speaking, '--text-file', str(text_file)) == (1, '', bg_send)
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', bg_open)
+
+    # Boundary at 20,000 characters: exact limit stays whole; >20,000 is cut at the end and names the cut.
+    bg_head = 'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\nThe words that were not sent:\n'
+    exact = 'a' * 20_000
+    assert await raw('send', speaking, words=exact + '\n') == (1, '', bg_head + exact + '\n')
+    assert await raw('send', speaking, words=exact + 'Z\n') == (
+        1, '', bg_head + exact + '\n[Truncated at 20000 characters; 1 more omitted.]\n')
+    newline_edge = 'a' * 19_999 + '\nb\n'
+    assert await raw('send', speaking, words=newline_edge) == (
+        1, '', bg_head + 'a' * 19_999 + '\n[Truncated at 20000 characters; 1 more omitted.]\n')
+
+    # 2. room_no_live_turn_generic: mismatched AVIBE_SPEECH_CALL triggers speech_route's handle-less refusal.
+    monkeypatch.setenv(ENV, saved_token)
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_other')
+    generic_send = f'Not sent: this partner can speak only while a Turn of it is running.\n{expected_tail}'
+    assert await raw('send', speaking, words=rich) == (1, '', generic_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', generic_send)
+
+    # Direct generic code and handle-less code on topic new too.
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    for payload in ({'ok': False, 'code': 'room_no_live_turn'}, {'ok': False, 'code': 'room_no_live_turn_generic'}):
+        monkeypatch.setattr(internal_client, 'control_request_sync', lambda *_, _p=payload, **__: {'execution': 'executed', 'exit_code': 1, 'payload': _p})
+        assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (
+            1, '', f'Not opened: this partner can speak only while a Turn of it is running.\n{expected_tail}')
+    monkeypatch.setattr(internal_client, 'control_request_sync', real_submit)
+
+    # Stopped Turn is NOT one of the three refusals: stays byte-for-byte unchanged for send, --edit, and topic new.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET control_mode='stop_only', control_state='waiting_terminal'")
+    assert await raw('send', speaking, words=rich) == (1, '', 'Not sent: this Turn was stopped.\n')
+    assert await raw('send', '--edit', said, words=rich) == (1, '', 'Not changed: this Turn was stopped.\n')
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', 'Not opened: this Turn was stopped.\n')
+
+    # 3. room_no_live_turn (and --edit's not_running): Turn has ended.
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE session_turns SET state='terminal', terminal_outcome='completed', "
+            "terminal_at='2026-12-26T00:00:00Z', control_mode=NULL, control_state=NULL"
+        )
+    ended_send = f'Not sent: main can speak only while a Turn of main is running.\n{expected_tail}'
+    ended_open = f'Not opened: main can speak only while a Turn of main is running.\n{expected_tail}'
+    ended_edit = f'Not changed: it can be done only while a Turn of yours is running.\n{expected_tail}'
+    assert await raw('send', speaking, words=rich) == (1, '', ended_send)
+    assert await raw('send', f'{speaking}/{asked}', words=rich) == (1, '', ended_send)
+    monkeypatch.delenv(ENV)
+    assert await raw('send', speaking, words=rich) == (1, '', ended_send)
+    assert await raw('topic', 'new', '--title', 'Orders', words=rich) == (1, '', ended_open)
+    assert await raw('send', '--edit', said, words=rich) == (1, '', ended_edit)
+    assert await raw('send', '--withdraw', said) == (1, '', 'Not withdrawn: it can be done only while a Turn of yours is running.\n')
+
+    # Nothing stored anywhere by any refused command.
+    assert owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'] == before_msgs
+    assert owner('GET', '/api/topic-list').get_json()['root']['rows'] == before_topics
+
+
+@pytest.mark.asyncio
+async def test_refused_heredoc_with_shell_values_prints_expanded_words(talk, speaking, tmp_path):  # noqa: F811
+    """A real shell command expanding $R in a heredoc keeps the expanded words on stderr when refused."""
+    shell = shutil.which('bash') or shutil.which('sh')
+    if not shell:
+        pytest.skip('POSIX shell unavailable')
+    _, owner, _ = talk
+    before_msgs = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages']
+    runner = tmp_path / 'run_vibe.py'
+    runner.write_text(
+        'import asyncio, sys\n'
+        'from types import SimpleNamespace\n'
+        'from core.handlers.cli_requests import handle_control_request\n'
+        'from vibe import cli, internal_client\n'
+        'controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))\n'
+        'internal_client.control_request_sync = lambda p, **_: asyncio.run(handle_control_request(controller, p))\n'
+        'sys.argv = ["vibe", *sys.argv[1:]]\n'
+        'cli.main()\n',
+        encoding='utf-8',
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = {
+        'PATH': os.environ.get('PATH', ''),
+        'HOME': str(tmp_path),
+        'AVIBE_HOME': os.environ['AVIBE_HOME'],
+        'AVIBE_SESSION_ID': 'ses_main',
+        'PYTHONPATH': repo_root,
+        'PYTHON': sys.executable,
+        'RUNNER': str(runner),
+        'TOPIC': speaking,
+    }
+    script = (
+        'R=$(printf "51 orders") && "$PYTHON" "$RUNNER" send "$TOPIC" <<MSG_END\n'
+        'Monthly total: $R\n'
+        'Quotes: "double" and \'single\'\n'
+        '> quoted line\n'
+        '\n'
+        '---\n'
+        '[👌 Continue] | [👀 Check]\n'
+        'MSG_END\n'
+    )
+    proc = subprocess.run([shell, '-c', script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 1
+    assert proc.stdout == ''
+    assert proc.stderr == (
+        'Not sent: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\n'
+        'Monthly total: 51 orders\n'
+        'Quotes: "double" and \'single\'\n'
+        '> quoted line\n'
+        '\n'
+        '---\n'
+        '[👌 Continue] | [👀 Check]\n'
+    )
+    topic_script = (
+        'R=$(printf "51 orders") && "$PYTHON" "$RUNNER" topic new --title "Orders" <<MSG_END\n'
+        'Opened count: $R\n'
+        'MSG_END\n'
+    )
+    proc_topic = subprocess.run([shell, '-c', topic_script], env=env, capture_output=True, text=True, check=False)
+    assert proc_topic.returncode == 1
+    assert proc_topic.stdout == ''
+    assert proc_topic.stderr == (
+        'Not opened: a command in the background cannot speak in main. Send it from the Turn itself.\n'
+        'The words that were not sent:\n'
+        'Opened count: 51 orders\n'
+    )
+    assert owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'] == before_msgs

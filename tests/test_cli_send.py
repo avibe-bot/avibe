@@ -329,7 +329,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -337,7 +337,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
+        "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
         "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
         "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody\n"
@@ -347,6 +347,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  --when now        joins the running Turn, or starts one (default)\n"
         "  --when next       waits until the running Turn has ended\n"
         "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
+        "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -623,7 +624,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
     assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]\n")
+    assert expected["help"].startswith("usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
 
@@ -648,10 +649,14 @@ def test_why_a_sent_message_stays_as_it_is(invoke, code, sentence, anew):
     run, submit = invoke
     submit.return_value = result({"ok": False, "code": code, "reason": "too_long", "count": 30001, "limit": 30000})
     ref = "topk7m2x9qf4c/7"
-    assert run("--edit", ref) == (1, f"Not changed: {sentence}{' Say it in a new message.' if anew else ''}\n")
+    unsent = "The words that were not sent:\nbrief\n" if code == "not_running" else ""
+    assert run("--edit", ref) == (1, f"Not changed: {sentence}{' Say it in a new message.' if anew else ''}\n{unsent}")
     assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="rewrite", ref=ref, text="brief")
     assert run("--withdraw", ref) == (1, f"Not withdrawn: {sentence}\n")
     assert submit.call_args.args[0]["arguments"] == dict(command="room", room_command="withdraw", ref=ref)
+    if code == "invalid_text":
+        submit.return_value = result({"ok": False, "code": "invalid_text", "reason": "not_running"})
+        assert run("--edit", ref) == (1, "Not changed: it can be done only while a Turn of yours is running.\n")
 
 
 def test_a_change_that_got_no_answer_may_be_asked_again(invoke):

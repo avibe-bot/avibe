@@ -964,9 +964,9 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and route.get("failure"):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure')):
         return config, "local"
-    if not route.get("last_resort"):
+    if not (route.get('folder_alert') or route.get('last_resort')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
@@ -1121,7 +1121,9 @@ def _web_push_owner_metadata_for_message(
 
 def _check_workspace_grant(conn, message_id, route, principal, metadata, subscription, expected_device) -> None:
     """Revalidate this grant; never reroute an in-flight payload."""
-    if _web_push_owner_metadata_for_message(conn, message_id) != (WORKSPACE_NOTICE_SESSION_ID, route):
+    if not route.get('folder_alert') and _web_push_owner_metadata_for_message(conn, message_id) != (
+        WORKSPACE_NOTICE_SESSION_ID, route,
+    ):
         raise _WorkspaceSkip("workspace_route_changed")
     if _workspace_owner_metadata(conn, principal) != metadata:
         raise _WorkspaceSkip("workspace_grant_changed")
@@ -1656,7 +1658,13 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
         return set()
 
 
-def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
+def push_folder_alert(text, pending):
+    # Controller only. Never place folder names in the shared Inbox or its history.
+    payload = dict(title="Avibe", body=text, tag="folders", url="/", session_id=WORKSPACE_NOTICE_SESSION_ID)
+    return _send_to_enabled_subscriptions(payload, pending)
+
+
+def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None) -> bool | None:
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
     deadline = time.monotonic() + _ON_SCREEN_DELAY
     cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
@@ -1666,7 +1674,7 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
 
     attempt = _new_delivery_attempt(payload)
     try:
-        _deliver_inbox_push(payload, attempt, deferred, cutoff)
+        _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending)
     except Exception as exc:
         if attempt["session_id"] != WORKSPACE_NOTICE_SESSION_ID:
             raise
@@ -1678,6 +1686,12 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
         if deferred:
             time.sleep(max(0.0, deadline - time.monotonic()))
             _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
+    if attempt['disposition'] in (WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION, WEB_PUSH_DISPOSITION_MUTED) or (
+        attempt['disposition'] == WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
+        and attempt.get('reason') == 'workspace_device_unlinked'
+    ):
+        return None
+    return attempt["disposition"] == WEB_PUSH_DISPOSITION_SENT
 
 
 def _record_workspace_skip(attempt, reason):
@@ -1687,21 +1701,28 @@ def _record_workspace_skip(attempt, reason):
         entry.update(disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, reason=reason)
 
 
-def _deliver_inbox_push(payload, attempt, deferred, cutoff):
+def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None):
     from config.json_time import utc_now_iso_z
     from core.web_push import is_native_relay_subscription, send_web_push
     from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
+    def outstanding(conn):
+        return folder_pending() if folder_pending is not None else _message_still_unread(conn, payload.get("message_id"))
+
     with sqlite_engine_scope() as engine:
         with engine.connect() as conn:
-            session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
+            if folder_pending is not None:
+                session_id = WORKSPACE_NOTICE_SESSION_ID
+                owner_metadata = dict(folder_alert=True)
+            else:
+                session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
             if cutoff is None and session_id != payload.get('session_id'):
                 return
             workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
             if workspace:
                 attempt["session_id"] = session_id
-                if not _message_still_unread(conn, payload.get("message_id")):
+                if not outstanding(conn):
                     _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
                     return
         if workspace:
@@ -1726,11 +1747,11 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff):
                     }
                 _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
 
-            if not _message_still_unread(conn, payload.get("message_id")):
+            if not outstanding(conn):
                 _finish_suppressed_read()
                 return
             decisions = _resolve_owner_authorization_decisions(owner_metadata)
-            if not _message_still_unread(conn, payload.get("message_id")):
+            if not outstanding(conn):
                 # The authorization resolution may block for a bounded sync
                 # retry; a message opened meanwhile must not still notify.
                 _finish_suppressed_read()
@@ -1921,7 +1942,7 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff):
                     delivery.enter_context(_owner_delivery_lock(delivery_owner))
                 preferences = get_notification_preferences(delivery_owner)
                 with engine.connect() as conn:
-                    if not _message_still_unread(conn, payload.get("message_id")):
+                    if not outstanding(conn):
                         suppressed_read_count += 1
                         owner_suppressed_read_counts[delivery_owner] = (
                             owner_suppressed_read_counts.get(delivery_owner, 0) + 1
@@ -1971,7 +1992,7 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff):
                         with _owner_delivery_lock(delivery_owner), engine.connect() as conn:
                             _check_workspace_grant(conn, payload.get("message_id"), route, principal, owner_metadata,
                                                    subscription, linked_devices.get(subscription["endpoint"]))
-                            if not _message_still_unread(conn, payload.get("message_id")):
+                            if not outstanding(conn):
                                 suppressed_read_count += 1
                                 owner_suppressed_read_counts[delivery_owner] = suppressed_read_count
                                 continue

@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -12,7 +12,6 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
-import { setArchiveRestoreUiEnabledForTests } from '@/components/workbench/sessionArchived';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
@@ -28,7 +27,6 @@ import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types'
 import { countTopicUnread } from '@/lib/topicList/unread';
 import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
 import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
-import { unreadByCategory } from '@/lib/notificationPreferences';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
@@ -61,9 +59,6 @@ function notificationActions(preference: WorkbenchFixtures['desktopNotifications
   };
 }
 
-/** The Bots' Sessions, which the Inbox files under Bots rather than Sessions. */
-const botSessionIds = (fixtures: WorkbenchFixtures) => new Set((fixtures.bots ?? []).map((bot) => bot.session_id));
-
 function inboxValue(fixtures: WorkbenchFixtures): InboxState {
   const unreadBySession = fixtures.unreadBySession ?? {};
   const counts = Object.values(unreadBySession);
@@ -73,7 +68,6 @@ function inboxValue(fixtures: WorkbenchFixtures): InboxState {
     unreadBySession,
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
-    unreadByCategory: unreadByCategory(unreadBySession, botSessionIds(fixtures)),
     // Every notification switch on, as a new install has them.
     badgeTotal: totalUnread,
     unreadSessions: counts.filter((n) => n > 0).length,
@@ -300,11 +294,6 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
-  useLayoutEffect(() => {
-    if (fixtures.archiveRestoreUi === undefined) return;
-    setArchiveRestoreUiEnabledForTests(fixtures.archiveRestoreUi);
-    return () => setArchiveRestoreUiEnabledForTests(null);
-  }, [fixtures.archiveRestoreUi]);
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(
@@ -327,6 +316,7 @@ export function DesignShell({
       readerPrincipal: fixtures.readerPrincipal,
       topicList: Boolean(fixtures.topicList),
       letters: fixtures.letters === true,
+      reviseLatest: fixtures.reviseLatest === true,
     }),
     [fixtures],
   );

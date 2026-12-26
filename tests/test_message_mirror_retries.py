@@ -284,12 +284,75 @@ async def test_publication_failure_never_invalidates_or_retries_committed_receip
         assert len(conn.execute(select(messages)).all()) == 1
 
 
+@pytest.mark.asyncio
+async def test_parked_reply_link_frees_the_writer_and_the_shared_worker(state, monkeypatch, tmp_path_factory):
+    """Land once, including a usable card. A late probe never publishes a second token."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from vibe import ui_server
+
+    tmp_path = tmp_path_factory.mktemp('external').resolve()
+    slow = tmp_path / 'quiet' / 'slow.txt'
+    fast = tmp_path / 'fast.txt'
+    slow.parent.mkdir()
+    slow.write_text('slow')
+    fast.write_text('fast')
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    entered, release, finished = asyncio.Event(), threading.Event(), asyncio.Event()
+    real = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == slow:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(8)
+            loop.call_soon_threadsafe(finished.set)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', resolve)
+    text = f'Answer: [one]({slow.as_uri()}) and [two]({fast.as_uri()})'
+    task = asyncio.create_task(mirror.persist_agent_message_async(context(), 'result', text))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        other = await asyncio.wait_for(mirror.persist_agent_message_async(context('slack'), 'result', 'independent'), 2)
+        assert other['text'] == 'independent'
+        answer = await asyncio.wait_for(task, 5)
+        assert 'file:' not in answer['text'] and answer['text'].count('/api/media/') == 2
+        with state.connect() as conn:
+            token, size = conn.execute(select(media_objects.c.token, media_objects.c.size_bytes).where(
+                media_objects.c.local_path == str(slow))).one()
+        assert size is None and f'[one](/api/media/{token})' in answer['text']
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(finished.wait(), 2)
+    with state.connect() as conn:
+        assert sorted(conn.execute(select(media_objects.c.local_path)).scalars()) == sorted([str(fast), str(slow)])
+        assert len(conn.execute(select(messages)).all()) == 2
+    response = await asyncio.to_thread(ui_server.app.test_client().get, f'/api/media/{token}', base_url='http://127.0.0.1')
+    assert response.status_code == 200 and response.content == b'slow'
+
+
+def test_missing_reply_file_and_directory_keep_cards_but_are_not_ready_to_send(state, tmp_path):
+    missing = tmp_path / 'missing.png'
+    text = f'![picture]({missing.as_uri()}) [folder]({tmp_path.as_uri()})'
+    assert not workbench_media.prepare_reply_media(text)  # A spoken attachment still has to exist.
+    row = mirror.persist_agent_message(context(), 'result', text)
+    assert row['text'].count('/api/media/') == 2 and 'file:' not in row['text']
+    with state.connect() as conn:
+        assert dict(conn.execute(select(media_objects.c.local_path, media_objects.c.size_bytes)).all()) == {
+            str(missing.resolve()): None, str(tmp_path.resolve()): None,
+        }
+
+
 def test_retry_rebuilds_media_and_citations_from_original_body(state, monkeypatch, tmp_path):
     image = tmp_path / "answer.png"
     image.write_bytes(b"test image")
     source = CitationSource(ref_id="turn0view0", title="Source", url="https://example.com/source")
+    # A lone slash is also a valid absolute file URI on POSIX.
+    url = image.as_uri().replace('file:///', 'file:/') if image.anchor == '/' else image.as_uri()
     raw, bundle = register_citations(
-        f"![answer]({image.as_uri()}) Citation\ue200cite\ue202turn0view0\ue201",
+        f"![answer]({url}) Citation\ue200cite\ue202turn0view0\ue201",
         {source.ref_id: source}, unresolved_label="unavailable",
     )
     original_append = messages_service.append

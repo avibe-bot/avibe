@@ -112,7 +112,7 @@ def send_room(controller, request) -> dict | None:
     params = (call, name, address.answers, args['message'], args['operation_key'])
     return _spoken(engine, handle, token, call, args['message'],
                    lambda speech, conn, prepared: speech.speak(
-                       conn, *params, prepared=prepared,
+                       conn, *params, prepared=prepared, reopen=args.get('reopen', False),
                        quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
                    lambda speech, conn: speech.prior(conn, *params))
 

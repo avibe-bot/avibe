@@ -33,12 +33,12 @@ const draw = (topicList: boolean, element: ReactElement) => render(
 const card = (project: string | null) => {
   const session: InboxSession = {
     session_id: 's', scope_id: null, project_id: project, project_name: project, title: 'Plan the trip',
-    last_activity_at: '2026-11-06T07:50:00Z', last_message_author: 'agent', replied: false,
+    last_activity_at: '2026-11-06T07:50:00Z', last_message_author: 'agent',
     preview_text: '', preview_at: null, unread_count: 0, unread: false,
   };
   return (
     <InboxCard
-      session={session} unread={0} quiet={false} inBotSection={false} bot={undefined} botLabel="" canChat minute={0}
+      session={session} unread={0} quiet={false} bot={undefined} botLabel="" canChat minute={0}
       t={((key: string) => key) as unknown as TFunction} onOpen={() => undefined} onMarkRead={() => undefined}
     />
   );

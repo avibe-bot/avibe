@@ -895,7 +895,10 @@
     "opencodeHistoryDowngrade": "该会话包含较新的 OpenCode 2.x 历史记录，OpenCode 1.x 无法完整读取。请切换回 OpenCode 2.x 打开该会话，或新建一个会话。",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x 尚未完成会话历史迁移。请稍后重试或检查 OpenCode 服务日志。",
     "opencodeHistoryContinuityError": "无法验证该 OpenCode 会话的历史连续性。请使用保存有最新历史记录的 OpenCode 版本打开，或新建一个会话。",
-    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。"
+    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。",
+    "folderSilent": "Avibe 现在读不到「{folder}」。",
+    "folderMacQuestion": "请到 Mac 屏幕上看看，是不是有系统提问没回答。",
+    "folderResend": "这条消息没有处理，文件夹恢复后请再发一次。"
   },
   "success": {
     "settingsUpdated": "设置更新成功！",

@@ -934,7 +934,6 @@ describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
       unreadLoaded: true,
       totalUnread: 5,
       unreadSessions: 1,
-      unreadByCategory: { bot: 0, session: 5 },
       badgeTotal: 5,
       nextCursor: null,
       feedStatus: 'loaded',

@@ -33,11 +33,11 @@ async def test_empty_trial_is_a_released_input_even_after_restart(episode, monke
         engine.dispose()
         agent = _Harness(engine, tmp_path, "avibe", [], session_id=SID).agent
         assert SID in agent._sessions_with_unconsumed_inputs()
-        pending, = agent._unconsumed_inputs(SID, turn_id=tid)
+        pending, = agent._unconsumed_inputs(SID)
         assert pending[0] == trial and "Fixture0" in pending[1]
         for _ in range(2):
             assert await agent.recover_runtime_state() == []
-        assert not agent._unconsumed_inputs(SID, turn_id=tid)
+        assert not agent._unconsumed_inputs(SID)
         assert SID not in agent._sessions_with_unconsumed_inputs()
     else:
         await _consume(engine, SID, tid)

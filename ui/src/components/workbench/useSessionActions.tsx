@@ -1,7 +1,7 @@
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Archive, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
+import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchSession } from '../../context/ApiContext';
@@ -44,8 +44,9 @@ export interface SessionActionsOptions {
   /** Navigate to a session (the fork target). Always called inside the
    *  unsaved-changes authorization's runner (see below). */
   onOpenSession: (sessionId: string) => void;
-  /** After a successful archive — the chat leaves the dead session, rows just drop. */
-  onArchived?: () => void;
+  /** After a successful archive — the chat leaves the dead session, rows just drop.
+   *  Ending a topic asks nothing first, so he may be in another chat by then: hence the id. */
+  onArchived?: (sessionId: string) => void;
   /** Mirror a write into a surface-local copy of the session (the chat page holds
    *  its own ``session`` state, which the provider cache doesn't feed). The session
    *  id is passed back so a surface that has since moved on can ignore it. */
@@ -101,11 +102,13 @@ export const useSessionActions = ({
   const [pinning, setPinning] = useState(false);
   const [forking, setForking] = useState(false);
   const [movingVisibility, setMovingVisibility] = useState(false);
+  const [ending, setEnding] = useState(false);
   // Refs, not the state above: a second click can land before React re-renders
   // with the disabled row (a double fork spawns two sessions).
   const pinningRef = useRef(false);
   const forkingRef = useRef(false);
   const movingVisibilityRef = useRef(false);
+  const endingRef = useRef(false);
 
   // A read-only session (archived, or a runtime-owned ``system`` row) refuses every
   // one of these server-side — 409 archived / 403 reserved_session — so the whole
@@ -124,10 +127,33 @@ export const useSessionActions = ({
     setArchiveRequestId(null);
   }, [targetId]);
 
+  // A topic with a partner is ended, not archived: nothing is lost with it, so it goes at once and can be taken back.
+  const partnerTopic = target?.visibility === 'topic';
+  const endTopic = useCallback(async () => {
+    if (!targetId || endingRef.current) return;
+    endingRef.current = true;
+    setEnding(true);
+    try {
+      await archiveSession(ownerProjectId, targetId);
+      showToast(t('topics.ended'), 'success', {
+        label: t('common.undo'),
+        onClick: () => void api.restoreSession(targetId).catch((err: { code?: string }) => showToast(t(
+          err?.code === 'project_archived' ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.restoreFailed'), 'error')),
+      });
+      onArchived?.(targetId);
+    } catch {
+      // apiFetch already surfaced the error toast.
+    } finally {
+      endingRef.current = false;
+      setEnding(false);
+    }
+  }, [api, archiveSession, onArchived, ownerProjectId, showToast, t, targetId]);
+
   const requestArchive = useCallback(() => {
     if (!targetId) return;
-    setArchiveRequestId(targetId);
-  }, [targetId]);
+    if (partnerTopic) void endTopic();
+    else setArchiveRequestId(targetId);
+  }, [endTopic, partnerTopic, targetId]);
 
   const togglePinned = useCallback(async () => {
     if (!target || pinningRef.current) return;
@@ -203,9 +229,23 @@ export const useSessionActions = ({
     // cannot reference the session you are already typing in, which is also why
     // the chat header never shows this row for its own session.
     // A topic with a partner runs nothing itself: there is nothing to fork, to hide or to refer to.
-    const partnerTopic = target.visibility === 'topic';
     const canReference = !partnerTopic && insertTarget != null && insertTarget.sessionId !== target.id;
     const rows: SessionActionDescriptor[] = botSession ? [] : [
+      ...(partnerTopic && lifecycleWritable
+        ? [
+            {
+              id: 'end' as const,
+              group: 'end' as const,
+              icon: CircleCheck,
+              label: t('topics.menu.end'),
+              hint: archiveHint,
+              mint: true,
+              pending: ending,
+              disabled: ending,
+              onSelect: () => void endTopic(),
+            },
+          ]
+        : []),
       ...(onMoveStart
         ? [
             {
@@ -269,7 +309,7 @@ export const useSessionActions = ({
       disabled: movingVisibility,
       onSelect: () => void toggleVisibility(),
     });
-    if (lifecycleWritable && !botSession) {
+    if (lifecycleWritable && !botSession && !partnerTopic) {
       rows.push({
         id: 'archive',
         group: 'lifecycle',
@@ -294,13 +334,16 @@ export const useSessionActions = ({
     inBackground,
     movingVisibility,
     toggleVisibility,
+    partnerTopic,
+    ending,
+    endTopic,
     requestArchive,
     archiveHint,
     lifecycleWritable,
     botSession,
   ]);
 
-  const archiveDialog = lifecycleWritable && target && !botSession ? (
+  const archiveDialog = lifecycleWritable && target && !botSession && !partnerTopic ? (
     <ArchiveSessionDialog
       sessionId={archiveOpen ? archiveRequestId : null}
       sessionTitle={target.title}
@@ -309,7 +352,7 @@ export const useSessionActions = ({
       onOpenChange={(open) => setArchiveRequestId(open ? targetId : null)}
       onConfirm={async () => {
         await archiveSession(ownerProjectId, target.id);
-        onArchived?.();
+        onArchived?.(target.id);
       }}
     />
   ) : null;

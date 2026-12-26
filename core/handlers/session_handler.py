@@ -30,6 +30,7 @@ from modules.agents.claude_process_reaper import (
     stop_claude_process,
 )
 from config.workdirs import ensure_workdir
+from core.folder_health import FolderTimeout, read_folder
 from config.v2_config import (
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -55,6 +56,7 @@ from core.runtime_activation import RuntimeActivationIdentity
 from core.services.session_fork import pending_native_fork_source
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
 
@@ -554,12 +556,13 @@ class SessionHandler(BaseHandler):
             (
                 "managed_skills_changed",
                 getattr(client, "_vibe_managed_skills_env", {})
-                != managed_skill_environment(
-                    working_path,
-                    project_base=managed_skill_project_base(context),
-                ),
+                != await read_folder(working_path, lambda: managed_skill_environment(
+                    working_path, project_base=managed_skill_project_base(context),
+                )),
             ),
-            ("git_path_changed", getattr(client, "_vibe_git_path_state", None) != self._claude_git_path_state(working_path)),
+            ("git_path_changed", getattr(client, "_vibe_git_path_state", None) != await read_folder(
+                working_path, lambda: self._claude_git_path_state(working_path),
+            )),
         )
         reason = next((name for name, changed in changes if changed), None)
         if reason is None:
@@ -1452,11 +1455,9 @@ class SessionHandler(BaseHandler):
         # Priority: subagent params > channel config > Agent model.
         # Note: agent frontmatter model is applied later after loading agent file
         effective_agent = subagent_name or (routing.claude_agent if routing else None)
-        resolved_agent = self._resolve_claude_agent_inputs(
-            effective_agent,
-            working_path,
-            agent_system_prompt,
-        )
+        resolved_agent = await read_folder(working_path, lambda: self._resolve_claude_agent_inputs(
+            effective_agent, working_path, agent_system_prompt,
+        ))
         # Store explicit model override (not including default yet)
         from config.v2_settings import routing_model_for_backend, routing_reasoning_effort_for_backend
 
@@ -1655,14 +1656,14 @@ class SessionHandler(BaseHandler):
         claude_config = launch_inputs.config
         launch_config = SimpleNamespace(claude=claude_config)
 
-        # Ensure working directory exists
-        if not os.path.exists(working_path):
-            try:
-                ensure_workdir(working_path)
-                logger.info(f"Created working directory: {working_path}")
-            except Exception as e:
-                logger.error(f"Failed to create working directory {working_path}: {e}")
-                working_path = os.getcwd()
+        try:
+            await read_folder(working_path, lambda: ensure_workdir(working_path))
+        except FolderTimeout:
+            raise
+        except Exception as exc:
+            # Preserve Claude's existing fallback on creation errors only.
+            logger.error("Failed to create working directory %s: %s", working_path, exc)
+            working_path = os.getcwd()
 
         # Claude Code does not auto-discover every selected agent file. The
         # turn-boundary resolver supplies one prompt, allowlist, and model to
@@ -1741,17 +1742,13 @@ class SessionHandler(BaseHandler):
         if model_hub_launch is not None:
             claude_env = build_claude_hub_env(claude_env, model_hub_launch)
         claude_env.update(self._caller_env_for_context(context))
-        claude_env.update(
-            managed_skill_environment(
-                working_path,
-                project_base=managed_skill_project_base(context),
-            )
-        )
-        prepend_managed_tools_to_path(
-            claude_env,
-            base_env=os.environ,
-            working_dir=working_path,
-        )
+        skills_env = await read_folder(working_path, lambda: managed_skill_environment(
+            working_path, project_base=managed_skill_project_base(context),
+        ))
+        claude_env.update(skills_env)
+        await read_folder(working_path, lambda: prepend_managed_tools_to_path(
+            claude_env, base_env=os.environ, working_dir=working_path,
+        ))
         git_path_state = claude_env["PATH"] if "PATH" in claude_env else os.environ.get("PATH", "")
         claude_env[AVIBE_CLAUDE_PROCESS_OWNER_ENV] = AVIBE_CLAUDE_SESSION_OWNER
         if self._should_mark_claude_isolated_env():
@@ -1829,14 +1826,7 @@ class SessionHandler(BaseHandler):
         setattr(client, "_vibe_pending_skill_catalog", skill_catalog_sink[0] if skill_catalog_sink else None)
         setattr(client, "_vibe_stderr_lines", claude_stderr_lines)
         setattr(client, "_vibe_caller_env", self._caller_env_for_context(context))
-        setattr(
-            client,
-            "_vibe_managed_skills_env",
-            managed_skill_environment(
-                working_path,
-                project_base=managed_skill_project_base(context),
-            ),
-        )
+        setattr(client, "_vibe_managed_skills_env", skills_env)
         setattr(client, "_vibe_git_path_state", git_path_state)
         setattr(client, "_vibe_reasoning_effort", effective_effort)
         setattr(client, "_vibe_runtime_epoch", runtime_epoch)
@@ -1973,8 +1963,7 @@ class SessionHandler(BaseHandler):
             context=context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            skills_cwd=working_path,
-            skills_project_base=managed_skill_project_base(context),
+            **await native_prompt_folder(working_path, managed_skill_project_base(context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",
         )

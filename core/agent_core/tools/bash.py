@@ -14,6 +14,9 @@ import asyncio
 import logging
 import os
 import re
+import sys
+import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -47,7 +50,9 @@ from core.agent_core.tools.jobs import (
     JobStartError,
     LocalJobHost,
 )
-from core.agent_core.tools.paths import os_reason
+from core.agent_core.tools import folder_words
+from core.agent_core.tools.paths import folder_error, os_reason
+from core.folder_health import FolderTimeout, command_silence, read_folder
 from core.agent_core.tools.output import FINISH_BYTES, JobOutput
 from core.agent_core.tools.shell import Shell, default_shell
 
@@ -57,6 +62,12 @@ DEFAULT_FOREGROUND_WINDOW_S = 120.0
 _MAX_TIMEOUT_S = 2_147_483.647
 _PROGRESS_INTERVAL_S = 0.1  # Pi's BASH_UPDATE_THROTTLE_MS
 _WATCH_GRACE_S = 0.5
+_PERSON_GRACE_S = 5.0
+_MOVED_ASIDE = (
+    'Someone wrote to you, so this command was moved aside. It is still running, now as Watch {watch_id}; '
+    'starting it again would run it twice. You will get a follow-up message when it finishes.'
+)
+_SILENT = 'It has given no output. The folder {folder} has not answered for {n} seconds, which may be why.'
 
 BASH_SCHEMA: Mapping[str, Any] = {
     "type": "object",
@@ -169,7 +180,7 @@ def _stopped_line(reason: Optional[str], timeout_s: Optional[float]) -> Optional
     return "Command was stopped before it finished"
 
 
-async def handover_result(output: JobOutput, watch_id: str) -> ToolResult:
+async def handover_result(output: JobOutput, watch_id: str, *, moved_aside=False, cwd='', command='') -> ToolResult:
     """Avibe: the command keeps running as a Watch; the model sees the output so far and how to manage it."""
     # A one-shot render reads the whole retained log (head, omitted middle, tail), not one poll's worth.
     await output.poll_off_loop(FINISH_BYTES)
@@ -181,6 +192,11 @@ async def handover_result(output: JobOutput, watch_id: str) -> ToolResult:
         text,
         "",
     ]
+    if moved_aside:
+        lines[0] = _MOVED_ASIDE.format(watch_id=watch_id)
+    if not output.has_output and isinstance(cwd, str) and cwd and (silent := command_silence(cwd, command)):
+        line = _SILENT.format(folder=silent[0], n=silent[1])
+        lines.insert(1, line + (' ' + folder_words.MAC_QUESTION if sys.platform == 'darwin' else ''))
     if truncation is None:
         lines.append(output.where())
     lines += [f"Check: vibe watch show {watch_id}", f"Stop: vibe watch remove {watch_id}"]
@@ -188,7 +204,7 @@ async def handover_result(output: JobOutput, watch_id: str) -> ToolResult:
 
 
 async def recovered_result(
-    jobs: LocalJobHost, job_id: str, status: JobStatus, watch_id: Optional[str]
+    jobs: LocalJobHost, job_id: str, status: JobStatus, watch_id: Optional[str], *, explicit_watch: bool = False
 ) -> Optional[ToolResult]:
     """The result of a ``bash`` call whose run ended before it committed one (``recovery.md`` T2).
 
@@ -200,7 +216,12 @@ async def recovered_result(
     """
     output = JobOutput(jobs, job_id)
     if watch_id is not None:
-        return await handover_result(output, watch_id)
+        try:
+            meta = {} if explicit_watch else await asyncio.to_thread(jobs.meta, job_id)
+        except (OSError, KeyError, ValueError, RecursionError):
+            meta = {}  # An optional folder hint cannot undo an existing Watch.
+        return await handover_result(output, watch_id, moved_aside=status.moved_aside,
+                                     cwd=meta.get('cwd'), command=meta.get('command'))
     if status.state == "exited":
         return await final_result(output, status)
     if status.state != "gone":
@@ -215,6 +236,7 @@ async def settle_in_foreground(
     job_id: str,
     *,
     stop: asyncio.Event,
+    person_at: float | None = None,
     foreground_window_s: float = DEFAULT_FOREGROUND_WINDOW_S,
 ) -> tuple[JobStatus, Optional[str]]:
     """Settle a job that survived a restart as its live call would (``recovery.md`` T2).
@@ -233,8 +255,13 @@ async def settle_in_foreground(
         launched = datetime.fromisoformat(str(jobs.meta(job_id).get("created_at") or "").replace("Z", "+00:00"))
         # A wall clock that stepped back never stretches the window past its length.
         remaining: Optional[float] = min(window_s, window_s - (datetime.now(timezone.utc) - launched).total_seconds())
+        cutoff = max(launched.timestamp(), person_at) + _PERSON_GRACE_S if person_at is not None else float('inf')
+        moved = cutoff < launched.timestamp() + window_s
+        if moved:
+            remaining = min(_PERSON_GRACE_S, cutoff - time.time())
     except ValueError:
         remaining = 0.0
+        moved = False
     status = await _wait_or_stop(jobs, job_id, max(0.0, remaining or 0.0), stop)
     if status.state != "running":
         return status, None
@@ -244,7 +271,7 @@ async def settle_in_foreground(
             # As the live call checks its Stop before each handover: the Stop ends the command.
             return await _wait_or_stop(jobs, job_id, 0, stop), None
         try:
-            return status, await jobs.hand_over(job_id)
+            return replace(status, moved_aside=moved), await jobs.hand_over(job_id)
         except JobHandOverUnavailable as exc:
             error = exc
             break
@@ -317,9 +344,16 @@ class BashTool:
             watch = optional_bool_arg(arguments, "watch")
         except ToolInputError as exc:
             return error_result(str(exc))
-        if not os.path.isdir(ctx.cwd):
+        def check_directory():
+            return os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
+
+        try:
+            exists, accessible = await read_folder(ctx.cwd, check_directory)
+        except FolderTimeout as exc:
+            return folder_error(exc, folder_words.NOT_STARTED)
+        if not exists:
             return error_result(f"Working directory does not exist: {ctx.cwd}\nCannot execute {self._spec.name} commands.")
-        if not os.access(ctx.cwd, os.X_OK):
+        if not accessible:
             return error_result(
                 f"Working directory is not accessible: {ctx.cwd}\nCannot execute {self._spec.name} commands."
             )
@@ -339,6 +373,9 @@ class BashTool:
                 timeout_s=timeout,
                 call=ctx.call,
             )
+        except FolderTimeout as exc:
+            # The wrapper cannot run the command without a go decision from start().
+            return folder_error(exc, folder_words.NOT_STARTED)
         except JobStartError as exc:
             return error_result(str(exc))
         except OSError as exc:
@@ -362,7 +399,7 @@ class BashTool:
         handover_error: Optional[Exception] = None
         while True:
             status = await self._wait_in_foreground(
-                job_id, window, ctx.cancel, refresh if ctx.on_progress is not None else None
+                job_id, window, ctx.cancel, refresh if ctx.on_progress is not None else None, ctx.person_waiting_since
             )
 
             if status is not None and status.state != "running" or ctx.cancel.cancelled:
@@ -385,7 +422,8 @@ class BashTool:
             release_shell(ctx.env)
             watch_id, handover_error = await self._hand_over(job_id)
             if watch_id is not None:
-                return await handover_result(output, watch_id)
+                return await handover_result(output, watch_id, moved_aside=bool(status and status.moved_aside),
+                                             cwd=None if watch else ctx.cwd, command=command)
             window = None  # No Watch owns it: keep following until it ends or is stopped.
 
     async def _hand_over(self, job_id: str) -> tuple[Optional[str], Optional[Exception]]:
@@ -407,22 +445,34 @@ class BashTool:
         return None, error
 
     async def _wait_in_foreground(
-        self, job_id: str, window: Optional[float], cancel: CancelToken, refresh: Optional[Callable[[], Awaitable[None]]]
+        self, job_id: str, window: Optional[float], cancel: CancelToken, refresh: Optional[Callable[[], Awaitable[None]]],
+        person_waiting_since: Callable[[], float | None] | None,
     ) -> Optional[JobStatus]:
         """Keep the completion wait (and its probe backoff) alive across output refreshes."""
         if cancel.cancelled:
             return None
+        started = time.monotonic()
         waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=window))
         cancelled = asyncio.create_task(cancel.wait())
-        tick = _PROGRESS_INTERVAL_S if refresh is not None else None
+        shorten = window is not None and window > _PERSON_GRACE_S and person_waiting_since is not None
+        tick = _PROGRESS_INTERVAL_S if refresh is not None or shorten else None
+        moved = False
         try:
             while not waiting.done() and not cancel.cancelled:
+                if shorten and (since := person_waiting_since()) is not None:
+                    cutoff = max(started, since) + _PERSON_GRACE_S
+                    if cutoff < started + window and time.monotonic() >= cutoff:
+                        # Withdraw only the status wait. The wrapper still owns the command's timeout.
+                        waiting.cancel()
+                        await asyncio.gather(waiting, return_exceptions=True)
+                        moved = True
+                        break
                 done, _ = await asyncio.wait({waiting, cancelled}, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
                 if not done and refresh is not None:
                     await refresh()
             # A running sample may predate the window's end (probe delivery or output refresh
             # can be delayed). Check once at handover, never once per progress tick.
-            if not cancel.cancelled and waiting.result().state == "running":
+            if not cancel.cancelled and (moved or waiting.result().state == "running"):
                 waiting = asyncio.create_task(self._jobs.wait(job_id, deadline_s=0))
                 await asyncio.wait({waiting, cancelled}, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -430,4 +480,6 @@ class BashTool:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(waiting, cancelled, return_exceptions=True)
+        if moved and not waiting.cancelled() and waiting.result().state == 'running':
+            return replace(waiting.result(), moved_aside=True)
         return None if waiting.cancelled() else waiting.result()

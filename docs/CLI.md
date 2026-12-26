@@ -1190,6 +1190,8 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
+When reading a working directory hangs (for example, while macOS is waiting on a folder permission prompt), is interrupted (`EINTR`), or the drive is known to be disconnected, new Tasks wait and resume once the folder is readable again. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
+
 ### `vibe send`
 
 Send a numbered message to an existing Bot or Session of this Avibe. The message
@@ -1250,6 +1252,9 @@ MSG_END
 - A Bot also speaks to its user with this command, in its main chat (`product`)
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
   message.
+- A topic that was ended takes nothing at first: the command says who ended it and
+  when, and sends nothing. An answer the user asked for still belongs in it: send it
+  again with `--reopen`, and the topic comes back to the user with it, unread.
 - `--edit ADDRESS/NUMBER` replaces the Bot's latest message to the user in place
   with the text from standard input. The number stays and nobody is notified. It
   works until the user writes below that message; messages with a file, a picture
@@ -1295,9 +1300,9 @@ vibe topic restore topk7m2x9qf4c
   opened when the words are refused. Without `--project` the topic stands outside
   of every Project and is the owner's alone; in a Project that other people can
   read, they read the topic too, and the answer says so.
-- `archive` takes a topic out of the list and keeps its messages; `restore`
-  brings it back. A Bot that writes to an archived topic, or links to one in a
-  message, is told who archived it and when.
+- `archive` ends a topic: it leaves the list and keeps its messages; `restore`
+  brings it back. A Bot that writes to an ended topic, or links to one in a
+  message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
 - When a Bot asks for a secret, an approval or a browser tab, the card stands
   where the user spoke to it last in the running Turn, or in its main chat.
@@ -1629,6 +1634,8 @@ user wants a managed background task with a guaranteed follow-up message.
 per-cycle timeout, while any positive value is persisted unchanged. A waiter exit
 listed in `--retry-exit-code` means "still waiting": the watch records it as
 `last_exit_code` and keeps `last_error` for real failures.
+
+When reading a working directory hangs, is interrupted (`EINTR`), or the drive is known to be disconnected, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with that state does not count as a failure. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
 
 ### `vibe version`
 

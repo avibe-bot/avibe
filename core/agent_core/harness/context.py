@@ -206,6 +206,8 @@ SKILL_TOKENS = 5_000
 SKILLS_TOTAL = 25_000
 SKILLS_WINDOW_DIVISOR = 10
 
+CHECKPOINT_TRIM_NOTICE = "Older messages were omitted to fit this request."
+
 # The checkpoint request (context.md section 11), verbatim; ``{...}`` fields are filled by ``checkpoint_request``.
 CHECKPOINT_REQUEST = """<context-checkpoint-request>
 This request comes from the harness that runs you, not from the user, and the user does not see it. Pause the work here and do not continue the task. What you do in this turn is consolidate: the way a person sorts through a day's experience in sleep, look back over the conversation above, update your understanding of yourself, of the goals, and of where things stand, and decide which of the user's own words are worth carrying forward.
@@ -1192,7 +1194,7 @@ def checkpoint_request(
     limits = {f"limit_{index}": limit for index, limit in enumerate(mind_limits(window), start=1)}
     body = CHECKPOINT_REQUEST.format(
         look_back=(
-            "Older messages were omitted to fit this request. Review the available conversation in order."
+            f"{CHECKPOINT_TRIM_NOTICE} Review the available conversation in order."
             if trimmed else "Go through what happened since the previous checkpoint, in order; "
             "at your first consolidation, go through the whole conversation."
         ),

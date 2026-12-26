@@ -215,6 +215,19 @@ describe('TopicRowMenu', () => {
     expect(screen.queryByText(/reference/i)).toBeNull();
   });
 
+  it.each(['sheet', 'popover'] as const)('ends a topic with a partner from its first entry, without asking (%s)', async (mode) => {
+    const { onArchived, onClose } = renderMenu({ mode, topic: makeTopic({ visibility: 'topic', partner: 'product' }) });
+    const entries = [...document.querySelectorAll<HTMLElement>('[data-topic-action]')];
+    expect(entries.map((entry) => entry.dataset.topicAction)).toEqual(['end', 'move', 'rename', 'pin']);
+    expect(entries[0].textContent).toBe('End topic');
+    expect(entries[0].className).toContain('text-mint-ink');
+    fireEvent.click(entries[0]);
+    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
+    expect(mocks.archiveSession).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1');
+    expect(screen.queryByText(/archive/i)).toBeNull();
+  });
+
   it('keeps Fork in reach where there is nothing to fork yet, and says why when it is pressed', () => {
     renderMenu({ mode: 'sheet', topic: makeTopic({ native_session_id: null }) });
     const fork = document.querySelector<HTMLButtonElement>('[data-topic-action="fork"]')!;

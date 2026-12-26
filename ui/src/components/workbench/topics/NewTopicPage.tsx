@@ -24,6 +24,7 @@ import { AgentRoutePicker } from '../AgentRoutePicker';
 import { PartnerRoutePicker } from '../bots/PartnerRoutePicker';
 import { usePartnerRoute } from '../bots/usePartnerRoute';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
+import { COMPOSER_COLUMN } from '../composerColumn';
 import { NeutralAgentFace } from './NeutralAgentFace';
 import {
   beginNewTopicSend,
@@ -390,7 +391,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
         className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4"
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
       >
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+        <div className={COMPOSER_COLUMN}>
           {!visibleError && sendInFlight && !ns.sending ? (
             <div
               role="status"

@@ -396,7 +396,8 @@ async def test_spawn_uses_the_stable_supervisor_entrypoint(tmp_path: Path, monke
     assert Path(supervisor).is_relative_to(paths.get_runtime_dir())
     assert Path(supervisor).read_bytes() == Path(watch_worker.__file__).read_bytes()
     kwargs = captured["kwargs"]
-    assert kwargs["cwd"] == str(tmp_path)
+    assert kwargs["cwd"] == str(Path(supervisor).parent)
+    assert kwargs["env"]["AVIBE_SUPERVISOR_CWD"] == str(tmp_path)
     assert kwargs["stdin"] == asyncio.subprocess.PIPE
     assert kwargs["stdout"] == asyncio.subprocess.PIPE
     assert kwargs["stderr"] == asyncio.subprocess.PIPE

@@ -971,6 +971,80 @@ def test_format_tool_activity_renders_real_diff_hunk_preview() -> None:
     assert len(plus_lines) == 1 and plus_lines[0].endswith("...") and len(plus_lines[0][2:]) <= 200
 
 
+def test_format_tool_activity_displays_paths_lexically_without_filesystem_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from modules.agents.acp.activity import _readable_tool_path
+    from modules.agents.acp.events import AcpToolCallUpdate
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool path formatting must not touch the filesystem")
+
+    update = AcpToolCallUpdate(
+        session_id="sess-1",
+        kind="tool_call_update",
+        tool_call_id="tc-paths",
+        title="File /workspace/proj/src/../src/app.py",
+        tool_kind="read",
+        status="completed",
+        raw_input=None,
+        raw_output=None,
+        content=(),
+        diffs=(),
+        locations=(
+            {"path": "/workspace/proj/lib/util.py", "line": 12},
+            {"path": "../outside/readme.md", "line": 3},
+            {"path": "/workspace/proj2/sibling.py", "line": 7},
+        ),
+        raw={},
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(os.path, "realpath", _forbid)
+        mp.setattr(os, "stat", _forbid)
+        mp.setattr(os, "lstat", _forbid)
+        mp.setattr(os, "getcwd", _forbid)
+
+        samples = [
+            _readable_tool_path("src/../src/app.py", "/workspace/proj/"),
+            _readable_tool_path("/workspace/proj/dir/file.py", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj", "/workspace/proj"),
+            _readable_tool_path("../other/notes.md", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj2/secret.py", "/workspace/proj"),
+            _readable_tool_path("/etc/a/../hosts", "/workspace/proj"),
+            _readable_tool_path("sub/file.py", None),
+        ]
+        rendered, title = acp_runtime_module._format_tool_activity(
+            update,
+            {
+                "cwd": "/workspace/proj/",
+                "title": update.title,
+                "status": "completed",
+                "locations": update.locations,
+            },
+        )
+
+    assert samples == [
+        "src/app.py",
+        "dir/file.py",
+        ".",
+        "/workspace/other/notes.md",
+        "/workspace/proj2/secret.py",
+        "/etc/hosts",
+        "sub/file.py",
+    ]
+    assert title == "File src/app.py"
+    assert rendered.splitlines() == [
+        "File src/app.py (completed)",
+        "lib/util.py:12",
+        "/workspace/outside/readme.md:3",
+        "/workspace/proj2/sibling.py:7",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_large_diff_preview_is_bounded_and_offloaded_off_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

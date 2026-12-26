@@ -33,6 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import { SeenSign } from './SeenSign';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -48,10 +49,11 @@ import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { QuickReplies } from './QuickReplies';
-import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
+import { BubbleRevisionFooter, ChangedMark, HeadStamp } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
-  formatRevisionHeadStamp,
+  formatWithdrawnStamp,
+  isRewritten,
   revisionOf,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
@@ -249,6 +251,8 @@ export type MessageRowProps = {
   // A message the reader sent that the server has not answered yet: the bubble
   // is drawn as sending until the server's row takes its place.
   pending?: boolean;
+  /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
+  seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -404,6 +408,7 @@ const MessageRowInner = memo(function MessageRowInner({
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
+  seen,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -501,12 +506,8 @@ const MessageRowInner = memo(function MessageRowInner({
       revisionTracker.latchSinceLine(message, true);
     }
   }, [canEvaluateSinceLine, revisionTracker, message]);
-  const headStamp = formatRevisionHeadStamp(message, {
-    enabled: hasRevisionHead,
-    isWithdrawn,
-    t,
-  });
-  const headStampTitle =
+  const headStamp = isWithdrawn ? formatWithdrawnStamp(message, { t }) : null;
+  const changedAt =
     hasRevisionHead && message.revised_at
       ? formatLocalDateTime(message.revised_at)
       : undefined;
@@ -647,7 +648,6 @@ const MessageRowInner = memo(function MessageRowInner({
   // and an opacity transition would keep restyling and painting after each crossing.
   const time = (
     <span
-      data-message-time={isAgentRevisionEligible ? '' : undefined}
       aria-hidden={isWithdrawn || undefined}
       className={clsx(
         'inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted',
@@ -902,25 +902,19 @@ const MessageRowInner = memo(function MessageRowInner({
       <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
         {senderHead}
         <div
-          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
           {bodyNode}
           {attachmentsNode}
+          {seen && <SeenSign live={seen === 'live'} />}
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
             {senderHead ? null : time}
             {isVoiceMessage(message.metadata) && <VoiceMark />}
-            {message.edited === true && (
-              <span
-                data-message-edited=""
-                className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
-              >
-                {t('chat.messageEditedTag')}
-              </span>
-            )}
+            {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
         ) : senderHead ? null : time}
         {message.unsent ? <UnsentMark />
@@ -1084,18 +1078,7 @@ const MessageRowInner = memo(function MessageRowInner({
             {name}
           </span>
         )}
-        {headStamp ? <HeadStamp title={headStampTitle}>{headStamp}</HeadStamp> : null}
-        {message.edited === true && (
-          <span
-            data-message-edited=""
-            className={clsx(
-              'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
-              hasRevisionHead && 'shrink-0',
-            )}
-          >
-            {t('chat.messageEditedTag')}
-          </span>
-        )}
+        {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
       {!isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
@@ -1109,7 +1092,6 @@ const MessageRowInner = memo(function MessageRowInner({
             <BubbleRevisionFooter
               messageId={message.id}
               revision={message.revision}
-              showSinceLine={showSinceLine}
               surfaceVisible={surfaceVisible}
               transcriptHydrated={transcriptHydrated}
               transcriptScrollRef={transcriptScrollRef}
@@ -1120,7 +1102,14 @@ const MessageRowInner = memo(function MessageRowInner({
       ) : null}
       {quickRepliesNode}
       {vaultRequestsNode}
-      {time}
+      {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
+      <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
+        {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
+          <ChangedMark kind="rewritten" news={showSinceLine} title={changedAt} className="pl-1" />
+        )}
+        {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        {time}
+      </div>
     </div>
   );
   if (omitOuterWrapper) return agentInner;

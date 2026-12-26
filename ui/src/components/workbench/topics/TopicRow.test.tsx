@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 
 import { WorkbenchProjectsActionsContext, type WorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import type { TopicRowData } from '@/lib/topicList/types';
+import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { LONG_PRESS_CLICK_GRACE_MS } from './longPressGuard';
 import { TOPIC_LONG_PRESS_MS, TopicRow } from './TopicRow';
 
@@ -140,6 +141,18 @@ describe('TopicRow (phone)', () => {
     fireEvent.click(link);
     expect(onOpen).not.toHaveBeenCalled();
     expect(screen.queryByTestId('chat-page')).toBeNull();
+  });
+
+  it('lets nothing be selected from a finger\'s press until it is lifted, the opened sheet included', () => {
+    renderRow({ topic: makeTopic(), unread: 0, onMenu: vi.fn() });
+    const link = screen.getByRole('link');
+    const root = document.documentElement;
+    fireEvent.pointerDown(link, { button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+    expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+    act(() => { vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS + 1_000); });
+    expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+    fireEvent.pointerUp(document.body, { pointerType: 'touch' });
+    expect(root.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
   });
 
   it('opens the same menu by the ⋯ at the end of the row, and has none where there is nothing to do', () => {

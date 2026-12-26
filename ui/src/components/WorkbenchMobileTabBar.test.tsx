@@ -11,6 +11,7 @@ import { WorkbenchInboxContext, type InboxState } from '../context/WorkbenchInbo
 import type { Bot } from '../lib/bots';
 import type { InstanceCapabilities } from '../lib/sessionInfo';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
+import { FINGER_HELD_ATTRIBUTE } from '../lib/fingerHold';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { noteAppVoice } from '../lib/appVoice';
 
@@ -49,7 +50,7 @@ vi.mock('./voice/useHoldToTalk', async (importOriginal) => ({
       seconds: 0, progress: hold.progress, outcome: null, canUndoCancel: false, geo: null, pointer: 'touch',
       // The hold has answered every pointer press here: it spends the click that follows.
       available: true, holdable: true, canRetry: false,
-      bind: { onClick: (event: { detail: number; preventDefault: () => void }) => { if (event.detail !== 0) event.preventDefault(); } },
+      bind: { onPointerDown: () => undefined, onClick: (event: { detail: number; preventDefault: () => void }) => { if (event.detail !== 0) event.preventDefault(); } },
       sendInterrupted: () => {}, sendLocked: hold.sendLocked, cancelLocked: hold.cancelLocked,
       editLocked: hold.editLocked, undoCancel: () => {}, sendEdited: hold.sendEdited,
       cancelEdit: hold.cancelEdit, startLocked: hold.startLocked,
@@ -159,6 +160,10 @@ describe('WorkbenchMobileTabBar', () => {
     expect(center.textContent).toContain('Vibey');
     expect(center.querySelector('.animate-ping')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'appShell.newSession' })).toBeNull();
+    fireEvent.pointerDown(center, { button: 0, pointerType: 'touch' });
+    expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+    fireEvent.pointerUp(center, { pointerType: 'touch' });
+    expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
 
     // A pointer's tap reaches the bar through the hold (inside the release); a keyboard's is a click.
     act(() => hold.options?.onTap?.());

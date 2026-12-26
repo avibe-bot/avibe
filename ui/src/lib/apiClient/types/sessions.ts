@@ -298,6 +298,8 @@ export type WorkbenchMessage = {
   id: string;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  seen_at?: string;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;
@@ -507,7 +509,9 @@ export type InboxSession = {
   title: string | null;
   last_activity_at: string;
   last_message_author: string | null;
-  replied: boolean;
+  /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
+  partner?: string | null;
+  agent_backend?: string | null;
   preview_text: string;
   preview_at: string | null;
   unread_count: number;

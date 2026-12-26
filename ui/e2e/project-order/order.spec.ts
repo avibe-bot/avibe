@@ -234,3 +234,49 @@ test('another open page receives the saved order without reloading', async ({ pa
   await expect.poll(() => ids(other)).toEqual(['project-1', 'project-0', 'project-2', 'project-3', 'project-4', 'project-5', 'project-6', 'project-7']);
   await other.close();
 });
+
+test('while a finger holds a project, nothing can be selected; afterwards everything as before', async ({ page, isMobile, browserName }) => {
+  test.skip(!isMobile, 'a finger');
+  const row = header(page, 0);
+  const box = (await row.boundingBox())!;
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const selected = () => page.evaluate(() => {
+    const selection = getSelection()!;
+    selection.selectAllChildren(document.body);
+    const text = selection.toString().replace(/\s+/g, ' ').trim();
+    selection.removeAllRanges();
+    return text;
+  });
+  const before = await selected();
+  expect(before).toContain('Projects');
+  // Something one types into, beside the list: iOS gives no focus to a field whose text cannot be selected.
+  await page.evaluate(() => {
+    const beside = document.body.appendChild(document.createElement('div'));
+    beside.id = 'beside';
+    beside.innerHTML = '<input><textarea class="select-text"></textarea><div contenteditable="true"><p>typed</p></div><p class="select-text">quoted</p>';
+  });
+  const beside = () => page.locator('#beside :is(input, textarea, p)').evaluateAll((elements) => (
+    elements.map((element) => getComputedStyle(element).getPropertyValue('-webkit-user-select'))
+  ));
+
+  // Chromium takes a real touch and shows the name that then lies under the finger. WebKit takes
+  // none here, so it hears the press alone and answers for what can be selected.
+  const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
+  const press = (type: string) => row.evaluate((element, { type, at }) => element.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, cancelable: true, pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: at.x, clientY: at.y,
+  })), { type, at });
+  if (cdp) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+    const preview = page.locator('[data-project-drag-preview]');
+    await expect(preview).toHaveText('Avibe');
+  } else {
+    await press('pointerdown');
+  }
+  expect(await beside()).toEqual(['text', 'text', 'text', 'none']);
+  await page.evaluate(() => document.getElementById('beside')!.remove());
+  expect(await selected()).toBe('');
+  if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  else await press('pointerup');
+  // The page also says "Dropped Avibe." now.
+  await expect.poll(selected).toContain(before);
+});
