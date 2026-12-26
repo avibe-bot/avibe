@@ -336,22 +336,11 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText('chat.stopNow')).toBeNull();
   });
 
-  it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {
+  it('has no 急停 while the partner rests', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     openMenu();
     expect(screen.queryByText('chat.stopNow')).toBeNull();
-    cleanup();
-
-    mocks.canManageBots = false;
-    for (const listed of [cso, null]) {  // Also while the list of partners is still being read.
-      mocks.bot = listed;
-      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
-      await screen.findByText('I looked.');
-      openMenu();
-      expect(screen.queryByText('chat.stopNow')).toBeNull();
-      cleanup();
-    }
   });
 
   it('names the partner and offers its model to who manages it, also while it works', async () => {

@@ -89,7 +89,7 @@ function renderDialog(api: ReturnType<typeof fakeApi>['api'], opener: React.Reac
             remote: false,
             instanceKind: null,
             instanceRole: null,
-            capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: true },
+            capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true },
           }}
         >
           <BotsProvider>
@@ -132,7 +132,7 @@ describe('saving a Bot from the dialog reads the Bots once', () => {
               remote: false,
               instanceKind: null,
               instanceRole: null,
-              capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: true },
+              capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true },
             }}
           >
             <BotsProvider>
@@ -233,7 +233,7 @@ describe('publishing the Bot list to the Inbox', () => {
             remote: false,
             instanceKind: null,
             instanceRole: null,
-            capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: owner },
+            capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: owner },
           }}
         >
           <BotsProvider>{null}</BotsProvider>
@@ -309,7 +309,7 @@ describe('publishing the Bot list to the Inbox', () => {
     expect(api.listBots).not.toHaveBeenCalled();
   });
 
-  describe('split readable roster vs owner-only management by capability', () => {
+  describe('split readable roster vs management by capability', () => {
     const SLIM_MAIN: Bot = {
       handle: 'main', display_name: '', avatar: { kind: 'mascot' }, role: '',
       agent_name: '', session_id: 'ses_main', builtin: true, hide_details: true, agent_status: 'idle',
@@ -321,7 +321,7 @@ describe('publishing the Bot list to the Inbox', () => {
 
     function mountWithCapabilities(capabilities: InstanceCapabilities) {
       const { api, stream } = fakeApi();
-      if (!capabilities.is_instance_owner) {
+      if (!capabilities.can_manage_instance) {
         api.listBots.mockResolvedValue({ bots: [SLIM_MAIN, SLIM_CSO], limit: null as unknown as { count: number; max: number } });
       }
       apiRef.current = api;
@@ -381,7 +381,7 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
       expect(api.getSession).not.toHaveBeenCalled();
 
-      // Management actions are inert and never hit owner-only routes.
+      // Management actions are inert and never hit the routes that change a Bot.
       let hideResult = true;
       await act(async () => {
         latestRef.current?.openProfile({ kind: 'create' });
@@ -395,29 +395,8 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(api.listVibeAgents).not.toHaveBeenCalled();
     });
 
-    it('reads and chats: loads slim roster and voice vocabulary while keeping management inert', async () => {
-      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
-      await flush();
-
-      expect(latestRef.current?.enabled).toBe(true);
-      expect(latestRef.current?.canManage).toBe(false);
-      expect(latestRef.current?.bots.map((b) => b.handle)).toEqual(['main', 'cso']);
-      expect(latestRef.current?.limit).toBeNull();
-      expect(voiceVocabulary()).toEqual(['bots.mainDefaultName', 'Security Lead']);
-
-      let hideResult = true;
-      await act(async () => {
-        latestRef.current?.openProfile({ kind: 'edit', handle: 'cso' });
-        hideResult = await latestRef.current!.setHideDetails('cso', false);
-      });
-      expect(hideResult).toBe(false);
-      expect(latestRef.current?.profileRequest).toBeNull();
-      expect(api.updateBot).not.toHaveBeenCalled();
-      expect(api.listVibeAgents).not.toHaveBeenCalled();
-    });
-
-    it('owner: enables both readable roster and management state', async () => {
-      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('owner'));
+    it.each(['owner', 'member'] as const)('%s: enables both readable roster and management state', async (role) => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor(role));
       await flush();
 
       expect(latestRef.current?.enabled).toBe(true);
@@ -431,8 +410,8 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(api.listBots).toHaveBeenCalledTimes(1);
     });
 
-    it('degrades cleanly on 403 for a non-owner (older backend): keeps enabled false and publishes known empty BotRoster', async () => {
-      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
+    it('degrades cleanly on 403 for a viewer (older backend): keeps enabled false and publishes known empty BotRoster', async () => {
+      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('viewer'));
       api.listBots.mockRejectedValueOnce(new ApiError('Forbidden', 403, 'forbidden'));
       await flush();
 
@@ -498,8 +477,8 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(voiceVocabulary()).toEqual(['Security Lead']);
     });
 
-    it('non-owner: ignores main_bot_unavailable and stays unchanged', async () => {
-      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
+    it('viewer: ignores main_bot_unavailable and stays unchanged', async () => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('viewer'));
       api.listBots.mockResolvedValue({
         bots: [SLIM_MAIN, SLIM_CSO],
         limit: null,
@@ -538,7 +517,7 @@ describe('holding the order of the Bots', () => {
           remote: false,
           instanceKind: null,
           instanceRole: null,
-          capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: true },
+          capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true },
         }}
       >
         <BotsProvider>

@@ -128,7 +128,7 @@ export function MainBotHome() {
   }, [api, unavailable]);
   const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
   const recentProject = projects ? sortProjectsByRecent(projects)[0]?.display_name ?? null : null;
-  const asks = useHomeAsks({ member: false, project: recentProject });
+  const asks = useHomeAsks(recentProject);
 
   const sendingRef = useRef(false);
   const [sending, setSending] = useState(false);
@@ -256,7 +256,7 @@ export function MainBotHome() {
         )}
       >
         <Suspense fallback={null}>
-          <LazyHomeGuide owner noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
+          <LazyHomeGuide owner={capabilities.is_instance_owner} noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
         </Suspense>
       </ErrorBoundary>
       <HomeAsks asks={asks} quiet={noModel} onAsk={(ask) => composerRef.current?.setDraft(ask)} />

@@ -7,63 +7,7 @@ const IPHONE_FULL = { width: 440, height: 956 };
 const IPHONE_SHRUNK = { width: 440, height: 609 };
 const SAMPLE_LINE = 'Hello! Please reply with code 123456.';
 
-type Surface = 'member-home' | 'owner-home' | 'chat';
-
-const MEMBER_SESSION = {
-  remote: true,
-  authenticated: true,
-  authorization_state: 'current',
-  instance_kind: 'organization',
-  instance_role: 'member',
-  email: 'demo@avibe.bot',
-  capabilities: {
-    can_chat: true,
-    can_use_agents: true,
-    can_use_skills: true,
-    can_use_vault_secrets: true,
-    can_use_show_pages: true,
-    can_read_instance: false,
-    can_manage_instance: false,
-    is_instance_owner: false,
-    can_create_project: true,
-  },
-};
-
-const MEMBER_PROJECTS = {
-  projects: [
-    {
-      id: 'proj-mem',
-      scope_id: 'scope-mem',
-      display_name: 'mem',
-      folder_path: '/fixture/mem',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T10:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-    {
-      id: 'proj-play',
-      scope_id: 'scope-play',
-      display_name: 'play',
-      folder_path: '/fixture/play',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T09:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-    {
-      id: 'proj-work',
-      scope_id: 'scope-work',
-      display_name: 'work',
-      folder_path: '/fixture/work',
-      created_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-12-11T08:00:00Z',
-      archived: false,
-      capabilities: { can_chat: true, has_folder: true },
-    },
-  ],
-  sessions: {},
-};
+type Surface = 'home' | 'chat';
 
 const CHAT_SESSION = {
   id: 'ses_demo_chat',
@@ -169,42 +113,7 @@ async function setupSurfaceWithSendCapture(page: Page, surface: Surface) {
   await page.route('**/api/asr/status**', (route) =>
     route.fulfill({ json: { available: true, max_file_bytes: 26214400 } }));
 
-  if (surface === 'member-home') {
-    await page.route('**/api/session', (route) => route.fulfill({ json: MEMBER_SESSION }));
-    await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [] } }));
-    await page.route('**/api/projects**', (route) => route.fulfill({ json: MEMBER_PROJECTS }));
-    await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: MEMBER_PROJECTS }));
-    // MemberHome creates a new session then posts its first message.
-    await page.route('**/api/sessions', async (route) => {
-      if (route.request().method() !== 'POST') return route.fallback();
-      return route.fulfill({
-        status: 200,
-        json: { ...CHAT_SESSION, id: 'ses_created_member' },
-      });
-    });
-    await page.route('**/api/sessions/ses_created_member/messages', async (route) => {
-      if (route.request().method() !== 'POST') return route.fallback();
-      sendCalls.push({ url: route.request().url(), body: route.request().postDataJSON() });
-      return route.fulfill({ status: 200, json: { ok: true, id: 'msg_sent_1' } });
-    });
-    await page.route('**/api/sessions/ses_created_member/bootstrap**', (route) => route.fulfill({
-      json: {
-        session: { ...CHAT_SESSION, id: 'ses_created_member' },
-        capabilities: { can_chat: true },
-        agents: [{ name: 'codex', backend: 'codex', enabled: true }],
-        default_agent_name: 'codex',
-        config: { version: 'v2', mode: 'local', ui: {}, agents: { codex: { enabled: true } }, language: 'en' },
-        messages: [],
-        next_after_id: null,
-        next_before_id: null,
-        queued: [],
-        draft: { text: '', updated_at: null },
-        turn_state: { in_flight: false, foreground: 'idle', native_turn_started: false, pending_input_count: 0, background_activities: [], pending_activity_output_count: 0, connection: 'connected' },
-        unread_count: 0,
-        first_unread_message_id: null,
-      },
-    }));
-  } else if (surface === 'owner-home') {
+  if (surface === 'home') {
     await page.route('**/api/sessions/ses_main', (route) => route.fulfill({
       json: { ok: true, session: { ...CHAT_SESSION, id: 'ses_main', title: null, agent_name: 'main' } },
     }));
@@ -315,7 +224,7 @@ async function performMousePressHoldRelease(page: Page, selector: string) {
 }
 
 test.describe('single tap on Send while soft keyboard is open sends immediately', () => {
-  for (const surface of ['member-home', 'owner-home', 'chat'] as const) {
+  for (const surface of ['home', 'chat'] as const) {
     test(`${surface}: mouse press-hold-release on Send with keyboard up sends once without shifting layout`, async ({ page }) => {
       const { sendCalls, denied } = await setupSurfaceWithSendCapture(page, surface);
       await page.setViewportSize(IPHONE_FULL);
@@ -361,7 +270,7 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
     });
   }
 
-  for (const surface of ['member-home', 'owner-home', 'chat'] as const) {
+  for (const surface of ['home', 'chat'] as const) {
     test(`${surface}: real touch tap() on Send with keyboard up sends once without shifting layout`, async ({ page }) => {
       const { sendCalls, denied } = await setupSurfaceWithSendCapture(page, surface);
       await page.setViewportSize(IPHONE_FULL);
@@ -438,8 +347,8 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
     });
   }
 
-  test('member-home: first tap on Attach, Voice, and Agent chooser with keyboard up lands without shifting Home', async ({ page }) => {
-    const { denied } = await setupSurfaceWithSendCapture(page, 'member-home');
+  test('home: first tap on Attach, Voice, and Agent chooser with keyboard up lands without shifting Home', async ({ page }) => {
+    const { denied } = await setupSurfaceWithSendCapture(page, 'home');
     await page.setViewportSize(IPHONE_FULL);
     await installNativeKeyboardEnv(page);
 
