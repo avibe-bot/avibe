@@ -496,6 +496,25 @@ def build_system_prompt_blocks(
     return order_prompt_blocks(blocks)
 
 
+async def native_prompt_folder(cwd: str | Path | None, project_base: str | Path | None) -> dict[str, Any]:
+    """Only filesystem discovery can be abandoned. Switches, caller and catalog stay with the Turn."""
+    from core.folder_health import read_folder
+    from core.managed_skills import discover_skills
+    from core.mcp_hub.prompt import build_mcp_prompt_blocks
+
+    if cwd is None:
+        # An unbound OpenCode shell must not advertise project Skills.
+        return {"skills_cwd": None, "skills_project_base": project_base}
+
+    def discover():
+        return {
+            "skill_candidates": discover_skills(cwd, project_base=project_base),
+            "folder_blocks": build_mcp_prompt_blocks(cwd, project_base),
+        }
+
+    return await read_folder(cwd, discover)
+
+
 def build_system_prompt_injection(**kwargs: Any) -> str:
     """Render the production blocks without changing their byte boundaries."""
     return join_prompt_blocks(build_system_prompt_blocks(**kwargs))

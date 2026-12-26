@@ -54,6 +54,7 @@ from core.services.session_fork import fork_source_state, pending_native_fork
 from core.system_prompt_injection import (
     build_forked_session_correction_prompt,
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
 from core.resource_governance import (
@@ -4128,8 +4129,7 @@ class CodexAgent(BaseAgent):
             context=request.context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            skills_cwd=getattr(request, "working_path", None),
-            skills_project_base=managed_skill_project_base(request.context),
+            **await native_prompt_folder(getattr(request, "working_path", None), managed_skill_project_base(request.context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",
         )
