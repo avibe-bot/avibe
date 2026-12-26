@@ -26,6 +26,7 @@ def _before(target: dict) -> dict:
 def activate(conn, session, seq, version_id, document, view):
     """Publish an already staged version inside the caller's fenced transaction."""
     sid = session["id"]
+    agent_transcript.discard_checkpoint_work(conn, sid)
     event = agent_events_service.append(
         conn, session_id=sid, scope_id=None, platform="avibe", event_type="context_return", visibility="context",
         agent_name=session["agent_name"], backend="vibey", source="user", context_seq=seq,

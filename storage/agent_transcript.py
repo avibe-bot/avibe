@@ -116,6 +116,7 @@ from storage.models import (
     scopes,
     session_digests,
     session_turns,
+    state_meta,
 )
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
@@ -243,6 +244,14 @@ class _TurnOrigin:
     agent_name: Optional[str]
     backend: Optional[str]
     topic_start: bool = False
+
+
+def _work_id(session_id: str) -> str:
+    return f"checkpoint_work:{session_id}"
+
+
+def discard_checkpoint_work(conn: Connection, session_id: str) -> None:
+    conn.execute(state_meta.delete().where(state_meta.c.key == _work_id(session_id)))
 
 
 class SQLiteTranscriptStore:
@@ -745,6 +754,27 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work)
 
+    async def checkpoint_work(self, session_id: str) -> str | None:
+        """Unpublished steps belong to this Session only, never to a fork or a context snapshot."""
+        def read():
+            with self._engine.connect() as conn:
+                # Unlike runtime_records, state_meta is private to the service even on rollback.
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _work_id(session_id)))
+
+        return await asyncio.to_thread(read)
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None:
+        """A single replacement, joined on cancellation just like a transcript commit."""
+        def write(conn: Connection):
+            if data is None:
+                discard_checkpoint_work(conn, session_id)
+                return
+            values = dict(value_json=data, updated_at=utc_now_iso_z())
+            stmt = sqlite_insert(state_meta).values(key=_work_id(session_id), **values)
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+        await self._write(session_id, write)
+
     async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
         """Commit a silent C-9 drop and its display-only divider in one write."""
         from core.agent_core.harness.context import compaction_payload, messages_tokens
@@ -908,6 +938,7 @@ class SQLiteTranscriptStore:
         )
         if kind == "compaction":
             _record_digest(conn, session_id, row["id"], row["created_at"], payload)
+            discard_checkpoint_work(conn, session_id)
         return ContextEntry(
             session_id, seq, kind, row["id"], message=message, payload=payload, created_at=_epoch(row["created_at"])
         )
