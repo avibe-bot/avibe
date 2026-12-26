@@ -85,7 +85,7 @@ export function Fixture() {
     nextCursor: sessions.length < 90 ? 'next' : null,
     feedStatus: 'loaded',
     loading: false, loadingMore: false, refresh: async () => {},
-    loadMore: async () => { setSessions(history); }, markRead, activateFeed,
+    loadMore: async () => { setSessions(history); }, markRead, markAllRead: () => { setUnread({}); }, commitMarkAllRead: () => {}, activateFeed,
   }}>
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground md:block md:h-auto md:overflow-visible">
       {!chat && <header className="h-16 shrink-0 border-b border-border px-4 py-5 md:hidden">Inbox</header>}

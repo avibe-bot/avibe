@@ -30,6 +30,8 @@ export type HeldMarkAll = {
 export type HeldCommitItem = {
   sessionId: string;
   untilMessageId?: string;
+  /** Number of unread messages this hold cleared (for bounded in-flight projection). */
+  cleared: number;
 };
 
 /**
@@ -41,7 +43,7 @@ export function startOrJoinMarkAllHold(
   nextToken: number,
   serverUnread: Readonly<Record<string, number>>,
   previewMessageIds: ReadonlyMap<string, string | undefined>,
-  pendingReadIds?: ReadonlySet<string>,
+  pendingReads?: ReadonlyMap<string, number | null>,
 ): HeldMarkAll | null {
   const entries = new Map<string, HeldMarkAllEntry>(current ? current.entries : undefined);
   let addedOrRaised = false;
@@ -49,7 +51,7 @@ export function startOrJoinMarkAllHold(
   for (const [sessionId, rawCount] of Object.entries(serverUnread)) {
     const serverCount = rawCount || 0;
     if (serverCount <= 0) continue;
-    if (pendingReadIds?.has(sessionId)) continue;
+    if (pendingReads?.has(sessionId) && pendingReads.get(sessionId) === null) continue;
     const existing = entries.get(sessionId);
     if (existing) {
       if (serverCount > existing.cleared) {
@@ -123,19 +125,27 @@ export function dropFromHold(hold: HeldMarkAll | null, sessionId: string): HeldM
 
 /**
  * Project the displayed unread map from the server's counts, active single-session
- * in-flight mark-reads, and an optional mark-all hold.
+ * in-flight mark-reads (`null` = unbounded clear to 0; `number` = bounded cleared count),
+ * and an optional mark-all hold.
  */
 export function projectDisplayedUnread(
   serverUnread: Readonly<Record<string, number>>,
   hold: HeldMarkAll | null,
-  pendingReadIds?: ReadonlySet<string>,
+  pendingReads?: ReadonlyMap<string, number | null>,
 ): Record<string, number> {
   const next: Record<string, number> = {};
   for (const [sessionId, rawCount] of Object.entries(serverUnread)) {
     const serverCount = rawCount || 0;
     if (serverCount <= 0) continue;
-    if (pendingReadIds?.has(sessionId)) continue;
     const held = hold?.entries.get(sessionId);
+    if (pendingReads?.has(sessionId)) {
+      const pendingCleared = pendingReads.get(sessionId);
+      if (pendingCleared === null || pendingCleared === undefined) continue;
+      const cleared = held ? Math.max(pendingCleared, held.cleared) : pendingCleared;
+      const remaining = serverCount - cleared;
+      if (remaining > 0) next[sessionId] = remaining;
+      continue;
+    }
     if (held) {
       const visible = serverCount - held.cleared;
       if (visible > 0) next[sessionId] = visible;
@@ -156,7 +166,7 @@ export function collectHeldCommits(hold: HeldMarkAll | null): HeldCommitItem[] {
   const items: HeldCommitItem[] = [];
   for (const [sessionId, entry] of hold.entries) {
     if (entry.newReplyArrived && !entry.untilMessageId) continue;
-    items.push({ sessionId, untilMessageId: entry.untilMessageId });
+    items.push({ sessionId, untilMessageId: entry.untilMessageId, cleared: entry.cleared });
   }
   return items;
 }

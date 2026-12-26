@@ -24,7 +24,7 @@ describe('inboxMarkAllHold', () => {
     server = { ses_a: 4 };
     hold = reconcileHoldWithServer(hold, server);
     expect(projectDisplayedUnread(server, hold)).toEqual({ ses_a: 1 });
-    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_a', untilMessageId: 'msg_3' }]);
+    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_a', untilMessageId: 'msg_3', cleared: 3 }]);
 
     // Undo drops the hold: displayed count is what the server currently says (4, not 3).
     hold = null;
@@ -49,7 +49,7 @@ describe('inboxMarkAllHold', () => {
     server = { ses_a: 1, ses_b: 3 };
     hold = reconcileHoldWithServer(hold, server);
     expect(projectDisplayedUnread(server, hold)).toEqual({ ses_a: 1, ses_b: 1 });
-    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_b', untilMessageId: 'msg_b3' }]);
+    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_b', untilMessageId: 'msg_b3', cleared: 2 }]);
   });
 
   it('shows an event for a conversation that was not unread at the tap', () => {
@@ -58,7 +58,7 @@ describe('inboxMarkAllHold', () => {
     const server = { ses_a: 2, ses_fresh: 1 };
     const nextHold = reconcileHoldWithServer(hold, server);
     expect(projectDisplayedUnread(server, nextHold)).toEqual({ ses_fresh: 1 });
-    expect(collectHeldCommits(nextHold)).toEqual([{ sessionId: 'ses_a', untilMessageId: 'msg_1' }]);
+    expect(collectHeldCommits(nextHold)).toEqual([{ sessionId: 'ses_a', untilMessageId: 'msg_1', cleared: 2 }]);
   });
 
   it('joins a second tap on Mark all read into the same hold (both new sessions and new replies)', () => {
@@ -76,8 +76,8 @@ describe('inboxMarkAllHold', () => {
     expect(hold?.token).toBe(2);
     expect(projectDisplayedUnread(server2, hold)).toEqual({});
     expect(collectHeldCommits(hold)).toEqual([
-      { sessionId: 'ses_a', untilMessageId: 'msg_a3' },
-      { sessionId: 'ses_b', untilMessageId: 'msg_b1' },
+      { sessionId: 'ses_a', untilMessageId: 'msg_a3', cleared: 3 },
+      { sessionId: 'ses_b', untilMessageId: 'msg_b1', cleared: 1 },
     ]);
 
     // A third tap while nothing is visibly unread is a no-op (returns null).
@@ -94,15 +94,21 @@ describe('inboxMarkAllHold', () => {
     hold = reconcileHoldWithServer(hold, server);
     expect(projectDisplayedUnread(server, hold)).toEqual({ ses_far: 1 });
     // ses_far has no untilMessageId and a new reply came -> skipped on commit; ses_ok writes without until.
-    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_ok', untilMessageId: undefined }]);
+    expect(collectHeldCommits(hold)).toEqual([{ sessionId: 'ses_ok', untilMessageId: undefined, cleared: 1 }]);
 
     // Dropping a single session when direct markRead takes over leaves only the rest.
     const afterDrop = dropFromHold(hold, 'ses_ok');
     expect(afterDrop?.entries.has('ses_ok')).toBe(false);
     expect(dropFromHold(afterDrop, 'ses_far')).toBeNull();
 
-    // Pending in-flight write hides count; when write fails and pending is cleared, server count restores.
-    expect(projectDisplayedUnread({ ses_ok: 1 }, null, new Set(['ses_ok']))).toEqual({});
-    expect(projectDisplayedUnread({ ses_ok: 1 }, null, new Set())).toEqual({ ses_ok: 1 });
+    // Unbounded pending in-flight write hides count; bounded pending write keeps remainder (4 - 3 = 1);
+    // when a new hold overlaps a bounded pending write (second tap on Mark all read), the larger cleared wins (4 -> 0);
+    // when write fails and pending is cleared, full server count restores.
+    expect(projectDisplayedUnread({ ses_ok: 1 }, null, new Map([['ses_ok', null]]))).toEqual({});
+    expect(projectDisplayedUnread({ ses_a: 4 }, null, new Map([['ses_a', 3]]))).toEqual({ ses_a: 1 });
+    const overlapHold = startOrJoinMarkAllHold(null, 2, { ses_a: 4 }, new Map([['ses_a', 'msg_a4']]), new Map([['ses_a', 3]]));
+    expect(overlapHold?.entries.get('ses_a')?.cleared).toBe(4);
+    expect(projectDisplayedUnread({ ses_a: 4 }, overlapHold, new Map([['ses_a', 3]]))).toEqual({});
+    expect(projectDisplayedUnread({ ses_ok: 1 }, null, new Map())).toEqual({ ses_ok: 1 });
   });
 });

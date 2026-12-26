@@ -16,6 +16,8 @@ const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
   markRead: vi.fn(async () => true),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({

@@ -117,10 +117,13 @@ type TargetedInboxSnapshot = {
 
 // A mark-read the server has not answered yet. ``restore`` is the count a
 // failed write puts back: the one it cleared, or the newest the server reported
-// for the session while the write was out.
+// for the session while the write was out. ``cleared`` is set for bounded
+// commits (with ``untilMessageId``) so the row stays at ``serverCount - cleared``
+// instead of flickering to 0 while the write is in flight.
 type PendingRead = {
   operation: WorkbenchSessionReadStamp;
   restore: number;
+  cleared?: number;
 };
 
 /** Provider that owns the Inbox state shared across WorkbenchSidebar + InboxPage.
@@ -305,10 +308,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       ]),
     [],
   );
-  const ownedPendingReadIds = useCallback((): Set<string> => {
-    const owned = new Set<string>();
+  const ownedPendingReads = useCallback((): Map<string, number | null> => {
+    const owned = new Map<string, number | null>();
     for (const [sessionId, pending] of pendingReadsRef.current) {
-      if (pendingReadOwns(sessionId, pending)) owned.add(sessionId);
+      if (pendingReadOwns(sessionId, pending)) owned.set(sessionId, pending.cleared ?? null);
     }
     return owned;
   }, [pendingReadOwns]);
@@ -325,13 +328,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     dismiss?.();
   }, [clearHoldTimer]);
   const syncProjectedUnread = useCallback(() => {
-    const pending = ownedPendingReadIds();
+    const pending = ownedPendingReads();
     const nextDisplayed = projectDisplayedUnread(serverUnreadRef.current, heldAllRef.current, pending);
     const nextApp = projectDisplayedUnread(serverUnreadRef.current, null, pending);
     unreadBySessionRef.current = nextDisplayed;
     setUnreadBySession((prev) => (sameUnreadMap(prev, nextDisplayed) ? prev : nextDisplayed));
     setAppBadgeUnreadBySession((prev) => (sameUnreadMap(prev, nextApp) ? prev : nextApp));
-  }, [ownedPendingReadIds]);
+  }, [ownedPendingReads]);
   // Keep owned pending reads' restore counts synced with the newest server map.
   const syncPendingRestores = useCallback((map: Record<string, number>) => {
     for (const [sessionId, pending] of pendingReadsRef.current) {
@@ -712,12 +715,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     await loadNextPage();
   }, [loadNextPage]);
 
-  const markRead = useCallback(
-    async (
-      sessionId: string,
-      untilMessageId?: string,
-      seenRevisions?: readonly ShownRevisionEntry[],
-    ) => {
+  const registerPendingRead = useCallback(
+    (sessionId: string, cleared?: number): PendingRead => {
       // If this session was held by "Mark all read", drop it from the hold now so
       // the hold never writes it a second time when it later commits.
       if (heldAllRef.current?.entries.has(sessionId)) {
@@ -737,9 +736,20 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         : serverUnreadRef.current[sessionId] ?? unreadBySessionRef.current[sessionId] ?? 0;
       readOwnershipRef.current.acceptMutation(`inbox-unread-session:${sessionId}`);
       const operation = readOwnershipRef.current.beginRead(`inbox-mark-read:${sessionId}`);
-      const pending: PendingRead = { operation, restore };
+      const pending: PendingRead = cleared !== undefined ? { operation, restore, cleared } : { operation, restore };
       pendingReadsRef.current.set(sessionId, pending);
-      applySessionUnread(sessionId, 0, false);
+      return pending;
+    },
+    [dismissHoldToast, pendingReadOwns],
+  );
+
+  const settlePendingRead = useCallback(
+    async (
+      sessionId: string,
+      pending: PendingRead,
+      untilMessageId?: string,
+      seenRevisions?: readonly ShownRevisionEntry[],
+    ): Promise<boolean> => {
       // Clearing unread is best-effort, so a failure must not raise an error
       // toast. Reading a permitted session and mutating its unread state are
       // independent capabilities.
@@ -758,17 +768,18 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // adopts of it below: the native App retires what it shows as read.
       if (applied) reconcileNativeNotifications(result?.unread_by_session, asOf);
       // A later *started* write for this session (a second mark-read, or a
-      // read-changing event) took the count over when it started. This write
-      // then neither restores nor commits, so completing first cannot fence or
-      // overwrite the newer owner.
-      const latest = pendingReadsRef.current.get(sessionId) === pending;
+      // read-changing event) took the count over when it started. Match by the
+      // unique ``operation`` stamp (not object identity, since ``syncPendingRestores``
+      // replaces the record immutably) and read ``current.restore`` for the latest count.
+      const current = pendingReadsRef.current.get(sessionId);
+      const latest = current?.operation === pending.operation;
       if (latest) pendingReadsRef.current.delete(sessionId);
-      const owned = latest && pendingReadOwns(sessionId, pending);
+      const owned = latest && pendingReadOwns(sessionId, current);
       if (!applied) {
         // Nothing was written, so the count this write cleared is still the
         // server's. Anything about the session since (an event, a later write)
         // already owns the count and stays.
-        if (owned) applySessionUnread(sessionId, pending.restore);
+        if (owned) applySessionUnread(sessionId, current.restore);
         return false;
       }
       if (!owned || !result) return true;
@@ -777,8 +788,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // changed or committed the whole map since this write began; otherwise
       // only this session's count, which nothing newer has touched, is merged.
       const wholeMapCurrent =
-        readOwnershipRef.current.isMutationCurrent(operation, 'inbox-unread')
-        && committedWholeUnreadGenerationRef.current <= operation.generation;
+        readOwnershipRef.current.isMutationCurrent(pending.operation, 'inbox-unread')
+        && committedWholeUnreadGenerationRef.current <= pending.operation.generation;
       // A successful write commits after every read that was already in flight,
       // even when one of those reads started later and returns last.
       readOwnershipRef.current.acceptMutation([
@@ -791,10 +802,26 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       const map = result.unread_by_session;
       if (map && wholeMapCurrent) applyUnreadMap(map);
       else if (map) applySessionUnread(sessionId, map[sessionId] ?? 0);
-      else applySessionUnread(sessionId, 0);
+      else {
+        const remaining = current.cleared !== undefined ? Math.max(0, current.restore - current.cleared) : 0;
+        applySessionUnread(sessionId, remaining);
+      }
       return true;
     },
-    [api, applySessionUnread, applyUnreadMap, dismissHoldToast, pendingReadOwns],
+    [api, applySessionUnread, applyUnreadMap, pendingReadOwns],
+  );
+
+  const markRead = useCallback(
+    async (
+      sessionId: string,
+      untilMessageId?: string,
+      seenRevisions?: readonly ShownRevisionEntry[],
+    ) => {
+      const pending = registerPendingRead(sessionId);
+      applySessionUnread(sessionId, 0, false);
+      return settlePendingRead(sessionId, pending, untilMessageId, seenRevisions);
+    },
+    [applySessionUnread, registerPendingRead, settlePendingRead],
   );
 
   const undoMarkAllRead = useCallback((token: number) => {
@@ -812,17 +839,27 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     heldAllRef.current = null;
     dismissHoldToast();
     const items = collectHeldCommits(held);
-    // Re-project first so any skipped unloaded session that got a new reply shows its live count.
+    // Register every commit's PendingRead synchronously before projecting once so
+    // bounded commits transition seamlessly from held -> in-flight with zero flicker
+    // to 0 or back up to the server count.
+    const registered = items.map((item) => ({
+      item,
+      pending: registerPendingRead(item.sessionId, item.untilMessageId ? item.cleared : undefined),
+    }));
     syncProjectedUnread();
-    for (const item of items) {
-      void markRead(item.sessionId, item.untilMessageId);
+    for (const { item, pending } of registered) {
+      void settlePendingRead(item.sessionId, pending, item.untilMessageId);
     }
-  }, [dismissHoldToast, markRead, syncProjectedUnread]);
+  }, [dismissHoldToast, registerPendingRead, settlePendingRead, syncProjectedUnread]);
 
   const markAllRead = useCallback(() => {
     const previewMessageIds = new Map<string, string | undefined>();
     for (const row of inboxSessionsRef.current) {
-      previewMessageIds.set(row.session_id, row.preview_message_id ?? undefined);
+      const serverCount = serverUnreadRef.current[row.session_id] ?? 0;
+      // A stale row's preview_message_id predates the newest unread reply; treat
+      // it as unloaded so Mark all read never leaves that newer reply behind.
+      const untilId = inboxRowStale(row, serverCount) ? undefined : (row.preview_message_id || undefined);
+      previewMessageIds.set(row.session_id, untilId);
     }
     const nextToken = holdTokenRef.current + 1;
     const nextHold = startOrJoinMarkAllHold(
@@ -830,7 +867,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       nextToken,
       serverUnreadRef.current,
       previewMessageIds,
-      ownedPendingReadIds(),
+      ownedPendingReads(),
     );
     if (!nextHold) return;
     holdTokenRef.current = nextToken;
@@ -854,7 +891,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         commitMarkAllRead(nextToken);
       }, MARK_ALL_HOLD_MS);
     }
-  }, [clearHoldTimer, commitMarkAllRead, ownedPendingReadIds, syncProjectedUnread, toastContext, undoMarkAllRead]);
+  }, [clearHoldTimer, commitMarkAllRead, ownedPendingReads, syncProjectedUnread, toastContext, undoMarkAllRead]);
 
   // Leaving by closing/unmounting the app marks nothing (no pagehide/unload commit).
   useEffect(() => () => {

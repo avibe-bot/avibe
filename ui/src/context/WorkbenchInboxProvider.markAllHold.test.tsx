@@ -232,4 +232,119 @@ describe('WorkbenchInboxProvider markAllRead 6 s hold with Undo', () => {
     act(() => { vi.advanceTimersByTime(10_000); });
     expect(markSessionRead).not.toHaveBeenCalled();
   });
+
+  it('preserves pending-read identity across whole-map updates on failure and success', async () => {
+    // (a) Write fails after a whole-map refresh arrives mid-write -> newest count is restored.
+    let resolveFail!: (value: { error: string }) => void;
+    const markSessionRead = vi.fn(() => new Promise<{ error: string }>((resolve) => {
+      resolveFail = resolve;
+    }));
+    const { inbox } = mountInbox(
+      [row('ses_a', 2, 'msg_a2')],
+      { ses_a: 2 },
+      markSessionRead,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const failPromise = inbox().markRead('ses_a');
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_a: 5 } });
+    });
+    expect(inbox().unreadBySession.ses_a).toBeUndefined();
+    await act(async () => {
+      resolveFail({ error: 'unavailable' });
+      await failPromise;
+    });
+    expect(inbox().unreadBySession.ses_a).toBe(5);
+
+    // (b) Write succeeds after a whole-map refresh arrives mid-write -> note is removed and next reply shows.
+    let resolveOk!: (value: { updated: number; unread_counts: Record<string, number>; unread_by_session: Record<string, number> }) => void;
+    markSessionRead.mockImplementationOnce((() => new Promise((resolve) => {
+      resolveOk = resolve;
+    })) as never);
+    const okPromise = inbox().markRead('ses_a');
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_a: 5 } });
+    });
+    await act(async () => {
+      resolveOk({ updated: 1, unread_counts: {}, unread_by_session: {} });
+      await okPromise;
+    });
+    expect(inbox().unreadBySession.ses_a).toBeUndefined();
+
+    // A subsequent whole-map refresh reporting a new reply must NOT be suppressed by an orphaned pending note.
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_a: 1 } });
+    });
+    expect(inbox().unreadBySession.ses_a).toBe(1);
+  });
+
+  it('never flickers a held row to 0 during bounded commit or on a map-less success answer', async () => {
+    let resolveCommit!: (value: { updated: number; unread_counts: Record<string, number> }) => void;
+    const markSessionRead = vi.fn(() => new Promise<{ updated: number; unread_counts: Record<string, number> }>((resolve) => {
+      resolveCommit = resolve;
+    }));
+    const { inbox } = mountInbox(
+      [row('ses_a', 3, 'msg_a3')],
+      { ses_a: 3 },
+      markSessionRead,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    // Hold clears 3; a new reply arrives (3 -> 4), so row shows 1.
+    fireEvent.click(screen.getByRole('button', { name: 'MarkAll' }));
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_a: 4 } });
+    });
+    expect(inbox().unreadBySession.ses_a).toBe(1);
+
+    // Commit fires markSessionRead('ses_a', 'msg_a3'): while in flight, row MUST stay 1 (never 0).
+    const seen: Array<number | undefined> = [];
+    fireEvent.click(screen.getByRole('button', { name: 'Commit' }));
+    seen.push(inbox().unreadBySession.ses_a);
+    expect(inbox().unreadBySession.ses_a).toBe(1);
+    expect(markSessionRead).toHaveBeenCalledWith('ses_a', 'msg_a3', { handleError: false });
+
+    // Even if a server map arrives mid-write (still 4), row remains 1.
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_a: 4 } });
+    });
+    seen.push(inbox().unreadBySession.ses_a);
+    expect(inbox().unreadBySession.ses_a).toBe(1);
+
+    // Server answers success WITHOUT unread_by_session map -> row STILL stays 1 (never drops to 0).
+    await act(async () => {
+      resolveCommit({ updated: 1, unread_counts: {} });
+      await Promise.resolve();
+    });
+    seen.push(inbox().unreadBySession.ses_a);
+    expect(seen).toEqual([1, 1, 1]);
+  });
+
+  it('treats a stale row (server count > row unread_count) as unloaded with no until_message_id', async () => {
+    const markSessionRead = vi.fn(async () => ({ updated: 1, unread_counts: {}, unread_by_session: { ses_stale_new: 4 } }));
+    // Row snapshot only knows unread_count=1 (preview_message_id='msg_old_1'), while server already has 3 unread.
+    const { inbox } = mountInbox(
+      [row('ses_stale', 1, 'msg_old_1'), row('ses_stale_new', 1, 'msg_old_2')],
+      { ses_stale: 3, ses_stale_new: 3 },
+      markSessionRead,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole('button', { name: 'MarkAll' }));
+    // ses_stale gets no further reply during hold; ses_stale_new gets a new reply (3 -> 4).
+    act(() => {
+      handlers?.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { ses_stale: 3, ses_stale_new: 4 } });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Commit' }));
+      await Promise.resolve();
+    });
+    // ses_stale commits WITHOUT untilMessageId (never sends stale msg_old_1);
+    // ses_stale_new skips writing because it had no trusted untilMessageId and a new reply arrived.
+    expect(markSessionRead).toHaveBeenCalledTimes(1);
+    expect(markSessionRead).toHaveBeenCalledWith('ses_stale', undefined, { handleError: false });
+    expect(inbox().unreadBySession.ses_stale_new).toBe(4);
+  });
 });

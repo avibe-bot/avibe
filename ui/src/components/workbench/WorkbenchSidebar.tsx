@@ -1050,14 +1050,7 @@ const SidebarInboxControl: React.FC<{
   };
 
   const onMarkAllRead = () => {
-    if (markAllRead) {
-      markAllRead();
-      return;
-    }
-    const ids = Object.entries(unreadBySession)
-      .filter(([, n]) => (n || 0) > 0)
-      .map(([id]) => id);
-    for (const id of ids) void markRead(id);
+    markAllRead();
   };
 
   // The number counts only categories whose notifications are on; unread that

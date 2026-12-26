@@ -207,4 +207,28 @@ describe('InboxRow (variant 2 shared row)', () => {
     );
     expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull();
   });
+
+  it('always draws a 24 px TopicFace even when partner and agent_backend are absent', () => {
+    render(
+      <MemoryRouter>
+        <InboxRow
+          session={makeSession({ partner: null, agent_backend: null })}
+          unread={0}
+          quiet={false}
+          bot={undefined}
+          botLabel=""
+          canMark
+          finePointer
+          minute={0}
+          t={t}
+          onOpen={vi.fn()}
+          onMarkRead={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const row = document.querySelector<HTMLElement>('[data-inbox-session-id="ses_row"]')!;
+    // First direct child is the 24 px face container, second is the text column.
+    expect(row.children).toHaveLength(2);
+    expect(row.children[0].querySelector('svg, img')).toBeTruthy();
+  });
 });

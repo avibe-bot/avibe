@@ -130,7 +130,7 @@ export function Fixture() {
       inboxSessions: [], unreadBySession: {}, totalUnread: 0, unreadSessions: 0,
       badgeTotal: 0, nextCursor: null, feedStatus: 'loaded',
       loading: false, loadingMore: false, refresh: async () => {}, loadMore: async () => {},
-      markRead: async () => true, activateFeed: () => noop,
+      markRead: async () => true, markAllRead: noop, commitMarkAllRead: noop, activateFeed: () => noop,
     }}><WindowManagerContext.Provider value={{ focusedId: null, focusCanvas: noop, openApp: noop } as unknown as WindowManagerValue}>
       <div className="flex h-dvh overflow-hidden bg-background text-foreground">
         <aside className="hidden h-full w-64 shrink-0 border-r border-border md:flex" data-testid="desktop-tree"><WorkbenchSidebar /></aside>

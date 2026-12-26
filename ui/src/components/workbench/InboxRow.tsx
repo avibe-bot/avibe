@@ -124,9 +124,9 @@ export const InboxRow = memo(function InboxRow({
 
   const face = bot ? (
     <BotAvatar avatar={bot.avatar} name={botLabel} size={24} inList />
-  ) : s.partner || s.agent_backend ? (
+  ) : (
     <TopicFace topic={{ partner: s.partner ?? null, agent_backend: s.agent_backend ?? null }} size={24} />
-  ) : null;
+  );
 
   const SurfaceTag = surface === 'page' ? 'article' : 'div';
   const rowSurface = (
@@ -166,6 +166,7 @@ export const InboxRow = memo(function InboxRow({
         }
         time={(
           <span
+            data-inbox-time=""
             className={clsx(
               'shrink-0 text-scope-meta leading-4 text-muted tabular-nums',
               byMouse && 'group-hover/entry:hidden group-focus-within/entry:hidden',

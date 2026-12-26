@@ -25,7 +25,7 @@ vi.mock('../../lib/relativeTime', () => ({
 const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
-  actions: { refresh: () => Promise.resolve(), loadMore: () => Promise.resolve(), markRead: () => Promise.resolve(true) },
+  actions: { refresh: () => Promise.resolve(), loadMore: () => Promise.resolve(), markRead: () => Promise.resolve(true), markAllRead: () => {}, commitMarkAllRead: () => {} },
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({

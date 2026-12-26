@@ -17,6 +17,8 @@ const feed = vi.hoisted(() => ({
   refresh: vi.fn(),
   loadMore: vi.fn(),
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
@@ -136,6 +138,48 @@ it('decides once counts arrive when entered before the first answer, without jum
     </MemoryRouter>,
   );
   expect(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }).getAttribute('aria-selected')).toBe('true');
+});
+
+it('shows the loading skeleton instead of All caught up on a cold snapshot while counts are pending, and resolves on failed feed', () => {
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = {};
+  feed.unreadLoaded = false;
+  feed.feedStatus = 'pending';
+  writeInboxFilter('unread', 0);
+  const view = render(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  // Cached snapshot rows exist while counts are still pending: show skeleton, never flash "All caught up".
+  expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true');
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+
+  // If the feed fails before unreadLoaded arrives, stop awaiting and decide from what is there
+  // so the skeleton never stands forever.
+  feed.feedStatus = 'failed';
+  view.rerender(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
+  expect(visibleRows()).toBe(3);
+  view.unmount();
+
+  // When nothing is cached and the feed fails, show the error alert (not an endless skeleton).
+  feed.inboxSessions = [];
+  feed.unreadLoaded = false;
+  feed.feedStatus = 'failed';
+  writeInboxFilter('unread', 0);
+  render(
+    <MemoryRouter initialEntries={['/inbox']}>
+      <InboxPage onOpenSearch={() => {}} />
+    </MemoryRouter>,
+  );
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.getByRole('alert')).toBeTruthy();
 });
 
 it('supports arrow-key navigation and roving tabindex on the two-word tablist', () => {

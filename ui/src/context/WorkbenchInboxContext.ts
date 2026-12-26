@@ -53,9 +53,9 @@ export interface InboxState {
   ) => Promise<boolean>;
   /** Optimistically marks every unread conversation read, holds the writes for
    *  6 s with an Undo toast, and commits when the toast leaves or on navigation. */
-  markAllRead?: () => void;
+  markAllRead: () => void;
   /** Commits any held "Mark all read" writes immediately and dismisses the toast. */
-  commitMarkAllRead?: () => void;
+  commitMarkAllRead: () => void;
   /** Refcounted activation for the FEED (see ``useConsumerActivation``). The
    *  unread map is unconditional — it badges the favicon and the app icon on
    *  every route — but ``inboxSessions`` is only rendered by the sidebar and the

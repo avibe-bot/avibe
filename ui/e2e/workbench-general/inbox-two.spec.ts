@@ -228,7 +228,7 @@ test('rows are 54 px tall for both unread and read rows, and desktop hover swaps
   expect(Math.abs(unreadBefore.height - 54)).toBeLessThanOrEqual(1);
   expect(Math.abs(readBox.height - 54)).toBeLessThanOrEqual(1);
 
-  const timeSlot = unreadRow.locator('time');
+  const timeSlot = unreadRow.locator('[data-inbox-time]');
   const timeBoxBefore = (await timeSlot.boundingBox())!;
   const markReadBtn = unreadRow.getByRole('button', { name: zh.workbench.inbox.markRead });
 

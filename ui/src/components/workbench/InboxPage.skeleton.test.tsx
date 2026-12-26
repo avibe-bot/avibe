@@ -31,6 +31,8 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     loadingMore: false,
     loadMore: vi.fn(),
     markRead: vi.fn(),
+    markAllRead: vi.fn(),
+    commitMarkAllRead: vi.fn(),
   }),
 }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({

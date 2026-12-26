@@ -38,6 +38,8 @@ const feed = vi.hoisted(() => ({
       }),
     loadMore: () => Promise.resolve(),
     markRead: () => Promise.resolve(true),
+    markAllRead: () => {},
+    commitMarkAllRead: () => {},
   },
 }));
 

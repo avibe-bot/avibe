@@ -291,7 +291,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     };
   });
 
-  if (countsKnown && filterState.awaitingCounts) {
+  if ((countsKnown || feedStatus === 'failed') && filterState.awaitingCounts) {
     setFilterState((prev) => ({
       ...prev,
       tab: unreadSessions === 0 ? 'all' : prev.tab,
@@ -381,18 +381,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(s.session_id)}`));
   }, [capturePosition, navigate, unsavedChanges]);
 
-  const unreadBySessionRef = useLatestRef(unreadBySession);
   const onMarkAllRead = useCallback(() => {
-    if (markAllRead) {
-      markAllRead();
-      return;
-    }
-    // Fallback for test fixtures that provide WorkbenchInboxContext directly without WorkbenchInboxProvider.
-    const ids = Object.entries(unreadBySessionRef.current)
-      .filter(([, n]) => (n || 0) > 0)
-      .map(([id]) => id);
-    for (const id of ids) void markRead(id);
-  }, [markAllRead, markRead, unreadBySessionRef]);
+    markAllRead();
+  }, [markAllRead]);
 
   const onMarkSingleRead = useCallback((sessionId: string) => {
     void markRead(sessionId);
@@ -453,7 +444,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     ...visible.map((row) => row.session_id),
   ], [visible]);
 
-  const showSkeleton = inboxSessions.length === 0 && feedStatus === 'pending';
+  const showSkeleton =
+    feedStatus === 'pending' &&
+    (inboxSessions.length === 0 || (filter === 'unread' && filterState.awaitingCounts && visible.length === 0));
   const showFailed = inboxSessions.length === 0 && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
   const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;

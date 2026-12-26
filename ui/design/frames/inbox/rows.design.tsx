@@ -61,7 +61,7 @@ const seeds: Seed[] = [
     pick('好，记下了。三版明早给你，都用真实的套餐数据，不放占位的数字。', 'Noted. Three versions by tomorrow morning, all on the real plan data, no placeholder numbers.'),
     0,
     1,
-    { summary: { text: pick('好，记下了。', 'Noted.') } },
+    { summary: { text: pick('好，记下了', 'Noted') } },
   ),
   seed(
     'ses_in_refunds',
@@ -70,7 +70,11 @@ const seeds: Seed[] = [
     pick('按周汇总好了，一共十三周、五个渠道；退款最多的是应用商店，占了四成，原因里排第一的是重复扣费。', 'Summed up by week: thirteen weeks, five channels; most refunds come from the app store, four in ten, and double charging leads the reasons.'),
     4,
     3,
-    { partner: 'cso', agent_backend: 'vibey' },
+    {
+      partner: 'cso',
+      agent_backend: 'vibey',
+      summary: { text: pick('按周汇总好了，一共十三周…', 'Summed up by week…') },
+    },
   ),
   seed(
     'ses_in_pr',
@@ -81,7 +85,7 @@ const seeds: Seed[] = [
     2,
     {
       agent_backend: 'codex',
-      summary: { text: pick('CI 失败：unit-tests (2/8)，是 flaky 的 SQLite 锁超时，已经重跑。', 'CI failed: unit-tests (2/8), a flaky SQLite lock timeout; rerun started.') },
+      summary: { text: pick('CI 失败：unit-tests (2/8)…', 'CI failed: unit-tests (2/8)…') },
     },
   ),
   seed(
@@ -92,7 +96,7 @@ const seeds: Seed[] = [
     26,
     128,
     {
-      summary: { text: pick('avault 依赖里发现 2 个高危漏洞，升级到 0.7.0 可以修复，要我开 PR 吗？', 'Found 2 high-severity issues in avault’s dependencies; upgrading to 0.7.0 fixes both.') },
+      summary: { text: pick('avault 依赖里发现 2 个高危漏洞…', 'Found 2 high-severity issues…') },
     },
   ),
   seed(
@@ -105,7 +109,7 @@ const seeds: Seed[] = [
     {
       partner: 'main',
       agent_backend: 'vibey',
-      summary: { text: pick('清单过了一遍，只差桌面端的签名。', 'Went through the list; only the Desktop signature is missing.') },
+      summary: { text: pick('清单过了一遍，只差桌面端的签名', 'Went through the list…') },
     },
   ),
   seed(
@@ -115,7 +119,11 @@ const seeds: Seed[] = [
     pick('三个函数的权限检查已补齐，测试全绿。', 'Permission checks added to three functions; tests are green.'),
     95,
     1,
-    { partner: 'cso', agent_backend: 'vibey' },
+    {
+      partner: 'cso',
+      agent_backend: 'vibey',
+      summary: { text: pick('三个函数的权限检查已补齐…', 'Permission checks added…') },
+    },
   ),
   seed(
     'ses_in_weekly',
@@ -124,7 +132,10 @@ const seeds: Seed[] = [
     'https://docs.example.com/team/weekly/2026-w51/draft?view=full',
     3 * HOUR,
     0,
-    { agent_backend: 'vibey' },
+    {
+      agent_backend: 'vibey',
+      summary: { text: 'docs.example.com/…' },
+    },
   ),
   seed(
     'ses_main',
@@ -142,7 +153,10 @@ const seeds: Seed[] = [
     pick('伙伴排第一组，其余按项目分；置顶的排在各组最前。', 'Partners first, the rest by project; pinned ones lead each group.'),
     5 * HOUR,
     0,
-    { agent_backend: 'claude' },
+    {
+      agent_backend: 'claude',
+      summary: { text: pick('伙伴排第一组，其余按项目分…', 'Partners first, the rest…') },
+    },
   ),
   seed(
     'ses_in_onboarding',
@@ -166,7 +180,7 @@ const seeds: Seed[] = [
     0,
     {
       agent_backend: 'claude',
-      summary: { text: pick('发现 3 处中英文不对应：', 'Three places where the two languages differ:') },
+      summary: { text: pick('发现 3 处中英文不对应', 'Three places where the two…') },
     },
   ),
   seed(
@@ -178,7 +192,7 @@ const seeds: Seed[] = [
     0,
     {
       agent_backend: 'vibey',
-      summary: { text: pick('首字延迟从 900 毫秒降到 380。', 'First-word delay is down from 900 ms to 380 ms.') },
+      summary: { text: pick('首字延迟从 900 毫秒降到 380', 'First-word delay is down…') },
     },
   ),
   seed(
@@ -188,7 +202,11 @@ const seeds: Seed[] = [
     pick('先放本机和一块外置盘。', 'On this Mac and one external disk for now.'),
     3 * DAY,
     0,
-    { partner: 'main', agent_backend: 'vibey' },
+    {
+      partner: 'main',
+      agent_backend: 'vibey',
+      summary: { text: pick('先放本机和一块外置盘', 'On this Mac and one external…') },
+    },
   ),
   seed(
     'ses_in_logs',
@@ -199,7 +217,7 @@ const seeds: Seed[] = [
     0,
     {
       agent_backend: 'codex',
-      summary: { text: pick('现在是四个人，我建议收到两个。', 'Four people today; I suggest two.') },
+      summary: { text: pick('现在是四个人，我建议收到两个', 'Four people today; I suggest two') },
     },
   ),
 ];
