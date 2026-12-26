@@ -13,22 +13,25 @@ type Part = { kind: Step; text: string };
 
 /** What one drawing may spend on comparing: beyond it, what is left counts as replaced (a phone must not freeze). */
 const MAX_LETTER_CELLS = 2_000_000;
+const MAX_WORD_CELLS = 1_000_000;
 const MAX_PIECE_CELLS = 250_000;
 type Budget = { cells: number };
 /** Fewer than three letters in ten kept: written anew. */
 const ANEW_KEPT = 0.3;
 
-/** How `a` becomes `b`, one step per item: kept, taken out, come in. */
-function stepsOf<T>(a: readonly T[], b: readonly T[], budget: Budget, same: (was: T, now: T) => boolean = Object.is): Step[] {
+/** How `a` becomes `b`, one step per item: kept, taken out, come in. Not `exact` when the budget did not
+ *  reach: then everything between their common start and end counts as replaced. */
+function stepsOf(a: readonly string[], b: readonly string[], budget: Budget): { steps: Step[]; exact: boolean } {
   let head = 0;
-  while (head < a.length && head < b.length && same(a[head], b[head])) head += 1;
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
   let tail = 0;
-  while (tail < a.length - head && tail < b.length - head && same(a[a.length - 1 - tail], b[b.length - 1 - tail])) tail += 1;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
   const was = a.slice(head, a.length - tail);
   const now = b.slice(head, b.length - tail);
   const steps: Step[] = Array(head).fill('same');
   const cells = was.length * now.length;
-  if (cells > budget.cells) {
+  const exact = cells <= budget.cells;
+  if (!exact) {
     for (let n = 0; n < was.length; n += 1) steps.push('out');
     for (let n = 0; n < now.length; n += 1) steps.push('in');
   } else {
@@ -37,13 +40,13 @@ function stepsOf<T>(a: readonly T[], b: readonly T[], budget: Budget, same: (was
     const table = Array.from({ length: was.length + 1 }, () => new Uint16Array(now.length + 1));
     for (let i = was.length - 1; i >= 0; i -= 1) {
       for (let j = now.length - 1; j >= 0; j -= 1) {
-        table[i][j] = same(was[i], now[j]) ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
+        table[i][j] = was[i] === now[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
       }
     }
     let i = 0;
     let j = 0;
     while (i < was.length || j < now.length) {
-      if (i < was.length && j < now.length && table[i][j] === table[i + 1][j + 1] + 1 && same(was[i], now[j])) {
+      if (i < was.length && j < now.length && was[i] === now[j]) {
         steps.push('same');
         i += 1;
         j += 1;
@@ -57,23 +60,34 @@ function stepsOf<T>(a: readonly T[], b: readonly T[], budget: Budget, same: (was
     }
   }
   for (let n = 0; n < tail; n += 1) steps.push('same');
-  return steps;
+  return { steps, exact };
 }
 
-/** Letter by letter: what was taken out, what stayed, what came in. */
-export function diffLetters(before: string, after: string, budget: Budget = { cells: MAX_LETTER_CELLS }): Part[] {
-  const a = Array.from(before);
-  const b = Array.from(after);
+/** Letter by letter: what was taken out, what stayed, what came in. Where that costs too much, word by word
+ *  (Chinese: up to the next mark). */
+export function diffLetters(
+  before: string,
+  after: string,
+  letters: Budget = { cells: MAX_LETTER_CELLS },
+  words: Budget = { cells: MAX_WORD_CELLS },
+): Part[] {
+  let a: string[] = Array.from(before);
+  let b: string[] = Array.from(after);
+  let found = stepsOf(a, b, letters);
+  if (!found.exact) {
+    [a, b] = [before, after].map((text) => text.match(/[\p{L}\p{N}]+|[^\p{L}\p{N}]/gu) ?? []);
+    found = stepsOf(a, b, words);
+  }
   const parts: Part[] = [];
   let i = 0;
   let j = 0;
-  for (const kind of stepsOf(a, b, budget)) {
-    const letter = kind === 'out' ? a[i] : b[j];
+  for (const kind of found.steps) {
+    const unit = kind === 'out' ? a[i] : b[j];
     if (kind !== 'in') i += 1;
     if (kind !== 'out') j += 1;
     const last = parts[parts.length - 1];
-    if (last?.kind === kind) last.text += letter;
-    else parts.push({ kind, text: letter });
+    if (last?.kind === kind) last.text += unit;
+    else parts.push({ kind, text: unit });
   }
   return parts;
 }
@@ -134,16 +148,57 @@ function copyOf(rendered: HTMLElement): HTMLElement {
   return copy;
 }
 
-/** How many letters two elements share, whatever their order: a cheap look before the exact one. */
-function sharedLetters(a: Map<string, number>, b: Map<string, number>): number {
-  let shared = 0;
-  for (const [letter, count] of a) shared += Math.min(count, b.get(letter) ?? 0);
-  return shared;
-}
-function letterCounts(text: string): Map<string, number> {
+// ----- Which of the old became which of the new -----
+
+type Facts = { el: HTMLElement; kind: string; words: string; counts: Map<string, number>; lead: string };
+
+function factsOf(el: HTMLElement): Facts {
+  const words = wordsOf(el.textContent);
   const counts = new Map<string, number>();
-  for (const letter of text) counts.set(letter, (counts.get(letter) ?? 0) + 1);
-  return counts;
+  for (const letter of words) counts.set(letter, (counts.get(letter) ?? 0) + 1);
+  return { el, kind: `${kindOf(el)}|${isContainer(el)}`, words, counts, lead: el.tagName === 'LI' ? wordsOf(el.firstElementChild?.textContent ?? '') : '' };
+}
+
+/** One wording grew out of the other: a few letters alone say nothing. */
+const holds = (a: string, b: string) => a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a)));
+
+/** How much speaks for `now` being `was`, edited: 0 when nothing does. */
+function likeness(was: Facts, now: Facts): number {
+  if (was.kind !== now.kind || !was.words || !now.words) return 0;
+  let shared = 0;
+  for (const [letter, count] of was.counts) shared += Math.min(count, now.counts.get(letter) ?? 0);
+  const longer = Math.max(was.words.length, now.words.length);
+  const like = shared * 2 >= longer
+    || holds(was.words, now.words)
+    // A line is its own words, whatever list it holds; any other container is looked into anyway.
+    || (was.lead ? holds(was.lead, now.lead) : isContainer(now.el) && shared * 2 >= Math.min(was.words.length, now.words.length));
+  return like ? (shared * shared) / longer : 0;
+}
+
+/** Looking at one pair costs about as much as this many cells. */
+const PAIR_CELLS = 10;
+
+/** The old and the new of one gap in order, paired so that the pairs are alike in all as much as they can be. */
+function pairsOf(old: Facts[], fresh: Facts[], budget: Budget): [Facts | null, Facts | null][] {
+  const pairs: [Facts | null, Facts | null][] = [];
+  const cells = old.length * fresh.length * PAIR_CELLS;
+  if (cells > budget.cells) return [...old.map((each): [Facts, null] => [each, null]), ...fresh.map((each): [null, Facts] => [null, each])];
+  budget.cells -= cells;
+  const like = old.map((was) => fresh.map((now) => likeness(was, now)));
+  const best = Array.from({ length: old.length + 1 }, () => new Float64Array(fresh.length + 1));
+  for (let i = old.length - 1; i >= 0; i -= 1) {
+    for (let j = fresh.length - 1; j >= 0; j -= 1) {
+      best[i][j] = Math.max(best[i + 1][j], best[i][j + 1], like[i][j] > 0 ? best[i + 1][j + 1] + like[i][j] : 0);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < old.length || j < fresh.length) {
+    if (i < old.length && j < fresh.length && like[i][j] > 0 && best[i][j] === best[i + 1][j + 1] + like[i][j]) pairs.push([old[i++], fresh[j++]]);
+    else if (j >= fresh.length || (i < old.length && best[i + 1][j] >= best[i][j + 1])) pairs.push([old[i++], null]);
+    else pairs.push([null, fresh[j++]]);
+  }
+  return pairs;
 }
 
 // ----- The marks -----
@@ -208,15 +263,16 @@ function markWhole(el: HTMLElement, kind: 'in' | 'out') {
   }
 }
 
-type Compare = { pieces: Budget; letters: Budget };
+type Compare = { pieces: Budget; letters: Budget; words: Budget };
 
 /** Marks a piece against the one that stood in its place. The letters kept, or null when too few are. */
-function markPiece(now: HTMLElement, was: HTMLElement, { letters }: Compare): number | null {
+function markPiece(now: HTMLElement, was: HTMLElement, { letters, words }: Compare): number | null {
   // A row is compared cell by cell: letters do not move from one cell into the next.
   const pairs = now.tagName === 'TR' ? childrenOf(now).map((cell, index) => [cell, childrenOf(was)[index]] as const) : [[now, was] as const];
-  const compared = pairs.map(([cell, old]) => ({ cell, parts: diffLetters(old.textContent ?? '', cell.textContent ?? '', letters) }));
+  const compared = pairs.map(([cell, old]) => ({ cell, parts: diffLetters(old?.textContent ?? '', cell.textContent ?? '', letters, words) }));
   const kept = compared.reduce((sum, { parts }) => sum + parts.reduce((own, part) => own + (part.kind === 'same' ? wordsOf(part.text).length : 0), 0), 0);
-  if (kept * 2 < Math.min(wordsOf(was.textContent).length, wordsOf(now.textContent).length)) return null;
+  const lengths = [wordsOf(was.textContent).length, wordsOf(now.textContent).length];
+  if (kept * 2 < Math.max(...lengths) && kept < Math.min(...lengths)) return null;
   for (const { cell, parts } of compared) markLetters(cell, parts);
   const box = boxOf(now);
   if (box && box.hasAttribute('checked') !== boxOf(was)?.hasAttribute('checked')) {
@@ -228,12 +284,17 @@ function markPiece(now: HTMLElement, was: HTMLElement, { letters }: Compare): nu
 
 const columnsOf = (el: Element) => (el.matches('table, div, tr') ? (el.matches('tr') ? el : el.querySelector('tr'))?.children.length : undefined);
 
+/** The letters of the cells that both tables hold, whatever their columns. */
+function cellsKept(was: HTMLElement, now: HTMLElement): number {
+  const old = new Set(Array.from(was.querySelectorAll('th, td'), (cell) => wordsOf(cell.textContent)));
+  return Array.from(now.querySelectorAll('th, td'), (cell) => wordsOf(cell.textContent)).reduce((sum, words) => sum + (old.has(words) ? words.length : 0), 0);
+}
+
 /** Marks what `now` holds against what `was` held, one container at a time. Returns the letters kept. */
 function markInside(now: HTMLElement, was: HTMLElement, compare: Compare): number {
   const before = childrenOf(was);
   const after = childrenOf(now);
-  const keys = [before.map(keyOf), after.map(keyOf)];
-  const steps = stepsOf(keys[0], keys[1], compare.pieces);
+  const { steps } = stepsOf(before.map(keyOf), after.map(keyOf), compare.pieces);
   let kept = 0;
   let last: Element | null = null;
   let i = 0;
@@ -260,21 +321,11 @@ function markInside(now: HTMLElement, was: HTMLElement, compare: Compare): numbe
       if (steps[step] === 'out') i += 1;
       else j += 1;
     }
-    const facts = (el: HTMLElement) => {
-      const words = wordsOf(el.textContent);
-      return { el, kind: `${kindOf(el)}|${isContainer(el)}`, length: words.length, counts: letterCounts(words) };
-    };
-    const old = before.slice(from.i, i).map(facts);
-    const fresh = after.slice(from.j, j).map(facts);
-    let o = 0;
-    let f = 0;
-    for (const pair of stepsOf(old, fresh, compare.pieces, (a, b) => a.kind === b.kind && sharedLetters(a.counts, b.counts) * 2 >= Math.min(a.length, b.length))) {
-      const gone = pair === 'in' ? null : old[o++];
-      const come = pair === 'out' ? null : fresh[f++];
+    for (const [gone, come] of pairsOf(before.slice(from.i, i).map(factsOf), after.slice(from.j, j).map(factsOf), compare.pieces)) {
       let own: number | null = null;
       if (gone && come) {
         // A table with other columns than before is another table: its cells have no counterpart.
-        if (columnsOf(gone.el) !== columnsOf(come.el)) kept += sharedLetters(gone.counts, come.counts);
+        if (columnsOf(gone.el) !== columnsOf(come.el)) kept += cellsKept(gone.el, come.el);
         else own = isContainer(come.el) ? markInside(come.el, gone.el, compare) : markPiece(come.el, gone.el, compare);
       }
       if (own !== null) kept += own;
@@ -299,7 +350,9 @@ export function drawVersion(into: HTMLElement, now: HTMLElement, was: HTMLElemen
   if (!was) return { anew: false };
   const old = messageOf(copyOf(was));
   const total = Math.max(wordsOf(old.textContent).length, wordsOf(into.textContent).length, 1);
-  const kept = markInside(messageOf(into), old, { pieces: { cells: MAX_PIECE_CELLS }, letters: { cells: MAX_LETTER_CELLS } });
+  const kept = markInside(messageOf(into), old, {
+    pieces: { cells: MAX_PIECE_CELLS }, letters: { cells: MAX_LETTER_CELLS }, words: { cells: MAX_WORD_CELLS },
+  });
   if (kept >= total * ANEW_KEPT) return { anew: false };
   into.replaceChildren(...Array.from(copyOf(now).childNodes));
   return { anew: true };

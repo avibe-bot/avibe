@@ -103,7 +103,7 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
   // back): then the moment it was written tells it.
   const placeOf = (version: MessageVersion | null) => {
     const byNumber = versions.findIndex((each) => each.revision === version?.revision);
-    return byNumber >= 0 ? byNumber : versions.findIndex((each) => each.at === version?.at);
+    return byNumber >= 0 ? byNumber : versions.map((each) => each.at).lastIndexOf(version?.at ?? '');
   };
   const at = Math.max(0, placeOf(here));
   const seen = placeOf(known);
