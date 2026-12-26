@@ -118,9 +118,13 @@ _ASKED_SESSIONS = re.compile(
 
 
 def _asked_ids(statement: str) -> list[str]:
-    """The Sessions and topics ``transcript`` itself is asked for. ``sessions`` and ``digests`` have a ``session_id`` too, and a topic
-    joined from there on ``topic`` must not come under both ids. Where no name says whose it is, it counts only if
-    the statement reads nothing else: an id not seen here costs a ``note``, one seen wrongly doubles the words."""
+    """The Sessions and topics ``transcript`` itself is asked for, by a plain lookup: it is read once, and no ``OR`` lets
+    other words in beside that condition. ``sessions`` and ``digests`` have a ``session_id`` too; where no name says
+    whose it is, the statement must read nothing else. An id not seen here costs a ``note``, one seen wrongly gives
+    words twice."""
+    bare = re.sub(r"'[^']*'", "''", statement).lower()
+    if len(re.findall(r"\btranscript\b(?!\s*\.)", bare)) != 1 or re.search(r"\bor\b", bare):
+        return []
     names = {}
     for table, alias in _TABLE_REFERENCE.findall(statement):
         names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
@@ -159,14 +163,16 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
             FROM {source} {_NUMBER_JOIN if numbered else ""}
             WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != '' AND {which}"""
 
+    # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
+    step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
     # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
     main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", "messages m",
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
-        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", "m.context_seq", "messages m",
+        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", "messages m",
               f"{main_chat} AND NOT {IS_COPY_SQL}"),
-        words("r.person", "r.topic", f"(SELECT h.context_seq {remembered})",
+        words("r.person", "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
               f"({TOPICS_SQL}{by_topic}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
     ))
 

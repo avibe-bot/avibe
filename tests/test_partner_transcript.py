@@ -55,8 +55,11 @@ async def test_a_partner_finds_all_it_heard_and_said_under_its_own_id(talk, ask,
              ('main', 'agent', 'Quagga aside answered'), (other, 'agent', 'Quagga elsewhere')]
     rows = ask('SELECT * ' + by_time.format(f"AND session_id='{PERSON}'"))
     assert said(rows) == whole
-    # Each line carries what its messages show: the number of the address, and for his words the place in its context.
-    assert all(row['number'] for row in rows) and [row['context_seq'] is None for row in rows] == [False, False, True, True, True]
+    # Each line carries what its messages show: the number of the address, and its place in the partner's context.
+    assert all(row['number'] for row in rows)
+    places = [row['context_seq'] for row in rows]
+    assert None not in places and places == sorted(places)
+    assert said(ask(f"SELECT * FROM transcript WHERE session_id='{PERSON}' AND context_seq>={places[2]} AND role='agent' ORDER BY context_seq")) == whole[2:]
     assert {row['turn_id'] for row in rows if row['role'] == 'agent'} == {tid}
     # Without an id, each word once, by whom it was heard and said.
     everywhere = ask('SELECT * ' + by_time.format(''))
@@ -196,6 +199,13 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
                  f"SELECT t.text, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.session_id='{here}'"):
         answer = json.loads(said_beside(once))
         assert len(answer['rows']) == 2 and 'note' not in answer, once
+    # In a compound statement the id would give its words twice. It finds none there, and says so.
+    for compound in (f"SELECT text FROM transcript WHERE at >= (SELECT min(at) FROM transcript WHERE session_id='{here}')",
+                     f"SELECT text FROM transcript WHERE session_id='{here}' OR text LIKE 'Quagga%'"):
+        answer = json.loads(said_beside(compound))
+        texts = [row['text'] for row in answer['rows']]
+        assert len(texts) == len(set(texts)) and 'join a topic on transcript.topic' in answer['note'], compound
+    assert len(json.loads(said_beside(f"SELECT text FROM transcript WHERE transcript.session_id='{here}'"))['rows']) == 2
     # An id asked of another table in the same statement is not asked of ``transcript``.
     asked_there = f"SELECT text FROM transcript WHERE topic='{here}' AND message_id IN (SELECT id FROM messages WHERE session_id='{here}')"
     assert len(json.loads(said_beside(asked_there))['rows']) == 2
@@ -255,7 +265,7 @@ async def test_after_a_checkpoint_the_hint_leads_to_its_own_words(talk, ask, spo
     assert "Avibe's transcript view, session_id = 'ses_main'; `topic` says where." in hint and 'messages table' not in hint
     (line,) = [line for line in hint.splitlines() if line.startswith('vibe data query ')]
     argv = shlex.split(line)
-    assert argv[:4] == ['vibe', 'data', 'query', '--sql'] and argv[5:] == ['--format', 'text']
+    assert argv[:4] == ['vibe', 'data', 'query', '--sql'] and argv[5:] == ['--limit', '50', '--format', 'text']
     assert said(ask(argv[4])) == [(other, 'agent', 'Quagga elsewhere'), ('main', 'agent', 'Quagga aside answered'),
                                   (here, 'agent', 'Quagga promise: Friday'), ('main', 'user', 'Quagga aside'), (here, 'user', 'Quagga question')]
     # What was said after the first message it still has is not looked up again.

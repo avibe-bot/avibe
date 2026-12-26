@@ -687,7 +687,7 @@ def example_query(
             f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
             " ORDER BY context_seq LIMIT 50"
         )
-    return f'vibe data query --sql "{sql}" --format text'
+    return f'vibe data query --sql "{sql}" --limit 50 --format text'
 
 
 def conversation_history(
