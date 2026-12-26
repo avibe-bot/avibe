@@ -817,54 +817,22 @@ def render_plain_mentions_in_conn(
 
 
 def enrich_inbox_previews_in_conn(
-    conn: Connection,
+    conn: Connection | None,
     inbox_rows: Sequence[dict[str, Any]],
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
 ) -> None:
-    """Batch-replace resolved mentions in ``preview_text`` on Inbox rows in place."""
-    if not inbox_rows:
-        return
-    all_sessions: list[str] = []
-    all_bots: list[str] = []
-    all_agents: list[str] = []
-    candidate_rows: list[dict[str, Any]] = []
-    for row in inbox_rows:
-        preview = row.get("preview_text")
-        if not isinstance(preview, str) or not preview:
-            continue
-        if not _might_contain_mentions(preview, include_bare_sessions=True):
-            continue
-        sids, handles, agents_list = extract_mention_candidates(
-            preview, include_bare_sessions=True, unwrap_mention_code_spans=True
-        )
-        if not sids and not handles and not agents_list:
-            continue
-        candidate_rows.append(row)
-        all_sessions.extend(sids)
-        all_bots.extend(handles)
-        all_agents.extend(agents_list)
-    if not candidate_rows:
-        return
-    resolved = resolve_mentions_in_conn(
-        conn,
-        session_ids=all_sessions,
-        bot_handles=all_bots,
-        agent_names=all_agents,
-        authorization_context=authorization_context,
-        language=language,
-    )
-    if resolved.is_empty():
-        return
-    for row in candidate_rows:
-        row["preview_text"] = render_mentions_as_text(
-            row["preview_text"],
-            resolved,
-            include_bare_sessions=True,
-            link_session_url=None,
-            unwrap_mention_code_spans=True,
-        )
+    """Render the preview and its short form from the same raw words and reader lookups."""
+    from storage import topic_summary
+
+    previews = [row["preview_text"] if isinstance(row.get("preview_text"), str) else "" for row in inbox_rows]
+    lines = [topic_summary.first_lines(text[:row.get("_summary_end")]) for row, text in zip(inbox_rows, previews)]
+    known = topic_summary.resolve_names(conn, lines, authorization_context, previews=previews, language=language)
+    for row, text, candidates in zip(inbox_rows, previews, lines):
+        row["summary"] = topic_summary.for_reader(candidates, known)
+        if text and not known.is_empty():
+            row["preview_text"] = render_mentions_as_text(text, known)
 
 
 def enrich_message_rows_in_conn(
