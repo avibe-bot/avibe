@@ -13,6 +13,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -25,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import IO, Any, Callable, Iterable, Iterator, Mapping
@@ -167,6 +168,7 @@ _PREWARM_IMPORT_RE = re.compile(r"""(?P<quote>["'])(?P<path>[^"']+)(?P=quote)"""
 _PREWARM_MAX_ASSETS = 64
 _PREWARM_MAX_DEPTH = 4
 SHOW_RUNTIME_PROTOCOL_VERSION = 1
+_TRANSPORT_HEADER = "x-avibe-show-transport"
 SHOW_RUNTIME_PROTOCOL_HEADER = "X-Avibe-Show-Protocol"
 SHOW_RUNTIME_CONTEXT_HEADER = "X-Avibe-Show-Context"
 SHOW_RUNTIME_BASE_HEADER = "x-vibe-show-base"
@@ -269,7 +271,7 @@ class ShowRuntimeProtocolEnvelope:
 @dataclass(frozen=True)
 class ShowRuntimeWebSocketTarget:
     url: str
-    headers: dict[str, str]
+    headers: dict[str, str] = field(repr=False)
     _base_url: str | None = None
     _process: subprocess.Popen[str] | None = None
 
@@ -837,6 +839,17 @@ class _ShowManifestRuntimeManager(ManagedRuntimeManager):
         return value if isinstance(value, str) and value else None
 
 
+@contextlib.contextmanager
+def _runtime_stdin(key: str) -> Iterator[IO[bytes]]:
+    # Only the child inherits the read end. Pre-fill before spawning, including
+    # on Windows, so a failed launch can never block the event loop on a writer.
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader:
+        with os.fdopen(write_fd, "wb") as writer:
+            writer.write(key.encode("ascii"))
+        yield reader
+
+
 class ShowRuntimeManager:
     def __init__(
         self,
@@ -888,6 +901,7 @@ class ShowRuntimeManager:
         self._managed_command: list[str] | None = None
         self._availability = ShowRuntimeAvailability()
         self._process: subprocess.Popen[str] | None = None
+        self._transport_key: str | None = None
         self._base_url: str | None = None
         self._vault_snapshot = None
         self._lock = asyncio.Lock()
@@ -964,6 +978,8 @@ class ShowRuntimeManager:
             raise AssertionError("explicit command resolution requires an explicit command")
         try:
             command = _resolve_command(self.command)
+            if command and "--port" in command:
+                raise ValueError("Runtime port is assigned by Avibe")
         except (OSError, ValueError):
             evidence = ShowRuntimeFailureEvidence(
                 ShowRuntimeFailureDimension.RUNTIME,
@@ -1049,7 +1065,9 @@ class ShowRuntimeManager:
                     if cancelled:
                         raise asyncio.CancelledError
                     child_env = {**os.environ, **self._vault_snapshot.environment()}
+                    self._transport_key = secrets.token_hex(32)
                     with (
+                        _runtime_stdin(self._transport_key) as stdin,
                         self.stdout_path.open(
                             "w",
                             encoding="utf-8",
@@ -1068,10 +1086,11 @@ class ShowRuntimeManager:
                                 "--host",
                                 "127.0.0.1",
                                 "--port",
-                                "0",
+                                "auto-v1",
                                 "--fallback-delay-seconds",
                                 str(SHOW_RUNTIME_CLI_FALLBACK_DELAY_SECONDS),
                             ],
+                            stdin=stdin,
                             stdout=stdout,
                             stderr=stderr,
                             text=True,
@@ -1148,6 +1167,12 @@ class ShowRuntimeManager:
             raise pending_exception
         return published
 
+    def _transport_headers(self, headers: Mapping[str, str] | None = None) -> dict[str, str]:
+        result = {k: v for k, v in (headers or {}).items() if k.lower() != _TRANSPORT_HEADER}
+        if self._transport_key:
+            result[_TRANSPORT_HEADER] = self._transport_key
+        return result
+
     async def request(
         self,
         method: str,
@@ -1176,6 +1201,7 @@ class ShowRuntimeManager:
                 raise self._unavailable_error(ready)
             base_url = ready.base_url
             process = self._process
+        transport = self._transport_headers(envelope.headers(headers))
         await self._negotiate_context_key_capability(base_url)
         reserved_headers = {
             SHOW_RUNTIME_BASE_HEADER.lower(),
@@ -1183,7 +1209,7 @@ class ShowRuntimeManager:
         }
         request_headers = {
             key: value
-            for key, value in envelope.headers(headers).items()
+            for key, value in transport.items()
             if key.lower() not in reserved_headers
         }
         if base_path is not None:
@@ -1257,7 +1283,7 @@ class ShowRuntimeManager:
             base_url,
             path,
             process=process,
-            headers=forwarded,
+            headers=self._transport_headers(forwarded),
             body=body,
             phase_timeout_seconds=30.0,
         )
@@ -1424,11 +1450,12 @@ class ShowRuntimeManager:
                 evidence.reason, classify_show_runtime_failure(evidence), show_runtime_recovery_action(evidence)
             )
         process = self._process
+        headers = self._transport_headers(envelope.headers())
         await self._negotiate_context_key_capability(base_url)
         url = f"{base_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}{path}"
         return ShowRuntimeWebSocketTarget(
             url=url,
-            headers=envelope.headers(),
+            headers=headers,
             _base_url=base_url,
             _process=process,
         )
@@ -1601,7 +1628,9 @@ class ShowRuntimeManager:
 
     async def _probe_capabilities_payload(self, base_url: str) -> dict[str, Any] | object | None:
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False, headers=self._transport_headers(),
+            ) as client:
                 response = await client.get(f"{base_url}/capabilities")
         except (httpx.TimeoutException, httpx.TransportError):
             return None
@@ -1652,7 +1681,9 @@ class ShowRuntimeManager:
 
     async def _healthy(self, base_url: str) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False, headers=self._transport_headers(),
+            ) as client:
                 response = await client.get(f"{base_url}/health")
             return response.status_code == 200
         except Exception:
@@ -1671,7 +1702,8 @@ class ShowRuntimeManager:
             for line in reversed(text.splitlines()):
                 marker = "Vibe Show Runtime listening at "
                 if marker in line:
-                    return line.split(marker, 1)[1].strip()
+                    url = line.split(marker, 1)[1].strip()
+                    return url if re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", url) else None
             await asyncio.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - loop.time())))
         return None
 
@@ -1705,6 +1737,7 @@ class ShowRuntimeManager:
     def stop(self) -> None:
         process = self._process
         self._process = None
+        self._transport_key = None
         snapshot, self._vault_snapshot = self._vault_snapshot, None
         if snapshot is not None:
             try:

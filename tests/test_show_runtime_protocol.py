@@ -28,6 +28,49 @@ def _manager(tmp_path) -> ShowRuntimeManager:
     )
 
 
+async def test_show_runtime_address_filter_per_start(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    header = "x-avibe-show-transport"
+    envelope = ShowRuntimeProtocolEnvelope(ShowRuntimeContext.PRIVATE)
+    keys = []
+    seen = []
+
+    def spawn(command, *, stdin, stdout, env, **kwargs):
+        key = stdin.read().decode("ascii")
+        assert len(key) == 64 and key not in keys
+        assert key not in repr(command) and key not in repr(env)
+        assert command[command.index("--port") + 1] == "auto-v1"
+        keys.append(key)
+        stdout.write("Vibe Show Runtime listening at http://127.0.0.1:48721\n")
+        return SimpleNamespace(poll=lambda: None, pid=9876)
+
+    async def record(self, request):
+        assert request.headers.get_list(header) == [keys[-1]]
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"protocol": 1, "features": []})
+
+    monkeypatch.setattr(show_runtime, "_resolve_command", lambda command: [command])
+    monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
+    monkeypatch.setattr(show_runtime.subprocess, "Popen", spawn)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", record)
+    try:
+        for _ in range(2):
+            assert (await manager.ensure()).available
+            headers = {header.upper(): "client"}
+            await manager.request("GET", "/sessions/ses/app/", envelope=envelope, headers=headers)
+            await manager.request_global("GET", "/_show-runtime/vendor/abc/index.js", headers=headers)
+            target = await manager.websocket_target("/show/ses/__vite_hmr", envelope=envelope)
+            assert target.headers[header] == keys[-1] and keys[-1] not in repr(target)
+            assert keys[-1] not in manager.stdout_path.read_text() + manager.stderr_path.read_text()
+            manager._process = None  # Never signal a stand-in PID.
+            manager.stop()
+        assert len(keys) == 2
+        assert seen == ["/health", "/capabilities", "/sessions/ses/app/", "/_show-runtime/vendor/abc/index.js"] * 2
+    finally:
+        manager._process = None
+        manager.stop()
+
+
 class _CapabilityClient:
     def __init__(self, response=None, error=None):
         self.response = response

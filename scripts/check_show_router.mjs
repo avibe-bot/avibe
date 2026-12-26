@@ -109,6 +109,7 @@ export default function Item({ params, query }: PageProps) {
   for (const sessionId of sessions) {
     for (const basePath of [`/show/${sessionId}/`, "/p/public-share/"]) {
       const headers = {
+        ...server.transportHeaders(),
         "x-vibe-show-base": basePath,
         "x-avibe-show-protocol": "1",
         "x-avibe-show-context": basePath.startsWith("/p/") ? "shared" : "private"
