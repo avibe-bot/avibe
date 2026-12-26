@@ -7,10 +7,14 @@
 //   <way>-clear      nothing unread (`two-clear-unread`: he then taps 未读);
 //   <way>-loading    the first load;
 //   <way>-muted      the notifications of ordinary conversations are off;
-//   <way>-menu       what stands behind the ⋯ (one and two);
+//   one-menu         what stands behind 1's ⋯;
+//   two-bell         2: the bell opened, the shipped switches under it;
+//   two-marked       2: 全部已读 tapped on 未读, with 「撤销」 (`two-all-marked`: on 全部);
+//   two-many         2: the row over the list at its worst: 99+ unread, a muted kind, the narrowest phone;
 //   <way>-desk       the desktop page (`-desk-hover`: a mouse over an unread row);
 //   <way>-peek       the desktop's hover list beside the sidebar.
-// The owner asked (12-26) for the green word AGENT to go and for the whole layout to be looked at.
+// The owner asked (12-26) for the green word AGENT to go and for the whole layout to be looked at; of 2
+// he said at 20:56 that 通知 and 全部已读 must not hide behind ⋯: they stand in the row over the list.
 // The fourteen conversations hold every kind: three partners' main chats, partners' topics in and outside
 // a Project, ordinary Sessions in and outside one, 99+, a title of thirty characters, an address, a
 // picture, an answer that is a list, just now and three weeks ago.
@@ -94,6 +98,8 @@ const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt
 
 const plain = workbenchFixtures(config, shell);
 const everything = workbenchFixtures(config, { ...shell, storage: allTab });
+// More unread conversations than the loaded page holds (the counts cover every page): the row's widest number.
+const many = workbenchFixtures(config, { ...shell, unreadBySession: { ...unread, ...Object.fromEntries(Array.from({ length: 105 }, (_, at) => [`ses_far_${at}`, 1])) } });
 const clear = workbenchFixtures(config, { ...shell, inboxSessions: rows.map((row) => ({ ...row, unread: false, unread_count: 0 })), unreadBySession: {} });
 const loading = workbenchFixtures(config, { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true, inboxLoading: true });
 // A Session asks for a secret: the request waits on top, above both tabs.
@@ -178,7 +184,10 @@ const designFrames = frames([
   ]),
   phone('two', 'clear-unread', '手机 · 没有未读的，他点了「未读」', clear, { click: ['[data-inbox-filter="unread"]'] }),
   phone('one', 'menu', '手机 · ⋯ 里面', plain, { click: ['[data-inbox-more]'], themes: ['light'] }),
-  phone('two', 'menu', '手机 · ⋯ 里面', plain, { click: ['[data-inbox-more]'] }),
+  phone('two', 'bell', '手机 · 点开铃铛', plain, { click: ['[data-inbox-bell]'] }),
+  phone('two', 'marked', '手机 · 未读里点了「全部已读」，可以撤销', plain, { click: ['[data-inbox-markall]'] }),
+  phone('two', 'all-marked', '手机 · 全部里点了「全部已读」，可以撤销', everything, { click: ['[data-inbox-markall]'], themes: ['light'] }),
+  phone('two', 'many', '最窄的手机 · 99+ 个没读的，普通会话的通知关了', many, { width: 375, themes: ['light'] }, true),
   ...(['one', 'two'] as const).map((way): FrameSpec => ({
     name: `${way}-desk-hover`,
     title: `${NAMES[way]} · 桌面 · 鼠标停在一条没读的上`,

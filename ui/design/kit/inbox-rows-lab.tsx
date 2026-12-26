@@ -6,11 +6,15 @@
 //          a mouse gets it on hover); above the list only search and 未读/全部, the rest behind one ⋯;
 //   two    the designer's: every row the same height, the very row of the topic list; the Project follows
 //          the title where the title leaves room; 未读/全部 are two words over the list, not a boxed control;
-//          an empty 未读 says one sentence, and arriving with nothing unread shows everything.
+//          an empty 未读 says one sentence, and arriving with nothing unread shows everything. The owner
+//          (12-26 20:56): 通知 and 全部已读 are not hidden behind ⋯. They stand at the end of the same row:
+//          「✓ 全部已读」 with its words while something is unread, and the bell, which says a muted kind.
+//          A slip of the thumb on 全部已读 has a few seconds of 「撤销」. No Refresh: the list reads itself
+//          again when the page comes back or the stream reconnects; a failed first read keeps 重试.
 // What waits on the reader (Vault and device requests) stays on top as the shipped cards in all three.
 // The room holds what a hand does: opening a conversation reads it (a stand-in page holds the last answer),
 // a swipe or 「全部已读」 reads without opening, the notification switches mute a kind. Draft copy inline.
-import { createContext, type CSSProperties, type ReactNode, type Ref, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, type CSSProperties, type ReactNode, type Ref, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -20,7 +24,7 @@ import { ArrowLeft, ArrowRight, CheckCheck, ChevronLeft, ChevronRight, Ellipsis,
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { FlipList } from '@/components/ui/flip-list';
-import { PopoverContent } from '@/components/ui/popover';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Presence } from '@/components/ui/presence';
 import { ResponsiveMenu } from '@/components/ui/responsive-menu';
 import { SegmentedRadio } from '@/components/ui/segmented';
@@ -39,6 +43,7 @@ import { useBotRoster } from '@/context/BotRosterContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { NotificationPreferencesContext, useNotificationPreferences } from '@/context/NotificationPreferencesContext';
+import { useToast } from '@/context/ToastContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '@/context/PendingDeviceRequestsContext';
 import { usePendingVaultRequestsList } from '@/context/PendingVaultRequestsContext';
 import { type InboxState, useWorkbenchInbox, WorkbenchInboxContext } from '@/context/WorkbenchInboxContext';
@@ -64,10 +69,10 @@ const NAMES: Record<InboxVariant, [string, string]> = { today: ['今天', 'Today
 const SAYS: Record<InboxVariant, [string, string]> = {
   today: ['现在的样子：三排控件，每个会话一张卡片。', 'As it is today: three rows of controls, a card for each conversation.'],
   one: ['话题列表的行；没读的多一行摘要；别的收进 ⋯。', 'The topic list’s row; an unread one shows a second line; the rest sits behind ⋯.'],
-  two: ['每行一样高，就是话题列表的行；项目名跟在标题后。', 'Every row the same height, the very row of the topic list; the Project follows the title.'],
+  two: ['每行一样高，就是话题列表的行；通知和全部已读就在上面。', 'Every row the same height, the topic list’s own row; notifications and “Mark all read” stand above it.'],
 };
 
-const Lab = createContext<{ variant: InboxVariant }>({ variant: 'today' });
+const Lab = createContext<{ variant: InboxVariant; restore: (ids: string[]) => void }>({ variant: 'today', restore: () => {} });
 const useLang = (): SummaryLang => {
   const { i18n } = useTranslation();
   return (i18n.resolvedLanguage ?? i18n.language ?? 'zh').startsWith('en') ? 'en' : 'zh';
@@ -314,6 +319,154 @@ function More() {
   );
 }
 
+// ----- 2: 全部已读 and the bell, out in the open -----
+
+/** Reads every unread conversation, and offers 「撤销」 for as long as the product's toast with an action
+ *  stays (6 s). In the product the write would wait for those seconds, or the server would learn to take
+ *  a read back: today it cannot. */
+function useMarkAll() {
+  const { t } = useTranslation();
+  const en = useLang() === 'en';
+  const { unreadBySession, markRead } = useWorkbenchInbox();
+  const { restore } = useContext(Lab);
+  const { showToast } = useToast();
+  return () => {
+    const ids = Object.entries(unreadBySession).filter(([, count]) => count > 0).map(([id]) => id);
+    if (ids.length === 0) return;
+    for (const id of ids) void markRead(id);
+    showToast(
+      en ? `${ids.length} conversation${ids.length === 1 ? '' : 's'} marked read` : `${ids.length} 个会话已标为已读`,
+      'success',
+      { label: t('common.undo'), onClick: () => restore(ids) },
+    );
+  };
+}
+
+/** The bell: the shipped switches open under it. Its shape says the mode (the product's own three
+ *  bells); `word` adds the mode in words while a kind is muted. */
+function BellEntry({ word, small = false }: { word: boolean; small?: boolean }) {
+  const { t } = useTranslation();
+  const { mode, icon: BellIcon } = useNotificationMode();
+  const [open, setOpen] = useState(false);
+  const says = word && mode !== 'all';
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-inbox-control=""
+          data-inbox-bell={mode}
+          aria-label={t('workbench.notifications.open')}
+          title={t('workbench.notifications.open')}
+          className={clsx(
+            'press inline-flex shrink-0 items-center justify-center rounded-md text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            small ? 'h-[22px] gap-1 text-[10px] font-medium' : 'h-8 gap-1.5 text-[12px] font-medium',
+            says ? (small ? 'px-1.5' : 'px-2') : small ? 'w-[22px]' : 'w-8',
+          )}
+        >
+          <BellIcon className={clsx(small ? 'size-3.5' : 'size-4', 'shrink-0', mode === 'off' && 'text-muted')} />
+          {says ? <span data-inbox-bell-word="" className="whitespace-nowrap">{t(`workbench.notifications.mode.${mode}`)}</span> : null}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-[320px] p-3">
+        <NotificationMenu onNavigate={() => setOpen(false)} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/** 「✓ 全部已读」 with its words. It stands only while something is unread, left of the bell, so that
+ *  the bell never moves when it comes or goes. */
+function MarkAll({ small = false }: { small?: boolean }) {
+  const { t } = useTranslation();
+  const { capabilities } = useInstanceAuthorization();
+  const { totalUnread } = useWorkbenchInbox();
+  const markAll = useMarkAll();
+  return (
+    <Presence show={capabilities.can_chat && totalUnread > 0} kind="fade">
+      {() => (
+        <button
+          type="button"
+          data-inbox-control=""
+          data-inbox-markall=""
+          onClick={markAll}
+          className={clsx(
+            'press inline-flex shrink-0 items-center whitespace-nowrap rounded-md bg-field font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            small ? 'h-[22px] gap-1 px-2 text-[10px]' : 'h-8 gap-1.5 px-2.5 text-[12px]',
+          )}
+        >
+          <CheckCheck className={clsx(small ? 'size-3' : 'size-3.5', 'shrink-0')} />
+          {t('workbench.inbox.markAllRead')}
+        </button>
+      )}
+    </Presence>
+  );
+}
+
+/** 2's one row over the list: 「未读 5  全部」 at the left, 「✓ 全部已读」 and the bell at the right.
+ *  The bell says a muted kind in words whenever the row has room for them (Chinese always has; English
+ *  on the narrowest phone with 99+ has not, and then the bell's shape alone says it). */
+function ControlsRow({ filter, onFilter }: { filter: InboxFilter; onFilter: (next: InboxFilter) => void }) {
+  const { t } = useTranslation();
+  const { unreadSessions, totalUnread } = useWorkbenchInbox();
+  const { mode } = useNotificationMode();
+  const row = useRef<HTMLDivElement>(null);
+  const left = useRef<HTMLDivElement>(null);
+  const right = useRef<HTMLDivElement>(null);
+  const probe = useRef<HTMLSpanElement>(null);
+  const [roomy, setRoomy] = useState(true);
+  const labels: Record<InboxFilter, string> = { unread: t('workbench.inbox.filterUnread'), all: t('workbench.inbox.filterAll') };
+  useLayoutEffect(() => {
+    const [whole, words, acts, word] = [row.current, left.current, right.current, probe.current];
+    if (!whole || !words || !acts || !word) return undefined;
+    const measure = () => {
+      const shown = acts.querySelector<HTMLElement>('[data-inbox-bell-word]');
+      // The acts without the bell's word; the word with its gap; and 12 px of air between the two sides.
+      const bare = acts.offsetWidth - (shown ? shown.offsetWidth + 6 : 0);
+      const style = getComputedStyle(whole);
+      const room = whole.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      setRoomy(words.offsetWidth + 12 + bare + word.offsetWidth + 6 <= room);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const each of [whole, words, acts]) observer.observe(each);
+    return () => observer.disconnect();
+  }, [mode, totalUnread, unreadSessions, labels.unread]);
+  return (
+    <div ref={row} data-inbox-row="" className="relative flex h-8 items-center px-1">
+      <div ref={left} role="tablist" aria-label={t('workbench.inbox.filterLabel')} className="flex shrink-0 items-center gap-5">
+        {(['unread', 'all'] as const).map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={filter === id}
+            data-inbox-control=""
+            data-inbox-filter={id}
+            onClick={() => onFilter(id)}
+            className={clsx(
+              'press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md text-scope-lead focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              filter === id ? 'font-semibold text-foreground' : 'font-medium text-muted hover:text-foreground',
+            )}
+          >
+            {labels[id]}
+            {id === 'unread' && unreadSessions > 0 ? <span className="text-scope-body font-medium tabular-nums text-muted">{unreadSessions > 99 ? '99+' : unreadSessions}</span> : null}
+          </button>
+        ))}
+      </div>
+      <span className="min-w-3 flex-1" />
+      <div ref={right} className="flex shrink-0 items-center gap-1.5">
+        <MarkAll />
+        <BellEntry word={roomy} />
+      </div>
+      {/* The bell's word, measured out of sight. */}
+      <span ref={probe} aria-hidden="true" className="pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap text-[12px] font-medium">
+        {mode === 'all' ? '' : t(`workbench.notifications.mode.${mode}`)}
+      </span>
+    </div>
+  );
+}
+
 // ----- The page, in the two proposed ways -----
 
 const PANEL = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
@@ -365,29 +518,8 @@ function ProposedInbox({ variant }: { variant: 'one' | 'two' }) {
       <More />
     </div>
   ) : (
-    // 2: two words over the list, as 「话题」 stands over its list; the count is of conversations.
-    <div role="tablist" aria-label={t('workbench.inbox.filterLabel')} className="flex h-8 items-center gap-5 px-1">
-      {(['unread', 'all'] as const).map((id) => (
-        <button
-          key={id}
-          type="button"
-          role="tab"
-          aria-selected={filter === id}
-          data-inbox-control=""
-          data-inbox-filter={id}
-          onClick={() => setFilter(id)}
-          className={clsx(
-            'press inline-flex h-8 items-center gap-1.5 rounded-md text-scope-lead focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            filter === id ? 'font-semibold text-foreground' : 'font-medium text-muted hover:text-foreground',
-          )}
-        >
-          {labels[id]}
-          {id === 'unread' && unreadSessions > 0 ? <span className="text-scope-body font-medium tabular-nums text-muted">{unreadSessions}</span> : null}
-        </button>
-      ))}
-      <span className="flex-1" />
-      <More />
-    </div>
+    // 2: one row over the list, as 「话题 ＋」 stands over its list; nothing of it is behind a ⋯.
+    <ControlsRow filter={filter} onFilter={setFilter} />
   );
 
   const list = showSkeleton ? (
@@ -427,7 +559,8 @@ function ProposedInbox({ variant }: { variant: 'one' | 'two' }) {
   return (
     // 2: on the desktop the column is as wide as a row reads well, so the count and the time stay near their title.
     <div data-inbox-page="proposed" className={clsx('mx-auto flex w-full flex-col gap-4 pb-2 sm:gap-6 md:pt-2', variant === 'two' ? 'max-w-2xl' : 'max-w-4xl')}>
-      {/* The desktop's header as shipped, without its Refresh button (it is behind the ⋯). */}
+      {/* The desktop's header as shipped, without its Refresh button (1: it is behind the ⋯; 2: the list
+          reads itself again, and a failed read keeps 重试). */}
       <div className="hidden flex-wrap items-center gap-4 md:flex">
         <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
           <Inbox className="size-5" />
@@ -518,18 +651,27 @@ export function InboxLabPeek() {
   const beyond = unreadShown < shown.length && unreadSessions > unreadShown;
   return (
     <PopoverContent side="right" align="start" sideOffset={12} onOpenAutoFocus={(event) => event.preventDefault()} role="dialog" aria-label={t('workbench.inbox.title')} className="flex w-[360px] flex-col gap-2 rounded-2xl p-3.5">
-      <div className="flex items-start gap-2">
+      <div className="flex items-start gap-1.5">
         <div className="flex flex-1 flex-col">
           <div className="text-[13px] font-bold text-foreground">{t('workbench.inbox.title')}</div>
           <div className="text-[10px] text-muted">{t('workbench.inbox.headerCount', { unread: unreadSessions, total: inboxSessions.length })}</div>
         </div>
-        <button type="button" aria-label={t('workbench.notifications.open')} className={clsx(small, 'inline-flex h-[22px] items-center gap-1 px-1.5 py-0')}>
-          <BellIcon className={clsx('size-3.5', mode === 'off' && 'text-muted')} />
-          {mode !== 'all' ? <span>{t(`workbench.notifications.mode.${mode}`)}</span> : null}
-        </button>
-        <button type="button" onClick={markAll} disabled={totalUnread === 0} className={clsx(small, totalUnread === 0 && 'cursor-not-allowed text-muted')}>
-          {t('workbench.inbox.markAllRead')}
-        </button>
+        {variant === 'two' ? (
+          <>
+            <MarkAll small />
+            <BellEntry word small />
+          </>
+        ) : (
+          <>
+            <button type="button" aria-label={t('workbench.notifications.open')} className={clsx(small, 'inline-flex h-[22px] items-center gap-1 px-1.5 py-0')}>
+              <BellIcon className={clsx('size-3.5', mode === 'off' && 'text-muted')} />
+              {mode !== 'all' ? <span>{t(`workbench.notifications.mode.${mode}`)}</span> : null}
+            </button>
+            <button type="button" onClick={markAll} disabled={totalUnread === 0} className={clsx(small, totalUnread === 0 && 'cursor-not-allowed text-muted')}>
+              {t('workbench.inbox.markAllRead')}
+            </button>
+          </>
+        )}
       </div>
       <div className="-mx-1.5 flex flex-col gap-0.5">{shown.map((s) => row(s, false))}</div>
       {beyond ? (
@@ -739,6 +881,12 @@ export function InboxLab({
     },
   }), [switches]);
 
+  // 撤销: exactly the conversations one 全部已读 read are unread again.
+  const lab = useMemo(() => ({
+    variant,
+    restore: (ids: string[]) => setRead((before) => new Set([...before].filter((id) => !ids.includes(id)))),
+  }), [variant]);
+
   // A press on a shipped card opens the conversation in this room, as it does in the product.
   const unsaved = useMemo(() => ({ setRegistration: () => {}, authorizeRouteAction: () => ({ runNavigation: (go: () => void) => go() }) }), []);
 
@@ -791,7 +939,7 @@ export function InboxLab({
         <UnsavedChangesContext.Provider value={unsaved as never}>
           <NotificationPreferencesContext.Provider value={preferences}>
             <WorkbenchInboxContext.Provider value={inbox}>
-              <Lab.Provider value={{ variant }}>{children}</Lab.Provider>
+              <Lab.Provider value={lab}>{children}</Lab.Provider>
             </WorkbenchInboxContext.Provider>
           </NotificationPreferencesContext.Provider>
         </UnsavedChangesContext.Provider>
