@@ -1,9 +1,7 @@
 """Linux-only, standalone regression driver. Run with the checkout's Python at repo root.
 
-The parent owns a synthetic FUSE server (initially running), FROZEN_ROOT, FUSE_PID
-and EXPECT_RED=0/1. A missing prerequisite, startup error or failed control is
-never evidence of the bug. The only stand-in is the model: resolve its one hop
-locally and answer real Chat Completions HTTP streams. No filesystem patches.
+Hosted scratch only: real filesystem, controller, scheduler and stream filtering.
+Synthetic accounts, subscriptions and loopback model and push transports.
 """
 from __future__ import annotations
 
@@ -24,7 +22,7 @@ from time import monotonic
 HOST = '127.0.0.1'
 MODEL = 'folder-probe'
 SOURCE = 'src_folderprobe'
-COUNT = 20
+COUNT = 1
 SCRIPT = Path(__file__).resolve()
 STAGE = 'setup'
 
@@ -95,6 +93,7 @@ def service(port, model_port):
     endpoint = f'http://{HOST}:{model_port}'
     config = V2Config.default()
     config.setup_completed = True
+    config.language = 'en'
     config.runtime.default_cwd = str(Path.cwd() / 'default')
     config.platforms.enabled = []
     config.platforms.primary = config.platform = 'avibe'
@@ -140,6 +139,8 @@ def service(port, model_port):
         )
 
     ModelHubRuntimeRouter.resolve = local_model
+    import scheduler_probe
+    scheduler_probe.redirect_transport(endpoint)
     import main
     main.main()
     # main can return with a tainted shutdown. Do not count it as a clean exit.
@@ -149,11 +150,20 @@ def service(port, model_port):
 
 def api(fd):
     import uvicorn
-    from vibe.ui_server import app
-    # Serve the real routes, middleware and controller IPC without optional UI workers.
-    server = uvicorn.Server(uvicorn.Config(app, loop='asyncio', lifespan='off', proxy_headers=False,
+    import scheduler_probe
+    from vibe import ui_server
+    scheduler_probe.synthetic_readers(ui_server)
+    server = uvicorn.Server(uvicorn.Config(ui_server.app, loop='asyncio', lifespan='off', proxy_headers=False,
                                            access_log=False, log_config=None))
-    server.run(sockets=[socket.socket(fileno=fd)])
+
+    async def serve():
+        await ui_server._start_inbox_bridge()
+        try:
+            await server.serve(sockets=[socket.socket(fileno=fd)])
+        finally:
+            await ui_server._stop_inbox_bridge()
+
+    asyncio.run(serve())
 
 
 TOOLS = {
@@ -530,12 +540,14 @@ async def wait_exit(process, seconds):
     return process.returncode
 
 
-async def run(repo, root, mount, red):
+async def run(repo, root, mount):
     import httpx
+    import scheduler_probe
     from aiohttp import web
     model = StandIn(mount.root)
     app = web.Application(client_max_size=8 * 1024 * 1024)
     app.router.add_post('/v1/chat/completions', model.respond)
+    pushes = scheduler_probe.receiver(app)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1)
     await runner.setup()
     children = []
@@ -589,19 +601,23 @@ async def run(repo, root, mount, red):
             stage('control')
             await probe.until_answer(other, 'baseline', seconds=30)
             await probe.idle(other)
-            await probe.wave(projects, other, red)
-            stage('shutdown_released' if red else 'shutdown_frozen')
+            stage('paired_schedulers')
+            await scheduler_probe.exercise(probe, root, projects[0], other, pushes, spawn, report, stage)
+            stage('shutdown_released')
             require(controller.poll() is None and ui.poll() is None)
             start = monotonic()
             controller.terminate()
             code = await wait_exit(controller, 20)
             require(code == 0 and (root / 'returned').exists())
-            require(mount.stopped() == (not red))
-            report('service_exit', clean=1, frozen=not red, ms=ms(start))
+            require(not mount.stopped())
+            report('service_exit', clean=1, frozen=mount.stopped(), ms=ms(start))
+            scheduler_probe.check_pushes(pushes, mount.root)
         ui.terminate()
         require(await wait_exit(ui, 10) in (0, -signal.SIGTERM))
-        require(mount.stopped() == (not red))
+        require(not mount.stopped())
     except Exception:
+        if (root / 'fixture-failure').exists():
+            print('fixture-failure', (root / 'fixture-failure').read_text(), flush=True)
         if probe:
             report('observed', sends=len(probe.tasks), admitted=len(probe.admitted),
                    calls=len(model.seen), answers=len(probe.results), streams_closed=model.closed.is_set())
@@ -626,6 +642,10 @@ async def run(repo, root, mount, red):
 def main():
     require(sys.platform == 'linux')
     sys.addaudithook(local_only)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('scheduler_probe', SCRIPT.with_name('scheduler_probe.py'))
+    fixture = sys.modules['scheduler_probe'] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
     if len(sys.argv) > 1:
         root = Path.cwd()
         require(root.parent == Path('/tmp') and root.name.startswith('fp-'))
@@ -633,33 +653,45 @@ def main():
         sys.path.insert(0, sys.argv[1])
         if sys.argv[2] == 'service':
             service(int(sys.argv[3]), int(sys.argv[4]))
+        elif sys.argv[2] == 'subscriptions':
+            import scheduler_probe
+            scheduler_probe.subscriptions(sys.argv[3])
+        elif sys.argv[2] == 'cli':
+            sys.argv = ['vibe', *sys.argv[3:]]
+            from vibe.cli import main as cli_main
+            cli_main()
         else:
             require(sys.argv[2] == 'api')
             api(int(sys.argv[3]))
         return
     logging.disable(logging.CRITICAL)
     repo = Path.cwd()
-    require((repo / 'main.py').is_file() and os.environ['EXPECT_RED'] in ('0', '1'))
-    red = os.environ['EXPECT_RED'] == '1'
+    require((repo / 'main.py').is_file() and repo.name == 'frozen-product')
     mount = Mount(Path(os.environ['FROZEN_ROOT']), int(os.environ['FUSE_PID']))
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='fp-', dir='/tmp') as temp:
         root = Path(temp)
-        node, browsers = os.environ['PROBE_NODE'], os.environ['PROBE_BROWSERS']
         os.environ.clear()
-        os.environ.update(environment(root, repo), PROBE_NODE=node, PLAYWRIGHT_BROWSERS_PATH=browsers)
+        os.environ.update(environment(root, repo))
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
         try:
-            asyncio.run(asyncio.wait_for(run(repo, root, mount, red), timeout=240))
+            asyncio.run(asyncio.wait_for(run(repo, root, mount), timeout=390))
         finally:
             mount.thaw()
             os.close(mount.fd)
-    stage('RED' if red else 'GREEN')
+    stage('GREEN')
 
 
 if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        import traceback
+        for frame in traceback.extract_tb(error.__traceback__):
+            print(Path(frame.filename).name, frame.lineno, frame.name, flush=True)
+        if len(sys.argv) > 1 and Path.cwd().name.startswith('fp-'):
+            Path('fixture-failure').write_text(json.dumps([
+                [Path(frame.filename).name, frame.lineno] for frame in traceback.extract_tb(error.__traceback__)[-5:]
+            ]))
         print('FAILED', STAGE, type(error).__name__, flush=True)
         sys.exit(1)

@@ -28,7 +28,7 @@ def exercise(root, server):
     assert plain.wait(4) == 0 and plain.stdout.readline().strip() == 'open returned'
     print(f'CONTROL same open returned correct bytes after CONT, total {time.monotonic()-started:.2f}s', flush=True)
     env = {**os.environ, 'FROZEN_ROOT': str(root), 'FUSE_PID': str(server.pid)}
-    subprocess.run([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve().with_name('driver.py'))], env=env, timeout=240, check=True)
+    subprocess.run([sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve().with_name('driver.py'))], env=env, timeout=420, check=True)
 
 
 def main():
