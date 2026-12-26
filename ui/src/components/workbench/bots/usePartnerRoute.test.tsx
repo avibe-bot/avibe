@@ -3,14 +3,15 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionSpeed, VibeAgentBrief, WorkbenchEventHandlers, WorkbenchSession } from '../../context/ApiContext';
-import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
-import { resetOpenSessionRowWrites } from '../workbench/sessionRowRefresh';
-import { useMainBotRoute } from './useMainBot';
+import type { SessionSpeed, VibeAgentBrief, WorkbenchEventHandlers, WorkbenchSession } from '../../../context/ApiContext';
+import { RouteSurfaceActiveContext } from '../../../lib/routeSurfaceActivity';
+import { resetOpenSessionRowWrites } from '../sessionRowRefresh';
+import { usePartnerRoute } from './usePartnerRoute';
 
 const mocks = vi.hoisted(() => ({
   api: {
     getMainSession: vi.fn(),
+    getSession: vi.fn(),
     listVibeAgents: vi.fn(),
     updateSession: vi.fn(),
     setFastModeDefault: vi.fn(),
@@ -19,10 +20,10 @@ const mocks = vi.hoisted(() => ({
   handlers: null as WorkbenchEventHandlers | null,
 }));
 
-vi.mock('../../context/ApiContext', () => ({ useApi: () => mocks.api }));
+vi.mock('../../../context/ApiContext', () => ({ useApi: () => mocks.api }));
 
-const Probe = () => {
-  const { session } = useMainBotRoute(true);
+const Probe = ({ of = 'ses_main' }: { of?: string | null }) => {
+  const { session } = usePartnerRoute(of);
   return (
     <div
       data-testid="home-route"
@@ -66,7 +67,7 @@ afterEach(() => {
   resetOpenSessionRowWrites();
 });
 
-describe('useMainBotRoute live updates on Home', () => {
+describe('usePartnerRoute live updates on Home', () => {
   it('refreshes model, effort, and speed on bots.changed, session.activity updated, and reconnect onConnected with cache: false', async () => {
     let current = makeMainSession();
     mocks.api.getMainSession.mockImplementation(async () => ({ status: 200, session: current }));
@@ -129,5 +130,18 @@ describe('useMainBotRoute live updates on Home', () => {
 
     expect(mocks.api.getMainSession).toHaveBeenCalledTimes(1);
     expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads any other partner by its own Session, and follows its changes', async () => {
+    mocks.api.getSession.mockImplementation(async (id: string) => makeMainSession({ id, agent_name: 'cso', model: `model of ${id}` }));
+    const { rerender } = render(<Probe of="ses_cso" />);
+    await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('model of ses_cso'));
+    act(() => mocks.handlers?.onBotsChanged?.({ handle: 'main' }));
+    act(() => mocks.handlers?.onBotsChanged?.({ handle: 'cso' }));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledTimes(2));
+    expect(mocks.api.getMainSession).not.toHaveBeenCalled();
+    // What was read of one partner is never shown for another, nor for nobody.
+    rerender(<Probe of={null} />);
+    expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('');
   });
 });
