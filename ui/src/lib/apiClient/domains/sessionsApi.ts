@@ -35,6 +35,7 @@ import type {
   WorkbenchSessionCreate,
   WorkbenchSessionReadResult,
   WorkbenchSessionUpdate,
+  MessageReaction,
 } from '../types';
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
@@ -509,6 +510,19 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         await handleApiError(res, path);
       }
       return res.json();
+    },
+    /** `null` takes his own back. Answers what stands on the message then. `revision`: the words he saw; when the message
+     *  says something else by now, nothing is put there and this fails with `message_changed`. */
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null): Promise<{ reactions: MessageReaction[] }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
+      const { payloadJson } = await requestJson<{ reactions: MessageReaction[]; code?: string }>(
+        path,
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }) }) },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
+      return payloadJson;
     },
     getCachedSessionDraft: (sessionId: string): string | null => {
       const draft = drafts.persistence.peek(sessionId);

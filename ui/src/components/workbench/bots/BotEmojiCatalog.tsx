@@ -202,13 +202,15 @@ export interface BotEmojiCatalogProps {
   onBack?: () => void;
   columns: number;
   autoFocus?: boolean;
+  /** Offer these alone, as they are: no skin tones. */
+  only?: ReadonlySet<string>;
 }
 
-export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus }: BotEmojiCatalogProps) {
+export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus, only }: BotEmojiCatalogProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   const [search, setSearch] = useState('');
-  const [recents] = useState(readRecents);
+  const [recents] = useState(() => readRecents().filter((emoji) => !only || only.has(emoji)));
   const [initialSkinTone] = useState(readSkinTone);
 
   const toneLabels = useMemo<Record<SkinTone, string>>(() => ({
@@ -226,7 +228,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
     const support = emojiSupport(catalog);
     const emojis: EmojiData['emojis'] = [];
     for (const [emoji, group, version, flag, en, zh, skins] of catalog) {
-      if (support && (version > support.version || (flag === 1 && !support.flags))) continue;
+      if (only ? !only.has(emoji) : support && (version > support.version || (flag === 1 && !support.flags))) continue;
       const [own, other] = locale === 'zh' && zh.length > 0 ? [zh, en] : [en, zh];
       emojis.push({
         emoji,
@@ -234,7 +236,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         version,
         label: capitalized(own[0] ?? emoji),
         tags: [...own.slice(1), ...other],
-        skins: skins
+        skins: skins && !only
           ? Object.fromEntries(SKIN_TONES.map((tone, index) => [tone, skins[index]])) as Record<(typeof SKIN_TONES)[number], string>
           : undefined,
       });
@@ -251,7 +253,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         dark: toneLabels.dark,
       },
     };
-  }, [locale, t, toneLabels]);
+  }, [locale, t, toneLabels, only]);
 
   const pick = (emoji: string) => {
     rememberRecent(emoji);
@@ -264,7 +266,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         locale={locale}
         resolveEmojiData={resolveEmojiData}
         columns={columns}
-        skinTone={initialSkinTone}
+        skinTone={only ? 'none' : initialSkinTone}
         onEmojiSelect={({ emoji }) => pick(emoji)}
         className="flex min-h-0 flex-1 flex-col gap-2"
       >
@@ -291,7 +293,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
               className="h-8 w-full min-w-0 rounded-lg border border-field-edge bg-field pl-8 pr-2.5 text-[13px] text-foreground outline-none transition placeholder:text-muted focus-visible:border-mint/60 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
             />
           </label>
-          <SkinToneButton toneLabels={toneLabels} />
+          {!only && <SkinToneButton toneLabels={toneLabels} />}
         </div>
         {search.trim() === '' && recents.length > 0 && (
           <div className="flex flex-col">
