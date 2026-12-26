@@ -839,6 +839,13 @@ class _ShowManifestRuntimeManager(ManagedRuntimeManager):
         return value if isinstance(value, str) and value else None
 
 
+@dataclass(frozen=True)
+class _RuntimeTransport:
+    base_url: str
+    process: subprocess.Popen[str]
+    key: str = field(repr=False)
+
+
 @contextlib.contextmanager
 def _runtime_stdin(key: str) -> Iterator[IO[bytes]]:
     # Only the child inherits the read end. Pre-fill before spawning, including
@@ -901,7 +908,7 @@ class ShowRuntimeManager:
         self._managed_command: list[str] | None = None
         self._availability = ShowRuntimeAvailability()
         self._process: subprocess.Popen[str] | None = None
-        self._transport_key: str | None = None
+        self._transport: _RuntimeTransport | None = None
         self._base_url: str | None = None
         self._vault_snapshot = None
         self._lock = asyncio.Lock()
@@ -1065,9 +1072,9 @@ class ShowRuntimeManager:
                     if cancelled:
                         raise asyncio.CancelledError
                     child_env = {**os.environ, **self._vault_snapshot.environment()}
-                    self._transport_key = secrets.token_hex(32)
+                    key = secrets.token_hex(32)
                     with (
-                        _runtime_stdin(self._transport_key) as stdin,
+                        _runtime_stdin(key) as stdin,
                         self.stdout_path.open(
                             "w",
                             encoding="utf-8",
@@ -1098,9 +1105,11 @@ class ShowRuntimeManager:
                             **isolated_subprocess_kwargs(),
                         )
                     start_phase = "readiness"
-                    base_url = await self._read_startup_url(deadline=startup_deadline)
                     process = self._process
-                    if process is None or process.poll() is not None:
+                    base_url = await self._read_startup_url(deadline=startup_deadline)
+                    if base_url and process is self._process:
+                        self._transport = _RuntimeTransport(base_url, process, key)
+                    if process is not self._process or process.poll() is not None:
                         operation = _ShowRuntimeOperationOutcome(
                             _ShowRuntimeOperationState.FAILED,
                             _STARTUP_PROCESS_UNAVAILABLE_REASON,
@@ -1167,10 +1176,18 @@ class ShowRuntimeManager:
             raise pending_exception
         return published
 
-    def _transport_headers(self, headers: Mapping[str, str] | None = None) -> dict[str, str]:
+    def _transport_headers(
+        self, base_url: str, process: subprocess.Popen[str] | None, headers: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
         result = {k: v for k, v in (headers or {}).items() if k.lower() != _TRANSPORT_HEADER}
-        if self._transport_key:
-            result[_TRANSPORT_HEADER] = self._transport_key
+        transport = self._transport
+        if transport is not None:
+            if transport.base_url != base_url or transport.process is not process or process is not self._process:
+                evidence = ShowRuntimeFailureEvidence(ShowRuntimeFailureDimension.RUNTIME, "runtime_unavailable")
+                raise ShowRuntimeUnavailableError(
+                    evidence.reason, classify_show_runtime_failure(evidence), show_runtime_recovery_action(evidence)
+                )
+            result[_TRANSPORT_HEADER] = transport.key
         return result
 
     async def request(
@@ -1201,7 +1218,7 @@ class ShowRuntimeManager:
                 raise self._unavailable_error(ready)
             base_url = ready.base_url
             process = self._process
-        transport = self._transport_headers(envelope.headers(headers))
+        transport = self._transport_headers(base_url, process, envelope.headers(headers))
         await self._negotiate_context_key_capability(base_url)
         reserved_headers = {
             SHOW_RUNTIME_BASE_HEADER.lower(),
@@ -1283,7 +1300,7 @@ class ShowRuntimeManager:
             base_url,
             path,
             process=process,
-            headers=self._transport_headers(forwarded),
+            headers=self._transport_headers(base_url, process, forwarded),
             body=body,
             phase_timeout_seconds=30.0,
         )
@@ -1450,7 +1467,7 @@ class ShowRuntimeManager:
                 evidence.reason, classify_show_runtime_failure(evidence), show_runtime_recovery_action(evidence)
             )
         process = self._process
-        headers = self._transport_headers(envelope.headers())
+        headers = self._transport_headers(base_url, process, envelope.headers())
         await self._negotiate_context_key_capability(base_url)
         url = f"{base_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}{path}"
         return ShowRuntimeWebSocketTarget(
@@ -1517,6 +1534,7 @@ class ShowRuntimeManager:
         async with self._lock:
             if self._base_url == base_url and self._process is process:
                 self._base_url = None
+                self._transport = None
                 self._clear_capability_state()
 
     def _unavailable_error(self, availability: ShowRuntimeAvailability) -> ShowRuntimeUnavailableError:
@@ -1629,10 +1647,11 @@ class ShowRuntimeManager:
     async def _probe_capabilities_payload(self, base_url: str) -> dict[str, Any] | object | None:
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False, headers=self._transport_headers(),
+                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False,
+                headers=self._transport_headers(base_url, self._process),
             ) as client:
                 response = await client.get(f"{base_url}/capabilities")
-        except (httpx.TimeoutException, httpx.TransportError):
+        except (httpx.TimeoutException, httpx.TransportError, ShowRuntimeUnavailableError):
             return None
 
         if response.status_code == 404:
@@ -1682,7 +1701,8 @@ class ShowRuntimeManager:
     async def _healthy(self, base_url: str) -> bool:
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False, headers=self._transport_headers(),
+                timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False,
+                headers=self._transport_headers(base_url, self._process),
             ) as client:
                 response = await client.get(f"{base_url}/health")
             return response.status_code == 200
@@ -1737,7 +1757,7 @@ class ShowRuntimeManager:
     def stop(self) -> None:
         process = self._process
         self._process = None
-        self._transport_key = None
+        self._transport = None
         snapshot, self._vault_snapshot = self._vault_snapshot, None
         if snapshot is not None:
             try:

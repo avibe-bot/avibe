@@ -41,7 +41,7 @@ async def test_show_runtime_address_filter_per_start(tmp_path, monkeypatch):
         assert key not in repr(command) and key not in repr(env)
         assert command[command.index("--port") + 1] == "auto-v1"
         keys.append(key)
-        stdout.write("Vibe Show Runtime listening at http://127.0.0.1:48721\n")
+        stdout.write(f"Vibe Show Runtime listening at http://127.0.0.1:{48720 + len(keys)}\n")
         return SimpleNamespace(poll=lambda: None, pid=9876)
 
     async def record(self, request):
@@ -54,14 +54,21 @@ async def test_show_runtime_address_filter_per_start(tmp_path, monkeypatch):
     monkeypatch.setattr(show_runtime.subprocess, "Popen", spawn)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", record)
     try:
+        previous = None
         for _ in range(2):
             assert (await manager.ensure()).available
+            if previous:
+                assert not await manager._healthy(previous._base_url)
+                assert await manager._probe_capabilities_payload(previous._base_url) is None
+                with pytest.raises(ShowRuntimeUnavailableError):
+                    manager._transport_headers(manager._base_url, previous._process)
             headers = {header.upper(): "client"}
             await manager.request("GET", "/sessions/ses/app/", envelope=envelope, headers=headers)
             await manager.request_global("GET", "/_show-runtime/vendor/abc/index.js", headers=headers)
             target = await manager.websocket_target("/show/ses/__vite_hmr", envelope=envelope)
             assert target.headers[header] == keys[-1] and keys[-1] not in repr(target)
             assert keys[-1] not in manager.stdout_path.read_text() + manager.stderr_path.read_text()
+            previous = target
             manager._process = None  # Never signal a stand-in PID.
             manager.stop()
         assert len(keys) == 2

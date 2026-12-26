@@ -174,8 +174,8 @@ async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
                 previous = manager._process
                 assert previous is not None
                 process = psutil.Process(previous.pid)
-                key = manager._transport_key
-                assert key
+                assert manager._transport is not None
+                key = manager._transport.key
                 current = hashlib.sha256(key.encode()).digest()
                 assert current != first
                 first = current
