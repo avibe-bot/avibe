@@ -117,13 +117,14 @@ export function createSessionDraftsController(transport: ApiTransport) {
       // whose returned draft text differs from the stored form of what we sent
       // (`storage/message_deliveries.py:4243`) as not saved so the local copy
       // stays dirty and syncs up once the chat is brought back.
-      // The same for the quote: it names the same message, or it was not saved.
+      // Of a quote the instance says so itself: one that is missing from a draft it did store points at a message
+      // that can be quoted no more.
       const stored = splitDraft(server.text);
-      if (res.ok && hasServerDraft
-        && (stored.text !== (text.trim() ? text : '') || stored.quote?.message_id !== quote?.message_id)) {
+      if (res.ok && hasServerDraft && (stored.text !== (text.trim() ? text : '')
+        || (payloadJson.stored === false && stored.quote?.message_id !== quote?.message_id))) {
         return { ok: false };
       }
-      // The instance finds the quoted words itself. How it holds them counts.
+      // The instance finds the quoted words itself. What it holds then counts, also when it holds none.
       if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
         sessionDraftQuotes.read(sessionId, server.text, payloadJson.draft.quote);
       }

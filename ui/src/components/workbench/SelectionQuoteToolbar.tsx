@@ -19,6 +19,8 @@ type SelectionRect = {
 type SelectionState = {
   // What Quote and Ask in a new session take; empty for an image or a rule alone.
   text: string;
+  // The same, as the message it stands in has it.
+  words: string;
   // What Copy writes: the selected Markdown source, or the plain text when the
   // selection reaches no rendered Markdown.
   copyText: string;
@@ -63,6 +65,18 @@ const messageOf = (range: Range): string | null => {
   if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
   if (inside.toString().trim() !== range.toString().trim()) return null;
   return bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+};
+
+/** The words to quote. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
+const wordsToQuote = (range: Range, text: string): string => {
+  const words = range.cloneContents();
+  const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
+  if (!mentions.length) return text;
+  for (const chip of mentions) {
+    const { botMention, agentMention, sessionMention } = chip.dataset;
+    chip.replaceWith(botMention ? `@<bot:${botMention}>` : agentMention ? `@<agent:${agentMention}>` : `#<${sessionMention}>`);
+  }
+  return words.textContent!.trim();
 };
 
 // A floating toolbar that appears over a text selection inside the chat
@@ -143,6 +157,7 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     setSel({
       text,
+      words: wordsToQuote(range, text),
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
       from: messageOf(range),
@@ -247,7 +262,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.text, sel.from);
+    onQuote?.(sel.from ? sel.words : sel.text, sel.from);
     dismiss();
   };
   const runAsk = () => {

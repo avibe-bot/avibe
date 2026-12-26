@@ -218,11 +218,34 @@ def test_the_words_counted_are_the_words_the_page_shows(case):
         assert shown[start:start + size] == picked
 
 
-def test_a_mention_a_picture_and_a_secret_are_no_words_of_the_page():
+def test_a_card_and_a_picture_in_the_chat_are_no_words():
     from storage.shown_words import shown_words
 
-    assert shown_words("Ask @<bot:main> in #<sesabc1234567> ![x](/api/media/1)![a chart](https://a.b/c.png) $<API_KEY>").strip() == (
-        "Ask @<bot:main> in #<sesabc1234567> a chart")
+    said = "Ask @<bot:main> in #<sesabc1234567> ![x](/api/media/1) $<API_KEY>, never `$<API_KEY>`"
+    assert shown_words(said, asks=True).split() == ["Ask", "@<bot:main>", "in", "#<sesabc1234567>", ",", "never", "$<API_KEY>"]
+
+
+@pytest.mark.parametrize("said, picked, found", [
+    ("Then ask @<agent:vibey> or @<bot:main> about it.", "ask @<agent:vibey>", "ask @<agent:vibey>"),
+    ("Then ask @<vibey> about it.", "@<agent:vibey> about", "@<vibey> about"),
+    ("See #sesabc1234567, it is **done**.", "#<sesabc1234567>, it", "#sesabc1234567, it"),
+    ("- see @<bot:main>\n- a > b", "@<bot:main>a > b", "@<bot:main> a > b"),
+    ("Ask @<bot:main> first.", "@<bot:product> first", None),
+])
+def test_a_mention_is_found_however_it_is_spelled(said, picked, found):
+    shown = message_quotes._fold(message_quotes._display({"content_text": said}, {})[0])
+    span = message_quotes._place(shown, picked)
+    assert (span and shown[span[0]:sum(span)]) == found
+
+
+async def test_an_answer_full_of_quotes_reads_each_message_once(talk, here, monkeypatch):  # noqa: F811
+    engine, owner, wakes = talk
+    mine, _ = await _answer(engine, owner, wakes, here, "\n\n".join(f"> not his {at}" for at in range(30)), asked=("One", "Two", "Three"))
+    read, display = [], message_quotes._display
+    monkeypatch.setattr(message_quotes, "_display", lambda row, body, **more: read.append(row["id"]) or display(row, body, **more))
+    page(owner, here)
+    # The answered one once more, for the words above the answer.
+    assert sorted(read.count(row["id"]) for row in mine) == [1, 1, 2]
 
 
 @pytest.mark.parametrize("mark", ["*a ", "**a ", "~a ", "` ", "[", "> ", "```\n", "<a ", "|a\n", "- "])
