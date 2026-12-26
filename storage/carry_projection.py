@@ -139,7 +139,7 @@ class CarryProjection:
         return replacement
 
 
-# Seek only failed Turns, then their deliveries and exact child PKs. Successful
+# Seek only failed and stopped Turns, then their deliveries and exact child PKs. Successful
 # history adds no rows to this read. A predecessor's
 # id is immediate; original_id in the event refers instead to the root of a chain.
 _CARRY_SQL = """
@@ -150,10 +150,11 @@ _CARRY_SQL = """
     CROSS JOIN message_deliveries AS c ON c.id=d.id || '~carry' AND c.session_id=t.session_id
     CROSS JOIN messages AS m ON m.id=d.message_id AND m.session_id=d.session_id
     CROSS JOIN json_each(c.delivery_history_json,'$.events') AS e
-    WHERE t.session_id=:member AND t.terminal_outcome='failed' AND m.context_seq IS NOT NULL
+    WHERE t.session_id=:member AND t.terminal_outcome IN ('failed','canceled') AND m.context_seq IS NOT NULL
     AND (:bound IS NULL OR m.context_seq<=:bound)
     AND json_extract(e.value,'$.kind')='turn_carry'
-    AND json_extract(e.value,'$.reason') IN ('failed','failed_user')
+    -- An older release carried a stopped letter without `unread`: its original stays, as the summaries since read it.
+    AND (json_extract(e.value,'$.reason') IN ('failed','failed_user') OR json_extract(e.value,'$.unread')=1)
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
     -- Only new writes can attest to a later response. Cancellation wins,
     -- even after parking and another replay. Follow this letter's exact
