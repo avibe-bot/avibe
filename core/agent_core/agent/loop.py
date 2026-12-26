@@ -2910,7 +2910,14 @@ class Agent:
         if not candidates:
             return ()
         names = [name for name, _ in candidates]
-        rendered = await self._scope.call(lambda: asyncio.to_thread(host.skill_contents, self.session_id, names))
+        from core.folder_health import FolderTimeout, read_folder
+
+        try:
+            rendered = await self._scope.call(lambda: read_folder(
+                self.cwd or ".", lambda: host.skill_contents(self.session_id, names),
+            ))
+        except FolderTimeout:
+            return ()
         return carry_skills(candidates, rendered.get, window)
 
     # --- C-10 side turn (agent-core-contracts/fork.md section 7) ----------------

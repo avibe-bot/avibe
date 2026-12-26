@@ -79,7 +79,7 @@ def build_preview_request(controller: Any, context: Any) -> AgentRequest:
         raise ValueError("request_preview_requires_vibey")
     cwd = target.get("workdir")
     cwd = os.path.abspath(os.path.expanduser(cwd)) if isinstance(cwd, str) and cwd else ""
-    if not cwd or not Path(cwd).is_dir():
+    if not cwd:
         # get_cwd()/resolve_agent_run_target() can create a missing workdir, even with create_session=False.
         raise ValueError("request_preview_workdir_unavailable")
     model, effort, explicit = session_model_settings(
