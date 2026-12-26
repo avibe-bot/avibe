@@ -124,8 +124,8 @@ def main() -> int:
     )
     if ready_service_pid is None:
         runtime.write_status("error", "service did not become ready", service_pid, ui_pid)
-        runtime.stop_ui()
         runtime.stop_service()
+        runtime.stop_ui()
         return 1
     service_pid = ready_service_pid
     runtime.write_status("running", "incus regression started", service_pid, ui_pid)
@@ -178,8 +178,8 @@ def main() -> int:
             return 1
         time.sleep(1)
 
-    runtime.stop_ui()
     runtime.stop_service()
+    runtime.stop_ui()
     runtime.write_status("stopped", "incus regression stopped")
     return 0
 
